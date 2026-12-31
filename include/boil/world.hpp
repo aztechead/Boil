@@ -141,6 +141,13 @@ public:
 	Result<void> set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
 	Result<void> pin_soft_body_vertex(
 		SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance = 0.0f) noexcept;
+	Result<void> tether_soft_body_vertex(
+		SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor,
+		float rest_length, float compliance = 0.0f, bool tension_only = true) noexcept;
+	Result<void> set_soft_body_params(
+		SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
+		float drag_coeff, float linear_damping, uint32_t substeps = 0u, uint32_t iterations = 0u) noexcept;
+	Result<void> set_soft_body_velocity(SoftBodyHandle sb, Vec3f velocity) noexcept;
 	[[nodiscard]] Result<uint32_t> get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept;
 	Result<void> apply_soft_body_impulse(SoftBodyHandle sb, uint32_t vertex, Vec3f impulse) noexcept;
 	bool destroy_soft_body(SoftBodyHandle sb) noexcept;

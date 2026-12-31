@@ -1138,8 +1138,8 @@ struct ChuteQuad {
 }
 
 fn chute_proj(wx: f64, wy: f64, wz: f64, cx: f32, cy: f32, scale: f32) -> (f32, f32, f32) {
-    // Slightly elevated 3D oblique perspective camera framing y in [0, 36] m and x in [-12, +12] m.
-    let yaw = 0.24
+    // Elevated 3D oblique perspective camera framing y in [0, 62] m and x in [-26, +26] m.
+    let yaw = 0.22
     let cyaw = std.f64.cos(yaw)
     let syaw = std.f64.sin(yaw)
     let x1 = wx * cyaw + wz * syaw
@@ -1147,12 +1147,12 @@ fn chute_proj(wx: f64, wy: f64, wz: f64, cx: f32, cy: f32, scale: f32) -> (f32, 
     let pitch = 0.19
     let cp = std.f64.cos(pitch)
     let sp = std.f64.sin(pitch)
-    let y_rel = wy - 14.0
+    let y_rel = wy - 26.0
     let y2 = y_rel * cp - z1 * sp
     let z2 = y_rel * sp + z1 * cp
-    let cam_dist = 48.0
+    let cam_dist = 78.0
     let denom = cam_dist - z2
-    let persp = if denom > 6.0 { cam_dist / denom } else { 8.0 }
+    let persp = if denom > 8.0 { cam_dist / denom } else { 9.0 }
     (cx + (x1 * persp).to_f32() * scale, cy - (y2 * persp).to_f32() * scale, z2.to_f32())
 }
 
@@ -1378,13 +1378,13 @@ fn draw_chute_lander_craft(s: ShowcaseState, ox: f32, oy: f32, scale: f32, mut o
 }
 
 fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
-    let scale: f32 = 16.0
+    let scale: f32 = 9.2
     let ox = w * 0.50
-    let oy = h * 0.58
+    let oy = h * 0.54
 
     // 1. Soft sunlit desert sky gradient + horizon mesa silhouettes
-    let (hz_x, hz_y, _hz_z) = chute_proj(0.0, 0.0, -30.0, ox, oy, scale)
-    let sky_bot = if hz_y > h * 0.55 && hz_y < h { hz_y } else { h * 0.72 }
+    let (_hz_x, hz_y, _hz_z) = chute_proj(0.0, 0.0, -34.0, ox, oy, scale)
+    let sky_bot = if hz_y > h * 0.58 && hz_y < h { hz_y } else { h * 0.74 }
     tri_quad_vgrad(
         mut out, 0.0, 0.0, w, sky_bot + 16.0,
         ui.Color.srgb(22u8, 52u8, 102u8, 1.0),
@@ -1397,8 +1397,8 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
         ui.Color.srgb(96u8, 72u8, 52u8, 1.0),
     )
     // Warm high sun disk
-    tri_disc(mut out, w * 0.80, h * 0.16, 46.0, ui.Color.srgb(255u8, 234u8, 182u8, 0.22), 20i64)
-    tri_disc(mut out, w * 0.80, h * 0.16, 20.0, ui.Color.srgb(255u8, 246u8, 212u8, 0.88), 18i64)
+    tri_disc(mut out, w * 0.84, h * 0.14, 44.0, ui.Color.srgb(255u8, 234u8, 182u8, 0.22), 20i64)
+    tri_disc(mut out, w * 0.84, h * 0.14, 18.0, ui.Color.srgb(255u8, 246u8, 212u8, 0.88), 18i64)
 
     // Distant flat-top mesas along horizon
     let mesa_xs = [60.0f32, 220.0f32, 680.0f32, 840.0f32]
@@ -1417,21 +1417,21 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
 
     // 2. Perspective landing pad grid & target bullseye at y = 0.0 m
     let grid_c = ui.Color.srgb(112u8, 86u8, 62u8, 0.52)
-    let g: i64 = -16i64
-    while g <= 16i64 {
+    let g: i64 = -28i64
+    while g <= 28i64 {
         let gf = g.to_f64()
-        let (x0, y0, _z0) = chute_proj(gf, 0.0, -14.0, ox, oy, scale)
-        let (x1, y1, _z1) = chute_proj(gf, 0.0, 14.0, ox, oy, scale)
+        let (x0, y0, _z0) = chute_proj(gf, 0.0, -20.0, ox, oy, scale)
+        let (x1, y1, _z1) = chute_proj(gf, 0.0, 20.0, ox, oy, scale)
         tri_line(mut out, x0, y0, x1, y1, 1.0, grid_c)
-        if g >= -12i64 && g <= 12i64 {
-            let (a0, b0, _c0) = chute_proj(-16.0, 0.0, gf, ox, oy, scale)
-            let (a1, b1, _c1) = chute_proj(16.0, 0.0, gf, ox, oy, scale)
+        if g >= -20i64 && g <= 20i64 {
+            let (a0, b0, _c0) = chute_proj(-28.0, 0.0, gf, ox, oy, scale)
+            let (a1, b1, _c1) = chute_proj(28.0, 0.0, gf, ox, oy, scale)
             tri_line(mut out, a0, b0, a1, b1, 1.0, grid_c)
         }
         g = g + 4i64
     }
-    // Painted target rings on landing pad (r = 4, 8, 12 m)
-    let ring_rs = [4.0f64, 8.0f64, 12.0f64]
+    // Painted target rings on landing pad (r = 5, 10, 16 m)
+    let ring_rs = [5.0f64, 10.0f64, 16.0f64]
     let rri: u64 = 0u64
     while rri < 3u64 {
         let rr = ring_rs[rri]
@@ -1448,15 +1448,13 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
         rri = rri + 1u64
     }
 
-    // 3. Left altitude ruler with ticks at 0, 5, 10, 15, 20, 25, 30 m + live craft altitude pointer
+    // 3. Left altitude ruler with ticks at 0, 10, 20, 30, 40, 50 m + live craft altitude pointer
     let r_x: f32 = 34.0
-    let (tb_x, tb_y, _tb_z) = chute_proj(0.0, 0.0, 0.0, ox, oy, scale)
-    let (tt_x, tt_y, _tt_z) = chute_proj(0.0, 32.0, 0.0, ox, oy, scale)
-    let _ = tb_x
-    let _ = tt_x
+    let (_tb_x, tb_y, _tb_z) = chute_proj(0.0, 0.0, 0.0, ox, oy, scale)
+    let (_tt_x, tt_y, _tt_z) = chute_proj(0.0, 55.0, 0.0, ox, oy, scale)
     tri_line(mut out, r_x, tt_y, r_x, tb_y, 2.0, ui.Color.srgb(220u8, 236u8, 255u8, 0.65))
     let alt_m: i64 = 0i64
-    while alt_m <= 30i64 {
+    while alt_m <= 50i64 {
         let (_ax, ay, _az) = chute_proj(0.0, alt_m.to_f64(), 0.0, ox, oy, scale)
         let major = (alt_m % 10i64) == 0i64
         let tick_w: f32 = if major { 14.0 } else { 8.0 }
@@ -1488,52 +1486,55 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
 
     // 4. Ground shadows on y = 0.0 beneath the craft and canopies
     let (sh_x, sh_y, _sh_z) = chute_proj(s.chute_craft_x, 0.03, s.chute_craft_z, ox, oy, scale)
-    let sh_r = (2.1 + s.chute_craft_y.to_f32() * 0.04) * scale
-    let sh_a = std.f32.max(0.14, 0.46 - s.chute_craft_y.to_f32() * 0.012)
+    let sh_r = (2.4 + s.chute_craft_y.to_f32() * 0.035) * scale
+    let sh_a = std.f32.max(0.14, 0.46 - s.chute_craft_y.to_f32() * 0.008)
     tri_disc(mut out, sh_x, sh_y, sh_r * 0.85, ui.Color.srgb(32u8, 22u8, 16u8, sh_a), 14i64)
 
-    // 5. All 12 live taut/slack riser suspension lines from craft's rotated lugs to canopy corners
+    // 5. All 36 live unilateral shroud lines (taut golden cables under load -> slack drooping lines on touchdown!)
     let ci: u32 = 0u32
     while ci < 3u32 {
         let orig = match ci { 0u32 => s.chute_orig_0, 1u32 => s.chute_orig_1, _ => s.chute_orig_2 }
         let verts = match ci { 0u32 => s.chute_verts_0.view_of(), 1u32 => s.chute_verts_1.view_of(), _ => s.chute_verts_2.view_of() }
+        let la = chute_riser_anchor_local(ci)
+        let ra = quat_rotate_vec3d(s.chute_craft_rot, la.x.to_f64(), la.y.to_f64(), la.z.to_f64())
+        let awx = s.chute_craft_x + ra.x
+        let awy = s.chute_craft_y + ra.y
+        let awz = s.chute_craft_z + ra.z
+        let (ax, ay, _az) = chute_proj(awx, awy, awz, ox, oy, scale)
         let k: u32 = 0u32
-        while k < 4u32 {
-            let v_idx = match k { 0u32 => 0u32, 1u32 => s.chute_nx - 1u32, 2u32 => (s.chute_nz - 1u32) * s.chute_nx, _ => s.chute_nz * s.chute_nx - 1u32 }
+        while k < 12u32 {
+            let v_idx = chute_skirt_vertex(k, s.chute_nx, s.chute_nz)
             if v_idx.to_u64() < verts.len {
-                let la = chute_anchor_local(ci, k)
-                let (ax, ay, _az) = chute_craft_pt(s, la.x.to_f64(), la.y.to_f64(), la.z.to_f64(), ox, oy, scale)
                 let lv = verts[v_idx.to_u64()]
-                let (bx, by, _bz) = chute_proj((orig.x + lv.x).to_f64(), (orig.y + lv.y).to_f64(), (orig.z + lv.z).to_f64(), ox, oy, scale)
-                let dy_m = (orig.y + lv.y).to_f64() - (s.chute_craft_y + 1.48)
-                if dy_m > 1.2 {
-                    // Taut riser under aerodynamic drag tension
-                    tri_line(mut out, ax, ay, bx, by, 1.5, ui.Color.srgb(244u8, 224u8, 178u8, 0.88))
+                let vwx = (orig.x + lv.x).to_f64()
+                let vwy = (orig.y + lv.y).to_f64()
+                let vwz = (orig.z + lv.z).to_f64()
+                let (bx, by, _bz) = chute_proj(vwx, vwy, vwz, ox, oy, scale)
+                let dist_m = std.f64.sqrt((vwx - awx) * (vwx - awx) + (vwy - awy) * (vwy - awy) + (vwz - awz) * (vwz - awz))
+                let rest_m = chute_shroud_rest_len(ci, k, orig).to_f64()
+                if dist_m >= rest_m - 0.45 {
+                    tri_line(mut out, ax, ay, bx, by, 1.15, ui.Color.srgb(246u8, 224u8, 174u8, 0.78))
                 } else {
-                    // Slack slightly sagging riser line after touchdown
+                    let slack = std.f64.min(18.0, (rest_m - dist_m) * 1.4).to_f32()
                     let mx = (ax + bx) * 0.5
-                    let my = (ay + by) * 0.5 + 8.0
-                    let sc = ui.Color.srgb(198u8, 186u8, 168u8, 0.58)
-                    tri_line(mut out, ax, ay, mx, my, 1.2, sc)
-                    tri_line(mut out, mx, my, bx, by, 1.2, sc)
+                    let my = (ay + by) * 0.5 + slack
+                    let sc = ui.Color.srgb(198u8, 186u8, 168u8, 0.42)
+                    tri_line(mut out, ax, ay, mx, my, 0.9, sc)
+                    tri_line(mut out, mx, my, bx, by, 0.9, sc)
                 }
-                tri_disc(mut out, ax, ay, 2.2, ui.Color.srgb(255u8, 224u8, 132u8, 0.95), 6i64)
             }
             k = k + 1u32
         }
+        tri_disc(mut out, ax, ay, 2.4, ui.Color.srgb(255u8, 224u8, 132u8, 0.95), 6i64)
         ci = ci + 1u32
     }
 
-    // 6. Heavy 5,000 kg complex multi-part lander craft with live 3D rotation
-    draw_chute_lander_craft(s, ox, oy, scale, mut out)
-
-    // 7. All 3 massive XPBD cloth canopies depth-sorted back-to-front (painter's algorithm)
+    // 6. Depth-sorted 3 massive XPBD cloth canopies + heavy 5,000 kg multi-part lander craft!
     let quads: Vec<ChuteQuad> = Vec.new()
     chute_push_canopy_quads(s.chute_verts_0.view_of(), s.chute_orig_0, s.chute_nx, s.chute_nz, 0u32, ox, oy, scale, mut quads)
     chute_push_canopy_quads(s.chute_verts_1.view_of(), s.chute_orig_1, s.chute_nx, s.chute_nz, 1u32, ox, oy, scale, mut quads)
     chute_push_canopy_quads(s.chute_verts_2.view_of(), s.chute_orig_2, s.chute_nx, s.chute_nz, 2u32, ox, oy, scale, mut quads)
 
-    // Insertion sort ascending by view depth (back-to-front)
     let qi: u64 = 1u64
     let qn = quads.len()
     while qi < qn {
@@ -1547,9 +1548,15 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
         qi = qi + 1u64
     }
 
+    let (_cx_p, _cy_p, craft_depth) = chute_proj(s.chute_craft_x, s.chute_craft_y, s.chute_craft_z, ox, oy, scale)
+    let craft_drawn = false
     let di: u64 = 0u64
     while di < qn {
         let q = quads[di]
+        if !craft_drawn && q.depth > craft_depth {
+            draw_chute_lander_craft(s, ox, oy, scale, mut out)
+            craft_drawn = true
+        }
         let r_u = if q.r > 255.0 { 255u8 } else if q.r < 0.0 { 0u8 } else { q.r.to_u8() }
         let g_u = if q.g > 255.0 { 255u8 } else if q.g < 0.0 { 0u8 } else { q.g.to_u8() }
         let b_u = if q.b > 255.0 { 255u8 } else if q.b < 0.0 { 0u8 } else { q.b.to_u8() }
@@ -1557,11 +1564,14 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
         tri_solid(mut out, q.ax, q.ay, q.bx, q.by, q.dx, q.dy, col)
         tri_solid(mut out, q.ax, q.ay, q.dx, q.dy, q.cx, q.cy, col)
         if q.rib {
-            let rc = ui.Color.srgb(24u8, 28u8, 36u8, 0.38)
+            let rc = ui.Color.srgb(24u8, 28u8, 36u8, 0.35)
             tri_line(mut out, q.ax, q.ay, q.bx, q.by, 0.9, rc)
             tri_line(mut out, q.ax, q.ay, q.cx, q.cy, 0.9, rc)
         }
         di = di + 1u64
+    }
+    if !craft_drawn {
+        draw_chute_lander_craft(s, ox, oy, scale, mut out)
     }
 
     // Top-right sparkline showing real step_us timing

@@ -316,6 +316,13 @@ bool core_destroy_joint(WorldCore &core, ConstraintHandle joint) noexcept;
 [[nodiscard]] Result<void> core_set_soft_body_floor(WorldCore &core, SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
 [[nodiscard]] Result<void> core_pin_soft_body_vertex(
 	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance) noexcept;
+[[nodiscard]] Result<void> core_tether_soft_body_vertex(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor,
+	float rest_length, float compliance, bool tension_only) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_params(
+	WorldCore &core, SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
+	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_velocity(WorldCore &core, SoftBodyHandle sb, Vec3f velocity) noexcept;
 [[nodiscard]] Result<uint32_t> core_get_soft_body_vertices(
 	const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_local_pos) noexcept;
 [[nodiscard]] Result<void> core_apply_soft_body_impulse(

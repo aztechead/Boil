@@ -323,4 +323,170 @@ TEST_SUITE("L6_WorldE2E") {
 		boil::World::destroy(w);
 	}
 
+	TEST_CASE("SoftBodyRigidBodyDrapeNoPenetration") {
+		boil::WorldDesc wd{};
+		wd.uniform_gravity = boil::Vec3d{0.0, -9.80665, 0.0};
+		wd.enable_metal_gpu = false;
+		auto wr = boil::World::create(wd);
+		REQUIRE(wr.ok());
+		boil::World *w = wr.value();
+
+		// Static 2x2x2 m rigid box centered at (0, 2, 0) -> top at y = 3.0 m.
+		auto box_sh = w->create_box_shape(boil::Vec3f{1.0f, 1.0f, 1.0f}, 0.02f);
+		REQUIRE(box_sh.ok());
+		boil::BodyDesc bd{};
+		bd.shape = box_sh.value();
+		bd.position = boil::WorldPos::from_meters(0.0, 2.0, 0.0);
+		bd.motion_type = boil::MotionType::Static;
+		REQUIRE(w->create_body(bd).ok());
+
+		// Flexible 9x9 cloth (4 m x 4 m) dropped centered right above the rigid box.
+		auto sb = w->create_cloth_grid(boil::WorldPos::from_meters(-2.0, 3.6, -2.0), 9u, 9u, 0.5f, 4.0f, false, true);
+		REQUIRE(sb.ok());
+		REQUIRE(w->set_soft_body_floor(sb.value(), true, -3.6f).ok());
+		REQUIRE(w->set_soft_body_params(sb.value(), 0.25f, 0.0f, 0.5f, 0.25f, 4u, 6u).ok());
+
+		for (int f = 0; f < 180; ++f) REQUIRE(w->step(1.0 / 60.0).ok());
+
+		std::vector<boil::Vec3f> verts(81u);
+		const uint32_t nv = w->get_soft_body_vertices(sb.value(), verts).value();
+		REQUIRE(nv == 81u);
+		const float center_wy = 3.6f + verts[4u * 9u + 4u].y;
+		float min_corner_wy = 999.0f;
+		uint32_t penetrated = 0u;
+		for (uint32_t i = 0u; i < nv; ++i) {
+			const float wx = -2.0f + verts[i].x, wy = 3.6f + verts[i].y, wz = -2.0f + verts[i].z;
+			REQUIRE(std::isfinite(wx)); REQUIRE(std::isfinite(wy)); REQUIRE(std::isfinite(wz));
+			if (i == 0u || i == 8u || i == 72u || i == 80u) min_corner_wy = std::min(min_corner_wy, wy);
+			if (std::abs(wx) < 0.92f && std::abs(wz) < 0.92f && wy > 1.08f && wy < 2.94f) ++penetrated;
+		}
+		std::printf("[Boil L6_SoftRigid] BoxDrape | center_y=%.3f m (top=3.00) | corner_y=%.3f m | penetrated=%u\n",
+			center_wy, min_corner_wy, penetrated);
+		CHECK(center_wy >= 2.98f);
+		CHECK(min_corner_wy < 2.4f);
+		CHECK(penetrated == 0u);
+		boil::World::destroy(w);
+	}
+
+	TEST_CASE("ParachuteCluster5000kgUnilateralTethersBillowBrakeAndDrape") {
+		boil::WorldDesc wd{};
+		wd.uniform_gravity = boil::Vec3d{0.0, -9.80665, 0.0};
+		wd.enable_metal_gpu = false;
+		auto wr = boil::World::create(wd);
+		REQUIRE(wr.ok());
+		boil::World *w = wr.value();
+
+		auto plane_sh = w->create_plane_shape(boil::Vec3f{0.0f, 1.0f, 0.0f}, 0.0f);
+		REQUIRE(plane_sh.ok());
+		boil::BodyDesc gbd{};
+		gbd.shape = plane_sh.value();
+		gbd.motion_type = boil::MotionType::Static;
+		REQUIRE(w->create_body(gbd).ok());
+
+		boil::AtmosphereDesc atmo{};
+		atmo.sea_level_density = 1.225;
+		atmo.ambient_wind = boil::Vec3f{2.5f, 0.0f, 0.4f};
+		REQUIRE(w->set_atmosphere(atmo).ok());
+
+		// 5,000 kg lander hull at y = 42.0 m with initial deployment descent speed vy = -6.0 m/s.
+		auto hull_sh = w->create_box_shape(boil::Vec3f{1.5f, 1.8f, 1.5f}, 0.04f);
+		REQUIRE(hull_sh.ok());
+		boil::BodyDesc cbd{};
+		cbd.shape = hull_sh.value();
+		cbd.position = boil::WorldPos::from_meters(0.0, 42.0, 0.0);
+		cbd.linear_velocity = boil::Vec3d{0.0, -6.0, 0.0};
+		cbd.mass = 5000.0f;
+		cbd.inertia_diag = boil::Vec3f{8000.0f, 8000.0f, 8000.0f};
+		cbd.linear_damping = 0.02f;
+		cbd.angular_damping = 0.2f;
+		const boil::BodyHandle craft = w->create_body(cbd).value();
+
+		// 3 massive 11x11 (14.5 m x 14.5 m) flexible parachutes in a true non-overlapping 3-chute Apollo triangle,
+		// each with 12 SYMMETRIC unilateral (tension_only=true) shroud lines converging to the craft's riser deck!
+		constexpr uint32_t kN = 11u;
+		constexpr float kSp = 1.45f;
+		constexpr float kHalf = 0.5f * static_cast<float>(kN - 1u) * kSp;
+		constexpr float kConeH = 14.0f;
+		const boil::Vec3f centers[3] = {{-8.8f, 55.0f, 2.8f}, {0.0f, 55.8f, -11.2f}, {8.8f, 55.0f, 2.8f}};
+		const boil::Vec3f anchors[3] = {{-1.5f, 1.8f, 0.5f}, {0.0f, 1.8f, -1.2f}, {1.5f, 1.8f, 0.5f}};
+		const uint32_t skirt_verts[12] = {0u, 3u, 7u, 10u, 33u, 43u, 77u, 87u, 110u, 113u, 117u, 120u};
+
+		boil::SoftBodyHandle sbs[3]{};
+		for (int c = 0; c < 3; ++c) {
+			const boil::Vec3f orig{centers[c].x - kHalf, centers[c].y, centers[c].z - kHalf};
+			sbs[c] = w->create_cloth_grid(boil::WorldPos::from_meters(orig.x, orig.y, orig.z), kN, kN, kSp, 48.0f, false, true).value();
+			REQUIRE(w->set_soft_body_floor(sbs[c], true, -orig.y).ok());
+			REQUIRE(w->set_soft_body_params(sbs[c], 0.25f, 0.0f, 2.2f, 0.12f, 6u, 10u).ok());
+			REQUIRE(w->set_soft_body_velocity(sbs[c], boil::Vec3f{0.0f, -6.0f, 0.0f}).ok());
+			for (const uint32_t vi : skirt_verts) {
+				const float rx = (static_cast<float>(vi % kN) * kSp) - kHalf;
+				const float rz = (static_cast<float>(vi / kN) * kSp) - kHalf;
+				const float rest_l = std::sqrt(rx * rx + kConeH * kConeH + rz * rz);
+				REQUIRE(w->tether_soft_body_vertex(sbs[c], vi, craft, anchors[c], rest_l, 1.0e-6f, true).ok());
+			}
+		}
+
+		double vy_at_2s = 0.0, dome_rise_at_2s = 0.0, max_desc_spd = 0.0, span_x_at_2s = 0.0, outer_sep_at_2s = 0.0;
+		std::vector<boil::Vec3f> vb(kN * kN);
+		for (int f = 1; f <= 480; ++f) {
+			REQUIRE(w->step(1.0 / 60.0).ok());
+			const auto vel = w->get_body_linear_velocity(craft).value();
+			if (-vel.y > max_desc_spd) max_desc_spd = -vel.y;
+			if (f == 120) {
+				vy_at_2s = vel.y;
+				float min_x = 1e9f, max_x = -1e9f, cx_mean[3]{};
+				double rise_sum = 0.0;
+				for (int c = 0; c < 3; ++c) {
+					const float ox = centers[c].x - kHalf, oy = centers[c].y;
+					REQUIRE(w->get_soft_body_vertices(sbs[c], vb).ok());
+					const float cy = oy + vb[5u * kN + 5u].y;
+					const float sy = oy + 0.25f * (vb[0].y + vb[10].y + vb[110].y + vb[120].y);
+					rise_sum += static_cast<double>(cy - sy);
+					double sx_sum = 0.0;
+					for (const auto &v : vb) {
+						const float wx = ox + v.x;
+						min_x = std::min(min_x, wx); max_x = std::max(max_x, wx); sx_sum += static_cast<double>(wx);
+					}
+					cx_mean[c] = static_cast<float>(sx_sum / static_cast<double>(vb.size()));
+				}
+				dome_rise_at_2s = rise_sum / 3.0;
+				span_x_at_2s = static_cast<double>(max_x - min_x);
+				outer_sep_at_2s = static_cast<double>(cx_mean[2] - cx_mean[0]);
+			}
+		}
+
+		const auto end_p = w->get_body_pose(craft).value().position;
+		const auto end_v = w->get_body_linear_velocity(craft).value();
+		double mean_canopy_y = 0.0;
+		float min_canopy_y = 1e9f;
+		uint32_t hull_pen = 0u;
+		for (int c = 0; c < 3; ++c) {
+			const float ox = centers[c].x - kHalf, oy = centers[c].y, oz = centers[c].z - kHalf;
+			REQUIRE(w->get_soft_body_vertices(sbs[c], vb).ok());
+			for (const auto &v : vb) {
+				const float wx = ox + v.x, wy = oy + v.y, wz = oz + v.z;
+				mean_canopy_y += static_cast<double>(wy);
+				min_canopy_y = std::min(min_canopy_y, wy);
+				if (std::abs(wx - end_p.local_x) < 1.35 && std::abs(wz - end_p.local_z) < 1.35 &&
+				    wy > end_p.local_y - 1.65 && wy < end_p.local_y + 1.65) ++hull_pen;
+			}
+		}
+		mean_canopy_y /= static_cast<double>(3u * kN * kN);
+		std::printf("[Boil L6_Parachute] 5000kg Cluster | vy@2s=%.2f m/s (max_spd=%.2f, freefall=-25.6) | dome_rise=%.2f m | span=%.2f m (outer_sep=%.2f m) | end_y=%.2f m (vy=%.2f) | canopy_mean_y=%.2f m min_y=%.3f | hull_pen=%u\n",
+			vy_at_2s, max_desc_spd, dome_rise_at_2s, span_x_at_2s, outer_sep_at_2s, end_p.local_y, end_v.y, mean_canopy_y, min_canopy_y, hull_pen);
+
+		CHECK(vy_at_2s > -15.5);       // Strong aerodynamic braking vs -25.6 m/s free-fall!
+		CHECK(max_desc_spd < 16.5);
+		CHECK(-vy_at_2s < max_desc_spd); // Actively decelerating mid-air once domes inflate!
+		CHECK(dome_rise_at_2s > 1.5);  // Real 3D billowing dome inflation!
+		CHECK(span_x_at_2s > 18.0);    // 3 inflated colliding domes stay wide in a true Apollo cluster!
+		CHECK(outer_sep_at_2s > 5.0);  // Outer canopies stay separated by soft-vs-soft collision!
+		CHECK(end_p.local_y > 1.4);
+		CHECK(end_p.local_y < 3.0);
+		CHECK(min_canopy_y >= -0.08f);
+		CHECK(mean_canopy_y < 10.0);   // Unilateral slack risers let canopies collapse & drape softly!
+		CHECK(hull_pen == 0u);         // Zero canopy penetration inside the 5,000 kg craft hull!
+		boil::World::destroy(w);
+	}
+
 } // TEST_SUITE("L6_WorldE2E")

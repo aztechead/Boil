@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include "L2_geometry/shape_store.hpp"
+#include "L3_matter/body_store.hpp"
+#include "L4_spatial/space_broadphase.hpp"
 #include "L5_domains/soft/soft_body.hpp"
 
 #include <boil/platform.hpp>
@@ -18,6 +21,12 @@ struct SoftCollisionConfig {
 	uint32_t max_iterations = 2u;
 };
 
+struct SoftRigidCollisionConfig {
+	float contact_thickness = 0.05f; // cloth surface offset outside rigid shapes (m)
+	float stiffness = 0.90f;         // positional projection relaxation in (0, 1]
+	float friction = 0.45f;          // tangential draping friction in [0, 1]
+};
+
 struct SoftCollisionStats {
 	uint32_t contact_pairs = 0u;
 	float max_penetration = 0.0f;
@@ -30,6 +39,17 @@ struct SoftCollisionStats {
 	SoftBodySim &a,
 	SoftBodySim &b,
 	const SoftCollisionConfig &cfg = {},
+	float dt = 1.0f / 60.0f) noexcept;
+
+/// Resolves collisions between an XPBD soft body and all overlapping rigid bodies in the world
+/// via O(log N) SpaceBroadphase lookup, exact local-space convex/compound SDF evaluation,
+/// draping surface friction, and two-way impulse feedback onto dynamic rigid bodies.
+[[nodiscard]] BOIL_EXPORT SoftCollisionStats resolve_soft_body_rigid_collisions(
+	SoftBodySim &soft,
+	matter::BodyStore &bodies,
+	const geom::ShapeStore &shapes,
+	const spatial::SpaceBroadphase &broadphase,
+	const SoftRigidCollisionConfig &cfg = {},
 	float dt = 1.0f / 60.0f) noexcept;
 
 } // namespace boil::soft

@@ -447,6 +447,13 @@ BoilStatus boil_soft_create_cloth(
 BoilStatus boil_soft_set_floor(BoilWorld *world, BoilHandle sb, bool enabled, float floor_y);
 BoilStatus boil_soft_pin_vertex(
 	BoilWorld *world, BoilHandle sb, uint32_t vertex, BoilHandle body, BoilVec3f local_anchor, float compliance);
+BoilStatus boil_soft_tether_vertex(
+	BoilWorld *world, BoilHandle sb, uint32_t vertex, BoilHandle body, BoilVec3f local_anchor,
+	float rest_length, float compliance, bool tension_only);
+BoilStatus boil_soft_set_params(
+	BoilWorld *world, BoilHandle sb, float bend_compliance, float stretch_compliance,
+	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations);
+BoilStatus boil_soft_set_velocity(BoilWorld *world, BoilHandle sb, BoilVec3f velocity);
 BoilStatus boil_soft_get_vertices(
 	const BoilWorld *world, BoilHandle sb, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count);
 BoilStatus boil_soft_apply_impulse(BoilWorld *world, BoilHandle sb, uint32_t vertex, BoilVec3f impulse);

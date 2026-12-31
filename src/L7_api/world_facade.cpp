@@ -480,6 +480,24 @@ Result<void> World::pin_soft_body_vertex(
 	return world::core_pin_soft_body_vertex(*m_impl->core, sb, vertex, body, local_anchor, compliance);
 }
 
+Result<void> World::tether_soft_body_vertex(
+	SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor,
+	float rest_length, float compliance, bool tension_only) noexcept {
+	return world::core_tether_soft_body_vertex(
+		*m_impl->core, sb, vertex, body, local_anchor, rest_length, compliance, tension_only);
+}
+
+Result<void> World::set_soft_body_params(
+	SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
+	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept {
+	return world::core_set_soft_body_params(
+		*m_impl->core, sb, bend_compliance, stretch_compliance, drag_coeff, linear_damping, substeps, iterations);
+}
+
+Result<void> World::set_soft_body_velocity(SoftBodyHandle sb, Vec3f velocity) noexcept {
+	return world::core_set_soft_body_velocity(*m_impl->core, sb, velocity);
+}
+
 Result<uint32_t> World::get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept {
 	return world::core_get_soft_body_vertices(*m_impl->core, sb, out_local_pos);
 }

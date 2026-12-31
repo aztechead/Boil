@@ -209,7 +209,8 @@ Result<void> SoftBodySim::add_volume_auto_rest(uint32_t v0, uint32_t v1, uint32_
 
 Result<void> SoftBodySim::add_pin(const PinConstraint &pin) noexcept {
 	if (pin.vertex >= vertex_count() || (pin.body_slot == kInvalidIndex && !pin.body_handle.is_valid()) ||
-	    !pin.local_anchor.is_finite() || !std::isfinite(pin.compliance) || pin.compliance < 0.0f) return ErrorCode::InvalidArgument;
+	    !pin.local_anchor.is_finite() || !std::isfinite(pin.compliance) || pin.compliance < 0.0f ||
+	    !std::isfinite(pin.rest_length) || pin.rest_length < 0.0f) return ErrorCode::InvalidArgument;
 	return (m_pins.try_push_back(pin) == ErrorCode::Ok) ? Result<void>::success() : ErrorCode::OutOfMemory;
 }
 
@@ -307,22 +308,33 @@ bool SoftBodySim::apply_impulse(uint32_t v, math::SimdVec3 impulse) noexcept {
 
 void SoftBodySim::set_vertex_position(uint32_t v, math::SimdVec3 p) noexcept {
 	if (v >= vertex_count() || !p.is_finite()) return;
-	sync_from_gpu();
-	m_pos_x[v] = m_prev_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = p.z();
-	m_gpu.dirty_verts = true;
+	sync_from_gpu(); m_pos_x[v] = m_prev_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = p.z(); m_gpu.dirty_verts = true;
 }
-
 void SoftBodySim::set_vertex_velocity(uint32_t v, math::SimdVec3 vel) noexcept {
 	if (v >= vertex_count() || !vel.is_finite()) return;
-	sync_from_gpu();
-	m_vel_x[v] = vel.x(); m_vel_y[v] = vel.y(); m_vel_z[v] = vel.z();
-	m_gpu.dirty_verts = true;
+	sync_from_gpu(); m_vel_x[v] = vel.x(); m_vel_y[v] = vel.y(); m_vel_z[v] = vel.z(); m_gpu.dirty_verts = true;
 }
-
 void SoftBodySim::set_vertex_inv_mass(uint32_t v, float w) noexcept {
 	if (v >= vertex_count() || !std::isfinite(w) || w < 0.0f) return;
+	sync_from_gpu(); m_inv_mass[v] = w; m_gpu.dirty_verts = true;
+}
+void SoftBodySim::set_all_dynamic_velocity(math::SimdVec3 vel) noexcept {
+	if (!vel.is_finite()) return;
 	sync_from_gpu();
-	m_inv_mass[v] = w; m_gpu.dirty_verts = true;
+	for (uint32_t i = 0u; i < vertex_count(); ++i) if (m_inv_mass[i] > 0.0f) { m_vel_x[i] = vel.x(); m_vel_y[i] = vel.y(); m_vel_z[i] = vel.z(); }
+	m_gpu.dirty_verts = true;
+}
+void SoftBodySim::set_material_compliances(float stretch_c, float bend_c) noexcept {
+	if (std::isfinite(stretch_c) && stretch_c >= 0.0f) {
+		for (EdgeConstraint &e : m_edges_raw.span()) e.compliance = stretch_c;
+		for (EdgeConstraint &e : m_edges_colored.span()) e.compliance = stretch_c;
+		m_gpu.dirty_edges = true;
+	}
+	if (std::isfinite(bend_c) && bend_c >= 0.0f) {
+		for (BendConstraint &b : m_bends.span()) b.compliance = bend_c;
+		for (BendConstraint &b : m_bends_colored.span()) b.compliance = bend_c;
+		m_gpu.dirty_bends = true;
+	}
 }
 
 Result<void> SoftBodySim::build_edge_colors() noexcept {
@@ -614,7 +626,7 @@ Result<void> SoftBodySim::step_cpu(
 		uint8_t dof = 0u;
 		bool dynamic = false, changed = false;
 	};
-	struct PinLink { uint32_t shared_idx = kInvalidIndex; math::SimdDVec3 r_world{}, lambda{}; };
+	struct PinLink { uint32_t shared_idx = kInvalidIndex; math::SimdDVec3 r_world{}, lambda{}; double lambda_s = 0.0; };
 	core::AlignedBuffer<SharedPinBody, 16> s_bodies;
 	core::AlignedBuffer<PinLink, 16> links;
 	const double dt_d = static_cast<double>(dt), dt_sub_d = static_cast<double>(dt_sub), inv_dt_d = static_cast<double>(inv_dt);
@@ -694,14 +706,11 @@ Result<void> SoftBodySim::step_cpu(
 				sb.pos_rel = (bodies->positions()[sb.slot] - m_origin) - bodies->linear_velocities()[sb.slot] * back_dt;
 			}
 		}
-		for (PinLink &pl : links.span()) pl.lambda = math::SimdDVec3::zero();
+		for (PinLink &pl : links.span()) { pl.lambda = math::SimdDVec3::zero(); pl.lambda_s = 0.0; }
 
 		for (uint32_t it = 0u; it < iters; ++it) {
-			for (const ColorRange &cr : m_color_ranges.span()) {
-				maybe_par(scheduler, cr.count, [&](uint32_t b, uint32_t e) noexcept {
-					solve_edge_range_cpu(cr.offset + b, cr.offset + e, inv_dt_sq, it == 0u);
-				});
-			}
+			for (const ColorRange &cr : m_color_ranges.span())
+				maybe_par(scheduler, cr.count, [&](uint32_t b, uint32_t e) noexcept { solve_edge_range_cpu(cr.offset + b, cr.offset + e, inv_dt_sq, it == 0u); });
 			if (!m_bends.empty()) solve_bends_cpu(inv_dt_sq);
 			if (!m_volumes.empty()) solve_volumes_cpu(inv_dt_sq);
 			for (uint32_t p = 0u; p < static_cast<uint32_t>(links.size()); ++p) {
@@ -710,29 +719,29 @@ Result<void> SoftBodySim::step_cpu(
 				SharedPinBody &sb = s_bodies[pl.shared_idx];
 				const PinConstraint &pin = m_pins[p];
 				const float wv = m_inv_mass[pin.vertex];
-				if (sb.dynamic && wv <= 0.0f) continue; // Infinite-mass cloth anchor must not yank dynamic rigid body.
+				if (sb.dynamic && wv <= 0.0f) continue;
 				pl.r_world = sb.q.rotate(math::SimdDVec3::from_vec3f(pin.local_anchor));
 				const math::SimdDVec3 pv(m_pos_x[pin.vertex], m_pos_y[pin.vertex], m_pos_z[pin.vertex]);
 				const math::SimdDVec3 c_vec = pv - (sb.pos_rel + pl.r_world);
 				const double d = c_vec.length();
 				if (d <= 1e-12) continue;
+				const bool is_tether = (pin.rest_length > 0.0f) || pin.tension_only;
+				const double c_err = d - static_cast<double>(pin.rest_length);
+				if (is_tether && pin.tension_only && c_err <= 0.0 && pl.lambda_s >= 0.0) continue;
 				const math::SimdDVec3 n = c_vec / d, rxn = math::SimdDVec3::cross(pl.r_world, n);
 				const double wb_lin = sb.dynamic ? static_cast<double>(sb.inv_m) * mask_lin_dof(n, sb.dof).length_sq() : 0.0;
 				const double wb_ang = sb.dynamic ? math::SimdDVec3::dot(rxn, apply_body_inv_inertia(sb.q, sb.inv_i, rxn, sb.dof)) : 0.0;
 				const double alpha = static_cast<double>(pin.compliance) * static_cast<double>(inv_dt_sq);
 				const double denom = static_cast<double>(wv) + wb_lin + wb_ang + alpha;
 				if (denom <= 1e-16) continue;
-				const math::SimdDVec3 jd = n * (-(d + alpha * math::SimdDVec3::dot(pl.lambda, n)) / denom);
-				pl.lambda += jd;
-				if (wv > 0.0f) {
-					const math::SimdDVec3 dpv = jd * static_cast<double>(wv);
-					m_pos_x[pin.vertex] += static_cast<float>(dpv.x()); m_pos_y[pin.vertex] += static_cast<float>(dpv.y()); m_pos_z[pin.vertex] += static_cast<float>(dpv.z());
-				}
-				if (sb.dynamic) {
-					sb.pos_rel -= mask_lin_dof(jd, sb.dof) * static_cast<double>(sb.inv_m);
-					sb.q = sb.q.integrate_angular_velocity(-apply_body_inv_inertia(sb.q, sb.inv_i, math::SimdDVec3::cross(pl.r_world, jd), sb.dof), 1.0);
-					sb.changed = true;
-				}
+				math::SimdDVec3 jd = math::SimdDVec3::zero();
+				if (is_tether) {
+					double dl = -(c_err + alpha * pl.lambda_s) / denom, ln = pl.lambda_s + dl;
+					if (pin.tension_only && ln > 0.0) { ln = 0.0; dl = ln - pl.lambda_s; }
+					pl.lambda_s = ln; if (dl == 0.0) continue; jd = n * dl;
+				} else { jd = n * (-(d + alpha * math::SimdDVec3::dot(pl.lambda, n)) / denom); pl.lambda += jd; }
+				if (wv > 0.0f) { const math::SimdDVec3 dpv = jd * static_cast<double>(wv); m_pos_x[pin.vertex] += static_cast<float>(dpv.x()); m_pos_y[pin.vertex] += static_cast<float>(dpv.y()); m_pos_z[pin.vertex] += static_cast<float>(dpv.z()); }
+				if (sb.dynamic) { sb.pos_rel -= mask_lin_dof(jd, sb.dof) * static_cast<double>(sb.inv_m); sb.q = sb.q.integrate_angular_velocity(-apply_body_inv_inertia(sb.q, sb.inv_i, math::SimdDVec3::cross(pl.r_world, jd), sb.dof), 1.0); sb.changed = true; }
 			}
 		}
 
@@ -757,26 +766,19 @@ Result<void> SoftBodySim::step_cpu(
 				}
 				for (; i < end; ++i) {
 					if (m_inv_mass[i] <= 0.0f) { m_vel_x[i] = m_vel_y[i] = m_vel_z[i] = 0.0f; continue; }
-					m_vel_x[i] = (m_pos_x[i] - m_prev_x[i]) * inv_dt;
-					m_vel_y[i] = (m_pos_y[i] - m_prev_y[i]) * inv_dt;
-					m_vel_z[i] = (m_pos_z[i] - m_prev_z[i]) * inv_dt;
+					m_vel_x[i] = (m_pos_x[i] - m_prev_x[i]) * inv_dt; m_vel_y[i] = (m_pos_y[i] - m_prev_y[i]) * inv_dt; m_vel_z[i] = (m_pos_z[i] - m_prev_z[i]) * inv_dt;
 				}
 				return;
 			}
 			for (uint32_t i = begin; i < end; ++i) {
 				if (m_inv_mass[i] <= 0.0f) { m_vel_x[i] = m_vel_y[i] = m_vel_z[i] = 0.0f; continue; }
-				math::SimdVec3 p(m_pos_x[i], m_pos_y[i], m_pos_z[i]), prev(m_prev_x[i], m_prev_y[i], m_prev_z[i]);
+				math::SimdVec3 p(m_pos_x[i], m_pos_y[i], m_pos_z[i]), prev(m_prev_x[i], m_prev_y[i], m_prev_z[i]), n = math::SimdVec3::unit_y();
 				const math::SimdVec3 v_pre = (p - prev) * inv_dt;
-				math::SimdVec3 n = math::SimdVec3::unit_y();
 				bool hit = resolve_spheres_cpu(p, spheres, n);
 				if (m_config.has_floor && p.y() < m_config.floor_y) { p = math::SimdVec3(p.x(), m_config.floor_y, p.z()); n = math::SimdVec3::unit_y(); hit = true; }
 				math::SimdVec3 v = (p - prev) * inv_dt;
-				if (hit) {
-					const float vn_pre = math::SimdVec3::dot(v_pre, n), vn = math::SimdVec3::dot(v, n);
-					v = (v - n * vn) * tang_keep + n * ((vn_pre < 0.0f) ? std::max(vn, -m_config.floor_restitution * vn_pre) : vn);
-				}
-				m_pos_x[i] = p.x(); m_pos_y[i] = p.y(); m_pos_z[i] = p.z();
-				m_vel_x[i] = v.x(); m_vel_y[i] = v.y(); m_vel_z[i] = v.z();
+				if (hit) { const float vn_pre = math::SimdVec3::dot(v_pre, n), vn = math::SimdVec3::dot(v, n); v = (v - n * vn) * tang_keep + n * ((vn_pre < 0.0f) ? std::max(vn, -m_config.floor_restitution * vn_pre) : vn); }
+				m_pos_x[i] = p.x(); m_pos_y[i] = p.y(); m_pos_z[i] = p.z(); m_vel_x[i] = v.x(); m_vel_y[i] = v.y(); m_vel_z[i] = v.z();
 			}
 		});
 	}

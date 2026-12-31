@@ -616,6 +616,27 @@ pub extern service BoilC {
     ) -> BoilStatus = "boil_soft_create_cloth"
     fn soft_set_floor(world: BoilWorld, move sb: BoilHandle, enabled: bool, floor_y: f32) -> BoilStatus = "boil_soft_set_floor"
     fn soft_pin_vertex(world: BoilWorld, move sb: BoilHandle, vertex: u32, move body: BoilHandle, move local_anchor: BoilVec3f, compliance: f32) -> BoilStatus = "boil_soft_pin_vertex"
+    fn soft_tether_vertex(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        vertex: u32,
+        move body: BoilHandle,
+        move local_anchor: BoilVec3f,
+        rest_length: f32,
+        compliance: f32,
+        tension_only: bool,
+    ) -> BoilStatus = "boil_soft_tether_vertex"
+    fn soft_set_params(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        bend_compliance: f32,
+        stretch_compliance: f32,
+        drag_coeff: f32,
+        linear_damping: f32,
+        substeps: u32,
+        iterations: u32,
+    ) -> BoilStatus = "boil_soft_set_params"
+    fn soft_set_velocity(world: BoilWorld, move sb: BoilHandle, move velocity: BoilVec3f) -> BoilStatus = "boil_soft_set_velocity"
     fn soft_get_vertices(
         world: BoilWorld,
         move sb: BoilHandle,
@@ -1124,6 +1145,24 @@ pub fn World.soft_set_floor(w: World, sb: BoilHandle, enabled: bool, floor_y: f3
 
 pub fn World.soft_pin_vertex(w: World, sb: BoilHandle, vertex: u32, body: BoilHandle, anchor: BoilVec3f, compliance: f32) -> BoilStatus needs { BoilC } {
     BoilC.soft_pin_vertex(w.handle, move sb, vertex, move body, move anchor, compliance)
+}
+
+pub fn World.soft_tether_vertex(
+    w: World, sb: BoilHandle, vertex: u32, body: BoilHandle, anchor: BoilVec3f,
+    rest_length: f32, compliance: f32, tension_only: bool,
+) -> BoilStatus needs { BoilC } {
+    BoilC.soft_tether_vertex(w.handle, move sb, vertex, move body, move anchor, rest_length, compliance, tension_only)
+}
+
+pub fn World.soft_set_params(
+    w: World, sb: BoilHandle, bend_compliance: f32, stretch_compliance: f32,
+    drag_coeff: f32, linear_damping: f32, substeps: u32, iterations: u32,
+) -> BoilStatus needs { BoilC } {
+    BoilC.soft_set_params(w.handle, move sb, bend_compliance, stretch_compliance, drag_coeff, linear_damping, substeps, iterations)
+}
+
+pub fn World.soft_set_velocity(w: World, sb: BoilHandle, velocity: BoilVec3f) -> BoilStatus needs { BoilC } {
+    BoilC.soft_set_velocity(w.handle, move sb, move velocity)
 }
 
 pub fn World.soft_get_vertices(w: World, sb: BoilHandle, mut out_pos: [BoilVec3f]) -> u32 needs { BoilC } {

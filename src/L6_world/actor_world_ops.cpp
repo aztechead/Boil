@@ -166,7 +166,44 @@ Result<void> core_pin_soft_body_vertex(
 		return ErrorCode::InvalidArgument;
 	const uint32_t slot = body.is_valid() ? core.bodies.slot_of(body) : kInvalidIndex;
 	if (body.is_valid() && slot == kInvalidIndex) return ErrorCode::InvalidHandle;
-	return sim->add_pin(soft::PinConstraint{vertex, slot, to_vec3(local_anchor), compliance, body});
+	return sim->add_pin(soft::PinConstraint{vertex, slot, to_vec3(local_anchor), compliance, body, 0.0f, false});
+}
+
+Result<void> core_tether_soft_body_vertex(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor,
+	float rest_length, float compliance, bool tension_only) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (vertex >= sim->vertex_count() || !is_finite3f(local_anchor) || !std::isfinite(rest_length) || rest_length < 0.0f ||
+	    !std::isfinite(compliance) || compliance < 0.0f) return ErrorCode::InvalidArgument;
+	const uint32_t slot = body.is_valid() ? core.bodies.slot_of(body) : kInvalidIndex;
+	if (body.is_valid() && slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	return sim->add_pin(soft::PinConstraint{vertex, slot, to_vec3(local_anchor), compliance, body, rest_length, tension_only});
+}
+
+Result<void> core_set_soft_body_params(
+	WorldCore &core, SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
+	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(bend_compliance) || bend_compliance < 0.0f || !std::isfinite(stretch_compliance) || stretch_compliance < 0.0f ||
+	    !std::isfinite(drag_coeff) || drag_coeff < 0.0f || !std::isfinite(linear_damping) || linear_damping < 0.0f)
+		return ErrorCode::InvalidArgument;
+	soft::SoftBodyConfig cfg = sim->config();
+	cfg.drag_coeff = drag_coeff; cfg.linear_damping = linear_damping;
+	if (substeps > 0u) cfg.substeps = std::min(substeps, 16u);
+	if (iterations > 0u) cfg.iterations = std::min(iterations, 32u);
+	sim->set_config(cfg);
+	sim->set_material_compliances(stretch_compliance, bend_compliance);
+	return Result<void>::success();
+}
+
+Result<void> core_set_soft_body_velocity(WorldCore &core, SoftBodyHandle sb, Vec3f velocity) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (!is_finite3f(velocity)) return ErrorCode::InvalidArgument;
+	sim->set_all_dynamic_velocity(to_vec3(velocity));
+	return Result<void>::success();
 }
 
 Result<uint32_t> core_get_soft_body_vertices(const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_local_pos) noexcept {

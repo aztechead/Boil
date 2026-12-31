@@ -533,6 +533,30 @@ BoilStatus boil_soft_pin_vertex(
 		from_c_vec3f(local_anchor), compliance));
 }
 
+BoilStatus boil_soft_tether_vertex(
+	BoilWorld *world, BoilHandle sb, uint32_t vertex, BoilHandle body, BoilVec3f local_anchor,
+	float rest_length, float compliance, bool tension_only) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->tether_soft_body_vertex(
+		from_c_handle<boil::SoftBodyTag>(sb), vertex, from_c_handle<boil::BodyTag>(body),
+		from_c_vec3f(local_anchor), rest_length, compliance, tension_only));
+}
+
+BoilStatus boil_soft_set_params(
+	BoilWorld *world, BoilHandle sb, float bend_compliance, float stretch_compliance,
+	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_soft_body_params(
+		from_c_handle<boil::SoftBodyTag>(sb), bend_compliance, stretch_compliance,
+		drag_coeff, linear_damping, substeps, iterations));
+}
+
+BoilStatus boil_soft_set_velocity(BoilWorld *world, BoilHandle sb, BoilVec3f velocity) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_soft_body_velocity(
+		from_c_handle<boil::SoftBodyTag>(sb), from_c_vec3f(velocity)));
+}
+
 BoilStatus boil_soft_get_vertices(
 	const BoilWorld *world, BoilHandle sb, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;

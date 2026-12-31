@@ -41,6 +41,8 @@ struct PinConstraint {
 	math::SimdVec3 local_anchor = math::SimdVec3::zero();
 	float compliance = 0.0f;
 	BodyHandle body_handle = BodyHandle::invalid();
+	float rest_length = 0.0f;   // 0 = exact point weld; > 0 = riser/tether cord of length L
+	bool tension_only = false;  // true = unilateral cable (zero compression when d <= rest_length)
 };
 
 struct TriangleFace { uint32_t v0 = 0u, v1 = 0u, v2 = 0u; };
@@ -124,6 +126,9 @@ public:
 	void set_vertex_position(uint32_t vertex, math::SimdVec3 local_pos) noexcept;
 	void set_vertex_velocity(uint32_t vertex, math::SimdVec3 local_vel) noexcept;
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
+	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
+	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
+	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
 	[[nodiscard]] Result<void> build_bend_colors() noexcept;

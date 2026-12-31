@@ -161,7 +161,7 @@ void step_domains_and_actors(
 					if (!b.is_valid()) {
 						continue;
 					}
-					b.pad(static_cast<double>(sc_cfg.contact_thickness));
+					b.pad(std::max(static_cast<double>(sc_cfg.contact_thickness), 1.5));
 					(void)entries.try_push_back(SoftOrderEntry{
 						core.soft_bodies.handle_at(i).index,
 						static_cast<uint32_t>(i),
@@ -181,6 +181,10 @@ void step_domains_and_actors(
 					}
 				}
 			}
+		}
+		for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+			(void)soft::resolve_soft_body_rigid_collisions(
+				sb, core.bodies, core.shapes, core.broadphase, {}, dt_sub_f);
 		}
 		for (soft::HairSim &hair : core.hairs.dense_span()) {
 			if (core.has_atmosphere) {
