@@ -606,11 +606,9 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
     draw_cloth_mesh(s.cloth_v_verts.view_of(), s.cloth_nx, s.cloth_nz, lx, oy, scale,
         ui.Color.srgb(72u8, 178u8, 255u8, 0.90), ui.Color.srgb(38u8, 112u8, 198u8, 0.90), mut out)
 
-    // Center: Horizontal canopy cloth + pin tether + hanging payload (unified 3D projection!)
+    // Center: Horizontal canopy cloth + pin tether + hanging payload (payload hangs BELOW canopy -> draw payload first!)
     let cx = w * 0.50 - half_span * scale
     let cy = oy + 18.0
-    draw_cloth_mesh(s.cloth_h_verts.view_of(), s.cloth_nx, s.cloth_nz, cx, cy, scale,
-        ui.Color.srgb(112u8, 224u8, 168u8, 0.88), ui.Color.srgb(54u8, 152u8, 118u8, 0.88), mut out)
     let cvi = ((s.cloth_nz / 2u32) * s.cloth_nx + (s.cloth_nx / 2u32)).to_u64()
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
@@ -618,19 +616,18 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
         if b.kind == .ClothPayload {
             let px = soft_proj_x(cx, scale, b.x.to_f32(), b.z.to_f32())
             let py = soft_proj_y(cy, scale, b.y.to_f32() - 3.8, b.z.to_f32())
-            let pax = soft_proj_x(cx, scale, b.x.to_f32(), b.z.to_f32())
-            let pay = soft_proj_y(cy, scale, (b.y.to_f32() + b.half_h) - 3.8, b.z.to_f32())
-            if cvi < s.cloth_h_verts.len() {
-                let cv = s.cloth_h_verts[cvi]
-                let vx = soft_proj_x(cx, scale, cv.x, cv.z)
-                let vy = soft_proj_y(cy, scale, cv.y, cv.z)
-                tri_line(mut out, vx, vy, pax, pay, 2.0, ui.Color.srgb(255u8, 232u8, 152u8, 0.95))
-                tri_disc(mut out, vx, vy, 3.6, ui.Color.srgb(255u8, 236u8, 148u8, 1.0), 8i64)
-            }
             tri_rot_box(mut out, px, py, b.half_w * scale, b.half_h * scale, b.angle_z,
                 ui.Color.srgb(255u8, 196u8, 72u8, 1.0), ui.Color.srgb(255u8, 240u8, 196u8, 1.0))
         }
         bi = bi + 1u64
+    }
+    draw_cloth_mesh(s.cloth_h_verts.view_of(), s.cloth_nx, s.cloth_nz, cx, cy, scale,
+        ui.Color.srgb(112u8, 224u8, 168u8, 0.88), ui.Color.srgb(54u8, 152u8, 118u8, 0.88), mut out)
+    if cvi < s.cloth_h_verts.len() {
+        let cv = s.cloth_h_verts[cvi]
+        let vx = soft_proj_x(cx, scale, cv.x, cv.z)
+        let vy = soft_proj_y(cy, scale, cv.y, cv.z)
+        tri_disc(mut out, vx, vy, 3.6, ui.Color.srgb(255u8, 236u8, 148u8, 1.0), 8i64)
     }
 
     // Right: Head collider + 12x10 billowing strand hair (exact same unified 3D projection!)

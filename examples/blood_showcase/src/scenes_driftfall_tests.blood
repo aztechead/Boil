@@ -68,9 +68,12 @@ test "scene15_rover_soil_plume_and_checkpoint_rewind" {
         assert s.rvr_pad_cells > 0u32
 
         let f: u64 = 0u64
-        while f < 175u64 {
+        while f < 260u64 {
             s.step_frame()
             assert s.stress_finite_ok
+            // Rover must never drive off the hardened pad cliff edge (x <= 24.0) or tip nose-down!
+            assert s.rvr_x < 24.0
+            assert std.f32.abs(s.rvr_angle) < 0.35
             f = f + 1u64
         }
 
@@ -588,5 +591,82 @@ test "driftfall_disabled_small_compound_and_rich_queries" {
         assert pos_work_sum > 0.5
         assert w.joint_set_enabled(jh, false) == .Ok
         assert !w.joint_is_enabled(jh)
+    }
+}
+
+test "regression_soft_hair_payload_calm" {
+    provide { BoilC } {
+        // Scene 9 (SoftHair): middle hanging cube must stay calmly beneath the canopy at wind=0 and wind=28!
+        let s = create_state(.SoftHair)
+        defer s.destroy()
+        s.wind_speed = 0.0
+        s.load_scene(.SoftHair)
+        let max_omega_0 = 0.0
+        let max_above_0 = -999.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let pp = s.world.pose(s.cloth_payload)
+            let wv = s.world.angular_velocity(s.cloth_payload)
+            let om = std.f64.sqrt(wv.x * wv.x + wv.y * wv.y + wv.z * wv.z)
+            if om > max_omega_0 { max_omega_0 = om }
+            let cv_y = 3.8 + s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()].y.to_f64()
+            let above = world_pos_y(pp.position) - cv_y
+            if above > max_above_0 { max_above_0 = above }
+            f = f + 1u64
+        }
+        assert max_omega_0 < 1.5
+        assert max_above_0 < -0.10
+
+        s.wind_speed = 28.0
+        s.load_scene(.SoftHair)
+        let max_omega_28 = 0.0
+        let settled_omega_28 = 0.0
+        let max_above_28 = -999.0
+        f = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let pp = s.world.pose(s.cloth_payload)
+            let wv = s.world.angular_velocity(s.cloth_payload)
+            let om = std.f64.sqrt(wv.x * wv.x + wv.y * wv.y + wv.z * wv.z)
+            if om > max_omega_28 { max_omega_28 = om }
+            if f >= 90u64 && om > settled_omega_28 { settled_omega_28 = om }
+            let cv_y = 3.8 + s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()].y.to_f64()
+            let above = world_pos_y(pp.position) - cv_y
+            if above > max_above_28 { max_above_28 = above }
+            f = f + 1u64
+        }
+        assert max_above_28 < 0.0
+        assert max_omega_28 < 9.0
+        assert settled_omega_28 < 3.0
+    }
+}
+
+test "regression_divers_zero_underground_debris" {
+    provide { BoilC } {
+        // Scene 12 (DiversStress): ZERO debris shards may fall underneath the headland terrain surface over 1,200 ticks!
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        let t: u64 = 0u64
+        while t < 1200u64 {
+            s.step_divers_tick()
+            t = t + 1u64
+        }
+        let below_cnt: u32 = 0u32
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            if bx >= -138.0 && bx <= 140.0 && bz >= -30.0 && bz <= 30.0 {
+                let gh = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(bx, 0.0, bz))
+                if by < gh - 1.2 {
+                    below_cnt = below_cnt + 1u32
+                }
+            }
+            bi = bi + 1u64
+        }
+        assert below_cnt == 0u32
     }
 }

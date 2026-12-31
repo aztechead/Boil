@@ -287,11 +287,12 @@ pub fn ShowcaseState.setup_soft_hair(mut s: ShowcaseState) needs { BoilC } {
     s.cloth_vertical = s.world.create_cloth(BoilWorldPos.local(-4.5, 4.2, 0.0), s.cloth_nx, s.cloth_nz, 0.36, 1.4, true, false)
     let _ = s.world.soft_set_floor(s.cloth_vertical, true, -3.5)
 
-    // Center: Horizontal canopy cloth pinned flush to a dynamic hanging payload at exact pin center (1.08, 3.52, 1.08)!
+    // Center: Horizontal canopy cloth pinned flush to a dynamic weighted payload at exact pin center (1.08, 3.52, 1.08)!
     s.cloth_canopy = s.world.create_cloth(BoilWorldPos.local(0.0, 3.8, 0.0), s.cloth_nx, s.cloth_nz, 0.36, 1.6, true, true)
+    let _ = s.world.soft_set_params(s.cloth_canopy, 0.04, 0.0004, 1.4, 0.12, 4u32, 6u32)
     let pin_cx = (s.cloth_nx / 2u32).to_f64() * 0.36
     let pin_cz = (s.cloth_nz / 2u32).to_f64() * 0.36
-    let payload = s.world.create_box(vec3f(0.28, 0.28, 0.28), BoilWorldPos.local(pin_cx, 3.52, pin_cz), 1.0, .Dynamic, 0.2, 0.2)
+    let payload = s.world.create_box(vec3f(0.28, 0.28, 0.28), BoilWorldPos.local(pin_cx, 3.52, pin_cz), 16.0, .Dynamic, 0.35, 0.70)
     s.cloth_payload = payload
     let center_v = (s.cloth_nz / 2u32) * s.cloth_nx + (s.cloth_nx / 2u32)
     let _ = s.world.soft_pin_vertex(s.cloth_canopy, center_v, payload, vec3f(0.0, 0.28, 0.0), 0.0)

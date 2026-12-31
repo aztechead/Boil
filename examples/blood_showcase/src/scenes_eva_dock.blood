@@ -97,6 +97,7 @@ pub fn ShowcaseState.setup_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC 
     s.eva_moon_ch = BoilHandle.invalid()
     s.eva_moon_alt0 = 0.0
     s.eva_moon_alt_crater = 0.0
+    s.eva_moon_jump_cur = 0.0
     s.eva_moon_jump_peak = 0.0
     s.eva_station_angle = 0.0
 
@@ -424,8 +425,11 @@ pub fn ShowcaseState.sync_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC }
         let dy = world_pos_y(ms.position)
         let dz = world_pos_z(ms.position)
         let h_pad = std.f64.sqrt(dx * dx + dy * dy + dz * dz) - (EVA_MOON_R + 0.95)
-        if std.f64.is_finite(h_pad) && h_pad > s.eva_moon_jump_peak {
-            s.eva_moon_jump_peak = h_pad
+        if std.f64.is_finite(h_pad) {
+            s.eva_moon_jump_cur = if h_pad > 0.0 { h_pad } else { 0.0 }
+            if h_pad > s.eva_moon_jump_peak {
+                s.eva_moon_jump_peak = h_pad
+            }
         }
     }
 }
@@ -513,12 +517,12 @@ fn draw_eva_station_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, m
     tri_disc(mut out, alx, aly, 4.2, ui.Color.srgb(72u8, 224u8, 255u8, 1.0), 10i64)
     tri_disc(mut out, dcx, dcy, 4.2, dock_col, 10i64)
 
-    // Rotating cabin character (eva_cabin_ch)
+    // Rotating cabin character (eva_cabin_ch) oriented cleanly with station floor normal!
     let cab_wx = world_pos_x(s.eva_cabin_state.position).to_f32()
     let cab_wy = world_pos_y(s.eva_cabin_state.position).to_f32()
     let cab_sx = cx + cab_wx * sc
     let cab_sy = cy - cab_wy * sc
-    tri_capsule(mut out, cab_sx, cab_sy, 0.24 * sc, 0.28 * sc, 0.0,
+    tri_capsule(mut out, cab_sx, cab_sy, 0.24 * sc, 0.28 * sc, -ang,
         ui.Color.srgb(92u8, 232u8, 198u8, 1.0), ui.Color.srgb(228u8, 255u8, 248u8, 0.95))
 
     // Docking module from live s.bodies (.DockModule)
@@ -658,14 +662,15 @@ fn draw_eva_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut 
     let py = cy + dy * mr
     tri_rot_box(mut out, px, py, 16.0, 3.0, -0.5235988, ui.Color.srgb(212u8, 188u8, 118u8, 1.0), ui.Color.srgb(255u8, 236u8, 168u8, 0.95))
 
-    let jump_px = std.f32.min(mr * 0.50, 12.0 + s.eva_moon_jump_peak.to_f32() * 10.0)
+    let jump_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_peak.to_f32() * 11.0)
+    let cur_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_cur.to_f32() * 11.0)
     let ax_top = px + dx * jump_px
     let ay_top = py + dy * jump_px
-    tri_line(mut out, px, py, ax_top, ay_top, 1.6, ui.Color.srgb(96u8, 238u8, 255u8, 0.72))
-    tri_disc(mut out, ax_top, ay_top, 3.2, ui.Color.srgb(255u8, 214u8, 86u8, 0.95), 8i64)
-    let jx = px + dx * 10.0
-    let jy = py + dy * 10.0
-    tri_capsule(mut out, jx, jy, 4.5, 2.8, 0.5235988,
+    tri_line(mut out, px, py, ax_top, ay_top, 1.4, ui.Color.srgb(96u8, 238u8, 255u8, 0.48))
+    tri_disc(mut out, ax_top, ay_top, 3.0, ui.Color.srgb(255u8, 214u8, 86u8, 0.85), 8i64)
+    let jx = px + dx * cur_px
+    let jy = py + dy * cur_px
+    tri_capsule(mut out, jx, jy, 4.8, 2.8, 0.5235988,
         ui.Color.srgb(242u8, 246u8, 252u8, 1.0), ui.Color.srgb(112u8, 212u8, 255u8, 0.95))
 }
 

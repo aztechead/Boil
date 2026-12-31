@@ -264,6 +264,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rkt_thermal: BoilBodyThermalState {},
         rkt_contact_count: 0u32,
         rkt_contact_energy_j: 0.0,
+        rkt_impact_flash_age: 999u32,
         rkt_trail_a: Vec.new(),
         rkt_trail_b: Vec.new(),
         rkt_reentry_trail: Vec.new(),
@@ -275,6 +276,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rvr_wheels: Vec.new(),
         rvr_base_profile: Vec.new(),
         rvr_cur_profile: Vec.new(),
+        rvr_water_surface: Vec.new(),
         rvr_x: 0.0,
         rvr_y: 0.0,
         rvr_z: 0.0,
@@ -319,6 +321,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         eva_moon_ch: BoilHandle.invalid(),
         eva_moon_alt0: 0.0,
         eva_moon_alt_crater: 0.0,
+        eva_moon_jump_cur: 0.0,
         eva_moon_jump_peak: 0.0,
         eva_station_angle: 0.0,
     }
@@ -367,6 +370,7 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.rvr_wheels.clear()
     s.rvr_base_profile.clear()
     s.rvr_cur_profile.clear()
+    s.rvr_water_surface.clear()
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
     s.eva_cable_verts.clear()
@@ -409,6 +413,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rvr_wheels.clear()
     s.rvr_base_profile.clear()
     s.rvr_cur_profile.clear()
+    s.rvr_water_surface.clear()
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
     s.eva_cable_verts.clear()
@@ -506,6 +511,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rkt_thermal = BoilBodyThermalState {}
     s.rkt_contact_count = 0u32
     s.rkt_contact_energy_j = 0.0
+    s.rkt_impact_flash_age = 999u32
 
     s.rvr_terrain = BoilHandle.invalid()
     s.rvr_water = BoilHandle.invalid()
@@ -552,6 +558,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.eva_moon_ch = BoilHandle.invalid()
     s.eva_moon_alt0 = 0.0
     s.eva_moon_alt_crater = 0.0
+    s.eva_moon_jump_cur = 0.0
     s.eva_moon_jump_peak = 0.0
     s.eva_station_angle = 0.0
 

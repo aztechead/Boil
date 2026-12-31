@@ -771,7 +771,20 @@ Result<void> SoftBodySim::step_cpu(
 	for (const SharedPinBody &sb : s_bodies.span()) {
 		if (!sb.dynamic || !sb.changed || bodies == nullptr) continue;
 		const BodyHandle bh = bodies->handle_at_slot(sb.slot);
-		if (sb.inv_m > 0.0f) (void)bodies->apply_impulse(bh, (sb.vel - sb.vel_init) * (1.0 / static_cast<double>(sb.inv_m)), true);
+		// Commit both solved pose and velocity so multi-canopy & soft-rigid stages see exact pin alignment.
+		if ((sb.dof & matter::kDofTranslationMask) != 0u) {
+			const matter::SpacePos old_p = bodies->positions()[sb.slot];
+			const math::SimdDVec3 dp = mask_lin_dof((m_origin.translated(sb.pos_rel)) - old_p, sb.dof);
+			bodies->positions()[sb.slot] = old_p.translated(dp);
+		}
+		if ((sb.dof & matter::kDofRotationMask) != 0u) {
+			bodies->rotations()[sb.slot] = sb.q.normalized();
+		}
+		if (sb.inv_m > 0.0f) {
+			auto &lv = bodies->linear_velocities()[sb.slot];
+			lv = math::SimdDVec3((sb.dof & matter::kDofTx) ? sb.vel.x() : lv.x(), (sb.dof & matter::kDofTy) ? sb.vel.y() : lv.y(), (sb.dof & matter::kDofTz) ? sb.vel.z() : lv.z());
+			(void)bodies->activate(bh);
+		}
 		if ((sb.omega - sb.omega_init).length_sq() > 0.0) {
 			auto &av = bodies->angular_velocities()[sb.slot];
 			av = math::SimdDVec3((sb.dof & matter::kDofRx) ? sb.omega.x() : av.x(), (sb.dof & matter::kDofRy) ? sb.omega.y() : av.y(), (sb.dof & matter::kDofRz) ? sb.omega.z() : av.z());

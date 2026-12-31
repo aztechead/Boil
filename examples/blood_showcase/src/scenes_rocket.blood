@@ -11,8 +11,8 @@ namespace blood_showcase
 
 const RKT_PAD_X: f64 = -12.0
 const RKT_PAD_TOP_Y: f64 = 0.50
-const RKT_MAIN_Y0: f64 = 3.0
-const RKT_PAYLOAD_Y0: f64 = 6.2
+const RKT_MAIN_Y0: f64 = 2.52
+const RKT_PAYLOAD_Y0: f64 = 5.52
 const RKT_MAIN_MASS_KG: f64 = 10000.0
 const RKT_PAYLOAD_MASS_KG: f64 = 200.0
 const RKT_MAIN_HX: f32 = 0.95
@@ -25,7 +25,7 @@ const RKT_CLAMP_RELEASE_FRAME: u64 = 25u64
 const RKT_SPLIT_FRAME: u64 = 95u64
 const RKT_SPLIT_FRAC_A: f64 = 0.72
 const RKT_SPLIT_OFF_A_Y: f64 = -0.55
-const RKT_SEP_IMPULSE_Y: f64 = -3500.0
+const RKT_SEP_IMPULSE_MAG: f64 = -9500.0
 const RKT_BOOSTER_HX: f32 = 0.90
 const RKT_BOOSTER_HY: f32 = 1.15
 const RKT_UPPER_HX: f32 = 0.75
@@ -119,12 +119,14 @@ fn rkt_do_split(mut s: ShowcaseState) needs { BoilC } {
         s.rkt_interstage_joint = BoilHandle.invalid()
     }
 
+    // Collinear separation impulse along the pitched rocket's body axis (exact zero shear torque!)
+    let sep_j_world = quat_rotate_vec3d(p_par.rotation, 0.0, RKT_SEP_IMPULSE_MAG, 0.0)
     let old_main = s.rkt_stage_main
     let (st, child_a, child_b) = s.world.body_split_conserving(
         old_main,
         RKT_SPLIT_FRAC_A,
         vec3d(0.0, RKT_SPLIT_OFF_A_Y, 0.0),
-        vec3d(0.0, RKT_SEP_IMPULSE_Y, 0.0),
+        sep_j_world,
         s.rkt_sh_booster,
         s.rkt_sh_upper,
     )
@@ -230,6 +232,7 @@ pub fn ShowcaseState.setup_rocket_fracture(mut s: ShowcaseState) needs { BoilC }
     s.rkt_thermal = BoilBodyThermalState {}
     s.rkt_contact_count = 0u32
     s.rkt_contact_energy_j = 0.0
+    s.rkt_impact_flash_age = 999u32
 
     // Standard Earth exponential atmosphere on both main launch world and re-entry corridor world.
     let atmo = BoilAtmosphereDesc {
@@ -282,23 +285,23 @@ pub fn ShowcaseState.setup_rocket_fracture(mut s: ShowcaseState) needs { BoilC }
     let _ = s.world.body_set_can_sleep(s.rkt_stage_main, false)
     let _ = s.world.body_set_can_sleep(s.rkt_payload, false)
 
-    // Interstage fixed joint at world (-12.0, 5.0, 0.0).
+    // Interstage fixed joint at world (-12.0, 4.52, 0.0) so payload sits flush on booster top.
     let ij = BoilC.joint_desc_default()
     ij.kind = JOINT_FIXED
     ij.body_a = s.rkt_stage_main
     ij.body_b = s.rkt_payload
     ij.local_pos_a = vec3f(0.0, RKT_MAIN_HY, 0.0)
-    ij.local_pos_b = vec3f(0.0, -1.2, 0.0)
+    ij.local_pos_b = vec3f(0.0, -RKT_PAYLOAD_HY, 0.0)
     ij.break_force = 1.0e30
     ij.break_torque = 1.0e30
     s.rkt_interstage_joint = s.world.create_joint(ij)
 
-    // Ground launch clamp holding booster base to concrete pad at world (-12.0, 1.0, 0.0).
+    // Ground launch clamp holding booster base flush to concrete pad at world (-12.0, 0.52, 0.0).
     let cj = BoilC.joint_desc_default()
     cj.kind = JOINT_FIXED
     cj.body_a = pad
     cj.body_b = s.rkt_stage_main
-    cj.local_pos_a = vec3f(0.0, 0.75, 0.0)
+    cj.local_pos_a = vec3f(0.0, 0.27, 0.0)
     cj.local_pos_b = vec3f(0.0, -RKT_MAIN_HY, 0.0)
     cj.break_force = 1.0e30
     cj.break_torque = 1.0e30
@@ -366,13 +369,20 @@ pub fn ShowcaseState.step_rocket_fracture(mut s: ShowcaseState) needs { BoilC } 
         rkt_do_split(mut s)
     }
 
-    // 3. Real Tsiolkovsky propellant burn during spool-up (phase 0) and ascent burn (phase 1).
+    // 3. Real Tsiolkovsky propellant burn with authentic gravity-turn nozzle gimbal (frames 35..44 -> ~10 deg pitch)!
     if (s.rkt_phase == 0u32 || s.rkt_phase == 1u32) && BoilHandle.is_valid(s.rkt_stage_main) {
         let p = s.world.pose(s.rkt_stage_main)
         let v = s.world.velocity(s.rkt_stage_main)
+        let gimbal_x: f64 = if s.rkt_phase == 1u32 && s.frame >= 35u64 && s.frame < 45u64 {
+            -0.020
+        } else if s.rkt_phase == 1u32 && s.frame >= 45u64 && s.frame < 55u64 {
+            0.020
+        } else {
+            0.0
+        }
         let ex_rel = quat_rotate_vec3d(p.rotation, 0.0, -RKT_EXHAUST_SPEED, 0.0)
         let ex_world = vec3d(v.x + ex_rel.x, v.y + ex_rel.y, v.z + ex_rel.z)
-        if s.world.body_eject_mass(s.rkt_stage_main, RKT_BURN_DM_KG, vec3d(0.0, -2.0, 0.0), ex_world) == .Ok {
+        if s.world.body_eject_mass(s.rkt_stage_main, RKT_BURN_DM_KG, vec3d(gimbal_x, -2.0, 0.0), ex_world) == .Ok {
             s.rkt_prop_burned_kg = s.rkt_prop_burned_kg + RKT_BURN_DM_KG
         }
     }
@@ -387,13 +397,20 @@ pub fn ShowcaseState.step_rocket_fracture(mut s: ShowcaseState) needs { BoilC } 
     }
     let n_ev = s.world.drain_contacts(mut ev_buf.view_of_mut())
     s.rkt_contact_count = s.rkt_contact_count + n_ev
+    let step_e: f32 = 0.0
     let ei: u32 = 0u32
     while ei < n_ev {
         let e = ev_buf[ei.to_u64()].dissipated_energy_j
         if std.f32.is_finite(e) && e > 0.0 {
             s.rkt_contact_energy_j = s.rkt_contact_energy_j + e
+            step_e = step_e + e
         }
         ei = ei + 1u32
+    }
+    if step_e > 5.0 {
+        s.rkt_impact_flash_age = 0u32
+    } else if s.rkt_impact_flash_age < 999u32 {
+        s.rkt_impact_flash_age = s.rkt_impact_flash_age + 1u32
     }
 
     // 5. Step hypersonic re-entry corridor world so ablation & heating progress live.
@@ -502,13 +519,27 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
         si = si + 1i64
     }
 
-    // Smooth camera scale keeping launch pad and ascending stages framed.
-    let view_top_m = std.f32.max(24.0, s.rkt_alt_m.to_f32() + 12.0)
-    let ppm = std.f32.min(18.0, (h * 0.78) / view_top_m)
-    let pad_cx = lw * 0.48
+    // Smooth camera scale keeping launch pad, peak stage, and downrange separation arc 100% framed!
+    let max_y_live: f32 = 16.0
+    let max_abs_dx: f32 = 10.0
+    let ci_cam: u64 = 0u64
+    while ci_cam < s.bodies.len() {
+        let bc = s.bodies[ci_cam]
+        if BoilHandle.is_valid(bc.handle) && (bc.kind == .RocketBooster || bc.kind == .RocketUpper) {
+            let top_y = bc.y.to_f32() + bc.half_h + 4.5
+            if top_y > max_y_live { max_y_live = top_y }
+            let dx_c = std.f32.abs((bc.x - RKT_PAD_X).to_f32()) + 6.0
+            if dx_c > max_abs_dx { max_abs_dx = dx_c }
+        }
+        ci_cam = ci_cam + 1u64
+    }
+    let ppm_y = (h * 0.78) / std.f32.max(22.0, max_y_live)
+    let ppm_x = (lw * 0.44) / max_abs_dx
+    let ppm = std.f32.min(18.0, std.f32.min(ppm_y, ppm_x))
+    let pad_cx = lw * 0.46
     let ground_sy = h * 0.88
 
-    // Ground deck + concrete pad slab (y in [0.0, 0.50])
+    // Ground deck + wide recovery apron + concrete pad slab (y in [0.0, 0.50])
     tri_quad_vgrad(mut out, 0.0, ground_sy, lw, h, ui.Color.srgb(52u8, 58u8, 66u8, 1.0), ui.Color.srgb(26u8, 30u8, 36u8, 1.0))
     let pad_top_sy = ground_sy - RKT_PAD_TOP_Y.to_f32() * ppm
     let pad_hw = 6.5 * ppm
@@ -517,7 +548,7 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
 
     // Altitude tick markers
     let alt_tick: i64 = 0i64
-    while alt_tick <= 60i64 {
+    while alt_tick <= 90i64 {
         let ty = ground_sy - alt_tick.to_f32() * ppm
         if ty > 16.0 && ty < ground_sy {
             tri_line(mut out, 12.0, ty, lw - 12.0, ty, 0.8, ui.Color.srgb(128u8, 160u8, 204u8, 0.14))
@@ -529,27 +560,27 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
     // Steel launch gantry tower + clamp arms (arms retract at phase >= 1)
     let gx0 = pad_cx - 3.6 * ppm
     let gx1 = pad_cx - 2.3 * ppm
-    let g_top = ground_sy - 9.0 * ppm
+    let g_top = ground_sy - 8.5 * ppm
     tri_rect_outline(mut out, gx0, g_top, gx1, pad_top_sy, 1.6, ui.Color.srgb(168u8, 182u8, 198u8, 0.82))
     let br: i64 = 0i64
     while br < 5i64 {
-        let by0 = pad_top_sy - br.to_f32() * 1.8 * ppm
-        let by1 = by0 - 1.8 * ppm
+        let by0 = pad_top_sy - br.to_f32() * 1.6 * ppm
+        let by1 = by0 - 1.6 * ppm
         tri_line(mut out, gx0, by0, gx1, by1, 1.1, ui.Color.srgb(138u8, 152u8, 170u8, 0.65))
         tri_line(mut out, gx1, by0, gx0, by1, 1.1, ui.Color.srgb(138u8, 152u8, 170u8, 0.65))
         br = br + 1i64
     }
-    let clamp_reach = if s.rkt_phase == 0u32 { pad_cx - RKT_MAIN_HX * ppm } else { gx1 + 0.5 * ppm }
+    let clamp_reach = if s.rkt_phase == 0u32 { pad_cx - RKT_MAIN_HX * ppm } else { gx1 + 0.4 * ppm }
     let clamp_col = if s.rkt_phase == 0u32 { ui.Color.srgb(255u8, 196u8, 68u8, 1.0) } else { ui.Color.srgb(112u8, 134u8, 156u8, 0.72) }
-    tri_line(mut out, gx1, ground_sy - 1.2 * ppm, clamp_reach, ground_sy - 1.2 * ppm, 3.0, clamp_col)
-    tri_line(mut out, gx1, ground_sy - 4.8 * ppm, clamp_reach, ground_sy - 4.8 * ppm, 2.2, clamp_col)
+    tri_line(mut out, gx1, ground_sy - 1.0 * ppm, clamp_reach, ground_sy - 1.0 * ppm, 3.0, clamp_col)
+    tri_line(mut out, gx1, ground_sy - 4.4 * ppm, clamp_reach, ground_sy - 4.4 * ppm, 2.2, clamp_col)
 
-    // Pad impact flash driven directly by real drained contact events!
-    if s.rkt_contact_count > 0u32 {
-        let glow = rkt_clamp01(std.f32.sqrt(s.rkt_contact_energy_j) * 0.008)
-        let fr = (1.2 + glow * 2.8) * ppm
-        tri_ring(mut out, pad_cx + 4.8 * ppm, pad_top_sy, fr * 0.65, 2.0, ui.Color.srgb(255u8, 186u8, 86u8, 0.25 + glow * 0.55), 18i64)
-        tri_disc(mut out, pad_cx, pad_top_sy, fr * 0.45, ui.Color.srgb(255u8, 146u8, 56u8, glow * 0.35), 14i64)
+    // Fading impact shockwave ring ONLY when fresh contacts arrive (zero permanent static rings!)
+    if s.rkt_impact_flash_age < 32u32 {
+        let ft = s.rkt_impact_flash_age.to_f32() / 32.0
+        let alpha = (1.0 - ft) * 0.82
+        let fr = (1.2 + ft * 4.2) * ppm
+        tri_ring(mut out, pad_cx, pad_top_sy, fr, 2.6 * (1.0 - ft * 0.5), ui.Color.srgb(255u8, 186u8, 86u8, alpha), 20i64)
     }
 
     // Trajectory trails for booster (amber) & separated upper stage (cyan)
@@ -572,11 +603,11 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
         let ay0 = ground_sy - p0.y * ppm
         let ax1 = pad_cx + (p1.x - RKT_PAD_X.to_f32()) * ppm
         let ay1 = ground_sy - p1.y * ppm
-        tri_line(mut out, ax0, ay0, ax1, ay1, 2.2, ui.Color.srgb(112u8, 232u8, 255u8, 0.85))
+        tri_line(mut out, ax0, ay0, ax1, ay1, 2.4, ui.Color.srgb(112u8, 232u8, 255u8, 0.88))
         ti = ti + 1u64
     }
 
-    // Draw live physics bodies on the launch plane
+    // Draw live physics bodies strictly matching their exact collider extents (ZERO protruding uncollided spikes!)
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
@@ -585,22 +616,54 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
             let sy = ground_sy - b.y.to_f32() * ppm
             let hw = std.f32.max(2.5, b.half_w * ppm)
             let hh = std.f32.max(2.5, b.half_h * ppm)
+            let ca = std.f32.cos(-b.angle_z)
+            let sa = std.f32.sin(-b.angle_z)
             if b.kind == .RocketBooster {
-                // Live engine burn plume underneath main stage during phases 0 & 1
                 if s.rkt_phase < 2u32 {
                     let flicker = 1.0 + 0.16 * std.f32.sin(s.frame.to_f32() * 1.9)
-                    let plen = (if s.rkt_phase == 0u32 { 2.0 } else { 3.6 }) * ppm * flicker
+                    let plen = (if s.rkt_phase == 0u32 { 1.6 } else { 3.2 }) * ppm * flicker
                     let ny = sy + hh
-                    tri_solid(mut out, sx - hw * 0.72, ny, sx + hw * 0.72, ny, sx, ny + plen, ui.Color.srgb(255u8, 122u8, 28u8, 0.86))
-                    tri_solid(mut out, sx - hw * 0.42, ny, sx + hw * 0.42, ny, sx, ny + plen * 0.65, ui.Color.srgb(255u8, 238u8, 148u8, 0.96))
+                    tri_solid(mut out, sx - hw * 0.68, ny, sx + hw * 0.68, ny, sx, ny + plen, ui.Color.srgb(255u8, 122u8, 28u8, 0.86))
+                    tri_solid(mut out, sx - hw * 0.38, ny, sx + hw * 0.38, ny, sx, ny + plen * 0.65, ui.Color.srgb(255u8, 238u8, 148u8, 0.96))
                 }
                 tri_rot_box(mut out, sx, sy, hw, hh, b.angle_z, ui.Color.srgb(232u8, 236u8, 244u8, 1.0), ui.Color.srgb(38u8, 46u8, 62u8, 1.0))
-                tri_rot_box(mut out, sx, sy - hh * 0.35, hw * 0.92, hh * 0.16, b.angle_z, ui.Color.srgb(232u8, 76u8, 48u8, 1.0), ui.Color.srgb(232u8, 76u8, 48u8, 1.0))
-                tri_solid(mut out, sx - hw, sy + hh * 0.5, sx - hw * 1.55, sy + hh, sx - hw, sy + hh, ui.Color.srgb(74u8, 86u8, 104u8, 1.0))
-                tri_solid(mut out, sx + hw, sy + hh * 0.5, sx + hw * 1.55, sy + hh, sx + hw, sy + hh, ui.Color.srgb(74u8, 86u8, 104u8, 1.0))
+                tri_rot_box(mut out, sx + sa * hh * 0.35, sy - ca * hh * 0.35, hw * 0.92, hh * 0.15, b.angle_z, ui.Color.srgb(232u8, 76u8, 48u8, 1.0), ui.Color.srgb(232u8, 76u8, 48u8, 1.0))
+                // Rotated grid-fin tail strakes anchored to booster base
+                let fl_bx = sx - ca * hw - sa * hh
+                let fl_by = sy - sa * hw + ca * hh
+                let fl_tx = sx - ca * hw - sa * hh * 0.55
+                let fl_ty = sy - sa * hw + ca * hh * 0.55
+                let fl_ox = sx - ca * hw * 1.45 - sa * hh
+                let fl_oy = sy - sa * hw * 1.45 + ca * hh
+                tri_solid(mut out, fl_tx, fl_ty, fl_ox, fl_oy, fl_bx, fl_by, ui.Color.srgb(74u8, 86u8, 104u8, 1.0))
+                let fr_bx = sx + ca * hw - sa * hh
+                let fr_by = sy + sa * hw + ca * hh
+                let fr_tx = sx + ca * hw - sa * hh * 0.55
+                let fr_ty = sy + sa * hw + ca * hh * 0.55
+                let fr_ox = sx + ca * hw * 1.45 - sa * hh
+                let fr_oy = sy + sa * hw * 1.45 + ca * hh
+                tri_solid(mut out, fr_tx, fr_ty, fr_ox, fr_oy, fr_bx, fr_by, ui.Color.srgb(74u8, 86u8, 104u8, 1.0))
             } else if b.kind == .RocketUpper {
-                tri_rot_box(mut out, sx, sy, hw, hh, b.angle_z, ui.Color.srgb(68u8, 178u8, 242u8, 1.0), ui.Color.srgb(212u8, 242u8, 255u8, 1.0))
-                tri_solid(mut out, sx - hw, sy - hh, sx + hw, sy - hh, sx, sy - hh * 2.0, ui.Color.srgb(232u8, 242u8, 252u8, 1.0))
+                if b.handle == s.rkt_payload {
+                    // Pointed payload nosecone fairing strictly INSIDE the payload collider (y in [-hh, +hh])!
+                    let split_y = hh * 0.05
+                    let base_cx = sx - sa * (hh * 0.48)
+                    let base_cy = sy + ca * (hh * 0.48)
+                    tri_rot_box(mut out, base_cx, base_cy, hw, hh * 0.52, b.angle_z, ui.Color.srgb(72u8, 184u8, 246u8, 1.0), ui.Color.srgb(212u8, 242u8, 255u8, 1.0))
+                    let n_lx = sx - ca * hw + sa * split_y
+                    let n_ly = sy - sa * hw - ca * split_y
+                    let n_rx = sx + ca * hw + sa * split_y
+                    let n_ry = sy + sa * hw - ca * split_y
+                    let n_tx = sx + sa * hh
+                    let n_ty = sy - ca * hh
+                    tri_solid(mut out, n_lx, n_ly, n_rx, n_ry, n_tx, n_ty, ui.Color.srgb(236u8, 244u8, 252u8, 1.0))
+                    tri_line(mut out, n_lx, n_ly, n_tx, n_ty, 1.2, ui.Color.srgb(122u8, 184u8, 232u8, 0.9))
+                    tri_line(mut out, n_rx, n_ry, n_tx, n_ty, 1.2, ui.Color.srgb(122u8, 184u8, 232u8, 0.9))
+                } else {
+                    // Separated upper orbital stage (sleek silver-cyan stage module with metallic ring, zero spike!)
+                    tri_rot_box(mut out, sx, sy, hw, hh, b.angle_z, ui.Color.srgb(52u8, 148u8, 224u8, 1.0), ui.Color.srgb(212u8, 242u8, 255u8, 1.0))
+                    tri_rot_box(mut out, sx, sy, hw * 0.92, hh * 0.22, b.angle_z, ui.Color.srgb(246u8, 194u8, 72u8, 1.0), ui.Color.srgb(255u8, 232u8, 152u8, 1.0))
+                }
             } else if b.kind == .SteelBlock {
                 tri_rot_box(mut out, sx, sy, hw, hh, b.angle_z, ui.Color.srgb(236u8, 172u8, 72u8, 1.0), ui.Color.srgb(88u8, 56u8, 22u8, 1.0))
             }
@@ -609,38 +672,61 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
     }
 
     // -------------------------------------------------------------------------
-    // Right 38% Upper Inset: Live Hypersonic Re-Entry Plasma Bow Shock & Ablation
+    // Right 38% Upper Inset: Blunt Re-Entry Capsule + Parabolic Plasma Bow Shock
     // -------------------------------------------------------------------------
-    tri_quad_vgrad(mut out, rx0, 8.0, rx1, ry_mid - 4.0, ui.Color.srgb(14u8, 18u8, 34u8, 0.96), ui.Color.srgb(28u8, 18u8, 24u8, 0.96))
+    tri_quad_vgrad(mut out, rx0, 8.0, rx1, ry_mid - 4.0, ui.Color.srgb(12u8, 16u8, 32u8, 0.96), ui.Color.srgb(30u8, 16u8, 22u8, 0.96))
     tri_rect_outline(mut out, rx0, 8.0, rx1, ry_mid - 4.0, 1.3, ui.Color.srgb(96u8, 118u8, 152u8, 0.85))
     let rcx = (rx0 + rx1) * 0.50
-    let rcy = (8.0 + ry_mid - 4.0) * 0.44
+    let rcy = (8.0 + ry_mid - 4.0) * 0.42
     let temp_k = s.rkt_thermal.surface_temp_k
     let heat_t = rkt_clamp01((temp_k - 280.0) / 1900.0)
     let q_t = rkt_clamp01(s.rkt_thermal.dynamic_pressure_pa / 750000.0)
+    let ablated_frac = rkt_clamp01(s.rkt_thermal.total_ablated_kg / 60.0)
 
-    // Streaming Mach plasma streaks across capsule
+    // Streaming Mach plasma wake streaks flowing right-to-left past the capsule
     let ms: i64 = 0i64
-    while ms < 9i64 {
-        let off_y = (ms.to_f32() - 4.0) * 14.0
-        let scroll = (s.frame.to_f32() * 9.0 + ms.to_f32() * 37.0) % (rx1 - rx0 - 20.0)
-        let lx1 = rx1 - 10.0 - scroll
-        let lx0 = std.f32.max(rx0 + 10.0, lx1 - 36.0 - q_t * 28.0)
-        tri_line(mut out, lx0, rcy + off_y, lx1, rcy + off_y, 1.4, ui.Color.srgb(255u8, 156u8, 92u8, 0.14 + heat_t * 0.34))
+    while ms < 10i64 {
+        let off_y = (ms.to_f32() - 4.5) * 13.0
+        let scroll = (s.frame.to_f32() * 11.0 + ms.to_f32() * 41.0) % (rx1 - rx0 - 24.0)
+        let lx1 = rx1 - 12.0 - scroll
+        let lx0 = std.f32.max(rx0 + 12.0, lx1 - 40.0 - q_t * 32.0)
+        tri_line(mut out, lx0, rcy + off_y, lx1, rcy + off_y, 1.4, ui.Color.srgb(255u8, 152u8, 86u8, 0.14 + heat_t * 0.36))
         ms = ms + 1i64
     }
-    // Layered bow-shock plasma glow around blunt leading edge (+X side)
-    let shock_r = 28.0 + heat_t * 14.0
-    tri_ring(mut out, rcx - 4.0, rcy, shock_r + 12.0, 5.0 + heat_t * 4.0, ui.Color.srgb(255u8, 88u8, 36u8, 0.16 + heat_t * 0.45), 22i64)
-    tri_ring(mut out, rcx - 2.0, rcy, shock_r + 4.0, 3.0 + heat_t * 2.5, ui.Color.srgb(255u8, 198u8, 96u8, 0.25 + heat_t * 0.58), 20i64)
-    tri_disc(mut out, rcx, rcy, 19.0, ui.Color.srgb(198u8, 206u8, 218u8, 1.0), 18i64)
-    tri_disc(mut out, rcx + 8.0, rcy, 11.0, ui.Color.srgb(255u8, (220.0 - heat_t * 110.0).to_u8(), (180.0 - heat_t * 140.0).to_u8(), 0.55 + heat_t * 0.45), 14i64)
 
-    // Ablative heatshield bar + live temperature curve from rkt_reentry_trail
+    // Parabolic glowing plasma bow shock wrapping around the blunt leading heatshield (+X side)
+    let sh_apex_x = rcx + 38.0 + heat_t * 6.0
+    let seg_i: i64 = -7i64
+    while seg_i < 7i64 {
+        let u0 = seg_i.to_f32() / 7.0
+        let u1 = (seg_i + 1i64).to_f32() / 7.0
+        let y0 = rcy + u0 * 54.0
+        let y1 = rcy + u1 * 54.0
+        let x0_out = sh_apex_x - u0 * u0 * 96.0
+        let x1_out = sh_apex_x - u1 * u1 * 96.0
+        let x0_in = (sh_apex_x - 7.0) - u0 * u0 * 80.0
+        let x1_in = (sh_apex_x - 7.0) - u1 * u1 * 80.0
+        tri_line(mut out, x0_out, y0, x1_out, y1, 7.5 + heat_t * 5.0, ui.Color.srgb(255u8, 82u8, 32u8, 0.22 + heat_t * 0.45))
+        tri_line(mut out, x0_in, y0, x1_in, y1, 3.6 + heat_t * 2.5, ui.Color.srgb(255u8, 224u8, 128u8, 0.35 + heat_t * 0.62))
+        seg_i = seg_i + 1i64
+    }
+    // Conical Apollo/Dragon re-entry capsule silhouette + visibly thinning ablative heatshield cap!
+    let cap_back_x = rcx - 26.0
+    let cap_front_x = rcx + 16.0
+    tri_solid(mut out, cap_back_x, rcy - 11.0, cap_front_x, rcy - 24.0, cap_front_x, rcy + 24.0, ui.Color.srgb(176u8, 188u8, 206u8, 1.0))
+    tri_solid(mut out, cap_back_x, rcy - 11.0, cap_front_x, rcy + 24.0, cap_back_x, rcy + 11.0, ui.Color.srgb(138u8, 152u8, 174u8, 1.0))
+    tri_line(mut out, cap_back_x, rcy - 11.0, cap_front_x, rcy - 24.0, 1.5, ui.Color.srgb(232u8, 242u8, 255u8, 0.95))
+    tri_line(mut out, cap_back_x, rcy + 11.0, cap_front_x, rcy + 24.0, 1.5, ui.Color.srgb(232u8, 242u8, 255u8, 0.95))
+    // Remaining ablative heatshield thickness shrinks visibly as total_ablated_kg rises!
+    let shield_w = 4.0 + (1.0 - ablated_frac) * 9.0
+    let sh_col = ui.Color.srgb(255u8, (186.0 - heat_t * 96.0).to_u8(), (112.0 - heat_t * 82.0).to_u8(), 1.0)
+    tri_solid(mut out, cap_front_x, rcy - 25.0, cap_front_x + shield_w, rcy - 18.0, cap_front_x + shield_w, rcy + 18.0, sh_col)
+    tri_solid(mut out, cap_front_x, rcy - 25.0, cap_front_x + shield_w, rcy + 18.0, cap_front_x, rcy + 25.0, sh_col)
+
+    // Ablative heatshield reserve bar + live temperature curve from rkt_reentry_trail
     let bar_x0 = rx0 + 18.0
     let bar_x1 = rx1 - 18.0
     let bar_y0 = ry_mid - 74.0
-    let ablated_frac = rkt_clamp01(s.rkt_thermal.total_ablated_kg / 60.0)
     tri_quad(mut out, bar_x0, bar_y0, bar_x1, bar_y0 + 12.0, ui.Color.srgb(20u8, 26u8, 38u8, 0.92))
     tri_quad(mut out, bar_x0, bar_y0, bar_x0 + (bar_x1 - bar_x0) * (1.0 - ablated_frac), bar_y0 + 12.0, ui.Color.srgb(255u8, 142u8, 56u8, 0.95))
     tri_rect_outline(mut out, bar_x0, bar_y0, bar_x1, bar_y0 + 12.0, 1.0, ui.Color.srgb(148u8, 168u8, 196u8, 0.8))

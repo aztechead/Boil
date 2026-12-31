@@ -36,13 +36,13 @@ fn c_muted() -> ui.Color { ui.Color.srgb(144u8, 158u8, 186u8, 1.0) }
 
 fn scene_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let st = v.style(ui.Style {
-        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
-        radius: 6.0,
+        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 },
+        radius: 5.0,
         border_w: 1.0,
         bg: Option.Some(if active { c_accent_bg() } else { c_bg_app() }),
         border: Option.Some(if active { c_accent() } else { c_border() }),
         color: Option.Some(if active { ui.Color.srgb(242u8, 248u8, 255u8, 1.0) } else { c_muted() }),
-        font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.0 },
+        font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 10.5 },
     })
     v.button_box(key, label, .Fill, .Hug, st, move msg)
 }
@@ -144,15 +144,21 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (16 scenes + controls) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (16 scenes in 2-col compact grid + controls + live readout) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 276.0 }, h: .Fill, gap: 5.0 }) { mut v =>
                 v.text("lbl_sc", "SCENES (16 MODES)", sub_st)
-                let idx: u32 = 0u32
-                while idx < 16u32 {
-                    let k = scene_at(idx)
-                    scene_btn(mut v, "sc_${idx}", SceneKind.short_label(k), s.scene == k, Msg.SelectScene { kind: k })
-                    idx = idx + 1u32
+                let row_i: u32 = 0u32
+                while row_i < 8u32 {
+                    let i0 = row_i * 2u32
+                    let i1 = i0 + 1u32
+                    let k0 = scene_at(i0)
+                    let k1 = scene_at(i1)
+                    v.row("sc_row_${row_i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        scene_btn(mut v, "sc_${i0}", SceneKind.short_label(k0), s.scene == k0, Msg.SelectScene { kind: k0 })
+                        scene_btn(mut v, "sc_${i1}", SceneKind.short_label(k1), s.scene == k1, Msg.SelectScene { kind: k1 })
+                    }
+                    row_i = row_i + 1u32
                 }
 
                 v.text("lbl_act", "CONTROLS", sub_st)

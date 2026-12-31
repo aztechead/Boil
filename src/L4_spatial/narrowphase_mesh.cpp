@@ -314,14 +314,14 @@ enum class TriFeat : uint8_t { Interior = 0, Edge0 = 1, Edge1 = 2, Edge2 = 3, Ve
 void collide_convex_with_triangle(
 	const NonConvexCtx &ctx, SimdVec3 v0, SimdVec3 v1, SimdVec3 v2,
 	uint8_t active_edges, SubShapeId tri_sub, MaterialId tri_mat,
-	bool single_sided_outward, ClusterSet &clusters) noexcept {
+	bool single_sided_outward, bool solid_halfspace, ClusterSet &clusters) noexcept {
 	const SimdVec3 tri_n_raw = SimdVec3::cross(v1 - v0, v2 - v0);
 	const float n_len_sq = tri_n_raw.length_sq();
 	if (n_len_sq <= kEpsSq) return;
 	const SimdVec3 tri_n = tri_n_raw / std::sqrt(n_len_sq);
 	const SimdVec3 center_a = ctx.bounds_a.center();
 	const float signed_d = SimdVec3::dot(center_a - v0, tri_n);
-	bool front_side = signed_d >= 0.0f;
+	bool front_side = solid_halfspace || (signed_d >= 0.0f);
 	if (!front_side && single_sided_outward) {
 		const SimdVec3 he = ctx.bounds_a.half_extents();
 		const float proj_r = std::abs(tri_n.x()) * he.x() + std::abs(tri_n.y()) * he.y() + std::abs(tri_n.z()) * he.z();
@@ -347,6 +347,10 @@ void collide_convex_with_triangle(
 		} else if (feat >= TriFeat::Vert0) {
 			if ((active_edges & vert_edge_mask(feat)) != 0u && d2 > kEpsSq) n_out = diff / std::sqrt(d2);
 			else snapped = true;
+		}
+		if (solid_halfspace && SimdVec3::dot(n_out, oriented_face) < 0.0f) {
+			n_out = oriented_face;
+			snapped = true;
 		}
 		const float dist = snapped ? SimdVec3::dot(diff, oriented_face) : std::sqrt(d2);
 		if (dist > max_d) return;
@@ -466,7 +470,7 @@ void collide_convex_with_mesh(const NonConvexCtx &ctx) noexcept {
 			ctx.tf_b_mat->transform_point(verts[tri.i0]),
 			ctx.tf_b_mat->transform_point(verts[tri.i1]),
 			ctx.tf_b_mat->transform_point(verts[tri.i2]),
-			tri.active_edges, tri_sub, tri.material_id, true, clusters);
+			tri.active_edges, tri_sub, tri.material_id, true, false, clusters);
 	});
 	clusters.flush(ctx);
 }
@@ -487,8 +491,26 @@ void collide_convex_with_heightfield(const NonConvexCtx &ctx) noexcept {
 			ctx.tf_b_mat->transform_point(lv0),
 			ctx.tf_b_mat->transform_point(lv1),
 			ctx.tf_b_mat->transform_point(lv2),
-			active_edges, sub, tri_mat, true, clusters);
+			active_edges, sub, tri_mat, true, true, clusters);
 	});
+	// Solid top-crust capture: if crater rim uplift or fast discrete impact leaves a body just below
+	// the thin triangle shell (without colliding with deeper SDF tunnels), restore it upward onto the surface.
+	constexpr float kSolidCrustDepthM = 2.5f;
+	if (clusters.count == 0u) {
+		const SimdVec3 c_hf = qbox.center();
+		const geom::HeightSample hs = hf->sample_height(c_hf.x(), c_hf.z());
+		if (hs.valid && c_hf.y() < hs.height && (hs.height - qbox.max.y()) <= kSolidCrustDepthM) {
+			const SimdVec3 surf_n = ctx.tf_b_normal_mat->transform_dir(hs.normal).normalized_or(SimdVec3::unit_y());
+			const SimdVec3 n_ab = -surf_n;
+			const SimdVec3 surf_pt = ctx.tf_b_mat->transform_point(SimdVec3(c_hf.x(), hs.height, c_hf.z()));
+			const ConvexSupportRef sa{&ctx};
+			const SimdVec3 pa = sa.as_support()(n_ab);
+			const float depth = SimdVec3::dot(pa - surf_pt, n_ab);
+			if (depth > 0.0f) {
+				clusters.add(n_ab, pa, pa - n_ab * depth, depth, SubShapeId::empty(), hs.material_id, true, 0.999f, 1.0e-2f, true);
+			}
+		}
+	}
 	clusters.flush(ctx);
 }
 
