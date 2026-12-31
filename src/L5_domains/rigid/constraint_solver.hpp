@@ -1,0 +1,167 @@
+// Boil Physics Engine — Layer 5 Rigid Body Constraint Parts & Solver API
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "L0_core/slot_map.hpp"
+#include "L0_core/soa_buffer.hpp"
+#include "L1_substrate/math_mat_quat.hpp"
+#include "L1_substrate/math_simd.hpp"
+#include "L3_matter/exchange_buffers.hpp"
+#include "L5_domains/rigid/constraint_types.hpp"
+
+#include <boil/handles.hpp>
+#include <boil/platform.hpp>
+#include <boil/result.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace boil::rigid {
+
+/// Symmetric positive semi-definite 3x3 LDL^T factorization for block constraint solves.
+struct Ldlt3 {
+	float l10 = 0.0f, l20 = 0.0f, l21 = 0.0f;
+	float inv_d0 = 0.0f, inv_d1 = 0.0f, inv_d2 = 0.0f;
+	bool valid = false;
+	void factor(float a00, float a01, float a02, float a11, float a12, float a22) noexcept;
+	[[nodiscard]] math::SimdVec3 solve(const math::SimdVec3 &rhs) const noexcept;
+};
+
+/// 1D linear constraint part with Catto soft spring, unilateral limits, motor, and warm-start state.
+struct AxisConstraintPart {
+	math::SimdVec3 axis = math::SimdVec3::zero();
+	math::SimdVec3 r1_x_axis = math::SimdVec3::zero(), r2_x_axis = math::SimdVec3::zero();
+	math::SimdVec3 inv_i1_r1_x_axis = math::SimdVec3::zero(), inv_i2_r2_x_axis = math::SimdVec3::zero();
+	float inv_effective_mass = 0.0f, softness = 0.0f, bias = 0.0f, total_lambda = 0.0f;
+	float min_lambda = -1.0e30f, max_lambda = 1.0e30f;
+
+	void deactivate() noexcept { inv_effective_mass = 0.0f; softness = 0.0f; bias = 0.0f; total_lambda = 0.0f; }
+	[[nodiscard]] bool is_active() const noexcept { return inv_effective_mass > 0.0f; }
+	void calculate_constraint_properties(const matter::LocalSolverBody &a, const math::SimdVec3 &r1_plus_u, const matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &world_axis, float in_bias = 0.0f, float in_softness = 0.0f) noexcept;
+	void calculate_spring_properties(const matter::LocalSolverBody &a, const math::SimdVec3 &r1_plus_u, const matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &world_axis, float dt, float pos_err, const SpringSettings &spring) noexcept;
+	void calculate_motor_properties(const matter::LocalSolverBody &a, const math::SimdVec3 &r1_plus_u, const matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &world_axis, float dt, float pos_err, const MotorSettings &motor) noexcept;
+	void warm_start(matter::LocalSolverBody &a, matter::LocalSolverBody &b, float scale = 1.0f) noexcept;
+	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
+	static bool solve_position(matter::LocalSolverBody &a, const math::SimdVec3 &r1_plus_u, matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &world_axis, float c_err, float baumgarte) noexcept;
+};
+
+/// 1D angular constraint part with Catto soft spring, unilateral limits, motor, and warm-start state.
+struct AngleConstraintPart {
+	math::SimdVec3 axis = math::SimdVec3::zero();
+	math::SimdVec3 inv_i1_axis = math::SimdVec3::zero(), inv_i2_axis = math::SimdVec3::zero();
+	float inv_effective_mass = 0.0f, softness = 0.0f, bias = 0.0f, total_lambda = 0.0f;
+	float min_lambda = -1.0e30f, max_lambda = 1.0e30f;
+
+	void deactivate() noexcept { inv_effective_mass = 0.0f; softness = 0.0f; bias = 0.0f; total_lambda = 0.0f; }
+	[[nodiscard]] bool is_active() const noexcept { return inv_effective_mass > 0.0f; }
+	void calculate_constraint_properties(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, const math::SimdVec3 &world_axis, float in_bias = 0.0f, float in_softness = 0.0f) noexcept;
+	void calculate_spring_properties(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, const math::SimdVec3 &world_axis, float dt, float angle_err, const SpringSettings &spring) noexcept;
+	void calculate_motor_properties(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, const math::SimdVec3 &world_axis, float dt, float angle_err, const MotorSettings &motor) noexcept;
+	void warm_start(matter::LocalSolverBody &a, matter::LocalSolverBody &b, float scale = 1.0f) noexcept;
+	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
+	static bool solve_position(matter::LocalSolverBody &a, matter::LocalSolverBody &b, const math::SimdVec3 &world_axis, float angle_err, float baumgarte) noexcept;
+};
+
+/// 3x3 block LDL^T point-to-point ball constraint (JNT-05).
+struct PointConstraintPart {
+	math::SimdVec3 r1 = math::SimdVec3::zero(), r2 = math::SimdVec3::zero(), total_lambda = math::SimdVec3::zero();
+	Ldlt3 solver{};
+
+	void deactivate() noexcept { solver.valid = false; total_lambda = math::SimdVec3::zero(); }
+	[[nodiscard]] bool is_active() const noexcept { return solver.valid; }
+	void calculate_constraint_properties(const matter::LocalSolverBody &a, const math::SimdVec3 &in_r1, const matter::LocalSolverBody &b, const math::SimdVec3 &in_r2) noexcept;
+	void warm_start(matter::LocalSolverBody &a, matter::LocalSolverBody &b, float scale = 1.0f) noexcept;
+	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
+	static bool solve_position(matter::LocalSolverBody &a, const math::SimdVec3 &in_r1, matter::LocalSolverBody &b, const math::SimdVec3 &in_r2, float baumgarte) noexcept;
+};
+
+/// 3x3 block LDL^T angular weld constraint (JNT-04).
+struct RotationConstraintPart {
+	math::SimdVec3 total_lambda = math::SimdVec3::zero();
+	Ldlt3 solver{};
+
+	void deactivate() noexcept { solver.valid = false; total_lambda = math::SimdVec3::zero(); }
+	[[nodiscard]] bool is_active() const noexcept { return solver.valid; }
+	void calculate_constraint_properties(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b) noexcept;
+	void warm_start(matter::LocalSolverBody &a, matter::LocalSolverBody &b, float scale = 1.0f) noexcept;
+	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
+	static bool solve_position(matter::LocalSolverBody &a, matter::LocalSolverBody &b, const math::SimdQuat &ref_rel_rot, float baumgarte) noexcept;
+};
+
+/// General dual-body scalar Jacobian constraint (`j_lin_a, j_ang_a, j_lin_b, j_ang_b`) for Gear/Rack/Pulley.
+struct DualAxisConstraintPart {
+	math::SimdVec3 j_lin_a = math::SimdVec3::zero(), j_ang_a = math::SimdVec3::zero();
+	math::SimdVec3 j_lin_b = math::SimdVec3::zero(), j_ang_b = math::SimdVec3::zero();
+	math::SimdVec3 inv_i1_j = math::SimdVec3::zero(), inv_i2_j = math::SimdVec3::zero();
+	float inv_effective_mass = 0.0f, total_lambda = 0.0f, min_lambda = -1.0e30f, max_lambda = 1.0e30f;
+
+	void deactivate() noexcept { inv_effective_mass = 0.0f; total_lambda = 0.0f; }
+	[[nodiscard]] bool is_active() const noexcept { return inv_effective_mass > 0.0f; }
+	void calculate_constraint_properties(const matter::LocalSolverBody &a, const math::SimdVec3 &la, const math::SimdVec3 &aa, const matter::LocalSolverBody &b, const math::SimdVec3 &lb, const math::SimdVec3 &ab) noexcept;
+	void warm_start(matter::LocalSolverBody &a, matter::LocalSolverBody &b, float scale = 1.0f) noexcept;
+	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
+};
+
+/// Runtime constraint record preserving warm-start impulses across simulation steps.
+struct ConstraintEntry {
+	ConstraintHandle handle = ConstraintHandle::invalid();
+	ConstraintDesc desc{};
+	ConstraintReaction reaction{};
+	PointConstraintPart point{};
+	RotationConstraintPart rotation{};
+	AxisConstraintPart linear[3]{};
+	AngleConstraintPart angular[3]{};
+	AxisConstraintPart motor_linear{};
+	AngleConstraintPart motor_angular{}, secondary_motor_angular{};
+	DualAxisConstraintPart dual{};
+	float cached_length = 0.0f;
+	bool initialized = false;
+	void reset_impulses() noexcept;
+};
+
+/// Generational storage bank preserving constraint warm-start state across frames.
+class BOIL_EXPORT ConstraintBank {
+public:
+	[[nodiscard]] ErrorCode try_reserve(std::size_t capacity) noexcept { return m_entries.try_reserve(capacity); }
+	[[nodiscard]] Result<ConstraintHandle> create(const ConstraintDesc &desc) noexcept;
+	bool destroy(ConstraintHandle handle) noexcept { return m_entries.erase(handle); }
+	[[nodiscard]] bool is_alive(ConstraintHandle handle) const noexcept { return m_entries.is_alive(handle); }
+	[[nodiscard]] ConstraintEntry *find(ConstraintHandle handle) noexcept { return m_entries.find(handle); }
+	[[nodiscard]] const ConstraintEntry *find(ConstraintHandle handle) const noexcept { return m_entries.find(handle); }
+	[[nodiscard]] std::span<ConstraintEntry> dense_span() noexcept { return m_entries.dense_span(); }
+	[[nodiscard]] std::span<const ConstraintEntry> dense_span() const noexcept { return m_entries.dense_span(); }
+	[[nodiscard]] std::size_t size() const noexcept { return m_entries.size(); }
+	[[nodiscard]] bool empty() const noexcept { return m_entries.empty(); }
+	void clear() noexcept { m_entries.clear(); }
+
+private:
+	core::SlotMap<ConstraintHandle, ConstraintEntry> m_entries;
+};
+
+/// Stateless constraint solver executing all 12 joint types on island-local `LocalSolverBody` spans.
+class BOIL_EXPORT ConstraintSolver {
+public:
+	static void setup_velocity_constraints(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, float dt) noexcept;
+	static void warm_start(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
+	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept;
+	static void solve_position(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, float baumgarte = 0.2f) noexcept;
+	static uint32_t check_breakage(std::span<ConstraintEntry> entries, float dt, core::AlignedBuffer<ConstraintHandle> &out_broken_handles) noexcept;
+};
+
+namespace detail {
+[[nodiscard]] matter::LocalSolverBody make_ground_body() noexcept;
+void build_basis(const math::SimdVec3 &axis, const math::SimdVec3 &normal_hint, math::SimdVec3 &out_a, math::SimdVec3 &out_n1, math::SimdVec3 &out_n2) noexcept;
+[[nodiscard]] float wrap_angle(float angle) noexcept;
+[[nodiscard]] float signed_angle(const math::SimdVec3 &n_ref, const math::SimdVec3 &n_cur, const math::SimdVec3 &axis) noexcept;
+void apply_body_impulse(matter::LocalSolverBody &b, const math::SimdVec3 &lin, const math::SimdVec3 &ang) noexcept;
+void apply_body_pos_delta(matter::LocalSolverBody &b, const math::SimdVec3 &dpos, const math::SimdVec3 &drot_vec) noexcept;
+void setup_limit_axis(AxisConstraintPart &part, const matter::LocalSolverBody &a, const math::SimdVec3 &r1u, const matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &axis, float val, float lo, float hi) noexcept;
+void setup_limit_angle(AngleConstraintPart &part, const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, const math::SimdVec3 &axis, float val, float lo, float hi) noexcept;
+void solve_limit_axis_pos(matter::LocalSolverBody &a, const math::SimdVec3 &r1u, matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &axis, float val, float lo, float hi, float baumgarte) noexcept;
+void solve_limit_angle_pos(matter::LocalSolverBody &a, matter::LocalSolverBody &b, const math::SimdVec3 &axis, float val, float lo, float hi, float baumgarte, bool wrap_eq = false) noexcept;
+void setup_ext_constraint(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept;
+void solve_ext_position(matter::LocalSolverBody &a, matter::LocalSolverBody &b, ConstraintEntry &e, float baumgarte) noexcept;
+} // namespace detail
+
+} // namespace boil::rigid

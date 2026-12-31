@@ -110,9 +110,24 @@ set(BOIL_L4_SOURCES
 	src/L4_spatial/swept_ccd.cpp
 	src/L4_spatial/query_engine.cpp
 )
-set(BOIL_L5_DOMAINS_SOURCES "")
-set(BOIL_L5_ACTORS_SOURCES "")
-set(BOIL_L6_SOURCES "")
+set(BOIL_L5_DOMAINS_SOURCES
+	src/L5_domains/rigid/large_island_splitter.cpp
+	src/L5_domains/rigid/contact_solver.cpp
+	src/L5_domains/rigid/rigid_metal4.cpp
+	src/L5_domains/rigid/constraint_solver.cpp
+	src/L5_domains/rigid/constraint_joints_ext.cpp
+	src/L5_domains/soft/soft_body.cpp
+	src/L5_domains/soft/hair_sim.cpp
+)
+set(BOIL_L5_ACTORS_SOURCES
+	src/L5_actors/character/character_controller.cpp
+	src/L5_actors/vehicle/vehicle_controller.cpp
+	src/L5_actors/ragdoll/ragdoll_rig.cpp
+)
+set(BOIL_L6_SOURCES
+	src/L6_world/persistent_islands.cpp
+	src/L6_world/relative_frame_projector.cpp
+)
 set(BOIL_L7_SOURCES "")
 
 set_source_files_properties(
@@ -124,6 +139,8 @@ set_source_files_properties(
 boil_compile_metallib(boil_shaders
 	"${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
 	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_smoke.metal"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_rigid_batch.metal"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_xpbd_hair.metal"
 )
 
 add_library(boil STATIC
@@ -186,6 +203,11 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L4_manifold_cache.cpp
 		tests/test_L4_narrowphase.cpp
 		tests/test_L4_ccd_queries.cpp
+		tests/test_L5_rigid_solver.cpp
+		tests/test_L5_constraints.cpp
+		tests/test_L5_soft_hair.cpp
+		tests/test_L5_actors.cpp
+		tests/test_L6_islands_frames.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

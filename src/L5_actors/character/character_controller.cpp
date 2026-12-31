@@ -1,0 +1,533 @@
+// Boil Physics Engine — Layer 5 Parallel Virtual Character Controller
+// SPDX-License-Identifier: MIT
+
+#include "L5_actors/character/character_controller.hpp"
+
+#include "L2_geometry/primitives.hpp"
+#include "L4_spatial/query_engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace boil::actors {
+namespace {
+
+using geom::ConvexPrimitive;
+using math::DQuat;
+using math::SimdDVec3;
+using math::SimdVec3;
+using matter::BodyStore;
+using matter::MotionType;
+using matter::SpacePos;
+using spatial::CcdHit;
+using spatial::QueryEngine;
+using spatial::SpaceBounds;
+using spatial::SpaceBroadphase;
+
+constexpr double kMinDispLen = 1.0e-6;
+constexpr uint32_t kInlineCandidateCap = 256u;
+
+struct CandidateScratch {
+	uint32_t inline_slots[kInlineCandidateCap]{};
+	uint32_t inline_count = 0u;
+	bool overflowed = false;
+	core::AlignedBuffer<uint32_t> heap_slots;
+
+	void gather(const SpaceBounds &bounds, const spatial::QueryFilter &filter, const SpaceBroadphase &bp) noexcept {
+		inline_count = 0u;
+		overflowed = false;
+		heap_slots.clear();
+		bp.query_aabb(bounds, filter, [&](uint32_t slot) noexcept {
+			if (!overflowed && inline_count < kInlineCandidateCap) {
+				inline_slots[inline_count++] = slot;
+				return;
+			}
+			if (!overflowed) {
+				overflowed = true;
+				(void)heap_slots.try_reserve(kInlineCandidateCap * 2u);
+				for (uint32_t i = 0u; i < inline_count; ++i) (void)heap_slots.try_push_back(inline_slots[i]);
+			}
+			(void)heap_slots.try_push_back(slot);
+		});
+		if (overflowed) std::sort(heap_slots.begin(), heap_slots.end());
+		else std::sort(inline_slots, inline_slots + inline_count);
+	}
+
+	[[nodiscard]] std::span<const uint32_t> span() const noexcept {
+		return overflowed
+			? std::span<const uint32_t>(heap_slots.data(), heap_slots.size())
+			: std::span<const uint32_t>(inline_slots, inline_count);
+	}
+};
+
+[[nodiscard]] SimdDVec3 capsule_half_extents(const CharacterConfig &cfg, const SimdDVec3 &up) noexcept {
+	const SimdDVec3 abs_up = up.abs();
+	const double hh = static_cast<double>(std::max(0.0f, cfg.half_height));
+	const double r = static_cast<double>(std::max(0.0f, cfg.radius));
+	return abs_up * hh + SimdDVec3::splat(r);
+}
+
+[[nodiscard]] SpaceBounds make_sweep_bounds(
+	const SpacePos &start,
+	const SimdDVec3 &disp,
+	const SimdDVec3 &half_extents,
+	double pad) noexcept {
+	SpaceBounds b = SpaceBounds::from_center_extents(start, half_extents);
+	b.expand_to_include(SpaceBounds::from_center_extents(start.translated(disp), half_extents));
+	b.pad(pad);
+	return b;
+}
+
+[[nodiscard]] SimdDVec3 compute_body_point_velocity(uint32_t slot, const SpacePos &world_point, const BodyStore &bodies) noexcept {
+	if (slot >= bodies.size() || bodies.motion_types()[slot] == static_cast<uint8_t>(MotionType::Static)) {
+		return SimdDVec3::zero();
+	}
+	return bodies.linear_velocities()[slot] + SimdDVec3::cross(bodies.angular_velocities()[slot], world_point - bodies.positions()[slot]);
+}
+
+struct SweepContext {
+	const CharacterConfig &cfg;
+	ConvexPrimitive capsule;
+	DQuat capsule_rot;
+	SimdDVec3 up;
+	SimdDVec3 half_extents;
+	double skin;
+	double cos_max_slope;
+	const BodyStore &bodies;
+	const geom::ShapeStore &shapes;
+	const SpaceBroadphase &bp;
+	CandidateScratch &scratch;
+};
+
+[[nodiscard]] bool refine_zero_toi_normal(const CcdHit &hit, const SpacePos &pos, const SweepContext &ctx, SimdDVec3 &io_surf_n) noexcept {
+	if (hit.toi > 1.0e-4f || hit.slot_b >= ctx.bodies.size()) return false;
+	const uint32_t single[1] = {hit.slot_b};
+	const double hh = static_cast<double>(std::max(0.0f, ctx.cfg.half_height));
+	const double max_d = static_cast<double>(ctx.cfg.radius) + static_cast<double>(ctx.cfg.skin_width) + 0.08;
+	const SpacePos refs[3] = {pos.translated(-ctx.up * hh), pos, pos.translated(ctx.up * hh)};
+	bool found = false;
+	double best_d = 1.0e30;
+	SimdDVec3 best_n = io_surf_n;
+	for (const SpacePos &rp : refs) {
+		const spatial::SpaceRayHit cp = QueryEngine::closest_point(
+			rp, max_d, ctx.cfg.query_filter, ctx.bodies, ctx.shapes, std::span<const uint32_t>(single, 1u));
+		if (cp.hit && cp.t < best_d) {
+			best_d = cp.t;
+			const SimdDVec3 diff = rp - cp.point;
+			best_n = (diff.length_sq() > 1.0e-10) ? diff.normalized() : SimdDVec3::from_vec3f(cp.normal).normalized_or(io_surf_n);
+			found = true;
+		}
+	}
+	if (found) io_surf_n = best_n;
+	return found;
+}
+
+[[nodiscard]] CcdHit sweep_capsule(const SweepContext &ctx, const SpacePos &start, const SimdDVec3 &disp) noexcept {
+	const double disp_len = disp.length();
+	if (disp_len <= kMinDispLen) return CcdHit{};
+	const SpaceBounds bounds = make_sweep_bounds(start, disp, ctx.half_extents, ctx.skin + 0.05);
+	ctx.scratch.gather(bounds, ctx.cfg.query_filter, ctx.bp);
+	const std::span<const uint32_t> cands = ctx.scratch.span();
+	if (cands.empty()) return CcdHit{};
+	CcdHit hit = QueryEngine::shape_cast_closest(
+		ctx.capsule, start, ctx.capsule_rot, disp, ctx.cfg.query_filter, ctx.bodies, ctx.shapes, cands);
+	if (hit.hit && hit.toi <= 1.0e-4f && !hit.initial_overlap) {
+		// Refine degenerate zero-TOI GJK fallback normals and drop separating/grazing false hits.
+		SimdDVec3 surf_n = (-SimdDVec3::from_vec3f(hit.normal)).normalized_or(ctx.up);
+		if (refine_zero_toi_normal(hit, start, ctx, surf_n)) {
+			if (SimdDVec3::dot(disp / disp_len, surf_n) >= -1.0e-4) return CcdHit{};
+			hit.normal = (-surf_n).to_vec3f();
+		}
+	}
+	return hit;
+}
+
+struct GroundProbeResult {
+	GroundState state = GroundState::InAir;
+	BodyHandle body = BodyHandle::invalid();
+	uint32_t slot = kInvalidIndex;
+	SpacePos point = SpacePos::origin();
+	SimdDVec3 normal = SimdDVec3::unit_y();
+	double hit_dist = 0.0;
+	bool hit = false;
+	bool initial_overlap = false;
+};
+
+[[nodiscard]] GroundProbeResult probe_ground(const SweepContext &ctx, const SpacePos &pos, double probe_dist) noexcept {
+	GroundProbeResult out{};
+	out.normal = ctx.up;
+	if (probe_dist <= kMinDispLen) return out;
+	const CcdHit hit = sweep_capsule(ctx, pos, -ctx.up * probe_dist);
+	if (!hit.hit) return out;
+	// CcdHit::normal points A -> B (into obstacle); negate for outward surface normal.
+	const SimdDVec3 surf_n = (-SimdDVec3::from_vec3f(hit.normal)).normalized_or(ctx.up);
+	const double ndu = SimdDVec3::dot(surf_n, ctx.up);
+	if (ndu <= 0.0) return out;
+	out.hit = true;
+	out.initial_overlap = hit.initial_overlap;
+	out.slot = hit.slot_b;
+	out.body = (hit.slot_b < ctx.bodies.size()) ? ctx.bodies.handle_at_slot(hit.slot_b) : BodyHandle::invalid();
+	out.point = hit.contact_point;
+	out.normal = surf_n;
+	out.hit_dist = static_cast<double>(hit.toi) * probe_dist;
+	out.state = (ndu >= ctx.cos_max_slope) ? GroundState::OnGround : GroundState::OnSteepGround;
+	return out;
+}
+
+void set_ground_from_probe(CharacterVirtual &ch, const GroundProbeResult &g, const BodyStore &bodies, bool track_vel) noexcept {
+	ch.ground_state = g.state;
+	ch.support_body = g.body;
+	ch.support_slot = g.slot;
+	ch.ground_point = g.point;
+	ch.ground_normal = g.normal.to_vec3f();
+	ch.ground_velocity = track_vel ? compute_body_point_velocity(g.slot, g.point, bodies) : SimdDVec3::zero();
+}
+
+void set_air_state(CharacterVirtual &ch, const SimdDVec3 &up) noexcept {
+	ch.ground_state = GroundState::InAir;
+	ch.support_body = BodyHandle::invalid();
+	ch.support_slot = kInvalidIndex;
+	ch.ground_normal = up.to_vec3f();
+	ch.ground_velocity = SimdDVec3::zero();
+}
+
+void record_push_impulse(
+	uint32_t character_index, const CharacterConfig &cfg, double dt, const CcdHit &hit,
+	const SimdDVec3 &surf_normal, const SimdDVec3 &move_vel, const BodyStore &bodies,
+	CharacterPushImpulse *out_pushes, uint32_t max_pushes, uint32_t &io_push_count) noexcept {
+	if (out_pushes == nullptr || io_push_count >= max_pushes || hit.slot_b >= bodies.size()) return;
+	if (bodies.motion_types()[hit.slot_b] != static_cast<uint8_t>(MotionType::Dynamic)) return;
+	const SimdDVec3 push_dir = -surf_normal;
+	const double approach_speed = SimdDVec3::dot(move_vel, push_dir);
+	if (approach_speed <= 1.0e-3 || dt <= 0.0) return;
+	const double mag = std::clamp(
+		static_cast<double>(cfg.push_strength) * dt * std::min(approach_speed, 4.0),
+		0.0, static_cast<double>(cfg.max_push_impulse));
+	if (mag <= 1.0e-6) return;
+	out_pushes[io_push_count++] = CharacterPushImpulse{
+		bodies.handle_at_slot(hit.slot_b), push_dir * mag,
+		hit.contact_point - bodies.positions()[hit.slot_b], character_index};
+}
+
+[[nodiscard]] SimdDVec3 slide_along_planes(
+	const SimdDVec3 &rem_disp, const SimdDVec3 *normals, uint32_t plane_count,
+	const SimdDVec3 &up, double cos_max_slope, bool allow_upward_slope_climb) noexcept {
+	if (plane_count == 0u) return rem_disp;
+	SimdDVec3 out = rem_disp;
+	const SimdDVec3 &n_last = normals[plane_count - 1u];
+	const double ndu = SimdDVec3::dot(n_last, up);
+	const bool is_steep = (ndu > 0.0 && ndu < cos_max_slope);
+
+	if (is_steep && !allow_upward_slope_climb) {
+		// Prevent climbing steep ramps by projecting onto the horizontal wall normal.
+		const SimdDVec3 n_horiz = (n_last - up * ndu).normalized_or(n_last);
+		if (const double vn = SimdDVec3::dot(out, n_horiz); vn < 0.0) out -= n_horiz * vn;
+		if (const double vu = SimdDVec3::dot(out, up); vu > 0.0) out -= up * vu;
+	} else if (const double vn = SimdDVec3::dot(out, n_last); vn < 0.0) {
+		out -= n_last * vn;
+	}
+
+	if (plane_count >= 2u) {
+		const SimdDVec3 &n_prev = normals[plane_count - 2u];
+		const SimdDVec3 crease = SimdDVec3::cross(n_prev, n_last);
+		if (const double c_sq = crease.length_sq(); c_sq > 1.0e-6) {
+			const SimdDVec3 crease_dir = crease / std::sqrt(c_sq);
+			if (SimdDVec3::dot(out, n_prev) < -1.0e-6) {
+				out = crease_dir * SimdDVec3::dot(rem_disp, crease_dir);
+				if (is_steep && !allow_upward_slope_climb) {
+					if (const double vu = SimdDVec3::dot(out, up); vu > 0.0) out -= up * vu;
+				}
+			}
+		} else if (SimdDVec3::dot(n_prev, n_last) < -0.5) {
+			return SimdDVec3::zero();
+		}
+	}
+	if (plane_count >= 3u) {
+		for (uint32_t i = 0u; i + 1u < plane_count; ++i) {
+			if (SimdDVec3::dot(out, normals[i]) < -1.0e-5) return SimdDVec3::zero();
+		}
+	}
+	return out;
+}
+
+[[nodiscard]] bool try_walk_stairs(
+	const SweepContext &ctx, const SpacePos &pre_pos, const SimdDVec3 &horiz_rem,
+	SpacePos &out_land_pos, GroundProbeResult &out_land_ground) noexcept {
+	const double max_step = static_cast<double>(ctx.cfg.max_step_height);
+	const double horiz_len = horiz_rem.length();
+	if (max_step <= kMinDispLen || horiz_len <= kMinDispLen) return false;
+	const SimdDVec3 horiz_dir = horiz_rem / horiz_len;
+
+	// 1. Step up by max_step_height (abort if ceiling blocks upward clearance).
+	const CcdHit up_hit = sweep_capsule(ctx, pre_pos, ctx.up * max_step);
+	if (up_hit.hit && up_hit.initial_overlap) return false;
+	const double step_up_dist = up_hit.hit ? std::max(0.0, static_cast<double>(up_hit.toi) * max_step - ctx.skin) : max_step;
+	if (step_up_dist <= 1.0e-3) return false;
+	const SpacePos raised_pos = pre_pos.translated(ctx.up * step_up_dist);
+
+	// 2. Sweep horizontally over the obstacle.
+	const CcdHit fwd_hit = sweep_capsule(ctx, raised_pos, horiz_rem);
+	if (fwd_hit.hit && fwd_hit.initial_overlap) return false;
+	const double fwd_dist = fwd_hit.hit ? std::max(0.0, static_cast<double>(fwd_hit.toi) * horiz_len - ctx.skin) : horiz_len;
+	if (fwd_dist <= 1.0e-3) return false;
+	const SpacePos fwd_pos = raised_pos.translated(horiz_dir * fwd_dist);
+
+	// 3. Step back down to find the landing surface.
+	const double down_dist = step_up_dist + static_cast<double>(ctx.cfg.stick_to_floor_dist) + ctx.skin;
+	const GroundProbeResult land = probe_ground(ctx, fwd_pos, down_dist);
+	if (!land.hit) return false;
+	const SpacePos land_pos = fwd_pos.translated(-ctx.up * std::max(0.0, land.hit_dist - ctx.skin));
+	if (SimdDVec3::dot(land_pos - pre_pos, ctx.up) > max_step + ctx.skin + 1.0e-3) return false;
+
+	if (land.state == GroundState::OnGround) {
+		out_land_pos = land_pos;
+		out_land_ground = land;
+		return true;
+	}
+
+	// Probe ahead by capsule radius to distinguish a flat stair top from a steep ramp.
+	const double test_fwd = std::max(horiz_len, static_cast<double>(ctx.cfg.radius) + ctx.skin);
+	const CcdHit test_hit = sweep_capsule(ctx, raised_pos, horiz_dir * test_fwd);
+	const double test_dist = test_hit.hit ? std::max(0.0, static_cast<double>(test_hit.toi) * test_fwd - ctx.skin) : test_fwd;
+	if (test_dist <= fwd_dist + 1.0e-3) return false;
+	const GroundProbeResult confirm = probe_ground(ctx, raised_pos.translated(horiz_dir * test_dist), down_dist);
+	if (!confirm.hit || confirm.state != GroundState::OnGround) return false;
+
+	out_land_pos = land_pos;
+	out_land_ground = confirm;
+	out_land_ground.state = GroundState::OnGround;
+	return true;
+}
+
+} // namespace
+
+void CharacterSystem::clear() noexcept {
+	m_characters.clear();
+	m_generations.clear();
+	m_push_staging.clear();
+	m_push_counts.clear();
+	m_last_pushes.clear();
+}
+
+ErrorCode CharacterSystem::reserve(std::size_t capacity) noexcept {
+	if (const ErrorCode e = m_characters.try_reserve(capacity); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = m_generations.try_reserve(capacity); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = m_push_staging.try_reserve(capacity * kMaxPushesPerCharacter); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = m_push_counts.try_reserve(capacity); e != ErrorCode::Ok) return e;
+	return m_last_pushes.try_reserve(capacity * kMaxPushesPerCharacter);
+}
+
+Result<CharacterHandle> CharacterSystem::create(
+	const CharacterConfig &config,
+	const SpacePos &initial_position) noexcept {
+	if (!initial_position.is_finite() || config.radius <= 0.0f || config.half_height < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	const uint32_t idx = static_cast<uint32_t>(m_characters.size());
+	CharacterVirtual ch{};
+	ch.config = config;
+	ch.config.up = config.up.normalized_or(SimdVec3::unit_y());
+	ch.position = initial_position;
+	ch.ground_normal = ch.config.up;
+
+	if (const ErrorCode e = m_characters.try_push_back(ch); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = m_generations.try_push_back(1u); e != ErrorCode::Ok) {
+		m_characters.pop_back();
+		return e;
+	}
+	return CharacterHandle::make(idx, 1u);
+}
+
+bool CharacterSystem::is_alive(CharacterHandle handle) const noexcept {
+	return handle.is_valid() &&
+	       handle.index < m_characters.size() &&
+	       m_generations[handle.index] == handle.generation;
+}
+
+CharacterVirtual *CharacterSystem::get(CharacterHandle handle) noexcept {
+	return is_alive(handle) ? &m_characters[handle.index] : nullptr;
+}
+
+const CharacterVirtual *CharacterSystem::get(CharacterHandle handle) const noexcept {
+	return is_alive(handle) ? &m_characters[handle.index] : nullptr;
+}
+
+uint32_t CharacterSystem::update_one(
+	CharacterVirtual &character,
+	uint32_t character_index,
+	double dt,
+	const BodyStore &bodies,
+	const geom::ShapeStore &shapes,
+	const SpaceBroadphase &broadphase,
+	CharacterPushImpulse *out_pushes,
+	uint32_t max_pushes) noexcept {
+	character.walked_stairs_last_step = false;
+	if (dt <= 0.0) {
+		return 0u;
+	}
+
+	const CharacterConfig &cfg = character.config;
+	const SimdDVec3 up = SimdDVec3::from_vec3f(cfg.up).normalized_or(SimdDVec3::unit_y());
+	const double skin = static_cast<double>(std::max(0.001f, cfg.skin_width));
+	const double cos_max_slope = std::cos(static_cast<double>(std::clamp(cfg.max_slope_angle_rad, 0.0f, units::kPiF * 0.499f)));
+	CandidateScratch scratch{};
+	const SweepContext ctx{
+		cfg, ConvexPrimitive::make_capsule(cfg.half_height, cfg.radius),
+		DQuat::from_to(SimdDVec3::unit_y(), up), up, capsule_half_extents(cfg, up),
+		skin, cos_max_slope, bodies, shapes, broadphase, scratch};
+	uint32_t push_count = 0u;
+
+	// 1. Pre-move ground probe & moving-platform velocity tracking (GRD-10).
+	const GroundProbeResult pre_ground = probe_ground(ctx, character.position, skin + 0.05);
+	const bool was_grounded = (pre_ground.state == GroundState::OnGround);
+	SimdDVec3 active_ground_vel = SimdDVec3::zero();
+	if (pre_ground.state == GroundState::OnGround) {
+		set_ground_from_probe(character, pre_ground, bodies, true);
+		active_ground_vel = character.ground_velocity;
+	} else if (pre_ground.state == GroundState::OnSteepGround) {
+		set_ground_from_probe(character, pre_ground, bodies, false);
+	} else {
+		active_ground_vel = (character.ground_state == GroundState::OnGround) ? character.ground_velocity : SimdDVec3::zero();
+	}
+
+	const double vel_up = SimdDVec3::dot(character.velocity, up);
+	const bool leaving_ground = was_grounded && (vel_up > 0.1);
+	bool transferred_ground_vel = false;
+	if (leaving_ground && cfg.inherit_ground_velocity_on_leave) {
+		character.velocity += active_ground_vel;
+		transferred_ground_vel = true;
+		active_ground_vel = SimdDVec3::zero();
+	}
+
+	const SimdDVec3 move_vel = leaving_ground ? character.velocity : (character.velocity + active_ground_vel);
+	const bool allow_upward_climb = (vel_up > 0.1);
+
+	// 2. Multi-iteration collide-and-slide with stair stepping.
+	SpacePos pos = character.position;
+	SimdDVec3 rem_disp = move_vel * dt;
+	const uint32_t max_iters = std::clamp(cfg.max_slide_iterations, 1u, 8u);
+	SimdDVec3 hit_normals[8]{};
+	uint32_t plane_count = 0u;
+	bool stepped_stairs = false;
+	GroundProbeResult stair_ground{};
+
+	for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+		const double rem_len = rem_disp.length();
+		if (rem_len <= kMinDispLen) break;
+		const CcdHit hit = sweep_capsule(ctx, pos, rem_disp);
+		if (!hit.hit) {
+			pos.advance(rem_disp);
+			break;
+		}
+		const SimdDVec3 surf_n = (-SimdDVec3::from_vec3f(hit.normal)).normalized_or(up);
+		const SimdDVec3 disp_dir = rem_disp / rem_len;
+		const double ndu = SimdDVec3::dot(surf_n, up);
+		record_push_impulse(character_index, cfg, dt, hit, surf_n, move_vel, bodies, out_pushes, max_pushes, push_count);
+
+		if (hit.initial_overlap) {
+			if (SimdDVec3::dot(rem_disp, surf_n) < 0.0) {
+				pos.advance(surf_n * skin);
+				hit_normals[plane_count++] = surf_n;
+				rem_disp = slide_along_planes(rem_disp, hit_normals, plane_count, up, cos_max_slope, allow_upward_climb);
+				continue;
+			}
+			pos.advance(rem_disp);
+			break;
+		}
+
+		pos.advance(disp_dir * std::max(0.0, static_cast<double>(hit.toi) * rem_len - skin));
+		const SimdDVec3 leftover = rem_disp * std::max(0.0, 1.0 - static_cast<double>(hit.toi));
+		const bool can_step_stairs = was_grounded || (pre_ground.state == GroundState::OnSteepGround);
+		if (!stepped_stairs && !leaving_ground && can_step_stairs && cfg.max_step_height > 0.0f &&
+		    ndu < cos_max_slope && ndu > -0.25) {
+			const SimdDVec3 horiz_rem = leftover - up * SimdDVec3::dot(leftover, up);
+			SpacePos land_pos{};
+			GroundProbeResult land_ground{};
+			if (try_walk_stairs(ctx, pos, horiz_rem, land_pos, land_ground)) {
+				pos = land_pos;
+				stair_ground = land_ground;
+				stepped_stairs = true;
+				break;
+			}
+		}
+		hit_normals[plane_count++] = surf_n;
+		rem_disp = slide_along_planes(leftover, hit_normals, plane_count, up, cos_max_slope, allow_upward_climb);
+	}
+
+	character.position = pos;
+	character.walked_stairs_last_step = stepped_stairs;
+
+	// 3. Post-move ground probe & stick-to-floor snap.
+	if (stepped_stairs) {
+		set_ground_from_probe(character, stair_ground, bodies, true);
+		return push_count;
+	}
+	if (leaving_ground) {
+		set_air_state(character, up);
+		return push_count;
+	}
+	const double stick_dist = was_grounded ? (static_cast<double>(std::max(0.0f, cfg.stick_to_floor_dist)) + skin) : (skin + 0.05);
+	const GroundProbeResult post_ground = probe_ground(ctx, character.position, stick_dist);
+	if (post_ground.state == GroundState::OnGround) {
+		if (was_grounded && post_ground.hit_dist > skin + 1.0e-4) {
+			character.position.advance(-up * (post_ground.hit_dist - skin));
+		}
+		set_ground_from_probe(character, post_ground, bodies, true);
+	} else if (post_ground.state == GroundState::OnSteepGround) {
+		set_ground_from_probe(character, post_ground, bodies, false);
+	} else {
+		if (was_grounded && !transferred_ground_vel && cfg.inherit_ground_velocity_on_leave) {
+			character.velocity += active_ground_vel;
+		}
+		set_air_state(character, up);
+	}
+	return push_count;
+}
+
+void CharacterSystem::update_batch(
+	double dt,
+	BodyStore &bodies,
+	const geom::ShapeStore &shapes,
+	const SpaceBroadphase &broadphase,
+	substrate::JobScheduler *scheduler) noexcept {
+	const uint32_t n = static_cast<uint32_t>(m_characters.size());
+	m_last_pushes.clear();
+	if (n == 0u || dt <= 0.0) {
+		return;
+	}
+
+	if (m_push_staging.size() < static_cast<std::size_t>(n) * kMaxPushesPerCharacter) {
+		(void)m_push_staging.try_resize(static_cast<std::size_t>(n) * kMaxPushesPerCharacter);
+	}
+	if (m_push_counts.size() < n) {
+		(void)m_push_counts.try_resize(n, 0u);
+	}
+
+	auto run_range = [&](uint32_t begin, uint32_t end) noexcept {
+		for (uint32_t i = begin; i < end; ++i) {
+			CharacterPushImpulse *slot_pushes = m_push_staging.data() + static_cast<std::size_t>(i) * kMaxPushesPerCharacter;
+			m_push_counts[i] = update_one(
+				m_characters[i], i, dt, bodies, shapes, broadphase, slot_pushes, kMaxPushesPerCharacter);
+		}
+	};
+
+	if (scheduler != nullptr && n >= kParallelThreshold) {
+		scheduler->parallel_for(n, 0u, run_range, substrate::JobTier::Performance);
+	} else {
+		run_range(0u, n);
+	}
+
+	// Deterministic reduction of staged dynamic-body push impulses in ascending character index order.
+	for (uint32_t i = 0u; i < n; ++i) {
+		const uint32_t pcount = m_push_counts[i];
+		const CharacterPushImpulse *slot_pushes = m_push_staging.data() + static_cast<std::size_t>(i) * kMaxPushesPerCharacter;
+		for (uint32_t j = 0u; j < pcount; ++j) {
+			const CharacterPushImpulse &p = slot_pushes[j];
+			(void)bodies.apply_impulse_at_offset(p.target, p.impulse, p.world_offset_from_com, true);
+			(void)m_last_pushes.try_push_back(p);
+		}
+	}
+}
+
+} // namespace boil::actors
