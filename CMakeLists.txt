@@ -118,6 +118,10 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/constraint_joints_ext.cpp
 	src/L5_domains/soft/soft_body.cpp
 	src/L5_domains/soft/hair_sim.cpp
+	src/L5_domains/terrain/deformable_terrain.cpp
+	src/L5_domains/terrain/terrain_metal4.cpp
+	src/L5_domains/fluid/water_solver.cpp
+	src/L5_domains/fluid/air_solver.cpp
 )
 set(BOIL_L5_ACTORS_SOURCES
 	src/L5_actors/character/character_controller.cpp
@@ -141,6 +145,9 @@ boil_compile_metallib(boil_shaders
 	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_smoke.metal"
 	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_rigid_batch.metal"
 	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_xpbd_hair.metal"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_terrain_metal4.metal"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_water_metal4.metal"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_air_metal4.metal"
 )
 
 add_library(boil STATIC
@@ -208,6 +215,10 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L5_soft_hair.cpp
 		tests/test_L5_actors.cpp
 		tests/test_L6_islands_frames.cpp
+		tests/test_L5_terrain_crater.cpp
+		tests/test_L5_terrain_metal4.cpp
+		tests/test_L5_water.cpp
+		tests/test_L5_air.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
