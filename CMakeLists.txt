@@ -1,0 +1,152 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(Boil VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+
+if(NOT APPLE)
+	message(FATAL_ERROR "Boil builds exclusively for Apple Silicon (macOS / iOS).")
+endif()
+
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+	message(FATAL_ERROR "Boil requires Apple Silicon ARM64 (detected: ${CMAKE_SYSTEM_PROCESSOR}).")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+
+option(BOIL_BUILD_TESTS "Build Boil unit and integration tests" ON)
+option(BOIL_BUILD_BENCHMARKS "Build Boil performance and scale benchmarks" ON)
+option(BOIL_ENABLE_LTO "Enable ThinLTO in Release builds" ON)
+set(BOIL_TARGET_CPU "apple-m4" CACHE STRING "Target Apple Silicon CPU baseline (apple-m4 or apple-m5)")
+
+# Apple Silicon compiler flags (ARMv8.7-A+ / NEON / FP16 / DotProd / LSE2 / FMA)
+set(BOIL_COMPILE_OPTIONS
+	-mcpu=${BOIL_TARGET_CPU}
+	-Wall
+	-Wextra
+	-Wpedantic
+	-Werror
+	-Wno-gnu-anonymous-struct
+	-Wno-nested-anon-types
+	-fno-exceptions
+	-fno-rtti
+)
+
+set(BOIL_RELEASE_OPTIONS
+	-O3
+	-fomit-frame-pointer
+)
+
+if(BOIL_ENABLE_LTO)
+	list(APPEND BOIL_RELEASE_OPTIONS -flto=thin)
+endif()
+
+# Native Metal shader compilation pipeline (xcrun metal -> xcrun metallib)
+find_program(XCRUN_EXECUTABLE xcrun REQUIRED)
+set(BOIL_METAL_SHADERS "" CACHE INTERNAL "List of Boil .metal shader files")
+
+function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
+	set(SHADER_FILES ${ARGN})
+	if(NOT SHADER_FILES)
+		return()
+	endif()
+	set(AIR_FILES "")
+	foreach(SHADER ${SHADER_FILES})
+		get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
+		set(AIR_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${SHADER_NAME}.air")
+		add_custom_command(
+			OUTPUT "${AIR_OUT}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+			COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -std=metal3.2 -O2 -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -c "${SHADER}" -o "${AIR_OUT}"
+			DEPENDS "${SHADER}"
+			COMMENT "Compiling Metal shader ${SHADER_NAME}.metal"
+			VERBATIM
+		)
+		list(APPEND AIR_FILES "${AIR_OUT}")
+	endforeach()
+
+	add_custom_command(
+		OUTPUT "${OUT_METALLIB}"
+		COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${AIR_FILES} -o "${OUT_METALLIB}"
+		DEPENDS ${AIR_FILES}
+		COMMENT "Linking Boil Metal library ${OUT_METALLIB}"
+		VERBATIM
+	)
+	add_custom_target(${TARGET_NAME} ALL DEPENDS "${OUT_METALLIB}")
+endfunction()
+
+# Boil library sources (explicit lists per architectural layer — no globbing)
+set(BOIL_L0_SOURCES
+	src/L0_core/platform.cpp
+)
+set(BOIL_L1_SOURCES "")
+set(BOIL_L2_SOURCES "")
+set(BOIL_L3_SOURCES "")
+set(BOIL_L4_SOURCES "")
+set(BOIL_L5_DOMAINS_SOURCES "")
+set(BOIL_L5_ACTORS_SOURCES "")
+set(BOIL_L6_SOURCES "")
+set(BOIL_L7_SOURCES "")
+
+add_library(boil STATIC
+	${BOIL_L0_SOURCES}
+	${BOIL_L1_SOURCES}
+	${BOIL_L2_SOURCES}
+	${BOIL_L3_SOURCES}
+	${BOIL_L4_SOURCES}
+	${BOIL_L5_DOMAINS_SOURCES}
+	${BOIL_L5_ACTORS_SOURCES}
+	${BOIL_L6_SOURCES}
+	${BOIL_L7_SOURCES}
+)
+
+target_include_directories(boil
+	PUBLIC
+		$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+		$<INSTALL_INTERFACE:include>
+	PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(boil PRIVATE
+	${BOIL_COMPILE_OPTIONS}
+	$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
+	$<$<CONFIG:RelWithDebInfo>:${BOIL_RELEASE_OPTIONS}>
+)
+
+if(BOIL_ENABLE_LTO)
+	target_link_options(boil INTERFACE $<$<CONFIG:Release>:-flto=thin>)
+endif()
+
+find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+find_library(METAL_FRAMEWORK Metal REQUIRED)
+target_link_libraries(boil PUBLIC ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK})
+
+# Architecture linter custom target
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_target(boil_check_arch
+	COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py"
+	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+	COMMENT "Checking Boil architectural invariants (<=1000 LOC, DAG, hermetic API, Apple Silicon only)"
+)
+
+if(BOIL_BUILD_TESTS)
+	enable_testing()
+	add_executable(boil_tests
+		tests/test_main.cpp
+	)
+	target_link_libraries(boil_tests PRIVATE boil)
+	target_include_directories(boil_tests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+	)
+	target_compile_options(boil_tests PRIVATE
+		-mcpu=${BOIL_TARGET_CPU}
+		-Wall -Wextra -Wno-gnu-anonymous-struct -Wno-nested-anon-types
+		-fexceptions
+	)
+	add_test(NAME boil_unit_tests COMMAND boil_tests)
+	add_test(NAME boil_arch_lint COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
+endif()
