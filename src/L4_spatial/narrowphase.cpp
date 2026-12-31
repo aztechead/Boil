@@ -71,7 +71,7 @@ constexpr float kContactSlopSat = 1.0e-6f;
 	if (rec->kind == ShapeKind::Compound) {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
 		if (!comp) return false;
-		for (uint32_t i = 0u; i < comp->child_count(); ++i) if (is_unbounded_shape(shapes, comp->child(i).shape, depth + 1)) return true;
+		for (uint32_t i = 0u; i < comp->child_count(); ++i) if (comp->is_child_enabled(i) && is_unbounded_shape(shapes, comp->child(i).shape, depth + 1)) return true;
 	}
 	return false;
 }
@@ -365,7 +365,7 @@ void collect_leaves(
 		};
 		if (is_unbounded_shape(shapes, handle, static_cast<int>(path.depth)) ||
 		    comp->child_count() <= 8u || comp->bvh().empty()) {
-			for (uint32_t i = 0u; i < comp->child_count() && visit_child(i); ++i) {}
+			for (uint32_t i = 0u; i < comp->child_count(); ++i) if (comp->is_child_enabled(i) && !visit_child(i)) break;
 		} else {
 			const LocalBounds qlocal = compute_world_bounds(pad_bounds(filter_world, slop), tf.inv_mat());
 			comp->query_aabb(qlocal, visit_child);

@@ -137,6 +137,28 @@ inline void collect_horizon(
 	return 2.0 * (a0 * a1 + b0 * b1 + c0 * c1) + a0 * b1 + b0 * a1 + b0 * c1 + c0 * b1 + c0 * a1 + a0 * c1;
 }
 
+[[nodiscard]] inline math::SimdVec3 closest_pt_tri(math::SimdVec3 p, math::SimdVec3 a, math::SimdVec3 b, math::SimdVec3 c) noexcept {
+	constexpr float kDenEps = 1.0e-20f;
+	const math::SimdVec3 ab = b - a, ac = c - a, ap = p - a, bp = p - b, cp = p - c;
+	const float d1 = math::SimdVec3::dot(ab, ap), d2 = math::SimdVec3::dot(ac, ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) return a;
+	const float d3 = math::SimdVec3::dot(ab, bp), d4 = math::SimdVec3::dot(ac, bp);
+	if (d3 >= 0.0f && d4 <= d3) return b;
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * ((d1 - d3 > kDenEps) ? (d1 / (d1 - d3)) : 0.0f);
+	const float d5 = math::SimdVec3::dot(ab, cp), d6 = math::SimdVec3::dot(ac, cp);
+	if (d6 >= 0.0f && d5 <= d6) return c;
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * ((d2 - d6 > kDenEps) ? (d2 / (d2 - d6)) : 0.0f);
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		const float den = (d4 - d3) + (d5 - d6);
+		return b + (c - b) * ((den > kDenEps) ? ((d4 - d3) / den) : 0.0f);
+	}
+	const float sum = va + vb + vc;
+	return (sum > kDenEps) ? (a + ab * (vb / sum) + ac * (vc / sum)) : a;
+}
+
 } // namespace
 
 Result<ConvexHull> ConvexHull::build(std::span<const math::SimdVec3> points, float convex_radius) noexcept {
@@ -692,22 +714,46 @@ RayHit ConvexHull::ray_cast(const Ray3f &ray) const noexcept {
 bool ConvexHull::contains_point(math::SimdVec3 p, float tolerance) const noexcept {
 	if (!valid()) return false;
 	const float limit = m_convex_radius + tolerance;
-	for (const Face &f : m_faces) {
-		if ((math::SimdVec3::dot(f.normal, p) + f.d) > limit) return false;
-	}
+	for (const Face &f : m_faces) if ((math::SimdVec3::dot(f.normal, p) + f.d) > limit) return false;
 	return true;
 }
 
+ClosestPointResult ConvexHull::closest_point(math::SimdVec3 p) const noexcept {
+	ClosestPointResult res;
+	if (!valid()) return res;
+	float max_d = -std::numeric_limits<float>::infinity();
+	uint32_t best_f = 0u;
+	for (uint32_t fi = 0u; fi < static_cast<uint32_t>(m_faces.size()); ++fi) {
+		if (const float d = math::SimdVec3::dot(m_faces[fi].normal, p) + m_faces[fi].d; d > max_d) { max_d = d; best_f = fi; }
+	}
+	res.sub_shape = SubShapeId{0u};
+	if (max_d <= 0.0f) {
+		const math::SimdVec3 n = m_faces[best_f].normal;
+		res.normal = n; res.point = p + n * (m_convex_radius - max_d); res.signed_distance = max_d - m_convex_radius;
+		return res;
+	}
+	float best_dsq = std::numeric_limits<float>::infinity();
+	math::SimdVec3 best_pt = m_vertices[m_face_vertices[m_faces[best_f].first_index]];
+	for (const Face &f : m_faces) {
+		if ((math::SimdVec3::dot(f.normal, p) + f.d) < -1.0e-5f) continue;
+		const math::SimdVec3 v0 = m_vertices[m_face_vertices[f.first_index]];
+		for (uint32_t k = 1u; k + 1u < f.vertex_count; ++k) {
+			const math::SimdVec3 q = closest_pt_tri(p, v0, m_vertices[m_face_vertices[f.first_index + k]], m_vertices[m_face_vertices[f.first_index + k + 1u]]);
+			if (const float dsq = (p - q).length_sq(); dsq < best_dsq) { best_dsq = dsq; best_pt = q; }
+		}
+	}
+	const float dist = std::sqrt(best_dsq);
+	const math::SimdVec3 n = (dist > 1.0e-12f) ? ((p - best_pt) / dist) : m_faces[best_f].normal;
+	res.normal = n; res.point = best_pt + n * m_convex_radius; res.signed_distance = dist - m_convex_radius;
+	return res;
+}
+
+float ConvexHull::signed_distance(math::SimdVec3 p) const noexcept { return closest_point(p).signed_distance; }
+
 MassProperties ConvexHull::mass_properties(float density) const noexcept {
-	MassProperties mp;
-	mp.volume = m_volume;
-	mp.mass = m_volume * density;
-	mp.center_of_mass = m_centroid;
-	mp.inertia = math::SimdMat44(
-		(m_unit_inertia.c[0] * density).with_lane<3>(0.0f),
-		(m_unit_inertia.c[1] * density).with_lane<3>(0.0f),
-		(m_unit_inertia.c[2] * density).with_lane<3>(0.0f),
-		math::SimdVec4(0.0f, 0.0f, 0.0f, 1.0f));
+	MassProperties mp; mp.volume = m_volume; mp.mass = m_volume * density; mp.center_of_mass = m_centroid;
+	mp.inertia = math::SimdMat44((m_unit_inertia.c[0] * density).with_lane<3>(0.0f), (m_unit_inertia.c[1] * density).with_lane<3>(0.0f),
+		(m_unit_inertia.c[2] * density).with_lane<3>(0.0f), math::SimdVec4(0.0f, 0.0f, 0.0f, 1.0f));
 	return mp;
 }
 

@@ -12,62 +12,87 @@ namespace {
 
 constexpr double kStefanBoltzmann = 5.670374419e-8; // W / (m^2 * K^4)
 constexpr double kTauberSuttonOnsetMs = 6000.0;
-constexpr double kTauberSuttonCoeff = 4.736e8;      // W / m^2 reference scale
 
-} // namespace
-
-matter::ThermalLoad evaluate_atmospheric_heating(
-	const ThermalHeatingConfig &cfg,
+[[nodiscard]] matter::ThermalLoad evaluate_heating_impl(
+	const ThermalHeatingDesc &desc,
 	double rho,
 	double speed_m_s,
 	double speed_of_sound,
 	float current_temp_k,
 	double dt,
-	uint32_t body_slot) noexcept {
+	uint32_t body_slot,
+	bool default_amb_220) noexcept {
 	matter::ThermalLoad out{};
 	out.body_slot = body_slot;
 
 	const double rho_safe = (std::isfinite(rho) && rho > 0.0) ? rho : 0.0;
 	const double v_safe = (std::isfinite(speed_m_s) && speed_m_s > 0.0) ? speed_m_s : 0.0;
-	const double t_amb = (std::isfinite(cfg.ambient_temp_k) && cfg.ambient_temp_k > 0.0f)
-		? static_cast<double>(cfg.ambient_temp_k)
-		: 220.0;
+	const double fallback_amb = default_amb_220 ? 220.0 : 288.15;
+	const double t_amb = (std::isfinite(desc.ambient_temp_k) && desc.ambient_temp_k > 0.0)
+		? desc.ambient_temp_k
+		: fallback_amb;
 	const double t0 = (std::isfinite(current_temp_k) && current_temp_k > 0.0f)
 		? static_cast<double>(current_temp_k)
 		: t_amb;
 	const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
 	const double mach = (std::isfinite(speed_of_sound) && speed_of_sound > 1.0) ? (v_safe / speed_of_sound) : 0.0;
 
-	const double r_n = (std::isfinite(cfg.nose_radius_m) && cfg.nose_radius_m > 0.0f)
-		? std::max(1.0e-3, static_cast<double>(cfg.nose_radius_m))
+	const double r_n = (std::isfinite(desc.nose_radius_m) && desc.nose_radius_m > 0.0f)
+		? std::max(1.0e-3, static_cast<double>(desc.nose_radius_m))
 		: 1.0;
-	const double k_sg = (std::isfinite(cfg.sutton_graves_k) && cfg.sutton_graves_k > 0.0f)
-		? static_cast<double>(cfg.sutton_graves_k)
+	const double k_sg = (std::isfinite(desc.sutton_graves_k) && desc.sutton_graves_k > 0.0f)
+		? static_cast<double>(desc.sutton_graves_k)
+		: 0.0;
+	const double rad_coeff = (std::isfinite(desc.radiative_coeff) && desc.radiative_coeff > 0.0)
+		? desc.radiative_coeff
 		: 0.0;
 
-	// Sutton-Graves convective stagnation heat flux + Tauber-Sutton radiative contribution above 6 km/s.
+	// Knudsen rarefied Matting heat-flux bridge: 1 / sqrt(1 + Kn_eff), Kn_eff = lambda / R_n.
+	double kn_bridge = 1.0;
+	if (std::isfinite(desc.mean_free_path_m) && desc.mean_free_path_m > 0.0) {
+		const double kn_eff = desc.mean_free_path_m / r_n;
+		kn_bridge = 1.0 / std::sqrt(1.0 + kn_eff);
+	} else if (std::isinf(desc.mean_free_path_m) && desc.mean_free_path_m > 0.0) {
+		kn_bridge = 0.0;
+	}
+
+	// Sutton-Graves convective stagnation heat flux + optional Tauber-Sutton radiative shock term.
 	double q_conv = 0.0;
 	double q_rad_shock = 0.0;
 	if (rho_safe > 0.0 && v_safe > 0.0) {
 		q_conv = k_sg * std::sqrt(rho_safe / r_n) * v_safe * v_safe * v_safe;
-		if (v_safe > kTauberSuttonOnsetMs) {
+
+		if (desc.enable_hot_wall) {
+			const double gamma_safe = (std::isfinite(desc.gamma) && desc.gamma > 1.01) ? desc.gamma : 1.4;
+			const double r_gas_safe = (std::isfinite(desc.gas_constant_r) && desc.gas_constant_r > 0.0)
+				? desc.gas_constant_r
+				: 287.058;
+			const double c_p_gas = (gamma_safe * r_gas_safe) / (gamma_safe - 1.0);
+			const double h_r = c_p_gas * t_amb + 0.5 * v_safe * v_safe;
+			const double h_w = c_p_gas * t0;
+			const double hot_wall_scale = (h_r > 1.0e-9) ? std::clamp((h_r - h_w) / h_r, 0.0, 1.0) : 0.0;
+			q_conv *= hot_wall_scale;
+		}
+		q_conv *= kn_bridge;
+
+		if (rad_coeff > 0.0 && v_safe > kTauberSuttonOnsetMs) {
 			const double r_eff = std::clamp(r_n, 0.01, 5.0);
 			const double dv = std::min((v_safe - kTauberSuttonOnsetMs) * 1.0e-3, 25.0);
 			const double dv_norm = dv * 0.2;
-			q_rad_shock = kTauberSuttonCoeff * std::sqrt(r_eff) * std::pow(rho_safe, 1.22) *
-			              (dv_norm * dv_norm * dv_norm) * 1.0e2;
+			q_rad_shock = rad_coeff * std::sqrt(r_eff) * std::pow(rho_safe, 1.22) *
+			              (dv_norm * dv_norm * dv_norm) * 1.0e2 * kn_bridge;
 		}
 	}
 	const double q_in = (std::isfinite(q_conv) ? q_conv : 0.0) + (std::isfinite(q_rad_shock) ? q_rad_shock : 0.0);
 
-	const double cp = (std::isfinite(cfg.specific_heat_j_kg_k) && cfg.specific_heat_j_kg_k > 0.0f)
-		? static_cast<double>(cfg.specific_heat_j_kg_k)
+	const double cp = (std::isfinite(desc.specific_heat_j_kg_k) && desc.specific_heat_j_kg_k > 0.0f)
+		? static_cast<double>(desc.specific_heat_j_kg_k)
 		: 900.0;
-	const double areal_m = (std::isfinite(cfg.thermal_mass_area_kg_m2) && cfg.thermal_mass_area_kg_m2 > 0.0f)
-		? static_cast<double>(cfg.thermal_mass_area_kg_m2)
+	const double areal_m = (std::isfinite(desc.thermal_mass_area_kg_m2) && desc.thermal_mass_area_kg_m2 > 0.0f)
+		? static_cast<double>(desc.thermal_mass_area_kg_m2)
 		: 12.0;
 	const double c_areal = std::max(1.0, cp * areal_m);
-	const double eps = std::isfinite(cfg.emissivity) ? std::clamp(static_cast<double>(cfg.emissivity), 0.0, 1.0) : 0.0;
+	const double eps = std::isfinite(desc.emissivity) ? std::clamp(static_cast<double>(desc.emissivity), 0.0, 1.0) : 0.0;
 	const double rad_k = eps * kStefanBoltzmann;
 
 	double t_next = t0;
@@ -99,19 +124,19 @@ matter::ThermalLoad evaluate_atmospheric_heating(
 			t_next = std::max(0.0, t0 + (q_in * safe_dt) / c_areal);
 		}
 
-		if (cfg.enable_ablation && std::isfinite(cfg.ablation_temp_k)) {
-			const double t_abl = std::max(t_amb, static_cast<double>(cfg.ablation_temp_k));
+		if (desc.enable_ablation && std::isfinite(desc.ablation_temp_k)) {
+			const double t_abl = std::max(t_amb, static_cast<double>(desc.ablation_temp_k));
 			if (t_next > t_abl) {
 				const double t_abl2 = t_abl * t_abl;
 				const double t_amb2 = t_amb * t_amb;
 				const double q_rad_abl = rad_k * (t_abl2 * t_abl2 - t_amb2 * t_amb2);
 				const double q_sensible = c_areal * std::max(0.0, t_abl - t0) / safe_dt;
 				const double q_excess = std::max(0.0, q_in - q_rad_abl - q_sensible);
-				const double area = (std::isfinite(cfg.exposed_area_m2) && cfg.exposed_area_m2 > 0.0f)
-					? static_cast<double>(cfg.exposed_area_m2)
+				const double area = (std::isfinite(desc.exposed_area_m2) && desc.exposed_area_m2 > 0.0f)
+					? static_cast<double>(desc.exposed_area_m2)
 					: 0.0;
-				const double h_abl = (std::isfinite(cfg.heat_of_ablation_j_kg) && cfg.heat_of_ablation_j_kg > 0.0f)
-					? std::max(1.0, static_cast<double>(cfg.heat_of_ablation_j_kg))
+				const double h_abl = (std::isfinite(desc.heat_of_ablation_j_kg) && desc.heat_of_ablation_j_kg > 0.0f)
+					? std::max(1.0, static_cast<double>(desc.heat_of_ablation_j_kg))
 					: 1.2e7;
 				ablated_mass = (q_excess * area * safe_dt) / h_abl;
 				t_next = t_abl;
@@ -124,6 +149,109 @@ matter::ThermalLoad evaluate_atmospheric_heating(
 	out.ablated_mass_kg = static_cast<float>(std::isfinite(ablated_mass) ? ablated_mass : 0.0);
 	out.surface_temp_k = static_cast<float>(std::isfinite(t_next) ? t_next : t_amb);
 	return out;
+}
+
+} // namespace
+
+ThermalHeatingDesc preset_thermal_material(AerospaceMaterialClass cls) noexcept {
+	ThermalHeatingDesc d{};
+	switch (cls) {
+	case AerospaceMaterialClass::Aluminum:
+		d.emissivity = 0.15f;
+		d.specific_heat_j_kg_k = 896.0f;
+		d.thermal_mass_area_kg_m2 = 13.5f;
+		d.ablation_temp_k = 933.0f;
+		d.heat_of_ablation_j_kg = 1.08e7f;
+		d.enable_ablation = true;
+		break;
+	case AerospaceMaterialClass::Titanium:
+		d.emissivity = 0.35f;
+		d.specific_heat_j_kg_k = 526.0f;
+		d.thermal_mass_area_kg_m2 = 22.15f;
+		d.ablation_temp_k = 1941.0f;
+		d.heat_of_ablation_j_kg = 9.0e6f;
+		d.enable_ablation = true;
+		break;
+	case AerospaceMaterialClass::Steel:
+		d.emissivity = 0.60f;
+		d.specific_heat_j_kg_k = 500.0f;
+		d.thermal_mass_area_kg_m2 = 32.0f;
+		d.ablation_temp_k = 1700.0f;
+		d.heat_of_ablation_j_kg = 7.0e6f;
+		d.enable_ablation = true;
+		break;
+	case AerospaceMaterialClass::CarbonComposite:
+		d.emissivity = 0.82f;
+		d.specific_heat_j_kg_k = 1050.0f;
+		d.thermal_mass_area_kg_m2 = 9.6f;
+		d.ablation_temp_k = 600.0f;
+		d.heat_of_ablation_j_kg = 5.0e6f;
+		d.enable_ablation = true;
+		break;
+	case AerospaceMaterialClass::CeramicTile:
+		d.emissivity = 0.88f;
+		d.specific_heat_j_kg_k = 1050.0f;
+		d.thermal_mass_area_kg_m2 = 7.2f;
+		d.ablation_temp_k = 1920.0f;
+		d.heat_of_ablation_j_kg = 1.2e7f;
+		d.enable_ablation = false;
+		break;
+	case AerospaceMaterialClass::PhenolicAblator:
+		d.emissivity = 0.85f;
+		d.specific_heat_j_kg_k = 1600.0f;
+		d.thermal_mass_area_kg_m2 = 12.0f;
+		d.ablation_temp_k = 1800.0f;
+		d.heat_of_ablation_j_kg = 2.0e7f;
+		d.enable_ablation = true;
+		break;
+	case AerospaceMaterialClass::ReinforcedCarbon:
+		d.emissivity = 0.90f;
+		d.specific_heat_j_kg_k = 1100.0f;
+		d.thermal_mass_area_kg_m2 = 16.0f;
+		d.ablation_temp_k = 2200.0f;
+		d.heat_of_ablation_j_kg = 3.0e7f;
+		d.enable_ablation = true;
+		break;
+	}
+	return d;
+}
+
+matter::ThermalLoad evaluate_atmospheric_heating(
+	const ThermalHeatingConfig &cfg,
+	double rho,
+	double speed_m_s,
+	double speed_of_sound,
+	float current_temp_k,
+	double dt,
+	uint32_t body_slot) noexcept {
+	ThermalHeatingDesc desc{};
+	desc.sutton_graves_k = cfg.sutton_graves_k;
+	desc.emissivity = cfg.emissivity;
+	desc.specific_heat_j_kg_k = cfg.specific_heat_j_kg_k;
+	desc.thermal_mass_area_kg_m2 = cfg.thermal_mass_area_kg_m2;
+	desc.ablation_temp_k = cfg.ablation_temp_k;
+	desc.heat_of_ablation_j_kg = cfg.heat_of_ablation_j_kg;
+	desc.nose_radius_m = cfg.nose_radius_m;
+	desc.exposed_area_m2 = cfg.exposed_area_m2;
+	desc.enable_ablation = cfg.enable_ablation;
+	desc.ambient_temp_k = static_cast<double>(cfg.ambient_temp_k);
+	desc.gamma = 1.4;
+	desc.gas_constant_r = 287.058;
+	desc.mean_free_path_m = 0.0;
+	desc.radiative_coeff = kTauberSuttonEarthRadiativeCoeff;
+	desc.enable_hot_wall = false; // Preserve exact V^3 homogeneous scaling for legacy callers.
+	return evaluate_heating_impl(desc, rho, speed_m_s, speed_of_sound, current_temp_k, dt, body_slot, true);
+}
+
+matter::ThermalLoad evaluate_atmospheric_heating(
+	const ThermalHeatingDesc &desc,
+	double rho,
+	double speed_m_s,
+	double speed_of_sound,
+	float current_temp_k,
+	double dt,
+	uint32_t body_slot) noexcept {
+	return evaluate_heating_impl(desc, rho, speed_m_s, speed_of_sound, current_temp_k, dt, body_slot, false);
 }
 
 } // namespace boil::fluid

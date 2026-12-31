@@ -15,13 +15,8 @@ namespace {
 
 [[nodiscard]] inline bool is_finite3f(Vec3f v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 [[nodiscard]] inline bool is_finite3d(Vec3d v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
-[[nodiscard]] inline bool is_finite_quatf(Quatf q) noexcept {
-	return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w);
-}
-
-[[nodiscard]] bool segment_intersects_aabb(
-	const math::SimdDVec3 &a, const math::SimdDVec3 &b,
-	const math::SimdDVec3 &bmin, const math::SimdDVec3 &bmax) noexcept {
+[[nodiscard]] inline bool is_finite_quatf(Quatf q) noexcept { return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w); }
+[[nodiscard]] bool segment_intersects_aabb(const math::SimdDVec3 &a, const math::SimdDVec3 &b, const math::SimdDVec3 &bmin, const math::SimdDVec3 &bmax) noexcept {
 	const math::SimdDVec3 d = b - a;
 	double t0 = 0.0, t1 = 1.0;
 	const double av[3] = {a.x(), a.y(), a.z()}, dv[3] = {d.x(), d.y(), d.z()};
@@ -72,23 +67,17 @@ Result<FrameWorldStateReport> core_get_frame_world_state(const WorldCore &core, 
 		to_quatd(s.orientation), to_vec3d(s.omega_local), to_vec3d(s.alpha_local)};
 }
 
-Result<void> core_set_frame_kinematics(
-	WorldCore &core, FrameHandle frame, Vec3d vel, Vec3d acc, Vec3d omega, Vec3d alpha) noexcept {
+Result<void> core_set_frame_kinematics(WorldCore &core, FrameHandle frame, Vec3d vel, Vec3d acc, Vec3d omega, Vec3d alpha) noexcept {
 	if (!is_finite3d(vel) || !is_finite3d(acc) || !is_finite3d(omega) || !is_finite3d(alpha)) return ErrorCode::InvalidArgument;
 	return core.frames.set_frame_kinematics(frame, to_dvec3(vel), to_dvec3(acc), to_dvec3(omega), to_dvec3(alpha));
 }
-
 // ---- Extra Shape & Decorator Ops ----
-
-Result<ShapeHandle> core_create_tapered_capsule(
-	WorldCore &core, float half_height, float top_radius, float bottom_radius) noexcept {
+Result<ShapeHandle> core_create_tapered_capsule(WorldCore &core, float half_height, float top_radius, float bottom_radius) noexcept {
 	if (!std::isfinite(half_height) || !std::isfinite(top_radius) || !std::isfinite(bottom_radius) ||
 	    half_height < 0.0f || top_radius <= 0.0f || bottom_radius <= 0.0f) return ErrorCode::InvalidArgument;
 	return core.shapes.add_primitive(geom::ConvexPrimitive::make_tapered_capsule(half_height, top_radius, bottom_radius));
 }
-
-Result<ShapeHandle> core_create_tapered_cylinder(
-	WorldCore &core, float half_height, float top_radius, float bottom_radius, float convex_radius) noexcept {
+Result<ShapeHandle> core_create_tapered_cylinder(WorldCore &core, float half_height, float top_radius, float bottom_radius, float convex_radius) noexcept {
 	if (!std::isfinite(half_height) || !std::isfinite(top_radius) || !std::isfinite(bottom_radius) ||
 	    !std::isfinite(convex_radius) || half_height < 0.0f || top_radius <= 0.0f || bottom_radius <= 0.0f || convex_radius < 0.0f)
 		return ErrorCode::InvalidArgument;
@@ -128,7 +117,9 @@ bool core_is_joint_broken(const WorldCore &core, ConstraintHandle joint) noexcep
 Result<JointReactionReport> core_get_joint_reaction(const WorldCore &core, ConstraintHandle joint) noexcept {
 	const rigid::ConstraintReaction *r = core.constraints.reaction(joint);
 	if (r == nullptr) return ErrorCode::InvalidHandle;
-	return JointReactionReport{r->linear_impulse, r->angular_impulse, r->broken, r->motor_work_joules, r->positive_motor_work_joules};
+	return JointReactionReport{r->linear_impulse, r->angular_impulse, r->broken, r->motor_work_joules,
+		r->positive_motor_work_joules, to_vec3f(r->linear_impulse_vec), to_vec3f(r->angular_impulse_vec),
+		r->peak_substep_impulse, r->overload_fraction, r->yield_work_joules, r->solved};
 }
 
 // ---- Soft Body Ops ----
@@ -157,33 +148,23 @@ Result<void> core_set_soft_body_floor(WorldCore &core, SoftBodyHandle sb, bool e
 	sim->set_floor(enabled, floor_y);
 	return Result<void>::success();
 }
-
-Result<void> core_pin_soft_body_vertex(
-	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance) noexcept {
+Result<void> core_pin_soft_body_vertex(WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance) noexcept {
 	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
-	if (vertex >= sim->vertex_count() || !is_finite3f(local_anchor) || !std::isfinite(compliance) || compliance < 0.0f)
-		return ErrorCode::InvalidArgument;
+	if (vertex >= sim->vertex_count() || !is_finite3f(local_anchor) || !std::isfinite(compliance) || compliance < 0.0f) return ErrorCode::InvalidArgument;
 	const uint32_t slot = body.is_valid() ? core.bodies.slot_of(body) : kInvalidIndex;
 	if (body.is_valid() && slot == kInvalidIndex) return ErrorCode::InvalidHandle;
 	return sim->add_pin(soft::PinConstraint{vertex, slot, to_vec3(local_anchor), compliance, body, 0.0f, false});
 }
-
-Result<void> core_tether_soft_body_vertex(
-	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor,
-	float rest_length, float compliance, bool tension_only) noexcept {
+Result<void> core_tether_soft_body_vertex(WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float rest_length, float compliance, bool tension_only) noexcept {
 	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
-	if (vertex >= sim->vertex_count() || !is_finite3f(local_anchor) || !std::isfinite(rest_length) || rest_length < 0.0f ||
-	    !std::isfinite(compliance) || compliance < 0.0f) return ErrorCode::InvalidArgument;
+	if (vertex >= sim->vertex_count() || !is_finite3f(local_anchor) || !std::isfinite(rest_length) || rest_length < 0.0f || !std::isfinite(compliance) || compliance < 0.0f) return ErrorCode::InvalidArgument;
 	const uint32_t slot = body.is_valid() ? core.bodies.slot_of(body) : kInvalidIndex;
 	if (body.is_valid() && slot == kInvalidIndex) return ErrorCode::InvalidHandle;
 	return sim->add_pin(soft::PinConstraint{vertex, slot, to_vec3(local_anchor), compliance, body, rest_length, tension_only});
 }
-
-Result<void> core_set_soft_body_params(
-	WorldCore &core, SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
-	float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept {
+Result<void> core_set_soft_body_params(WorldCore &core, SoftBodyHandle sb, float bend_compliance, float stretch_compliance, float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept {
 	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
 	if (!std::isfinite(bend_compliance) || bend_compliance < 0.0f || !std::isfinite(stretch_compliance) || stretch_compliance < 0.0f ||
@@ -322,7 +303,9 @@ Result<CharacterStateReport> core_get_character_state(const WorldCore &core, Cha
 	if (cv->ground_state == actors::GroundState::OnGround) gs = CharacterGroundState::OnGround;
 	else if (cv->ground_state == actors::GroundState::OnSteepGround) gs = CharacterGroundState::OnSteepGround;
 	return CharacterStateReport{to_world_pos(cv->position), to_vec3d(cv->velocity), to_vec3f(cv->ground_normal),
-		gs, cv->support_body, cv->walked_stairs_last_step};
+		gs, cv->support_body, cv->walked_stairs_last_step, to_world_pos(cv->ground_point),
+		to_vec3d(cv->ground_velocity), cv->ground_material, cv->hardest_impact_speed,
+		to_vec3f(cv->reaction_impulse), cv->zero_g, cv->frame.seated};
 }
 
 bool core_destroy_character(WorldCore &core, CharacterHandle ch) noexcept { return core.characters.destroy(ch); }
@@ -336,17 +319,18 @@ Result<VehicleHandle> core_create_vehicle(WorldCore &core, const VehicleDesc &de
 	vcfg.kind = static_cast<actors::VehicleKind>(static_cast<uint8_t>(desc.kind));
 	vcfg.chassis = desc.chassis; vcfg.max_drive_torque = desc.max_drive_torque;
 	vcfg.query_filter.layer_mask = desc.suspension_mask; vcfg.query_filter.ignore_body = desc.chassis;
+	vcfg.enable_ackermann = desc.enable_ackermann; vcfg.fixed_axle_z_ref = desc.fixed_axle_z_ref;
+	vcfg.auto_fixed_axle = desc.auto_fixed_axle; vcfg.enable_abs = desc.enable_abs;
+	vcfg.abs_slip_threshold = desc.abs_slip_threshold; vcfg.bekker_compaction_resistance = desc.bekker_compaction_resistance;
 	core::AlignedBuffer<actors::WheelConfig> wcfgs;
 	if (const ErrorCode err = wcfgs.try_reserve(wheels.size()); err != ErrorCode::Ok) return err;
 	for (const WheelDesc &wd : wheels) {
 		actors::WheelConfig wc{};
 		wc.local_attach = to_vec3(wd.local_attach); wc.suspension_dir = to_vec3(wd.suspension_dir);
-		wc.min_len = wd.min_len; wc.max_len = wd.max_len; wc.spring_k = wd.spring_k;
-		wc.damper_c = wd.damper_c; wc.bump_stop_k = wd.bump_stop_k;
+		wc.min_len = wd.min_len; wc.max_len = wd.max_len; wc.spring_k = wd.spring_k; wc.damper_c = wd.damper_c; wc.bump_stop_k = wd.bump_stop_k;
 		wc.wheel_radius = wd.wheel_radius; wc.contact_width = wd.contact_width; wc.wheel_inertia = wd.wheel_inertia;
-		wc.max_steer_rad = wd.max_steer_rad; wc.max_brake_torque = wd.max_brake_torque;
-		wc.grip_long = wd.grip_long; wc.grip_lat = wd.grip_lat;
-		wc.is_driven = wd.is_driven; wc.is_steerable = wd.is_steerable;
+		wc.max_steer_rad = wd.max_steer_rad; wc.max_brake_torque = wd.max_brake_torque; wc.grip_long = wd.grip_long; wc.grip_lat = wd.grip_lat;
+		wc.is_driven = wd.is_driven; wc.is_steerable = wd.is_steerable; wc.is_handbraked = wd.is_handbraked; wc.steer_scale = wd.steer_scale;
 		(void)wcfgs.try_push_back(wc);
 	}
 	actors::VehicleController vc;
@@ -437,9 +421,7 @@ bool core_destroy_ragdoll(WorldCore &core, RagdollHandle ragdoll) noexcept {
 }
 
 // ---- Spatial Query Ops ----
-
-RayHitReport core_ray_cast(
-	const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter) noexcept {
+RayHitReport core_ray_cast(const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter) noexcept {
 	RayHitReport out{};
 	if (!is_finite3d(direction) || !std::isfinite(max_distance) || max_distance <= 0.0) return out;
 	const math::SimdDVec3 dir = to_dvec3(direction);
@@ -453,9 +435,7 @@ RayHitReport core_ray_cast(
 	if (!hit.hit) return out;
 	return RayHitReport{true, hit.t, hit.body, hit.sub_shape, hit.material_id, to_world_pos(hit.point), to_vec3f(hit.normal)};
 }
-
-uint32_t core_overlap_sphere(
-	const WorldCore &core, const WorldPos &center, double radius, const QueryFilterDesc &filter, std::span<BodyHandle> out_bodies) noexcept {
+uint32_t core_overlap_sphere(const WorldCore &core, const WorldPos &center, double radius, const QueryFilterDesc &filter, std::span<BodyHandle> out_bodies) noexcept {
 	if (!std::isfinite(radius) || radius < 0.0 || out_bodies.empty()) return 0u;
 	const matter::SpacePos c = to_space_pos(center);
 	const spatial::QueryFilter qf = to_query_filter(filter);
@@ -469,29 +449,20 @@ uint32_t core_overlap_sphere(
 }
 
 // ---- Complex Shape Ops ----
-
 Result<ShapeHandle> core_create_convex_hull(WorldCore &core, std::span<const Vec3f> points, float convex_radius) noexcept {
 	if (points.size() < 4u || !std::isfinite(convex_radius) || convex_radius < 0.0f) return ErrorCode::InvalidArgument;
 	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> pts;
 	if (const ErrorCode err = pts.try_reserve(points.size()); err != ErrorCode::Ok) return err;
-	for (const Vec3f &p : points) {
-		if (!is_finite3f(p)) return ErrorCode::InvalidArgument;
-		(void)pts.try_push_back(to_vec3(p));
-	}
+	for (const Vec3f &p : points) { if (!is_finite3f(p)) return ErrorCode::InvalidArgument; (void)pts.try_push_back(to_vec3(p)); }
 	auto hull = geom::ConvexHull::build(pts.span(), convex_radius);
 	return hull.ok() ? core.shapes.add_convex_hull(std::move(hull.value())) : Result<ShapeHandle>(hull.error());
 }
-
-Result<ShapeHandle> core_create_triangle_mesh(
-	WorldCore &core, std::span<const Vec3f> vertices, std::span<const uint32_t> indices, MaterialId material) noexcept {
+Result<ShapeHandle> core_create_triangle_mesh(WorldCore &core, std::span<const Vec3f> vertices, std::span<const uint32_t> indices, MaterialId material) noexcept {
 	if (vertices.size() < 3u || indices.size() < 3u || (indices.size() % 3u) != 0u) return ErrorCode::InvalidArgument;
 	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
 	core::AlignedBuffer<geom::IndexedTriangle, BOIL_SIMD_ALIGN> tris;
 	if (verts.try_reserve(vertices.size()) != ErrorCode::Ok || tris.try_reserve(indices.size() / 3u) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
-	for (const Vec3f &v : vertices) {
-		if (!is_finite3f(v)) return ErrorCode::InvalidArgument;
-		(void)verts.try_push_back(to_vec3(v));
-	}
+	for (const Vec3f &v : vertices) { if (!is_finite3f(v)) return ErrorCode::InvalidArgument; (void)verts.try_push_back(to_vec3(v)); }
 	for (std::size_t i = 0u; i < indices.size(); i += 3u) {
 		if (indices[i] >= vertices.size() || indices[i + 1u] >= vertices.size() || indices[i + 2u] >= vertices.size()) return ErrorCode::InvalidArgument;
 		(void)tris.try_push_back(geom::IndexedTriangle{indices[i], indices[i + 1u], indices[i + 2u], material, 0x07u});
@@ -604,6 +575,7 @@ Result<CraterReport> core_apply_terrain_crater(
 	core.scratch_dirty_terrain.clear();
 	const terrain::CraterResult res = entry->terrain.apply_impact(ev, &core.scratch_dirty_terrain);
 	if (res.deformed) {
+		(void)entry->edit_log.record_crater(ev);
 		core.manifold_cache.invalidate_slot(t_slot);
 		core.shapes.refresh_bounds(entry->shape); sync_single_body_bounds(core, t_slot);
 		const double r = std::max(res.radius, footprint_radius), d = std::max(res.depth, res.radius);
@@ -761,6 +733,9 @@ Result<void> core_set_atmosphere(WorldCore &core, const AtmosphereDesc &desc) no
 	ad.planet_radius = desc.planet_radius; ad.sea_level_y = desc.sea_level_y;
 	ad.sea_level_density = desc.sea_level_density; ad.scale_height = desc.scale_height;
 	ad.vacuum_cutoff_altitude = desc.vacuum_cutoff_altitude; ad.ambient_wind = to_vec3(desc.ambient_wind);
+	ad.gust_strength = desc.gust_strength; ad.gust_frequency = desc.gust_frequency_hz;
+	ad.gas_constant_r = desc.gas_constant_r; ad.temperature_k = desc.temperature_k;
+	ad.adiabatic_index = desc.adiabatic_index; ad.sea_level_pressure = desc.sea_level_pressure;
 	if (desc.enable_3d_wake_grid && desc.wake_dim > 0u) {
 		ad.grid_origin = to_space_pos(desc.wake_origin); ad.grid_nx = ad.grid_ny = ad.grid_nz = desc.wake_dim;
 		ad.cell_size = desc.wake_cell_size;

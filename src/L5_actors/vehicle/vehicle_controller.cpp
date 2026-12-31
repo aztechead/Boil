@@ -214,7 +214,10 @@ ErrorCode VehicleController::configure(
 	    !std::isfinite(config.min_slip_speed) || config.min_slip_speed <= 0.0f ||
 	    !std::isfinite(config.lean_max_rad) || config.lean_max_rad < 0.0f ||
 	    !std::isfinite(config.lean_kp) || config.lean_kp < 0.0f ||
-	    !std::isfinite(config.lean_kd) || config.lean_kd < 0.0f) {
+	    !std::isfinite(config.lean_kd) || config.lean_kd < 0.0f ||
+	    !std::isfinite(config.fixed_axle_z_ref) ||
+	    !std::isfinite(config.abs_slip_threshold) || config.abs_slip_threshold < 0.0f ||
+	    !std::isfinite(config.bekker_compaction_resistance) || config.bekker_compaction_resistance < 0.0f) {
 		return ErrorCode::InvalidArgument;
 	}
 	for (const WheelConfig &wc : wheels) {
@@ -233,7 +236,8 @@ ErrorCode VehicleController::configure(
 		    !std::isfinite(wc.grip_long) || wc.grip_long < 0.0f ||
 		    !std::isfinite(wc.grip_lat) || wc.grip_lat < 0.0f ||
 		    !std::isfinite(wc.long_stiffness) || wc.long_stiffness < 0.0f ||
-		    !std::isfinite(wc.lat_stiffness) || wc.lat_stiffness < 0.0f) {
+		    !std::isfinite(wc.lat_stiffness) || wc.lat_stiffness < 0.0f ||
+		    !std::isfinite(wc.steer_scale)) {
 			return ErrorCode::InvalidArgument;
 		}
 	}
@@ -360,7 +364,8 @@ void VehicleController::update(
 	const double brake_in = sanitize_clamped(m_input.brake, 0.0, 1.0);
 	const double handbrake_in = sanitize_clamped(m_input.handbrake, 0.0, 1.0);
 	const double steer_in = sanitize_clamped(m_input.steer, -1.0, 1.0);
-	const double brake_cmd = std::clamp(std::max(brake_in, handbrake_in), 0.0, 1.0);
+	const double abs_thresh = std::clamp(static_cast<double>(m_config.abs_slip_threshold), 0.05, 0.95);
+	const double bekker_crr = static_cast<double>(m_config.bekker_compaction_resistance);
 
 	// Count driven wheels for torque distribution.
 	uint32_t driven_total = 0u;
@@ -395,10 +400,110 @@ void VehicleController::update(
 	WheelGroundHit inline_hits[kInlineWheelHitCap]{};
 	const bool use_hit_cache = (num_wheels <= kInlineWheelHitCap);
 	CandidateScratch scratch{};
+
+	// Exact Ackermann steering geometry about ICR (x_icr = |L|/tan(delta_center), z_icr = fixed axle z)
+	// guaranteeing cot(delta_outer) - cot(delta_inner) == track_width / wheelbase and r_i / R drive ratio.
+	bool ackermann_active = false;
+	double z_icr = static_cast<double>(m_config.fixed_axle_z_ref);
+	double x_icr = 0.0;
+	double drive_ratio_norm = 1.0;
+	if (m_config.kind != VehicleKind::Tracked && m_config.enable_ackermann && std::abs(steer_in) > 1.0e-6) {
+		if (m_config.auto_fixed_axle) {
+			double fixed_z_sum = 0.0;
+			uint32_t fixed_count = 0u;
+			for (uint32_t i = 0u; i < num_wheels; ++i) {
+				const WheelConfig &wc = m_wheel_configs[i];
+				if (!wc.is_steerable || std::abs(wc.steer_scale) <= 1.0e-6f) {
+					fixed_z_sum += SimdDVec3::dot(SimdDVec3::from_vec3f(wc.local_attach), fwd_local);
+					++fixed_count;
+				}
+			}
+			if (fixed_count > 0u) {
+				z_icr = fixed_z_sum / static_cast<double>(fixed_count);
+			}
+		}
+
+		double best_abs_l = 0.0;
+		bool found_pos_scale = false;
+		double ref_max_steer = 0.0;
+		for (uint32_t i = 0u; i < num_wheels; ++i) {
+			const WheelConfig &wc = m_wheel_configs[i];
+			if (!wc.is_steerable || wc.max_steer_rad <= 1.0e-6f || std::abs(wc.steer_scale) <= 1.0e-6f) continue;
+			const double dz = SimdDVec3::dot(SimdDVec3::from_vec3f(wc.local_attach), fwd_local) - z_icr;
+			const bool pos_scale = (wc.steer_scale > 0.0f);
+			if ((pos_scale && !found_pos_scale) || (pos_scale == found_pos_scale && std::abs(dz) > best_abs_l)) {
+				found_pos_scale = pos_scale;
+				best_abs_l = std::abs(dz);
+				ref_max_steer = static_cast<double>(wc.max_steer_rad);
+			}
+		}
+
+		if (best_abs_l > 1.0e-4 && ref_max_steer > 1.0e-6) {
+			const double max_delta = units::kPi * 0.47;
+			const double delta_center = std::clamp(steer_in * ref_max_steer, -max_delta, max_delta);
+			const double tan_dc = std::tan(delta_center);
+			if (std::abs(tan_dc) > 1.0e-6) {
+				x_icr = best_abs_l / tan_dc;
+				// Clamp |x_icr| outward to satisfy inner wheel max_steer_rad while preserving exact Ackermann relation.
+				for (uint32_t i = 0u; i < num_wheels; ++i) {
+					const WheelConfig &wc = m_wheel_configs[i];
+					if (!wc.is_steerable || wc.max_steer_rad <= 1.0e-6f || std::abs(wc.steer_scale) <= 1.0e-6f) continue;
+					const SimdDVec3 la = SimdDVec3::from_vec3f(wc.local_attach);
+					const double x_i = SimdDVec3::dot(la, right_local);
+					const double dz = SimdDVec3::dot(la, fwd_local) - z_icr;
+					if (std::abs(dz) <= 1.0e-6) continue;
+					const double eff_max = std::clamp(static_cast<double>(wc.max_steer_rad), 1.0e-5, max_delta);
+					const double req_dx = std::abs(dz) / std::tan(eff_max);
+					if (x_icr > 0.0) x_icr = std::max(x_icr, x_i + req_dx);
+					else x_icr = std::min(x_icr, x_i - req_dx);
+				}
+				const double R = std::abs(x_icr);
+				if (R > kEps) {
+					double ratio_sum = 0.0;
+					for (uint32_t i = 0u; i < num_wheels; ++i) {
+						const WheelConfig &wc = m_wheel_configs[i];
+						if (!wc.is_driven) continue;
+						const SimdDVec3 la = SimdDVec3::from_vec3f(wc.local_attach);
+						const double x_i = SimdDVec3::dot(la, right_local);
+						const double z_i = SimdDVec3::dot(la, fwd_local);
+						ratio_sum += std::hypot(x_i - x_icr, z_i - z_icr) / R;
+					}
+					drive_ratio_norm = (driven_total > 0u && ratio_sum > kEps) ? (static_cast<double>(driven_total) / ratio_sum) : 1.0;
+					ackermann_active = true;
+				}
+			}
+		}
+	}
+
 	auto compute_steer_rad = [&](const WheelConfig &wc) noexcept -> double {
-		return (m_config.kind != VehicleKind::Tracked && wc.is_steerable)
-			? (steer_in * static_cast<double>(wc.max_steer_rad))
-			: 0.0;
+		if (m_config.kind == VehicleKind::Tracked || !wc.is_steerable) {
+			return 0.0;
+		}
+		const double scale = static_cast<double>(wc.steer_scale);
+		const double max_s = static_cast<double>(wc.max_steer_rad);
+		if (!ackermann_active) {
+			return std::clamp(steer_in * scale * max_s, -max_s, max_s);
+		}
+		const SimdDVec3 la = SimdDVec3::from_vec3f(wc.local_attach);
+		const double x_i = SimdDVec3::dot(la, right_local);
+		const double dz = SimdDVec3::dot(la, fwd_local) - z_icr;
+		const double dx = x_icr - x_i;
+		double raw_angle = (x_icr >= 0.0) ? std::atan2(dz, dx) : -std::atan2(dz, -dx);
+		if (dz < 0.0) {
+			raw_angle = (scale < 0.0) ? (raw_angle * (-scale)) : (-raw_angle * scale);
+		} else {
+			raw_angle *= scale;
+		}
+		return std::clamp(raw_angle, -max_s, max_s);
+	};
+	auto compute_drive_ratio = [&](const WheelConfig &wc) noexcept -> double {
+		if (!ackermann_active) {
+			return 1.0;
+		}
+		const SimdDVec3 la = SimdDVec3::from_vec3f(wc.local_attach);
+		const double x_i = SimdDVec3::dot(la, right_local);
+		const double z_i = SimdDVec3::dot(la, fwd_local);
+		return (std::hypot(x_i - x_icr, z_i - z_icr) / std::abs(x_icr)) * drive_ratio_norm;
 	};
 	auto probe_wheel = [&](const WheelConfig &wc, double steer_rad) noexcept -> WheelGroundHit {
 		const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
@@ -436,10 +541,12 @@ void VehicleController::update(
 				const double side_cmd = (side < 0) ? left_cmd : right_cmd;
 				drive_torque = side_cmd * (static_cast<double>(m_config.max_drive_torque) * 0.5) / static_cast<double>(side_count);
 			} else if (driven_total > 0u) {
-				drive_torque = throttle * static_cast<double>(m_config.max_drive_torque) / static_cast<double>(driven_total);
+				drive_torque = throttle * static_cast<double>(m_config.max_drive_torque) * compute_drive_ratio(wc) / static_cast<double>(driven_total);
 			}
 		}
-		const double brake_torque = brake_cmd * static_cast<double>(wc.max_brake_torque);
+		const double wheel_handbrake = wc.is_handbraked ? handbrake_in : 0.0;
+		const double brake_cmd = std::clamp(std::max(brake_in, wheel_handbrake), 0.0, 1.0);
+		double brake_torque = brake_cmd * static_cast<double>(wc.max_brake_torque);
 
 		WheelGroundHit hit{};
 		if (use_hit_cache) {
@@ -521,6 +628,16 @@ void VehicleController::update(
 		const double omega_0 = static_cast<double>(ws.omega);
 		const double v_ref = std::max({std::abs(v_long), std::abs(rolling_linear_speed(omega_0, wheel_r)), min_slip_v});
 
+		// ABS slip-release service brake modulation prevents wheel lockup while preserving steerability.
+		const bool abs_active = m_config.enable_abs && (brake_in > 0.0) && (brake_torque > 0.0) && (std::abs(v_long) > min_slip_v);
+		if (abs_active) {
+			const double curr_slip = std::abs(rolling_linear_speed(omega_0, wheel_r) - v_long) / std::max(std::abs(v_long), min_slip_v);
+			if (curr_slip > abs_thresh) {
+				const double release_factor = std::clamp((1.5 * abs_thresh - curr_slip) / (0.5 * abs_thresh), 0.0, 1.0);
+				brake_torque *= release_factor;
+			}
+		}
+
 		// Semi-implicit longitudinal wheel/tire + Coulomb brake/handbrake coupling (GRD-02, GRD-08).
 		const double k_long = static_cast<double>(wc.long_stiffness) * f_normal / v_ref;
 		const double dt_over_I = dt / wheel_I;
@@ -544,11 +661,23 @@ void VehicleController::update(
 					wheel_locked = true;
 				}
 			}
+			// Post-check ABS slip ceiling so single-step high brake pressure never locks the wheel.
+			if (abs_active) {
+				const double pred_slip = std::abs(rolling_linear_speed(omega_eq, wheel_r) - v_long) / std::max(std::abs(v_long), min_slip_v);
+				if (wheel_locked || pred_slip > abs_thresh) {
+					const double target_speed = v_long * (1.0 - abs_thresh);
+					const double omega_target = (wheel_r > kEps) ? (target_speed / wheel_r) : 0.0;
+					const double t_req = (numer_free - omega_target * denom) / dt_over_I;
+					brake_torque = std::clamp(std::abs(t_req), 0.0, brake_torque);
+					omega_eq = (numer_free + dt_over_I * ((omega_free > 0.0) ? -brake_torque : brake_torque)) / denom;
+					wheel_locked = false;
+				}
+			}
 		}
 
 		double f_long = k_long * (rolling_linear_speed(omega_eq, wheel_r) - v_long);
+		const double k_eff_long = compute_inv_eff_mass(r_chassis, tire_fwd);
 		if (wheel_locked && std::abs(v_long) < min_slip_v) {
-			const double k_eff_long = compute_inv_eff_mass(r_chassis, tire_fwd);
 			const double f_damp = (k_eff_long > kEps) ? (-v_long / (k_eff_long * dt * eff_grounded)) : f_long;
 			const double n_dot_up = SimdDVec3::dot(hit.normal, world_up);
 			const double f_slope = (n_dot_up > 0.1)
@@ -574,22 +703,32 @@ void VehicleController::update(
 		const double max_fy = static_cast<double>(wc.grip_lat) * f_normal;
 		clamp_friction_ellipse(f_long, f_lat, max_fx, max_fy);
 
+		// Bekker soil compaction rolling resistance force & axle torque (passive, never reverses motion).
+		double f_bekker = 0.0;
+		const double t_bekker = (bekker_crr > 0.0) ? (bekker_crr * f_normal * wheel_r) : 0.0;
+		if (bekker_crr > 0.0 && std::abs(v_long) > 1.0e-4) {
+			const double f_cap = (k_eff_long > kEps)
+				? (std::abs(v_long) / (k_eff_long * dt * eff_grounded))
+				: (bekker_crr * f_normal);
+			f_bekker = std::copysign(std::min(bekker_crr * f_normal, f_cap), v_long);
+		}
+
 		ws.long_slip = static_cast<float>(std::clamp((rolling_linear_speed(omega_eq, wheel_r) - v_long) / v_ref, -2.0, 2.0));
 		ws.lat_slip_rad = static_cast<float>(slip_angle);
-		ws.force_long = static_cast<float>(f_long);
+		ws.force_long = static_cast<float>(f_long - f_bekker);
 		ws.force_lat = static_cast<float>(f_lat);
 		// Caster trail self-aligning torque (GRD-16).
 		ws.aligning_torque = static_cast<float>(-f_lat * static_cast<double>(wc.caster_trail));
 
 		// Apply ground reaction force and torque onto chassis body.
-		const SimdDVec3 total_force = hit.normal * f_normal + tire_fwd * f_long + tire_right * f_lat;
+		const SimdDVec3 total_force = hit.normal * f_normal + tire_fwd * (f_long - f_bekker) + tire_right * f_lat;
 		(void)bodies.apply_force(m_config.chassis, total_force, true);
 		(void)bodies.apply_torque(m_config.chassis, SimdDVec3::cross(r_chassis, total_force), true);
 
-		// Advance wheel spin using clamped ground reaction torque and passive braking (GRD-08).
+		// Advance wheel spin using clamped ground reaction torque, passive braking (GRD-08), and Bekker resistance.
 		double omega_next = omega_0 + dt_over_I * (drive_torque - wheel_r * f_long);
-		omega_next = apply_passive_brake(omega_next, wheel_I, brake_torque, dt);
-		if (wheel_locked && std::abs(drive_torque - wheel_r * f_long) <= brake_torque) {
+		omega_next = apply_passive_brake(omega_next, wheel_I, brake_torque + t_bekker, dt);
+		if (wheel_locked && std::abs(drive_torque - wheel_r * f_long) <= brake_torque + t_bekker) {
 			omega_next = 0.0;
 		}
 		ws.omega = static_cast<float>(omega_next);

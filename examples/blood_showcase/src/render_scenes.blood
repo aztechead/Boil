@@ -16,6 +16,9 @@ pub fn build_scene_tris(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine
         .StressBench => draw_stress_bench(s, w, h, mut out),
         .DiversStress => draw_divers_stress(s, w, h, mut out),
         .ParachuteCluster => draw_parachute_cluster(s, w, h, mut out),
+        .RocketFracture => draw_rocket_fracture(s, w, h, mut out),
+        .RoverSoilPlume => draw_rover_soil_plume(s, w, h, mut out),
+        .OrbitalEvaDock => draw_orbital_eva_dock(s, w, h, mut out),
     }
 }
 

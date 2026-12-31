@@ -433,6 +433,227 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 	}
 }
 
+void update_reaction(ConstraintEntry &e) noexcept {
+	SimdVec3 lin = e.point.is_active() ? e.point.total_lambda : SimdVec3::zero();
+	SimdVec3 ang = e.rotation.is_active() ? e.rotation.total_lambda : SimdVec3::zero();
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (e.linear[i].is_active()) lin += e.linear[i].axis * e.linear[i].total_lambda;
+		if (e.angular[i].is_active()) ang += e.angular[i].axis * e.angular[i].total_lambda;
+	}
+	if (e.motor_linear.is_active()) lin += e.motor_linear.axis * e.motor_linear.total_lambda;
+	if (e.motor_angular.is_active()) ang += e.motor_angular.axis * e.motor_angular.total_lambda;
+	if (e.secondary_motor_angular.is_active()) ang += e.secondary_motor_angular.axis * e.secondary_motor_angular.total_lambda;
+	if (e.secondary_motor_angular_z.is_active()) ang += e.secondary_motor_angular_z.axis * e.secondary_motor_angular_z.total_lambda;
+	float lin_mag = lin.length();
+	float ang_mag = ang.length();
+	if (e.dual.is_active()) {
+		const float l = e.dual.total_lambda;
+		const float dl = std::abs(l);
+		lin += (e.dual.j_lin_b.length_sq() >= e.dual.j_lin_a.length_sq()) ? (e.dual.j_lin_b * l) : (e.dual.j_lin_a * l);
+		ang += (e.dual.j_ang_b.length_sq() >= e.dual.j_ang_a.length_sq()) ? (e.dual.j_ang_b * l) : (e.dual.j_ang_a * l);
+		lin_mag += dl * std::max(e.dual.j_lin_a.length(), e.dual.j_lin_b.length());
+		ang_mag += dl * std::max(e.dual.j_ang_a.length(), e.dual.j_ang_b.length());
+	}
+	e.reaction.linear_impulse_vec = lin;
+	e.reaction.angular_impulse_vec = ang;
+	e.reaction.linear_impulse = lin_mag;
+	e.reaction.angular_impulse = ang_mag;
+	e.reaction.motor_work_joules = e.motor_work_base + e.substep_motor_work;
+	e.reaction.positive_motor_work_joules = e.pos_motor_work_base + std::max(0.0f, e.substep_motor_work);
+	e.reaction.peak_substep_impulse = std::max(e.reaction.peak_substep_impulse, lin_mag);
+	e.reaction.solved = true;
+}
+
+void apply_yield_setup(ConstraintEntry &e, float dt) noexcept {
+	if (e.desc.yield_force_n <= 0.0f || dt <= 0.0f) return;
+	const float max_imp = e.desc.yield_force_n * dt;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (!e.linear[i].is_active()) continue;
+		e.linear[i].min_lambda = std::max(e.linear[i].min_lambda, -max_imp);
+		e.linear[i].max_lambda = std::min(e.linear[i].max_lambda, max_imp);
+	}
+}
+
+bool solve_point_yield(PointConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float max_imp, bool &out_yielded) noexcept {
+	const SimdVec3 v_rel = (b.vel + SimdVec3::cross(b.omega, p.r2)) - (a.vel + SimdVec3::cross(a.omega, p.r1));
+	const SimdVec3 old_l = p.total_lambda;
+	SimdVec3 new_l = old_l + p.solver.solve(-v_rel);
+	const float len_sq = new_l.length_sq();
+	if (len_sq > max_imp * max_imp) {
+		const float len = std::sqrt(len_sq);
+		new_l = (len > 1.0e-12f) ? (new_l * (max_imp / len)) : SimdVec3::zero();
+		out_yielded = true;
+	}
+	const SimdVec3 dl = new_l - old_l;
+	if (dl.is_near_zero(1.0e-20f)) return false;
+	p.total_lambda = new_l;
+	apply_body_impulse(a, -dl, -SimdVec3::cross(p.r1, dl));
+	apply_body_impulse(b, dl, SimdVec3::cross(p.r2, dl));
+	return true;
+}
+
+void update_yield_work(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e) noexcept {
+	if (e.desc.yield_force_n <= 0.0f || e.last_dt <= 0.0f) return;
+	const float max_imp = e.desc.yield_force_n * e.last_dt;
+	const float cap_thresh = max_imp * 0.999f;
+	float substep_work = 0.0f;
+	if (e.point.is_active() && (e.yielded || e.point.total_lambda.length_sq() >= cap_thresh * cap_thresh)) {
+		const SimdVec3 v_rel = (b.vel + SimdVec3::cross(b.omega, e.point.r2)) - (a.vel + SimdVec3::cross(a.omega, e.point.r1));
+		substep_work += std::max(0.0f, -SimdVec3::dot(e.point.total_lambda, v_rel));
+		e.yielded = true;
+	}
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		const AxisConstraintPart &p = e.linear[i];
+		if (!p.is_active() || std::abs(p.total_lambda) < cap_thresh) continue;
+		const float jv = SimdVec3::dot(p.axis, b.vel - a.vel) + SimdVec3::dot(p.r2_x_axis, b.omega) - SimdVec3::dot(p.r1_x_axis, a.omega);
+		substep_work += std::max(0.0f, -p.total_lambda * jv);
+		e.yielded = true;
+	}
+	e.reaction.yield_work_joules = e.yield_work_base + substep_work;
+}
+
+bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
+	if (!e.desc.enabled || e.reaction.broken || dt <= 0.0f) return false;
+	update_reaction(e);
+	const float inv_dt = 1.0f / dt;
+	const float peak_force = std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_dt;
+	const float inst_torque = e.reaction.angular_impulse * inv_dt;
+	if (e.desc.fatigue_threshold_n > 0.0f) {
+		const float excess = (peak_force - e.desc.fatigue_threshold_n) / e.desc.fatigue_threshold_n;
+		if (excess > 0.0f) e.reaction.overload_fraction = std::min(1.0f, e.reaction.overload_fraction + excess * dt);
+		else e.reaction.overload_fraction = std::max(0.0f, e.reaction.overload_fraction - std::max(0.0f, e.desc.fatigue_decay_rate) * dt);
+	}
+	const bool instant_break = (peak_force > e.desc.break_force) || (inst_torque > e.desc.break_torque);
+	const bool fatigue_break = (e.desc.fatigue_threshold_n > 0.0f) && (e.reaction.overload_fraction >= 1.0f);
+	if (!instant_break && !fatigue_break) return false;
+	const ConstraintReaction saved = e.reaction;
+	e.desc.enabled = false;
+	e.reset_impulses();
+	e.reaction = saved;
+	e.reaction.broken = true;
+	return true;
+}
+
 } // namespace detail
+
+void ConstraintSolver::begin_step_reactions(std::span<ConstraintEntry> entries) noexcept {
+	for (ConstraintEntry &e : entries) {
+		if (e.reaction.broken) continue;
+		e.reaction_accumulating = true;
+		e.motor_work_base = 0.0f;
+		e.pos_motor_work_base = 0.0f;
+		e.substep_motor_work = 0.0f;
+		e.yield_work_base = 0.0f;
+		e.yielded = false;
+		e.reaction.linear_impulse_vec = SimdVec3::zero();
+		e.reaction.angular_impulse_vec = SimdVec3::zero();
+		e.reaction.linear_impulse = 0.0f;
+		e.reaction.angular_impulse = 0.0f;
+		e.reaction.motor_work_joules = 0.0f;
+		e.reaction.positive_motor_work_joules = 0.0f;
+		e.reaction.peak_substep_impulse = 0.0f;
+		e.reaction.yield_work_joules = 0.0f;
+		e.reaction.solved = false;
+	}
+}
+
+void ConstraintBank::begin_step_reactions() noexcept {
+	ConstraintSolver::begin_step_reactions(m_entries.dense_span());
+}
+
+bool ConstraintBank::set_enabled(ConstraintHandle h, bool enabled) noexcept {
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr) return false;
+	if (enabled && e->reaction.broken) return false;
+	e->desc.enabled = enabled;
+	if (!enabled) e->reset_impulses();
+	return true;
+}
+
+bool ConstraintBank::is_enabled(ConstraintHandle h) const noexcept {
+	const ConstraintEntry *e = m_entries.find(h);
+	return e != nullptr && e->desc.enabled && !e->reaction.broken;
+}
+
+bool ConstraintBank::set_motor(ConstraintHandle h, MotorMode mode, float target, float max_effort) noexcept {
+	if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(MotorMode::Position)) return false;
+	if (!std::isfinite(target) || !std::isfinite(max_effort)) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr || e->reaction.broken) return false;
+	const MotorMode prev_mode = e->desc.motor.mode;
+	const float prev_target = (prev_mode == MotorMode::Position) ? e->desc.motor.target_position : e->desc.motor.target_velocity;
+	e->desc.motor.mode = mode;
+	e->desc.motor.target_velocity = (mode == MotorMode::Velocity) ? target : 0.0f;
+	e->desc.motor.target_position = (mode == MotorMode::Position) ? target : 0.0f;
+	e->desc.motor.max_force_torque = std::max(0.0f, max_effort);
+	if (mode == MotorMode::Off) {
+		e->motor_linear.deactivate();
+		e->motor_angular.deactivate();
+	} else if (prev_mode != mode || (target * prev_target) < 0.0f || (target == 0.0f && prev_target != 0.0f)) {
+		e->motor_linear.total_lambda = 0.0f;
+		e->motor_angular.total_lambda = 0.0f;
+	}
+	return true;
+}
+
+bool ConstraintBank::set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept {
+	if (!std::isfinite(min_limit) || !std::isfinite(max_limit)) return false;
+	if (has_limits && min_limit > max_limit) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr || e->reaction.broken) return false;
+	e->desc.enable_limits = has_limits;
+	e->desc.min_limit = min_limit;
+	e->desc.max_limit = max_limit;
+	if (e->desc.kind == ConstraintKind::SixDof && has_limits && e->desc.dof_limited_mask == 0u) {
+		e->desc.dof_limited_mask = static_cast<uint8_t>((~e->desc.dof_locked_mask) & 0x3Fu);
+		for (int i = 0; i < 6; ++i) {
+			e->desc.dof_min[i] = min_limit;
+			e->desc.dof_max[i] = max_limit;
+		}
+	}
+	return true;
+}
+
+bool ConstraintBank::rebind(
+	ConstraintHandle h, uint32_t new_a, SimdVec3 new_local_pos_a,
+	uint32_t new_b, SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept {
+	if (new_a == kInvalidIndex && new_b == kInvalidIndex) return false;
+	if (new_a != kInvalidIndex && new_a == new_b) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr) return false;
+	e->desc.body_a = new_a;
+	e->desc.body_b = new_b;
+	e->desc.local_pos_a = new_local_pos_a;
+	e->desc.local_pos_b = new_local_pos_b;
+	if (!preserve_warm_start) {
+		e->reset_impulses();
+		e->reaction.overload_fraction = 0.0f;
+		e->reaction.yield_work_joules = 0.0f;
+		e->reaction.broken = false;
+		e->initialized = false;
+		e->has_unwrapped_angle = false;
+		e->unwrapped_angle = 0.0f;
+		e->cached_length = 0.0f;
+		e->yield_work_base = 0.0f;
+		e->motor_work_base = 0.0f;
+		e->pos_motor_work_base = 0.0f;
+		e->substep_motor_work = 0.0f;
+		e->last_dt = 0.0f;
+		e->yielded = false;
+	}
+	return true;
+}
+
+bool ConstraintBank::has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept {
+	if (slot_a == kInvalidIndex || slot_b == kInvalidIndex || slot_a == slot_b) return false;
+	for (const ConstraintEntry &e : m_entries.dense_span()) {
+		if (!e.desc.enabled || e.reaction.broken || e.desc.collide_connected) continue;
+		if ((e.desc.body_a == slot_a && e.desc.body_b == slot_b) ||
+		    (e.desc.body_a == slot_b && e.desc.body_b == slot_a)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 } // namespace boil::rigid

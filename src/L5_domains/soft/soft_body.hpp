@@ -142,6 +142,31 @@ public:
 		gpu::MetalRuntime *metal = nullptr,
 		matter::BodyStore *bodies = nullptr) noexcept;
 
+	void set_sleeping(bool sleeping) noexcept { m_sleeping = sleeping; }
+	[[nodiscard]] bool is_sleeping() const noexcept { return m_sleeping; }
+	[[nodiscard]] Result<void> step_if_awake(
+		const SoftStepParams &params,
+		substrate::JobScheduler *scheduler = nullptr,
+		gpu::MetalRuntime *metal = nullptr,
+		matter::BodyStore *bodies = nullptr) noexcept {
+		if (m_sleeping) { m_last_used_gpu = false; m_last_gpu_ms = 0.0; return Result<void>::success(); }
+		return step(params, scheduler, metal, bodies);
+	}
+	[[nodiscard]] Result<void> add_ignored_body(BodyHandle body) noexcept;
+	void clear_ignored_bodies() noexcept;
+	[[nodiscard]] bool is_ignored_body(BodyHandle body) const noexcept;
+	[[nodiscard]] std::span<const BodyHandle> ignored_bodies() const noexcept { return m_ignored_bodies.span(); }
+	uint32_t detach_pins_for_body(BodyHandle body) noexcept;
+	[[nodiscard]] Result<void> set_tether_rest_length(uint32_t pin_idx, float new_rest_len) noexcept;
+	[[nodiscard]] Result<void> build_cable_1d(
+		uint32_t num_verts,
+		math::SimdVec3 start_local,
+		math::SimdVec3 end_local,
+		float total_mass,
+		float stretch_compliance,
+		float bend_compliance,
+		bool tension_only = true) noexcept;
+
 	[[nodiscard]] uint32_t vertex_count() const noexcept { return static_cast<uint32_t>(m_pos_x.size()); }
 	[[nodiscard]] uint32_t edge_count() const noexcept { return static_cast<uint32_t>(m_edges_raw.size()); }
 	[[nodiscard]] uint32_t color_count() const noexcept { return static_cast<uint32_t>(m_color_ranges.size()); }
@@ -222,11 +247,13 @@ private:
 	core::AlignedBuffer<PinConstraint, 16> m_pins;
 	core::AlignedBuffer<TriangleFace, 16> m_tris;
 	core::AlignedBuffer<SphereCollider, 16> m_spheres;
+	core::AlignedBuffer<BodyHandle, 16> m_ignored_bodies;
 
 	SoftBodyConfig m_config{};
 	matter::SpacePos m_origin = matter::SpacePos::origin();
 	math::SimdDVec3 m_origin_vel = math::SimdDVec3::zero();
 	bool m_colors_dirty = false, m_bend_colors_dirty = false, m_last_used_gpu = false;
+	bool m_sleeping = false;
 	mutable bool m_gpu_dirty_cpu = false;
 	double m_last_gpu_ms = 0.0;
 	GpuState m_gpu{};

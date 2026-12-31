@@ -5,6 +5,7 @@
 #include "L5_domains/soft/soft_collision.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 namespace boil::world {
@@ -16,6 +17,44 @@ struct PendingTerrainImpact {
 	uint32_t terrain_slot = kInvalidIndex;
 	matter::ImpactEvent event{};
 };
+
+// Mirrors CharacterSystem::apply_water_submersion() since CharacterSystem does not expose handle_at().
+void apply_character_water_submersion(
+	actors::CharacterVirtual &ch,
+	float submerged_fraction,
+	float water_density,
+	math::SimdVec3 water_vel,
+	math::SimdVec3 gravity,
+	double dt) noexcept {
+	if (!std::isfinite(submerged_fraction) || !std::isfinite(water_density) || water_density <= 0.0f ||
+	    !water_vel.is_finite() || !gravity.is_finite() || !std::isfinite(dt) || dt <= 0.0) {
+		return;
+	}
+	const double f = std::clamp(static_cast<double>(submerged_fraction), 0.0, 1.0);
+	if (f <= 0.0 || ch.config.mass <= 0.0f || (ch.frame.attached && ch.frame.seated)) return;
+	const double r = static_cast<double>(std::max(0.01f, ch.config.radius));
+	const double cyl_h = 2.0 * static_cast<double>(std::max(0.0f, ch.config.half_height));
+	const double cap_vol = units::kPi * r * r * cyl_h + (4.0 / 3.0) * units::kPi * r * r * r;
+	const double sub_vol = cap_vol * f;
+	const double rho = static_cast<double>(water_density);
+	const double mass = static_cast<double>(ch.config.mass);
+	const math::SimdDVec3 g = math::SimdDVec3::from_vec3f(gravity);
+
+	const math::SimdDVec3 v_before = ch.velocity;
+	const math::SimdDVec3 v_buoy = v_before - g * ((rho * sub_vol / mass) * dt);
+	const math::SimdDVec3 wv = math::SimdDVec3::from_vec3f(water_vel);
+	const math::SimdDVec3 v_rel = v_buoy - wv;
+	const double area = (2.0 * r * cyl_h + units::kPi * r * r) * f;
+	constexpr double kCd = 0.85;
+	const double drag_rate = (0.5 * rho * kCd * area * v_rel.length() + rho * sub_vol * (g.length() > 0.0 ? 0.5 : 0.25)) / mass;
+	const math::SimdDVec3 v_after = wv + v_rel * std::exp(-std::clamp(drag_rate * dt, 0.0, 50.0));
+	const math::SimdDVec3 dv = v_after - v_before;
+	ch.velocity += dv;
+	if (ch.frame.attached && !ch.frame.seated) {
+		const math::SimdDVec3 loc = math::SimdDVec3::from_vec3f(ch.frame.local_vel) + ch.last_ref_rot.inv_rotate(dv);
+		ch.frame.local_vel = loc.to_vec3f();
+	}
+}
 
 } // namespace
 
@@ -108,6 +147,29 @@ void step_domains_and_actors(
 	const float dt_sub_f = static_cast<float>(dt_sub);
 
 	if (core.characters.count() > 0u) {
+		core.characters.sync_framed_characters(dt_sub, core.bodies);
+		if (!core.waters.empty()) {
+			for (actors::CharacterVirtual &ch : core.characters.characters()) {
+				const float full_h = 2.0f * (std::max(0.0f, ch.config.half_height) + std::max(0.01f, ch.config.radius));
+				float best_frac = 0.0f;
+				float best_density = 0.0f;
+				math::SimdVec3 best_vel = math::SimdVec3::zero();
+				for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+					const fluid::WaterSample smp = ws.sample_water(ch.position, &core.gravity);
+					if (!smp.submerged) continue;
+					const float frac = std::clamp((smp.depth + 0.5f * full_h) / full_h, 0.0f, 1.0f);
+					if (frac > best_frac) {
+						best_frac = frac;
+						best_density = ws.desc().density_kg_m3;
+						best_vel = smp.velocity;
+					}
+				}
+				if (best_frac > 0.0f) {
+					const math::SimdVec3 g_f32 = core.gravity.acceleration_at(ch.position).to_vec3f();
+					apply_character_water_submersion(ch, best_frac, best_density, best_vel, g_f32, dt_sub);
+				}
+			}
+		}
 		core.characters.update_batch(
 			dt_sub, core.bodies, core.shapes, core.broadphase,
 			&core.scheduler, &core.gravity, &core.frames);
@@ -123,21 +185,23 @@ void step_domains_and_actors(
 	{
 		core::ScopedTimer timer(core.telemetry, core::StepPhase::Soft);
 		for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
-			if (core.has_atmosphere) {
-				const fluid::AirSample air = core.air.sample_air(sb.origin());
-				sb.set_wind(air.wind_velocity, air.density);
+			if (!sb.is_sleeping()) {
+				if (core.has_atmosphere) {
+					const fluid::AirSample air = core.air.sample_air(sb.origin());
+					sb.set_wind(air.wind_velocity, air.density);
+				}
+				(void)sb.prune_dead_pins(core.bodies);
+				sb.refresh_pin_slots(core.bodies);
+				sb.recenter_origin_if_far();
 			}
-			(void)sb.prune_dead_pins(core.bodies);
-			sb.refresh_pin_slots(core.bodies);
-			sb.recenter_origin_if_far();
 			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(sb.origin()).to_vec3f();
 			soft::SoftStepParams sp{dt_sub_f, g_f32};
 			const uint32_t sb_thr = std::max(sb.config().gpu_vertex_threshold, budget.soft_gpu_threshold);
 			gpu::MetalRuntime *sb_gpu =
-				(defer_gpu && budget.should_offload_soft(sb.vertex_count()) && sb.vertex_count() >= sb_thr)
+				(!sb.is_sleeping() && defer_gpu && budget.should_offload_soft(sb.vertex_count()) && sb.vertex_count() >= sb_thr)
 					? core.metal
 					: nullptr;
-			(void)sb.step(sp, &core.scheduler, sb_gpu, &core.bodies);
+			(void)sb.step_if_awake(sp, &core.scheduler, sb_gpu, &core.bodies);
 			if (sb.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
 			}
@@ -154,7 +218,7 @@ void step_domains_and_actors(
 			core::AlignedBuffer<SoftOrderEntry> entries;
 			if (entries.try_reserve(soft_count) == ErrorCode::Ok) {
 				for (std::size_t i = 0u; i < soft_count; ++i) {
-					if (softs[i].vertex_count() == 0u) continue;
+					if (softs[i].is_sleeping() || softs[i].vertex_count() == 0u) continue;
 					spatial::SpaceBounds b = softs[i].aggregate_bounds();
 					if (!b.is_valid()) continue;
 					b.pad(std::max(static_cast<double>(sc_cfg.contact_thickness), 1.5));

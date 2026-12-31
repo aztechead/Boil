@@ -116,15 +116,25 @@ struct ConstraintDesc {
 
 	float break_force = 1.0e30f;   // Newtons (JNT-23)
 	float break_torque = 1.0e30f;  // N*m (JNT-23)
+	float fatigue_threshold_n = 0.0f; // >0 enables cumulative overload integration [0..1]
+	float fatigue_decay_rate = 0.25f; // Overload recovery rate (1/s) when below threshold
+	float yield_force_n = 0.0f;       // >0 caps linear constraint impulse to yield_force_n * dt
+	bool collide_connected = false;
 	bool enabled = true;
 };
 
-/// Last-step solved impulse magnitude, motor mechanical work, and breakage status for a constraint.
+/// Last-step solved impulse magnitude, motor mechanical work, fatigue, yield, and breakage status for a constraint.
 struct ConstraintReaction {
+	math::SimdVec3 linear_impulse_vec = math::SimdVec3::zero();  // N*s (world frame)
+	math::SimdVec3 angular_impulse_vec = math::SimdVec3::zero(); // N*m*s (world frame)
 	float linear_impulse = 0.0f;              // N*s
 	float angular_impulse = 0.0f;             // N*m*s
-	float motor_work_joules = 0.0f;           // Net motor mechanical work over current substep (J)
-	float positive_motor_work_joules = 0.0f;  // Positive motor input work over current substep (J)
+	float motor_work_joules = 0.0f;           // Net motor mechanical work accumulated over step (J)
+	float positive_motor_work_joules = 0.0f;  // Positive motor input work accumulated over step (J)
+	float peak_substep_impulse = 0.0f;        // Peak linear impulse magnitude across substeps (N*s)
+	float overload_fraction = 0.0f;           // Cumulative fatigue overload [0..1]; breaks at >= 1.0f
+	float yield_work_joules = 0.0f;           // Accumulated plastic/dry-friction yield dissipation (J)
+	bool solved = false;                      // True if constraint was active and solved this step
 	bool broken = false;
 };
 

@@ -26,6 +26,9 @@ pub enum SceneKind {
     StressBench
     DiversStress
     ParachuteCluster
+    RocketFracture
+    RoverSoilPlume
+    OrbitalEvaDock
 }
 
 pub fn SceneKind.title(k: SceneKind) -> str {
@@ -43,6 +46,9 @@ pub fn SceneKind.title(k: SceneKind) -> str {
         .StressBench => "11. Live Stress, Thermal & Power Benchmark (Batch Spawn)",
         .DiversStress => "12. Divers Stress (Driftfall Coastal Headland @ 120 Hz)",
         .ParachuteCluster => "13. Parachute Cluster (3 Canopies + 5,000 kg Multi-Part Lander)",
+        .RocketFracture => "14. Multi-Stage Rocket, Atomic Split, Wake & Thermal Ablation",
+        .RoverSoilPlume => "15. 6WD Ackermann Rover, Soil Ruts, Plume Scour & Checkpoint",
+        .OrbitalEvaDock => "16. Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA",
     }
 }
 
@@ -61,6 +67,9 @@ pub fn SceneKind.short_label(k: SceneKind) -> str {
         .StressBench => "11. Stress Bench",
         .DiversStress => "12. Divers Stress",
         .ParachuteCluster => "13. Chute Cluster",
+        .RocketFracture => "14. Rocket & Split",
+        .RoverSoilPlume => "15. Rover & Plume",
+        .OrbitalEvaDock => "16. Orbit & EVA",
     }
 }
 
@@ -79,6 +88,9 @@ pub fn SceneKind.action_label(k: SceneKind) -> str {
         .StressBench => "Burst +Impulse [Space]",
         .DiversStress => "Launch +4 Divers [Space]",
         .ParachuteCluster => "Gust / Re-Drop [Space]",
+        .RocketFracture => "Release / Split [Space]",
+        .RoverSoilPlume => "Rewind Checkpoint [Space]",
+        .OrbitalEvaDock => "Warp / EVA Pulse [Space]",
     }
 }
 
@@ -96,7 +108,10 @@ pub fn scene_at(idx: u32) -> SceneKind {
         9u32 => .SpaceOrbit,
         10u32 => .StressBench,
         11u32 => .DiversStress,
-        _ => .ParachuteCluster,
+        12u32 => .ParachuteCluster,
+        13u32 => .RocketFracture,
+        14u32 => .RoverSoilPlume,
+        _ => .OrbitalEvaDock,
     }
 }
 
@@ -135,6 +150,12 @@ pub enum BodyVisualKind {
     LanderCollar
     LanderPod
     LanderStrut
+    RocketBooster
+    RocketUpper
+    ReentryPod
+    StationHull
+    DockModule
+    OrbitalShip
 }
 
 @derive(Copy)
@@ -455,6 +476,89 @@ pub struct ShowcaseState {
     pub chute_phase: u32
     pub chute_touchdown_frame: u64
     pub chute_finite_ok: bool
+
+    // 14. Multi-Stage Rocket, Atomic Fracture, Wake Occlusion & Thermal Ablation
+    pub rkt_stage_main: BoilHandle
+    pub rkt_payload: BoilHandle
+    pub rkt_clamp_joint: BoilHandle
+    pub rkt_interstage_joint: BoilHandle
+    pub rkt_split_a: BoilHandle
+    pub rkt_split_b: BoilHandle
+    pub rkt_reentry_pod: BoilHandle
+    pub rkt_wake_shield: BoilHandle
+    pub rkt_sh_booster: BoilHandle
+    pub rkt_sh_upper: BoilHandle
+    pub rkt_phase: u32
+    pub rkt_clamp_reaction_n: f32
+    pub rkt_prop_burned_kg: f64
+    pub rkt_alt_m: f64
+    pub rkt_vy_mps: f64
+    pub rkt_split_p_err: f64
+    pub rkt_split_l_err: f64
+    pub rkt_wake_occl: f32
+    pub rkt_wake_exposed: f32
+    pub rkt_thermal: BoilBodyThermalState
+    pub rkt_contact_count: u32
+    pub rkt_contact_energy_j: f32
+    pub rkt_trail_a: Vec<OrbitPt>
+    pub rkt_trail_b: Vec<OrbitPt>
+    pub rkt_reentry_trail: Vec<OrbitPt>
+
+    // 15. 6WD Ackermann Rover, Soil Ruts, Talus, Plume Scour & Binary Checkpoint
+    pub rvr_terrain: BoilHandle
+    pub rvr_water: BoilHandle
+    pub rvr_chassis: BoilHandle
+    pub rvr_vehicle: BoilHandle
+    pub rvr_wheels: Vec<BoilWheelState>
+    pub rvr_base_profile: Vec<f32>
+    pub rvr_cur_profile: Vec<f32>
+    pub rvr_x: f64
+    pub rvr_y: f64
+    pub rvr_z: f64
+    pub rvr_angle: f32
+    pub rvr_ackermann_diff: f32
+    pub rvr_rut_depth: f32
+    pub rvr_pad_cells: u32
+    pub rvr_talus_cells: u32
+    pub rvr_plume_x: f64
+    pub rvr_plume_soil_vol: f32
+    pub rvr_plume_pad_vol: f32
+    pub rvr_plume_water_hit: bool
+    pub rvr_plume_spray_flux: f32
+    pub rvr_plume_last_report: BoilPlumeScourReport
+    pub rvr_ckpt_bytes: Vec<u8>
+    pub rvr_ckpt_hash: u64
+    pub rvr_cur_hash: u64
+    pub rvr_rewind_count: u32
+    pub rvr_rewind_exact: bool
+
+    // 16. Orbital Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA + Spherical Moon
+    pub eva_station: BoilHandle
+    pub eva_dock_module: BoilHandle
+    pub eva_dock_joint: BoilHandle
+    pub eva_dock_locked: bool
+    pub eva_rail_ship: BoilHandle
+    pub eva_rail_warps: u32
+    pub eva_rail_r0: f64
+    pub eva_rail_r_cur: f64
+    pub eva_rail_r_err: f64
+    pub eva_rail_trail: Vec<OrbitPt>
+    pub eva_cabin_ch: BoilHandle
+    pub eva_cabin_state: BoilCharacterStateEx
+    pub eva_cabin_seated: bool
+    pub eva_crouch_ok: bool
+    pub eva_headroom_blocked: bool
+    pub eva_astronaut: BoilHandle
+    pub eva_astro_state: BoilCharacterStateEx
+    pub eva_tether_cable: BoilHandle
+    pub eva_cable_verts: Vec<BoilVec3f>
+    pub eva_tether_max_dist: f64
+    pub eva_moon_terrain: BoilHandle
+    pub eva_moon_ch: BoilHandle
+    pub eva_moon_alt0: f64
+    pub eva_moon_alt_crater: f64
+    pub eva_moon_jump_peak: f64
+    pub eva_station_angle: f32
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {

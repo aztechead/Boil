@@ -463,6 +463,7 @@ uint32_t IslandBuilder::update_island_sleep(
 	const auto lin_vels = bodies.linear_velocities();
 	const auto ang_vels = bodies.angular_velocities();
 	const auto motion_types = bodies.motion_types();
+	const auto can_sleep_flags = bodies.can_sleep_flags();
 	const auto body_frames = bodies.frames();
 	auto sleep_timers = bodies.sleep_timers();
 	auto island_ids = bodies.island_ids();
@@ -478,6 +479,20 @@ uint32_t IslandBuilder::update_island_sleep(
 		}
 		const uint32_t dyn_count = m_island_meta[i].dynamic_count;
 		if (dyn_count == 0u) {
+			continue;
+		}
+		bool any_no_sleep = false;
+		for (uint32_t k = 0u; k < dyn_count; ++k) {
+			const uint32_t slot = m_body_slots[island.body_offset + k];
+			if (slot < can_sleep_flags.size() && can_sleep_flags[slot] == 0u) {
+				any_no_sleep = true;
+				break;
+			}
+		}
+		if (any_no_sleep) {
+			for (uint32_t k = 0u; k < dyn_count; ++k) {
+				sleep_timers[m_body_slots[island.body_offset + k]] = 0.0f;
+			}
 			continue;
 		}
 

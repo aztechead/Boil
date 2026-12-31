@@ -6,6 +6,7 @@
 #include <boil/handles.hpp>
 #include <boil/platform.hpp>
 
+#include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/math_simd.hpp"
 #include "L3_matter/exchange_buffers.hpp"
@@ -47,7 +48,8 @@ struct alignas(16) CompiledContactCold {
 	uint32_t point_count = 0u;
 	uint8_t a_dynamic = 0u;
 	uint8_t b_dynamic = 0u;
-	uint16_t _pad = 0u;
+	uint8_t is_new_mask = 0u; // bit i == 1 when point i started with zero warm-start impulse
+	uint8_t _pad = 0u;
 
 	float initial_vn[kMaxPoints] = {};
 
@@ -74,7 +76,8 @@ struct alignas(16) CompiledContactConstraint {
 	uint32_t point_count = 0u;
 	uint8_t a_dynamic = 0u;
 	uint8_t b_dynamic = 0u;
-	uint16_t _pad = 0u;
+	uint8_t is_new_mask = 0u; // bit i == 1 when point i started with zero warm-start impulse
+	uint8_t _pad = 0u;
 
 	float normal[3] = {0.0f, 1.0f, 0.0f};
 	float k_t_inv_00 = 0.0f;
@@ -110,6 +113,24 @@ struct alignas(16) CompiledContactConstraint {
 	float normal_impulse[kMaxPoints] = {};
 };
 static_assert(sizeof(CompiledContactConstraint) == 288u);
+
+/// Per-contact-point solved telemetry emitted when an output buffer is supplied to write_back_impulses_and_impacts().
+struct SolvedContactRecord {
+	uint32_t slot_a = kInvalidIndex;
+	uint32_t slot_b = kInvalidIndex;
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kDefaultMaterialId;
+	MaterialId material_b = kDefaultMaterialId;
+	matter::SpacePos world_point = matter::SpacePos::origin();
+	math::SimdVec3 world_normal = math::SimdVec3::unit_y();
+	float normal_impulse = 0.0f;
+	float tangent_impulse = 0.0f;
+	float dissipated_energy_j = 0.0f;
+	float penetration_depth = 0.0f;
+	float closing_speed = 0.0f;
+	bool is_new = false;
+};
 
 /// Flat SoA warm-started PGS/TGS contact solver operating directly on LocalSolverBody and ContactManifold spans.
 /// Uses cached world_inv_inertia with zero virtual/function-pointer dispatch tables.
@@ -176,15 +197,17 @@ public:
 		substrate::JobScheduler *scheduler,
 		uint32_t parallel_threshold = 128u) noexcept;
 
-	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting) and emits
-	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`.
+	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting), emits
+	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`, and optionally
+	/// appends one SolvedContactRecord per active contact point (with exact dissipated energy).
 	void write_back_impulses_and_impacts(
 		std::span<const matter::LocalSolverBody> bodies,
 		std::span<spatial::ContactManifold> manifolds,
 		std::span<const CompiledContactConstraint> compiled,
 		float impact_energy_threshold,
 		std::vector<matter::ImpactEvent> &out_impacts,
-		const matter::SpacePos &island_origin = matter::SpacePos::origin()) const noexcept;
+		const matter::SpacePos &island_origin = matter::SpacePos::origin(),
+		core::AlignedBuffer<SolvedContactRecord> *out_contacts = nullptr) const noexcept;
 
 	/// Read-only view of the cold per-manifold array populated by the most recent compile().
 	[[nodiscard]] std::span<const CompiledContactCold> cold_contacts() const noexcept {

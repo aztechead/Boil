@@ -79,8 +79,8 @@ void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 	m_bends = std::move(o.m_bends); m_bends_colored = std::move(o.m_bends_colored);
 	m_bend_lambda = std::move(o.m_bend_lambda); m_bend_color_ranges = std::move(o.m_bend_color_ranges);
 	m_volumes = std::move(o.m_volumes); m_vol_lambda = std::move(o.m_vol_lambda);
-	m_pins = std::move(o.m_pins); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres);
-	m_config = o.m_config; m_origin = o.m_origin; m_origin_vel = o.m_origin_vel;
+	m_pins = std::move(o.m_pins); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres); m_ignored_bodies = std::move(o.m_ignored_bodies);
+	m_config = o.m_config; m_origin = o.m_origin; m_origin_vel = o.m_origin_vel; m_sleeping = o.m_sleeping; o.m_sleeping = false;
 	m_colors_dirty = o.m_colors_dirty; m_bend_colors_dirty = o.m_bend_colors_dirty;
 	m_last_used_gpu = o.m_last_used_gpu; m_gpu_dirty_cpu = o.m_gpu_dirty_cpu; m_last_gpu_ms = o.m_last_gpu_ms;
 	m_gpu = std::move(o.m_gpu); o.m_gpu = GpuState{}; o.m_gpu_dirty_cpu = false;
@@ -94,7 +94,7 @@ void SoftBodySim::clear() noexcept {
 	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
 	m_bends.clear(); m_bends_colored.clear(); m_bend_lambda.clear(); m_bend_color_ranges.clear();
 	m_volumes.clear(); m_vol_lambda.clear();
-	m_pins.clear(); m_tris.clear(); m_spheres.clear();
+	m_pins.clear(); m_tris.clear(); m_spheres.clear(); m_ignored_bodies.clear(); m_sleeping = false;
 	m_colors_dirty = false; m_bend_colors_dirty = false; m_last_used_gpu = false;
 	m_gpu_dirty_cpu = false; m_last_gpu_ms = 0.0;
 	m_gpu.dirty_verts = true; m_gpu.dirty_edges = true; m_gpu.dirty_bends = true; m_gpu.dirty_spheres = true;

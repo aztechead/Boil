@@ -5,6 +5,7 @@
 
 #include "L3_matter/relativity.hpp"
 #include "L4_spatial/swept_ccd.hpp"
+#include "L5_domains/fluid/thermal_heating.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,12 @@ namespace {
 
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdDVec3 mask_angular_dof(math::SimdDVec3 v, uint8_t dof) noexcept {
 	return math::SimdDVec3((dof & matter::kDofRx) ? v.x() : 0.0, (dof & matter::kDofRy) ? v.y() : 0.0, (dof & matter::kDofRz) ? v.z() : 0.0);
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE math::DQuat compose_eff_rot_f64(
+	const math::DQuat &rot, const math::SimdQuat &inertia_rot) noexcept {
+	if (inertia_rot.x() == 0.0f && inertia_rot.y() == 0.0f && inertia_rot.z() == 0.0f) return rot;
+	return (rot * math::DQuat::from_quat_f32(inertia_rot).normalized()).normalized();
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdDVec3 apply_world_inv_inertia_f64(
@@ -144,7 +151,8 @@ void sync_frame_attached_bodies(WorldCore &core) noexcept {
 
 void integrate_rotation_with_rotor(
 	math::DQuat &io_rot, math::SimdDVec3 &io_omega, const math::SimdVec3 &inv_i,
-	uint8_t dof, double dt_sub, const math::SimdDVec3 &internal_ang_mom_local) noexcept {
+	uint8_t dof, double dt_sub, const math::SimdDVec3 &internal_ang_mom_local,
+	const math::SimdQuat &inertia_rot) noexcept {
 	if (dt_sub <= 0.0) return;
 	const uint8_t rot_dofs = static_cast<uint8_t>(dof & matter::kDofRotationMask);
 	if (rot_dofs == 0u) { io_omega = math::SimdDVec3::zero(); return; }
@@ -158,9 +166,12 @@ void integrate_rotation_with_rotor(
 		const double max_i = std::max({ix, iy, iz});
 		const double aspect = (min_i > 0.0) ? (max_i / min_i) : 1.0;
 		const bool has_rotor = (internal_ang_mom_local.length_sq() > 0.0);
-		const math::SimdDVec3 lw = io_rot.inv_rotate(w);
-		const math::SimdDVec3 l_spin0(lw.x() * ix, lw.y() * iy, lw.z() * iz);
-		const math::SimdDVec3 ang_mom = io_rot.rotate(has_rotor ? (l_spin0 + internal_ang_mom_local) : l_spin0);
+		const bool has_irot = (inertia_rot.x() != 0.0f || inertia_rot.y() != 0.0f || inertia_rot.z() != 0.0f);
+		const math::DQuat q_i = has_irot ? math::DQuat::from_quat_f32(inertia_rot).normalized() : math::DQuat::identity();
+		const math::DQuat q_eff0 = has_irot ? (io_rot * q_i).normalized() : io_rot;
+		const math::SimdDVec3 lw = q_eff0.inv_rotate(w);
+		const math::SimdDVec3 l_spin_world0 = q_eff0.rotate(math::SimdDVec3(lw.x() * ix, lw.y() * iy, lw.z() * iz));
+		const math::SimdDVec3 ang_mom = has_rotor ? (l_spin_world0 + io_rot.rotate(internal_ang_mom_local)) : l_spin_world0;
 
 		// Closed-form Poinsot solution for torque-free axisymmetric bodies without internal rotors.
 		if (!has_rotor) {
@@ -177,15 +188,17 @@ void integrate_rotation_with_rotor(
 					: ((sym_axis == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z());
 				const math::DQuat q_space = math::DQuat::from_rotation_vector(w_space * dt_sub);
 				const math::DQuat q_body = math::DQuat::from_rotation_vector(e_a * (wb_mag * dt_sub));
-				io_rot = (q_space * io_rot * q_body).normalized();
-				io_omega = apply_world_inv_inertia_f64(io_rot, inv_i, ang_mom, dof);
+				const math::DQuat q_eff_next = (q_space * q_eff0 * q_body).normalized();
+				io_rot = has_irot ? (q_eff_next * q_i.conjugate()).normalized() : q_eff_next;
+				io_omega = apply_world_inv_inertia_f64(q_eff_next, inv_i, ang_mom, dof);
 				return;
 			}
 		}
 
 		auto solve_omega = [&](const math::DQuat &q) noexcept -> math::SimdDVec3 {
+			const math::DQuat q_eff = has_irot ? (q * q_i).normalized() : q;
 			const math::SimdDVec3 l_spin = has_rotor ? (ang_mom - q.rotate(internal_ang_mom_local)) : ang_mom;
-			return apply_world_inv_inertia_f64(q, inv_i, l_spin, dof);
+			return apply_world_inv_inertia_f64(q_eff, inv_i, l_spin, dof);
 		};
 		auto body_ke = [&](const math::DQuat &q, const math::SimdDVec3 &omega) noexcept -> double {
 			const math::SimdDVec3 l_spin = has_rotor ? (ang_mom - q.rotate(internal_ang_mom_local)) : ang_mom;
@@ -341,6 +354,77 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		}
 	}
 
+	// 2b. Per-body atmospheric stagnation/radiative heating & conservative thermal ablation.
+	if (core.has_atmosphere && dt_sub > 0.0) {
+		const auto pos_col = core.bodies.positions();
+		const auto vel_col = core.bodies.linear_velocities();
+		const auto mt_col = core.bodies.motion_types();
+		const auto inv_m_col = core.bodies.inv_masses();
+		const auto inv_i_col = core.bodies.inv_inertia_diags();
+		const auto thermal_enabled = core.bodies.thermal_enabled_flags();
+		const auto nose_radii = core.bodies.nose_radii_m();
+		const auto thermal_areas = core.bodies.thermal_areas_m2();
+		const auto ablation_temps = core.bodies.ablation_temps_k();
+		const auto heats_of_ablation = core.bodies.heats_of_ablation();
+		const auto specific_heats = core.bodies.specific_heats_j_kg_k();
+		const auto emissivities = core.bodies.emissivities();
+		const auto min_dry_masses = core.bodies.min_dry_masses_kg();
+		auto surface_temps = core.bodies.surface_temps_k();
+		auto dyn_pressures = core.bodies.dynamic_pressures_pa();
+		auto heat_doses = core.bodies.heat_doses_j_m2();
+		auto total_ablated = core.bodies.total_ablated_kg();
+		const auto &atmo = core.air.atmosphere();
+		const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+
+		for (const uint32_t slot : core.bodies.active_slots()) {
+			if (slot >= body_count || mt_col[slot] != kDynamic || thermal_enabled[slot] == 0u) continue;
+			const fluid::AirSample air = core.air.sample_air(pos_col[slot]);
+			const double v_rel = (vel_col[slot] - math::SimdDVec3::from_vec3f(air.wind_velocity)).length();
+			const double q_dyn = 0.5 * static_cast<double>(air.density) * v_rel * v_rel;
+			dyn_pressures[slot] = static_cast<float>(std::isfinite(q_dyn) ? q_dyn : 0.0);
+
+			fluid::ThermalHeatingDesc th_desc{};
+			th_desc.nose_radius_m = nose_radii[slot];
+			th_desc.exposed_area_m2 = thermal_areas[slot];
+			th_desc.ablation_temp_k = ablation_temps[slot];
+			th_desc.heat_of_ablation_j_kg = heats_of_ablation[slot];
+			th_desc.specific_heat_j_kg_k = specific_heats[slot];
+			th_desc.emissivity = emissivities[slot];
+			th_desc.ambient_temp_k = static_cast<double>(air.temperature_k);
+			th_desc.gamma = atmo.adiabatic_index;
+			th_desc.gas_constant_r = atmo.gas_constant_r;
+			th_desc.radiative_coeff = fluid::kTauberSuttonEarthRadiativeCoeff;
+			th_desc.enable_ablation = (heats_of_ablation[slot] > 0.0f);
+
+			const matter::ThermalLoad load = fluid::evaluate_atmospheric_heating(
+				th_desc, static_cast<double>(air.density), v_rel,
+				static_cast<double>(air.speed_of_sound), surface_temps[slot], dt_sub, slot);
+			surface_temps[slot] = load.surface_temp_k;
+			heat_doses[slot] += static_cast<float>(static_cast<double>(load.heat_flux_w_m2) * dt_sub);
+
+			if (load.ablated_mass_kg > 0.0f && inv_m_col[slot] > 0.0f) {
+				const double old_m = 1.0 / static_cast<double>(inv_m_col[slot]);
+				const double min_m = std::max(1.0e-5, static_cast<double>(min_dry_masses[slot]));
+				if (old_m > min_m) {
+					const double dm = std::min(static_cast<double>(load.ablated_mass_kg), old_m - min_m);
+					const double new_m = old_m - dm;
+					if (dm > 0.0 && new_m >= min_m && new_m < old_m) {
+						const float ratio = static_cast<float>(new_m / old_m);
+						const math::SimdVec3 ii = inv_i_col[slot];
+						const math::SimdVec3 new_i(
+							(ii.x() > 0.0f) ? ((1.0f / ii.x()) * ratio) : 1.0f,
+							(ii.y() > 0.0f) ? ((1.0f / ii.y()) * ratio) : 1.0f,
+							(ii.z() > 0.0f) ? ((1.0f / ii.z()) * ratio) : 1.0f);
+						const BodyHandle bh = core.bodies.handle_at_slot(slot);
+						if (core.bodies.set_mass_properties_conserving_momentum(bh, static_cast<float>(new_m), new_i).ok()) {
+							total_ablated[slot] += static_cast<float>(dm);
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// 3. Prepare Verlet gravity and free-body flag buffers.
 	if (core.scratch_verlet_grav.try_resize(body_count) == ErrorCode::Ok) {
 		std::fill(core.scratch_verlet_grav.begin(), core.scratch_verlet_grav.end(), math::SimdDVec3::zero());
@@ -358,6 +442,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	auto torques = core.bodies.torques();
 	const auto inv_masses = core.bodies.inv_masses();
 	const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto inertia_rots = core.bodies.inertia_rots();
 	const auto lin_damps = core.bodies.linear_dampings();
 	const auto ang_damps = core.bodies.angular_dampings();
 	const auto mtypes = core.bodies.motion_types();
@@ -407,13 +492,14 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		if (s < verlet_grav.size()) verlet_grav[s] = g_acc;
 
 		math::SimdDVec3 ext_torque = torques[s];
+		const math::DQuat q_eff = compose_eff_rot_f64(rotations[s], inertia_rots[s]);
 		if (has_grav_sources) {
 			const math::SimdVec3 ii = inv_inertias[s];
 			const math::SimdDVec3 inertia_diag(
 				ii.x() > 0.0f ? (1.0 / static_cast<double>(ii.x())) : 0.0,
 				ii.y() > 0.0f ? (1.0 / static_cast<double>(ii.y())) : 0.0,
 				ii.z() > 0.0f ? (1.0 / static_cast<double>(ii.z())) : 0.0);
-			ext_torque += mask_angular_dof(core.gravity.gravity_gradient_torque(positions[s], rotations[s], inertia_diag), dof);
+			ext_torque += mask_angular_dof(core.gravity.gravity_gradient_torque(positions[s], q_eff, inertia_diag), dof);
 		}
 
 		const double inv_m = static_cast<double>(inv_masses[s]);
@@ -439,7 +525,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			lin_vels[s] = mask_linear_dof(lin_vels[s] * lin_damp + (g_acc + f_acc) * dt_sub, dof);
 		}
 
-		const math::SimdDVec3 ang_acc = apply_world_inv_inertia_f64(rotations[s], inv_inertias[s], ext_torque, dof);
+		const math::SimdDVec3 ang_acc = apply_world_inv_inertia_f64(q_eff, inv_inertias[s], ext_torque, dof);
 		const double ad = static_cast<double>(ang_damps[s]);
 		const double ang_damp = (ad > 0.0) ? std::exp(-ad * dt_sub) : 1.0;
 		ang_vels[s] = mask_angular_dof(ang_vels[s] * ang_damp + ang_acc * dt_sub, dof);
@@ -509,6 +595,7 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 	auto ang_vels = core.bodies.angular_velocities();
 	const auto inv_masses = core.bodies.inv_masses();
 	const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto inertia_rots = core.bodies.inertia_rots();
 	const auto internal_ang_moms = core.bodies.internal_ang_moms();
 	const auto dofs = core.bodies.dof_masks();
 	const auto mtypes = core.bodies.motion_types();
@@ -543,7 +630,7 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 			staged_flags[slot] = 1u;
 		}
 		const math::SimdDVec3 l_int = (slot < internal_ang_moms.size()) ? internal_ang_moms[slot] : math::SimdDVec3::zero();
-		integrate_rotation_with_rotor(rotations[slot], ang_vels[slot], inv_inertias[slot], dof, dt_sub, l_int);
+		integrate_rotation_with_rotor(rotations[slot], ang_vels[slot], inv_inertias[slot], dof, dt_sub, l_int, inertia_rots[slot]);
 	}
 }
 

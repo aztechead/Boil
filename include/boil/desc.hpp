@@ -137,6 +137,12 @@ struct BodyDesc {
 	uint8_t min_substeps = 0u;
 	Vec3d internal_angular_momentum = Vec3d::zero();
 	float initial_surface_temp_k = 293.15f;
+	bool can_sleep = true;
+	bool is_sensor = false;
+	uint32_t collision_group = 0u;
+	uint32_t collision_subgroup = 0u;
+	uint32_t solid_id = 0u;
+	uint32_t part_tag = 0u;
 };
 
 enum class JointKind : uint8_t {
@@ -208,6 +214,10 @@ struct JointDesc {
 	float secondary_motor_kp = 0.0f;
 	float secondary_motor_kd = 0.0f;
 	float secondary_motor_max_effort = 1.0e20f;
+	float fatigue_threshold_n = 0.0f;
+	float fatigue_decay_rate = 0.25f;
+	float yield_force_n = 0.0f;
+	bool collide_connected = false;
 };
 
 struct JointReactionReport {
@@ -216,6 +226,12 @@ struct JointReactionReport {
 	bool broken = false;
 	float motor_work_joules = 0.0f;
 	float positive_motor_work_joules = 0.0f;
+	Vec3f linear_impulse_vec{};
+	Vec3f angular_impulse_vec{};
+	float peak_substep_impulse = 0.0f;
+	float overload_fraction = 0.0f;
+	float yield_work_joules = 0.0f;
+	bool solved = false;
 };
 
 struct CompoundChildDesc {
@@ -274,6 +290,12 @@ struct AtmosphereDesc {
 	WorldPos wake_origin{};
 	float wake_cell_size = 2.0f;
 	uint32_t wake_dim = 64u;
+	float gust_strength = 0.0f;
+	float gust_frequency_hz = 0.15f;
+	double gas_constant_r = 287.058;
+	double temperature_k = 288.15;
+	double adiabatic_index = 1.4;
+	double sea_level_pressure = 101325.0;
 };
 
 struct AeroSurfaceDesc {
@@ -321,6 +343,13 @@ struct CharacterStateReport {
 	CharacterGroundState ground_state = CharacterGroundState::InAir;
 	BodyHandle support_body = BodyHandle::invalid();
 	bool walked_stairs = false;
+	WorldPos ground_point{};
+	Vec3d ground_velocity{};
+	MaterialId ground_material = kDefaultMaterialId;
+	float hardest_impact_speed = 0.0f;
+	Vec3f reaction_impulse{};
+	bool zero_g = false;
+	bool seated = false;
 };
 
 enum class VehicleKind : uint8_t {
@@ -346,6 +375,8 @@ struct WheelDesc {
 	bool is_driven = true;
 	bool is_steerable = false;
 	float contact_width = 0.0f;
+	bool is_handbraked = true;
+	float steer_scale = 1.0f;
 };
 
 struct VehicleDesc {
@@ -353,6 +384,12 @@ struct VehicleDesc {
 	BodyHandle chassis = BodyHandle::invalid();
 	float max_drive_torque = 1800.0f;
 	CollisionMask suspension_mask = kAllLayersMask;
+	bool enable_ackermann = true;
+	float fixed_axle_z_ref = 0.0f;
+	bool auto_fixed_axle = true;
+	bool enable_abs = false;
+	float abs_slip_threshold = 0.22f;
+	float bekker_compaction_resistance = 0.0f;
 };
 
 struct VehicleInputDesc {
@@ -424,6 +461,85 @@ struct AirSampleReport {
 	float speed_of_sound = 0.0f;
 	Vec3f wind_velocity{};
 	float temperature_k = 288.15f;
+};
+
+struct ContactEventReport {
+	BodyHandle body_a = BodyHandle::invalid();
+	BodyHandle body_b = BodyHandle::invalid();
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kDefaultMaterialId;
+	MaterialId material_b = kDefaultMaterialId;
+	WorldPos world_point{};
+	Vec3f world_normal{};
+	float normal_impulse = 0.0f;
+	float tangent_impulse = 0.0f;
+	float dissipated_energy_j = 0.0f;
+	float penetration_depth = 0.0f;
+	float closing_speed = 0.0f;
+	bool is_sensor = false;
+	bool is_new = false;
+};
+
+struct OverlapHitReport {
+	BodyHandle body = BodyHandle::invalid();
+	SubShapeId sub_shape = SubShapeId::empty();
+	MaterialId material = kDefaultMaterialId;
+	WorldPos point{};
+	Vec3f normal{};
+	float penetration = 0.0f;
+};
+
+struct ClosestPointReport {
+	bool hit = false;
+	double distance = 0.0;
+	BodyHandle body = BodyHandle::invalid();
+	SubShapeId sub_shape = SubShapeId::empty();
+	MaterialId material = kDefaultMaterialId;
+	WorldPos point{};
+	Vec3f normal{};
+};
+
+struct BodyThermalStateReport {
+	float surface_temp_k = 293.15f;
+	float dynamic_pressure_pa = 0.0f;
+	float heat_dose_j_m2 = 0.0f;
+	float total_ablated_kg = 0.0f;
+};
+
+struct SplitBodyReport {
+	BodyHandle child_a = BodyHandle::invalid();
+	BodyHandle child_b = BodyHandle::invalid();
+};
+
+struct PlumeScourReport {
+	bool hit = false;
+	bool hit_water = false;
+	WorldPos impact_point{};
+	float impact_distance_m = 0.0f;
+	float impingement_pressure_pa = 0.0f;
+	float submerged_depth_m = 0.0f;
+	float spray_flux_kg_s = 0.0f;
+	float eroded_volume_m3 = 0.0f;
+};
+
+struct KeplerElementsReport {
+	double semi_major_axis = 0.0;
+	double eccentricity = 0.0;
+	double inclination_rad = 0.0;
+	double periapsis_r = 0.0;
+	double apoapsis_r = 0.0;
+	double period_s = 0.0;
+	double specific_energy = 0.0;
+};
+
+struct FrozenCoastReport {
+	WorldPos primary_pos{};
+	Vec3d primary_vel{};
+	Vec3d rel_pos{};
+	Vec3d rel_vel{};
+	Quatd rotation = Quatd::identity();
+	Vec3d angular_velocity{};
 };
 
 } // namespace boil

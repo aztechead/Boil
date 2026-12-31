@@ -633,7 +633,8 @@ void ContactSolver::write_back_impulses_and_impacts(
 	std::span<const CompiledContactConstraint> compiled,
 	float impact_energy_threshold,
 	std::vector<matter::ImpactEvent> &out_impacts,
-	const matter::SpacePos &island_origin) const noexcept
+	const matter::SpacePos &island_origin,
+	core::AlignedBuffer<SolvedContactRecord> *out_contacts) const noexcept
 {
 	const uint32_t manifold_count = static_cast<uint32_t>(manifolds.size());
 	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
@@ -656,6 +657,13 @@ void ContactSolver::write_back_impulses_and_impacts(
 		const float inv_count = kInvCountLut[count];
 		const float t1_share = c.tangent1_impulse * inv_count;
 		const float t2_share = c.tangent2_impulse * inv_count;
+		const float t_share_mag = std::hypot(t1_share, t2_share);
+		const uint32_t slot_a = (c.local_a < body_count && bodies[c.local_a].body_slot != kInvalidIndex)
+			? bodies[c.local_a].body_slot : c.local_a;
+		const uint32_t slot_b = (c.local_b < body_count && bodies[c.local_b].body_slot != kInvalidIndex)
+			? bodies[c.local_b].body_slot : c.local_b;
+		const math::SimdVec3 normal = math::SimdVec3::load3(c.normal);
+		const math::SimdVec3 base_offset = (m.base_origin - island_origin).to_vec3f();
 
 		float total_normal_impulse = 0.0f;
 		float max_approach_vn = 0.0f;
@@ -665,6 +673,33 @@ void ContactSolver::write_back_impulses_and_impacts(
 			m.points[i].tangent2_impulse = t2_share;
 			total_normal_impulse += c.normal_impulse[i];
 			max_approach_vn = std::max(max_approach_vn, -cold.initial_vn[i]);
+			if (out_contacts != nullptr && c.normal_impulse[i] > 0.0f && c.local_a < body_count && c.local_b < body_count) {
+				const matter::LocalSolverBody &ba = bodies[c.local_a];
+				const matter::LocalSolverBody &bb = bodies[c.local_b];
+				const math::SimdVec3 ra = ba.rot.rotate(math::SimdVec3::load3(cold.r_a_local[i]));
+				const math::SimdVec3 rb = bb.rot.rotate(math::SimdVec3::load3(cold.r_b_local[i]));
+				const math::SimdVec3 va_after = ba.vel + math::SimdVec3::cross(ba.omega, ra);
+				const math::SimdVec3 vb_after = bb.vel + math::SimdVec3::cross(bb.omega, rb);
+				const float vn_after = math::SimdVec3::dot(vb_after - va_after, normal);
+				const float u_before = -cold.initial_vn[i];
+				const math::SimdVec3 pt_rel = (m.points[i].local_a + m.points[i].local_b) * 0.5f + base_offset;
+				SolvedContactRecord rec{};
+				rec.slot_a = slot_a;
+				rec.slot_b = slot_b;
+				rec.sub_shape_a = m.sub_a;
+				rec.sub_shape_b = m.sub_b;
+				rec.material_a = kDefaultMaterialId;
+				rec.material_b = kDefaultMaterialId;
+				rec.world_point = island_origin.translated(math::SimdDVec3::from_vec3f(pt_rel));
+				rec.world_normal = normal;
+				rec.normal_impulse = c.normal_impulse[i];
+				rec.tangent_impulse = t_share_mag;
+				rec.dissipated_energy_j = 0.5f * c.normal_impulse[i] * std::max(0.0f, u_before - vn_after);
+				rec.penetration_depth = m.points[i].penetration;
+				rec.closing_speed = std::max(0.0f, u_before);
+				rec.is_new = (cold.is_new_mask & static_cast<uint8_t>(1u << i)) != 0u;
+				(void)out_contacts->try_push_back(rec);
+			}
 		}
 
 		if (total_normal_impulse <= 0.0f || max_approach_vn <= 0.0f) {
@@ -676,12 +711,7 @@ void ContactSolver::write_back_impulses_and_impacts(
 			continue;
 		}
 
-		const uint32_t slot_a = (c.local_a < body_count && bodies[c.local_a].body_slot != kInvalidIndex)
-			? bodies[c.local_a].body_slot : c.local_a;
-		const uint32_t slot_b = (c.local_b < body_count && bodies[c.local_b].body_slot != kInvalidIndex)
-			? bodies[c.local_b].body_slot : c.local_b;
 		const bool b_is_impactor = (c.a_dynamic == 0u && c.b_dynamic != 0u);
-		const math::SimdVec3 normal = math::SimdVec3::load3(c.normal);
 		const math::SimdVec3 friction_pt = math::SimdVec3::load3(cold.friction_point);
 
 		matter::ImpactEvent ev{};

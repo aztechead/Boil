@@ -166,6 +166,9 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 		c.inv_k_n[i] = (k_n > kMinEffectiveMass) ? (1.0f / k_n) : 0.0f;
 		c.restitution_bias[i] = rest_bias;
 		c.normal_impulse[i] = std::max(0.0f, src.normal_impulse);
+		if (src.normal_impulse <= 0.0f) {
+			cold.is_new_mask |= static_cast<uint8_t>(1u << i);
+		}
 
 		inv_rot_a.rotate(ra).store3(cold.r_a_local[i]);
 		inv_rot_b.rotate(rb).store3(cold.r_b_local[i]);
@@ -278,7 +281,10 @@ void ContactSolver::update_world_inv_inertia(matter::LocalSolverBody &body) noex
 		body.world_inv_inertia = math::SimdMat44::zero();
 		return;
 	}
-	const math::SimdMat44 rot = math::SimdMat44::from_quat(body.rot);
+	const math::SimdQuat q_eff = (body.inertia_rot.x() == 0.0f && body.inertia_rot.y() == 0.0f && body.inertia_rot.z() == 0.0f)
+		? body.rot
+		: (body.rot * body.inertia_rot).normalized();
+	const math::SimdMat44 rot = math::SimdMat44::from_quat(q_eff);
 	const math::SimdVec3 d = body.inv_inertia_diag;
 	const math::SimdMat44 scaled(
 		(math::SimdVec3(rot.c[0]) * d.x()).to_vec4(0.0f),

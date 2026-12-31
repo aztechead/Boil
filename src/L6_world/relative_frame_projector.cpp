@@ -69,12 +69,18 @@ matter::LocalSolverBody RelativeFrameProjector::project_body(
 
 	if (mtype == static_cast<uint8_t>(matter::MotionType::Dynamic)) {
 		const math::SimdVec3 inv_i = bodies.inv_inertia_diags()[body_slot];
+		const math::SimdQuat i_rot = bodies.inertia_rots()[body_slot];
+		const math::SimdQuat q_eff = (i_rot.x() == 0.0f && i_rot.y() == 0.0f && i_rot.z() == 0.0f)
+			? rot_f32
+			: (rot_f32 * i_rot).normalized();
 		out.grav_delta_v = mask_linear_dof(grav_delta_v, dof).to_vec3f();
+		out.inertia_rot = i_rot;
 		out.inv_inertia_diag = inv_i;
 		out.inv_mass = bodies.inv_masses()[body_slot];
-		out.world_inv_inertia = compute_world_inv_inertia(rot_f32, inv_i);
+		out.world_inv_inertia = compute_world_inv_inertia(q_eff, inv_i);
 	} else {
 		out.grav_delta_v = math::SimdVec3::zero();
+		out.inertia_rot = math::SimdQuat::identity();
 		out.inv_inertia_diag = math::SimdVec3::zero();
 		out.inv_mass = 0.0f;
 		out.world_inv_inertia = math::SimdMat44::zero();

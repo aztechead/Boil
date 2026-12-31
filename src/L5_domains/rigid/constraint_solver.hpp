@@ -117,8 +117,15 @@ struct ConstraintEntry {
 	DualAxisConstraintPart dual{};
 	float cached_length = 0.0f;
 	float unwrapped_angle = 0.0f;
+	float last_dt = 0.0f;
+	float motor_work_base = 0.0f;
+	float pos_motor_work_base = 0.0f;
+	float substep_motor_work = 0.0f;
+	float yield_work_base = 0.0f;
 	bool initialized = false;
 	bool has_unwrapped_angle = false;
+	bool reaction_accumulating = false;
+	bool yielded = false;
 	void reset_impulses() noexcept;
 };
 
@@ -137,6 +144,13 @@ public:
 		const ConstraintEntry *e = m_entries.find(h);
 		return (e != nullptr) ? &e->reaction : nullptr;
 	}
+	void begin_step_reactions() noexcept;
+	bool set_enabled(ConstraintHandle h, bool enabled) noexcept;
+	[[nodiscard]] bool is_enabled(ConstraintHandle h) const noexcept;
+	bool set_motor(ConstraintHandle h, MotorMode mode, float target, float max_effort) noexcept;
+	bool set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept;
+	bool rebind(ConstraintHandle h, uint32_t new_a, math::SimdVec3 new_local_pos_a, uint32_t new_b, math::SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept;
+	[[nodiscard]] bool has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept;
 	[[nodiscard]] ConstraintEntry *find(ConstraintHandle handle) noexcept { return m_entries.find(handle); }
 	[[nodiscard]] const ConstraintEntry *find(ConstraintHandle handle) const noexcept { return m_entries.find(handle); }
 	[[nodiscard]] std::span<ConstraintEntry> dense_span() noexcept { return m_entries.dense_span(); }
@@ -152,6 +166,7 @@ private:
 /// Stateless constraint solver executing all 12 joint types on island-local `LocalSolverBody` spans.
 class BOIL_EXPORT ConstraintSolver {
 public:
+	static void begin_step_reactions(std::span<ConstraintEntry> entries) noexcept;
 	static void setup_velocity_constraints(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, float dt) noexcept;
 	static void warm_start(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
 	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept;
@@ -180,6 +195,11 @@ void solve_limit_axis_pos(matter::LocalSolverBody &a, const math::SimdVec3 &r1u,
 void solve_limit_angle_pos(matter::LocalSolverBody &a, matter::LocalSolverBody &b, const math::SimdVec3 &axis, float val, float lo, float hi, float baumgarte, bool wrap_eq = false) noexcept;
 void setup_ext_constraint(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept;
 void solve_ext_position(matter::LocalSolverBody &a, matter::LocalSolverBody &b, ConstraintEntry &e, float baumgarte) noexcept;
+void update_reaction(ConstraintEntry &e) noexcept;
+void apply_yield_setup(ConstraintEntry &e, float dt) noexcept;
+bool solve_point_yield(PointConstraintPart &p, matter::LocalSolverBody &a, matter::LocalSolverBody &b, float max_imp, bool &out_yielded) noexcept;
+void update_yield_work(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, ConstraintEntry &e) noexcept;
+bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept;
 } // namespace detail
 
 } // namespace boil::rigid

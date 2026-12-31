@@ -5,16 +5,13 @@
 
 #include "L6_world/step_pipeline.hpp"
 #include "L6_world/world_impl.hpp"
+#include "world_impl_private.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <new>
 
 namespace boil {
-
-struct World::Impl {
-	world::WorldCore *core = nullptr;
-};
 
 World::World(Impl *impl) noexcept : m_impl(impl) {}
 

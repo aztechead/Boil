@@ -95,7 +95,36 @@ public:
 		BodyHandle body, float new_mass, Vec3f new_inertia_diag, Vec3d com_shift_local = Vec3d::zero()) noexcept;
 	[[nodiscard]] Result<double> get_body_proper_time(BodyHandle body) const noexcept;
 	[[nodiscard]] Result<float> get_body_surface_temp_k(BodyHandle body) const noexcept;
+	[[nodiscard]] Result<BodyThermalStateReport> get_body_thermal_state(BodyHandle body) const noexcept;
+	[[nodiscard]] Result<Vec3d> get_body_internal_angular_momentum(BodyHandle body) const noexcept;
+	Result<void> set_body_motion_type(
+		BodyHandle body, MotionType motion_type, float mass_if_dynamic = 1.0f, Vec3f inertia_if_dynamic = Vec3f{1.0f, 1.0f, 1.0f}) noexcept;
+	Result<void> set_body_shape(BodyHandle body, ShapeHandle shape) noexcept;
+	Result<void> set_body_active(BodyHandle body, bool active) noexcept;
+	[[nodiscard]] bool is_body_active(BodyHandle body) const noexcept;
+	Result<void> set_body_can_sleep(BodyHandle body, bool can_sleep) noexcept;
+	Result<void> set_body_dof_mask(BodyHandle body, uint8_t dof_mask) noexcept;
+	Result<void> set_body_inertia_tensor_3x3(
+		BodyHandle body, float ixx, float iyy, float izz, float ixy, float ixz, float iyz) noexcept;
+	Result<void> set_body_thermal_ablation(
+		BodyHandle body, bool enabled, float nose_radius_m, float area_m2, float ablation_temp_k,
+		float heat_of_ablation, float specific_heat = 900.0f, float emissivity = 0.85f, float min_dry_mass_kg = 1.0f) noexcept;
+	Result<void> eject_body_mass(
+		BodyHandle body, double mass_kg, Vec3d local_offset, Vec3d exhaust_vel_world) noexcept;
+	Result<void> capture_body_mass(
+		BodyHandle body, double mass_kg, Vec3d local_offset, Vec3d packet_vel_world) noexcept;
+	[[nodiscard]] Result<SplitBodyReport> split_body_conserving_momentum(
+		BodyHandle parent, double mass_fraction_a, Vec3d local_offset_a,
+		Vec3d separation_impulse_world = Vec3d::zero(),
+		ShapeHandle shape_a = ShapeHandle::invalid(), ShapeHandle shape_b = ShapeHandle::invalid()) noexcept;
+	Result<void> weld_bodies_conserving_momentum(
+		BodyHandle body_a, BodyHandle body_b, ShapeHandle welded_shape = ShapeHandle::invalid()) noexcept;
+	uint32_t destroy_bodies_batch(std::span<const BodyHandle> bodies, bool quiet_no_wake = false) noexcept;
+	void optimize_broadphase() noexcept;
+	[[nodiscard]] uint32_t drain_contact_events(std::span<ContactEventReport> out_events) noexcept;
 	[[nodiscard]] uint64_t state_hash() const noexcept;
+	[[nodiscard]] Result<uint32_t> export_checkpoint(std::span<uint8_t> out_bytes) const noexcept;
+	Result<void> import_checkpoint(std::span<const uint8_t> in_bytes) noexcept;
 
 	// ---- Constraints (All 12 Joint Types) ----
 
@@ -104,6 +133,13 @@ public:
 	[[nodiscard]] uint32_t joint_count() const noexcept;
 	[[nodiscard]] bool is_joint_broken(ConstraintHandle joint) const noexcept;
 	[[nodiscard]] Result<JointReactionReport> get_joint_reaction(ConstraintHandle joint) const noexcept;
+	Result<void> set_joint_enabled(ConstraintHandle joint, bool enabled) noexcept;
+	[[nodiscard]] bool is_joint_enabled(ConstraintHandle joint) const noexcept;
+	Result<void> set_joint_motor(ConstraintHandle joint, JointMotorMode mode, float target, float max_effort) noexcept;
+	Result<void> set_joint_limits(ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept;
+	Result<void> rebind_joint(
+		ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
+		BodyHandle new_b, Vec3f new_local_pos_b, bool preserve_warm_start = true) noexcept;
 
 	// ---- Deformable Terrain (HeightField + Optional Volumetric SDF) ----
 
@@ -115,6 +151,30 @@ public:
 	[[nodiscard]] Result<float> sample_terrain_height(TerrainHandle terrain, double world_x, double world_z) const noexcept;
 	[[nodiscard]] Result<double> sample_terrain_height(TerrainHandle terrain, const WorldPos &world_pos) const noexcept;
 	[[nodiscard]] uint64_t terrain_revision(TerrainHandle terrain) const noexcept;
+	[[nodiscard]] Result<uint32_t> relax_terrain_talus(
+		TerrainHandle terrain, const WorldPos &center, float radius_m, uint32_t iterations = 4u) noexcept;
+	[[nodiscard]] Result<uint32_t> apply_terrain_level_pad(
+		TerrainHandle terrain, const WorldPos &center, float radius_m, float blend_width_m,
+		float target_height_m, bool harden_pad = true) noexcept;
+	Result<void> carve_terrain_rut(
+		TerrainHandle terrain, const WorldPos &contact_world, float wheel_width_m, float sinkage_m) noexcept;
+	[[nodiscard]] Result<PlumeScourReport> evaluate_plume_scour(
+		TerrainHandle terrain, const WorldPos &nozzle_world, Vec3f plume_dir_unit,
+		float thrust_n, float nozzle_exit_radius, float dt, bool carve_terrain = true) noexcept;
+	[[nodiscard]] Result<uint32_t> export_terrain_edit_log(TerrainHandle terrain, std::span<uint8_t> out_bytes) const noexcept;
+	Result<void> replay_terrain_edit_log(TerrainHandle terrain, std::span<const uint8_t> in_bytes) noexcept;
+	[[nodiscard]] Result<TerrainHandle> create_spherical_terrain(
+		const WorldPos &center, double radius_m, uint32_t face_res, MaterialId material = kDefaultMaterialId) noexcept;
+	[[nodiscard]] Result<double> sample_spherical_terrain_altitude(
+		TerrainHandle terrain, const WorldPos &world_pos) const noexcept;
+	[[nodiscard]] Result<CraterReport> apply_spherical_terrain_crater(
+		TerrainHandle terrain, const WorldPos &world_point, float kinetic_energy_j, float footprint_radius) noexcept;
+	[[nodiscard]] float evaluate_wake_occlusion(BodyHandle target, Vec3f flow_dir_world) const noexcept;
+	[[nodiscard]] Result<FrozenCoastReport> freeze_body_to_rails(
+		BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel) const noexcept;
+	Result<void> thaw_body_from_rails(
+		BodyHandle body, const FrozenCoastReport &state, double dt, double mu_gm,
+		const WorldPos &primary_pos_end, Vec3d primary_vel_end) noexcept;
 
 	// ---- 2-Way Air & Water Fluid Media ----
 
@@ -137,6 +197,9 @@ public:
 	[[nodiscard]] Result<SoftBodyHandle> create_cloth_grid(
 		const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass,
 		bool pin_top_corners = true, bool horizontal_xz = false) noexcept;
+	[[nodiscard]] Result<SoftBodyHandle> create_cable_soft_body(
+		const WorldPos &origin, uint32_t num_verts, Vec3f start_local, Vec3f end_local,
+		float total_mass, float stretch_compliance = 0.0f, float bend_compliance = 0.05f, bool tension_only = true) noexcept;
 	[[nodiscard]] Result<uint32_t> soft_body_vertex_count(SoftBodyHandle sb) const noexcept;
 	Result<void> set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
 	Result<void> pin_soft_body_vertex(
@@ -148,6 +211,11 @@ public:
 		SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
 		float drag_coeff, float linear_damping, uint32_t substeps = 0u, uint32_t iterations = 0u) noexcept;
 	Result<void> set_soft_body_velocity(SoftBodyHandle sb, Vec3f velocity) noexcept;
+	Result<void> set_soft_body_sleeping(SoftBodyHandle sb, bool sleeping) noexcept;
+	[[nodiscard]] bool is_soft_body_sleeping(SoftBodyHandle sb) const noexcept;
+	Result<void> add_soft_body_ignored_body(SoftBodyHandle sb, BodyHandle body) noexcept;
+	[[nodiscard]] Result<uint32_t> detach_soft_body_pins(SoftBodyHandle sb, BodyHandle body) noexcept;
+	Result<void> set_soft_tether_rest_length(SoftBodyHandle sb, uint32_t pin_index, float new_rest_len) noexcept;
 	[[nodiscard]] Result<WorldPos> get_soft_body_origin(SoftBodyHandle sb) const noexcept;
 	[[nodiscard]] Result<uint32_t> get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept;
 	Result<void> apply_soft_body_impulse(SoftBodyHandle sb, uint32_t vertex, Vec3f impulse) noexcept;
@@ -164,6 +232,17 @@ public:
 	Result<void> jump_character(CharacterHandle ch, double jump_speed) noexcept;
 	[[nodiscard]] Result<WorldPos> get_character_position(CharacterHandle ch) const noexcept;
 	[[nodiscard]] Result<CharacterStateReport> get_character_state(CharacterHandle ch) const noexcept;
+	Result<void> apply_character_impulse(CharacterHandle ch, Vec3d impulse) noexcept;
+	Result<void> apply_character_force(CharacterHandle ch, Vec3d force) noexcept;
+	Result<void> set_character_mass(CharacterHandle ch, float mass_kg) noexcept;
+	Result<void> set_character_up(CharacterHandle ch, Vec3f up_unit, bool use_override) noexcept;
+	Result<void> set_character_zero_g(CharacterHandle ch, bool zero_g) noexcept;
+	Result<void> set_character_frame(CharacterHandle ch, BodyHandle ref_body, bool seated, bool preserve_world_pose = true) noexcept;
+	Result<void> detach_character_frame(CharacterHandle ch) noexcept;
+	[[nodiscard]] Result<bool> set_character_shape(CharacterHandle ch, float half_height, float radius) noexcept;
+	Result<void> set_character_ignored_bodies(CharacterHandle ch, std::span<const BodyHandle> bodies) noexcept;
+	Result<void> solve_character_tether(
+		CharacterHandle ch, BodyHandle anchor_body, Vec3f local_anchor, float max_length, float compliance, double dt) noexcept;
 	bool destroy_character(CharacterHandle ch) noexcept;
 
 	[[nodiscard]] Result<VehicleHandle> create_vehicle(const VehicleDesc &desc, std::span<const WheelDesc> wheels) noexcept;
@@ -179,8 +258,21 @@ public:
 
 	[[nodiscard]] RayHitReport ray_cast(
 		const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;
+	[[nodiscard]] uint32_t ray_cast_all(
+		const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter,
+		std::span<RayHitReport> out_hits) const noexcept;
+	[[nodiscard]] RayHitReport shape_cast_capsule(
+		const WorldPos &origin, Quatd rotation, float half_height, float radius, Vec3d displacement,
+		const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;
 	[[nodiscard]] uint32_t overlap_sphere(
 		const WorldPos &center, double radius, const QueryFilterDesc &filter, std::span<BodyHandle> out_bodies) const noexcept;
+	[[nodiscard]] uint32_t overlap_sphere_detailed(
+		const WorldPos &center, double radius, const QueryFilterDesc &filter, std::span<OverlapHitReport> out_hits) const noexcept;
+	[[nodiscard]] uint32_t overlap_capsule(
+		const WorldPos &a, const WorldPos &b, double radius, const QueryFilterDesc &filter,
+		std::span<OverlapHitReport> out_hits) const noexcept;
+	[[nodiscard]] ClosestPointReport closest_point(
+		const WorldPos &probe, double max_radius, const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;
 
 	// ---- Internal Implementation Handle (opaque to public callers) ----
 	struct Impl;

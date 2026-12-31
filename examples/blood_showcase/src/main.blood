@@ -88,6 +88,9 @@ fn register_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 45u32 }, nom, Msg.SelectScene { kind: .StressBench })
     v.key(.Char { ch: 61u32 }, nom, Msg.SelectScene { kind: .DiversStress }) // =
     v.key(.Char { ch: 93u32 }, nom, Msg.SelectScene { kind: .ParachuteCluster }) // ]
+    v.key(.Char { ch: 44u32 }, nom, Msg.SelectScene { kind: .RocketFracture }) // ,
+    v.key(.Char { ch: 46u32 }, nom, Msg.SelectScene { kind: .RoverSoilPlume }) // .
+    v.key(.Char { ch: 47u32 }, nom, Msg.SelectScene { kind: .OrbitalEvaDock }) // /
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
@@ -141,12 +144,12 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (13 scenes + controls) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (16 scenes + controls) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-                v.text("lbl_sc", "SCENES (1-9, 0, -, =, ])", sub_st)
+                v.text("lbl_sc", "SCENES (16 MODES)", sub_st)
                 let idx: u32 = 0u32
-                while idx < 13u32 {
+                while idx < 16u32 {
                     let k = scene_at(idx)
                     scene_btn(mut v, "sc_${idx}", SceneKind.short_label(k), s.scene == k, Msg.SelectScene { kind: k })
                     idx = idx + 1u32
@@ -310,6 +313,36 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro7", "Wind X: ${fmt_fixed(s.chute_wind_x.to_f64(), 1)} m/s", mono_st)
                         v.text("ro8", "[Space] Gust/Drop | [R] Reset", sub_st)
                     }
+                    .RocketFracture => {
+                        v.text("ro1", "Phase: ${rocket_phase_name(s.rkt_phase)} | Alt: ${fmt_fixed(s.rkt_alt_m, 1)} m", mono_st)
+                        v.text("ro2", "Vy: ${fmt_fixed(s.rkt_vy_mps, 1)} m/s | Prop: ${fmt_fixed(s.rkt_prop_burned_kg, 0)} kg", mono_st)
+                        v.text("ro3", "Clamp F: ${fmt_fixed(s.rkt_clamp_reaction_n.to_f64(), 0)} N", mono_st)
+                        v.text("ro4", "Split dP/dL: ${fmt_fixed(s.rkt_split_p_err, 3)} / ${fmt_fixed(s.rkt_split_l_err, 3)}", mono_st)
+                        v.text("ro5", "Wake: ${fmt_fixed(s.rkt_wake_occl.to_f64(), 2)} vs ${fmt_fixed(s.rkt_wake_exposed.to_f64(), 2)}", mono_st)
+                        v.text("ro6", "Re-entry T: ${fmt_fixed(s.rkt_thermal.surface_temp_k.to_f64(), 0)} K | Abl: ${fmt_fixed(s.rkt_thermal.total_ablated_kg.to_f64(), 3)} kg", mono_st)
+                        v.text("ro7", "Contacts: ${s.rkt_contact_count} | E_dis: ${fmt_fixed(s.rkt_contact_energy_j.to_f64(), 0)} J", mono_st)
+                        v.text("ro8", "[Space] Release / Split | [R] Reset", sub_st)
+                    }
+                    .RoverSoilPlume => {
+                        v.text("ro1", "Rover X: ${fmt_fixed(s.rvr_x, 2)} m | Ack dA: ${fmt_fixed(s.rvr_ackermann_diff.to_f64(), 3)}", mono_st)
+                        v.text("ro2", "Rut depth: ${fmt_fixed(s.rvr_rut_depth.to_f64(), 3)} m | Talus: ${s.rvr_talus_cells}", mono_st)
+                        v.text("ro3", "Pad cells: ${s.rvr_pad_cells} | Plume X: ${fmt_fixed(s.rvr_plume_x, 1)} m", mono_st)
+                        v.text("ro4", "Scour Soil/Pad: ${fmt_fixed(s.rvr_plume_soil_vol.to_f64(), 2)} / ${fmt_fixed(s.rvr_plume_pad_vol.to_f64(), 2)}", mono_st)
+                        v.text("ro5", "Water Hit: ${s.rvr_plume_water_hit} | Spray: ${fmt_fixed(s.rvr_plume_spray_flux.to_f64(), 1)}", mono_st)
+                        v.text("ro6", "Ckpt bytes: ${s.rvr_ckpt_bytes.len()} | Rewinds: ${s.rvr_rewind_count}", mono_st)
+                        v.text("ro7", "Hash exact: ${s.rvr_rewind_exact}", mono_st)
+                        v.text("ro8", "[Space] Rewind Ckpt | WASD Drive", sub_st)
+                    }
+                    .OrbitalEvaDock => {
+                        v.text("ro1", "Kepler Warps: ${s.eva_rail_warps} | dr: ${fmt_fixed(s.eva_rail_r_err, 4)} m", mono_st)
+                        v.text("ro2", "Dock Locked: ${s.eva_dock_locked}", mono_st)
+                        v.text("ro3", "Cabin Seated: ${s.eva_cabin_seated} | Crouch: ${s.eva_crouch_ok}", mono_st)
+                        v.text("ro4", "Headroom Blocked: ${s.eva_headroom_blocked}", mono_st)
+                        v.text("ro5", "EVA Tether Max: ${fmt_fixed(s.eva_tether_max_dist, 2)} m", mono_st)
+                        v.text("ro6", "Moon Crater dAlt: ${fmt_fixed(s.eva_moon_alt_crater - s.eva_moon_alt0, 2)} m", mono_st)
+                        v.text("ro7", "Moon Jump Peak: ${fmt_fixed(s.eva_moon_jump_peak, 2)} m", mono_st)
+                        v.text("ro8", "[Space] Warp/Dock/Pulse | [R] Reset", sub_st)
+                    }
                 }
             }
 
@@ -413,7 +446,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (13 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (16 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

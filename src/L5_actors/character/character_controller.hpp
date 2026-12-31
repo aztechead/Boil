@@ -41,6 +41,17 @@ struct CharacterPushImpulse {
 	math::SimdDVec3 impulse = math::SimdDVec3::zero();
 	math::SimdDVec3 world_offset_from_com = math::SimdDVec3::zero();
 	uint32_t character_index = 0u;
+	bool wake = true;
+};
+
+struct CharacterFrameAttachment {
+	BodyHandle ref_body{};
+	math::SimdVec3 local_pos{};
+	math::SimdQuat local_rot = math::SimdQuat::identity();
+	math::SimdVec3 local_vel{};
+	bool attached = false;
+	bool seated = false;
+	bool zero_g = false;
 };
 
 struct CharacterConfig {
@@ -74,7 +85,24 @@ struct CharacterVirtual {
 	matter::SpacePos ground_point = matter::SpacePos::origin();
 	math::SimdVec3 ground_normal = math::SimdVec3::unit_y();
 	math::SimdDVec3 ground_velocity = math::SimdDVec3::zero(); // Moving-platform velocity at ground_point (GRD-10)
+	MaterialId ground_material = kDefaultMaterialId;
+	float hardest_impact_speed = 0.0f;
+	math::SimdVec3 reaction_impulse = math::SimdVec3::zero();
 	bool walked_stairs_last_step = false;
+
+	// Spacecraft / non-inertial reference frame attachment, orientation override, zero-g, and ignore list
+	static constexpr uint32_t kMaxIgnoredBodies = 16u;
+	CharacterFrameAttachment frame{};
+	bool up_override = false;
+	bool zero_g = false;
+	bool has_prev_ref_vel = false;
+	math::SimdDVec3 pending_force = math::SimdDVec3::zero();
+	math::SimdDVec3 pending_impulse = math::SimdDVec3::zero();
+	math::SimdDVec3 prev_ref_lin_vel = math::SimdDVec3::zero();
+	math::SimdDVec3 prev_ref_ang_vel = math::SimdDVec3::zero();
+	math::DQuat last_ref_rot = math::DQuat::identity();
+	BodyHandle ignored_bodies[kMaxIgnoredBodies]{};
+	uint32_t ignored_count = 0u;
 
 	[[nodiscard]] math::SimdDVec3 total_velocity() const noexcept {
 		return (ground_state == GroundState::OnGround) ? (velocity + ground_velocity) : velocity;
@@ -107,6 +135,61 @@ public:
 	[[nodiscard]] Result<void> set_horizontal_velocity(CharacterHandle h, math::SimdDVec3 desired_horiz) noexcept;
 	/// Sets the vertical velocity component along `config.up` to `jump_speed` when the character is supported.
 	[[nodiscard]] Result<void> jump(CharacterHandle h, double jump_speed) noexcept;
+
+	/// Applies an instantaneous world-space impulse (N*s) to the character (EVA jetpack / RCS / recoil).
+	[[nodiscard]] Result<void> apply_impulse(CharacterHandle h, math::SimdDVec3 impulse) noexcept;
+	/// Accumulates a world-space force (N) integrated on the character's next update step.
+	[[nodiscard]] Result<void> apply_force(CharacterHandle h, math::SimdDVec3 force) noexcept;
+	/// Sets character mass (kg), must be finite and strictly positive.
+	[[nodiscard]] Result<void> set_mass(CharacterHandle h, float mass_kg) noexcept;
+	/// Sets character up vector; when `use_override` is true, gravity direction does not overwrite `up`.
+	[[nodiscard]] Result<void> set_up(CharacterHandle h, math::SimdVec3 up_unit, bool use_override) noexcept;
+	/// Enables or disables zero-g mode (skips gravity integration and stick-to-floor snap).
+	[[nodiscard]] Result<void> set_zero_g(CharacterHandle h, bool zero_g) noexcept;
+
+	/// Attaches character to a moving/rotating reference body (seated locks pose strictly).
+	[[nodiscard]] Result<void> set_frame_attachment(
+		CharacterHandle h,
+		BodyHandle ref_body,
+		bool seated,
+		bool preserve_world_pose,
+		const matter::BodyStore &bodies) noexcept;
+	/// Detaches character from its reference body, restoring world-space velocity.
+	[[nodiscard]] Result<void> detach_frame(CharacterHandle h, const matter::BodyStore &bodies) noexcept;
+	/// Advances non-inertial Coriolis/centrifugal/Euler acceleration or enforces seated pose lock.
+	void sync_framed_characters(double dt, const matter::BodyStore &bodies) noexcept;
+
+	/// Feet-pinned crouch/stand capsule resize; returns false if upward headroom/ceiling blocks standing.
+	[[nodiscard]] bool set_shape(
+		CharacterHandle h,
+		float half_height,
+		float radius,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const spatial::SpaceBroadphase &broadphase) noexcept;
+	/// Replaces the per-character ignored body list (up to `CharacterVirtual::kMaxIgnoredBodies`).
+	[[nodiscard]] Result<void> set_ignored_bodies(
+		CharacterHandle h,
+		std::span<const BodyHandle> bodies) noexcept;
+
+	/// Applies Archimedes buoyancy and stable hydrodynamic drag without coupling L5_actors to L5_domains.
+	[[nodiscard]] Result<void> apply_water_submersion(
+		CharacterHandle h,
+		float submerged_fraction,
+		float water_density,
+		math::SimdVec3 water_vel,
+		math::SimdVec3 gravity,
+		double dt) noexcept;
+
+	/// Solves a unilateral EVA haul cable/reel between character and anchor body with exact two-way impulse.
+	[[nodiscard]] Result<void> solve_character_tether(
+		CharacterHandle h,
+		BodyHandle anchor_body,
+		math::SimdVec3 local_anchor,
+		float max_length,
+		float compliance,
+		double dt,
+		matter::BodyStore &bodies) noexcept;
 
 	[[nodiscard]] bool is_alive(CharacterHandle handle) const noexcept;
 	[[nodiscard]] CharacterVirtual *get(CharacterHandle handle) noexcept;

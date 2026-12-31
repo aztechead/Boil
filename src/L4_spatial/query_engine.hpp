@@ -40,6 +40,27 @@ struct CandidateSource {
 		: ctx(c), for_each_in_bounds(fn) {}
 };
 
+/// Detailed overlap contact returned by `overlap_sphere_detailed` and `overlap_capsule`.
+struct DetailedOverlapHit {
+	BodyHandle body{};
+	SubShapeId sub_shape{};
+	MaterialId material_id = kDefaultMaterialId;
+	matter::SpacePos point{};
+	math::SimdVec3 normal = math::SimdVec3::unit_y();
+	float penetration = 0.0f;
+};
+
+/// Closest surface point result returned by `closest_point_closest`.
+struct ClosestPointHit {
+	bool hit = false;
+	BodyHandle body{};
+	SubShapeId sub_shape{};
+	MaterialId material_id = kDefaultMaterialId;
+	matter::SpacePos point{};
+	math::SimdVec3 normal = math::SimdVec3::unit_y();
+	double distance = 0.0;
+};
+
 /// Lock-free interstellar-precision query engine.
 /// Automatically transforms every query into each body's local frame using exact SpacePos
 /// cell-minus-cell subtraction so hits at 1 AU or 10^15 m retain sub-millimeter precision.
@@ -94,6 +115,44 @@ public:
 		const CandidateSource &broadphase,
 		core::AlignedBuffer<uint32_t> &out_slots) noexcept;
 
+	static void overlap_sphere_detailed(
+		const matter::SpacePos &center,
+		double radius,
+		const QueryFilter &filter,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		std::span<const uint32_t> candidates,
+		core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept;
+
+	static void overlap_sphere_detailed(
+		const matter::SpacePos &center,
+		double radius,
+		const QueryFilter &filter,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const CandidateSource &broadphase,
+		core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept;
+
+	static void overlap_capsule(
+		const matter::SpacePos &a,
+		const matter::SpacePos &b,
+		double radius,
+		const QueryFilter &filter,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		std::span<const uint32_t> candidates,
+		core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept;
+
+	static void overlap_capsule(
+		const matter::SpacePos &a,
+		const matter::SpacePos &b,
+		double radius,
+		const QueryFilter &filter,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const CandidateSource &broadphase,
+		core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept;
+
 	[[nodiscard]] static SpaceRayHit closest_point(
 		const matter::SpacePos &point,
 		double max_dist,
@@ -109,6 +168,14 @@ public:
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		const CandidateSource &broadphase) noexcept;
+
+	[[nodiscard]] static ClosestPointHit closest_point_closest(
+		const matter::SpacePos &probe,
+		double max_radius,
+		const QueryFilter &filter,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		std::span<const uint32_t> candidates = {}) noexcept;
 };
 
 } // namespace boil::spatial

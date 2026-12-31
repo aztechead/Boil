@@ -3,7 +3,9 @@
 
 #include "L6_world/world_impl.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace boil::world {
 
@@ -11,9 +13,59 @@ namespace {
 
 inline constexpr double kMaxExtPhysicalMag = 1.0e100;
 
+[[nodiscard]] inline bool is_finite3f(Vec3f v) noexcept {
+	return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
 [[nodiscard]] inline bool is_safe_ext_vec3d(Vec3d v) noexcept {
 	return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
 	       std::abs(v.x) <= kMaxExtPhysicalMag && std::abs(v.y) <= kMaxExtPhysicalMag && std::abs(v.z) <= kMaxExtPhysicalMag;
+}
+
+[[nodiscard]] inline bool is_terrain_owned_body(const WorldCore &core, BodyHandle h) noexcept {
+	for (const TerrainEntry &te : core.terrains.dense_span()) {
+		if (te.body == h || te.sdf_body == h) return true;
+	}
+	return false;
+}
+
+template <typename Vec, typename Pred>
+void swap_remove_if(Vec &vec, Pred &&pred) noexcept {
+	for (std::size_t i = vec.size(); i > 0u; ) {
+		--i;
+		if (pred(vec[i])) {
+			const std::size_t last = vec.size() - 1u;
+			if (i != last) vec[i] = vec[last];
+			vec.pop_back();
+		}
+	}
+}
+
+void cleanup_body_attachments(WorldCore &core, BodyHandle handle, bool wake_partners) noexcept {
+	swap_remove_if(core.joint_meta, [&](const JointMeta &jm) noexcept {
+		if (jm.body_a != handle && jm.body_b != handle) return false;
+		if (wake_partners) {
+			const BodyHandle partner = (jm.body_a == handle) ? jm.body_b : jm.body_a;
+			if (partner.is_valid()) (void)core.bodies.activate(partner);
+		}
+		(void)core.constraints.destroy(jm.handle);
+		return true;
+	});
+	swap_remove_if(core.aero_meta, [&](const AeroSurfaceMeta &am) noexcept {
+		if (am.body != handle) return false;
+		core.air.deactivate_aero_surface(am.index);
+		return true;
+	});
+	swap_remove_if(core.frame_attachments, [&](const FrameBodyAttach &fa) noexcept { return fa.body == handle; });
+}
+
+void remap_constraint_slots(WorldCore &core, uint32_t old_slot, uint32_t new_slot) noexcept {
+	for (const JointMeta &jm : core.joint_meta.span()) {
+		if (rigid::ConstraintEntry *ce = core.constraints.find(jm.handle)) {
+			if (ce->desc.body_a == old_slot) ce->desc.body_a = new_slot;
+			if (ce->desc.body_b == old_slot) ce->desc.body_b = new_slot;
+		}
+	}
 }
 
 [[nodiscard]] bool shape_contains_handle(
@@ -184,6 +236,424 @@ Result<void> core_set_body_buoyancy_params(
 
 uint64_t core_world_state_hash(const WorldCore &core) noexcept {
 	return core.bodies.compute_deterministic_state_hash();
+}
+
+// ---- Wave 2 Extended Body Ops ----
+
+Result<BodyThermalStateReport> core_get_body_thermal_state(const WorldCore &core, BodyHandle body) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	return BodyThermalStateReport{
+		core.bodies.surface_temps_k()[slot],
+		core.bodies.dynamic_pressures_pa()[slot],
+		core.bodies.heat_doses_j_m2()[slot],
+		core.bodies.total_ablated_kg()[slot]};
+}
+
+Result<Vec3d> core_get_body_internal_angular_momentum(const WorldCore &core, BodyHandle body) noexcept {
+	if (!core.bodies.is_alive(body)) return ErrorCode::InvalidHandle;
+	return to_vec3d(core.bodies.get_internal_angular_momentum(body));
+}
+
+Result<void> core_set_body_motion_type(
+	WorldCore &core, BodyHandle body, MotionType mt, float mass_if_dyn, Vec3f inertia_if_dyn) noexcept {
+	if (static_cast<uint8_t>(mt) > static_cast<uint8_t>(MotionType::Dynamic)) return ErrorCode::InvalidArgument;
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, slot);
+	const Result<void> res = core.bodies.set_motion_type(
+		body, static_cast<matter::MotionType>(static_cast<uint8_t>(mt)), mass_if_dyn, to_vec3(inertia_if_dyn));
+	if (!res.ok()) return res;
+	sync_single_body_bounds(core, slot);
+	core.broadphase.optimize();
+	wake_dynamic_in_bounds(core, old_bounds, 0.15);
+	wake_dynamic_in_bounds(core, compute_body_space_bounds(core, slot), 0.15);
+	return Result<void>::success();
+}
+
+Result<void> core_set_body_shape(WorldCore &core, BodyHandle body, ShapeHandle shape) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (shape.is_valid() && !core.shapes.is_alive(shape)) return ErrorCode::InvalidHandle;
+	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, slot);
+	if (!core.bodies.set_shape(body, shape)) return ErrorCode::InvalidHandle;
+	core.manifold_cache.invalidate_slot(slot);
+	sync_single_body_bounds(core, slot);
+	core.broadphase.optimize();
+	wake_dynamic_in_bounds(core, old_bounds, 0.15);
+	wake_dynamic_in_bounds(core, compute_body_space_bounds(core, slot), 0.15);
+	return Result<void>::success();
+}
+
+Result<void> core_set_body_active(WorldCore &core, BodyHandle body, bool active) noexcept {
+	if (!core.bodies.is_alive(body)) return ErrorCode::InvalidHandle;
+	if (active) (void)core.bodies.activate(body);
+	else (void)core.bodies.deactivate(body);
+	return Result<void>::success();
+}
+
+bool core_is_body_active(const WorldCore &core, BodyHandle body) noexcept {
+	return core.bodies.is_active(body);
+}
+
+Result<void> core_set_body_can_sleep(WorldCore &core, BodyHandle body, bool can_sleep) noexcept {
+	return core.bodies.set_can_sleep(body, can_sleep) ? Result<void>::success() : Result<void>(ErrorCode::InvalidHandle);
+}
+
+Result<void> core_set_body_dof_mask(WorldCore &core, BodyHandle body, uint8_t dof_mask) noexcept {
+	return core.bodies.set_dof_mask(body, dof_mask) ? Result<void>::success() : Result<void>(ErrorCode::InvalidHandle);
+}
+
+Result<void> core_set_body_inertia_tensor_3x3(
+	WorldCore &core, BodyHandle body, float ixx, float iyy, float izz, float ixy, float ixz, float iyz) noexcept {
+	return core.bodies.set_inertia_tensor_3x3(body, ixx, iyy, izz, ixy, ixz, iyz);
+}
+
+Result<void> core_set_body_thermal_ablation(
+	WorldCore &core, BodyHandle body, bool enabled, float nose_radius_m, float area_m2, float ablation_temp_k,
+	float heat_of_ablation, float specific_heat, float emissivity, float min_dry_mass_kg) noexcept {
+	if (!core.bodies.is_alive(body)) return ErrorCode::InvalidHandle;
+	if (!core.bodies.set_thermal_ablation_params(
+		    body, enabled, nose_radius_m, area_m2, ablation_temp_k,
+		    heat_of_ablation, specific_heat, emissivity, min_dry_mass_kg)) {
+		return ErrorCode::InvalidArgument;
+	}
+	return Result<void>::success();
+}
+
+Result<void> core_eject_body_mass(
+	WorldCore &core, BodyHandle body, double mass_kg, Vec3d local_offset, Vec3d exhaust_vel_world) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(mass_kg) || !is_safe_ext_vec3d(local_offset) || !is_safe_ext_vec3d(exhaust_vel_world)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(to_dvec3(local_offset));
+	const Result<matter::MassTransferResult> res = core.bodies.eject_mass_packet(
+		body, mass_kg, to_dvec3(exhaust_vel_world), world_off);
+	return res.ok() ? Result<void>::success() : Result<void>(res.error());
+}
+
+Result<void> core_capture_body_mass(
+	WorldCore &core, BodyHandle body, double mass_kg, Vec3d local_offset, Vec3d packet_vel_world) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(mass_kg) || !is_safe_ext_vec3d(local_offset) || !is_safe_ext_vec3d(packet_vel_world)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(to_dvec3(local_offset));
+	const Result<matter::MassTransferResult> res = core.bodies.capture_mass_packet(
+		body, mass_kg, to_dvec3(packet_vel_world), world_off);
+	return res.ok() ? Result<void>::success() : Result<void>(res.error());
+}
+
+Result<SplitBodyReport> core_split_body_conserving(
+	WorldCore &core, BodyHandle parent, double mass_fraction_a, Vec3d local_offset_a,
+	Vec3d separation_impulse_world, ShapeHandle shape_a, ShapeHandle shape_b) noexcept {
+	const uint32_t parent_slot = core.bodies.slot_of(parent);
+	if (parent_slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (is_terrain_owned_body(core, parent)) return ErrorCode::InvalidState;
+	if ((shape_a.is_valid() && !core.shapes.is_alive(shape_a)) ||
+	    (shape_b.is_valid() && !core.shapes.is_alive(shape_b))) {
+		return ErrorCode::InvalidHandle;
+	}
+	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, parent_slot);
+	const Result<matter::SplitBodyResult> res = core.bodies.split_body_conserving_momentum(
+		parent, mass_fraction_a, to_dvec3(local_offset_a), to_dvec3(separation_impulse_world), shape_a, shape_b);
+	if (!res.ok()) return res.error();
+
+	cleanup_body_attachments(core, parent, true);
+	core.manifold_cache.invalidate_slot(parent_slot);
+	core.broadphase.remove_body(parent_slot);
+	core.broadphase.remove_body(static_cast<uint32_t>(core.bodies.size()));
+	sync_single_body_bounds(core, core.bodies.slot_of(res.value().body_a));
+	sync_single_body_bounds(core, core.bodies.slot_of(res.value().body_b));
+	core.broadphase.optimize();
+	wake_dynamic_in_bounds(core, old_bounds, 0.15);
+	return SplitBodyReport{res.value().body_a, res.value().body_b};
+}
+
+Result<void> core_weld_bodies_conserving(
+	WorldCore &core, BodyHandle body_a, BodyHandle body_b, ShapeHandle welded_shape) noexcept {
+	if (body_a == body_b) return ErrorCode::InvalidArgument;
+	const uint32_t old_sa = core.bodies.slot_of(body_a);
+	const uint32_t old_sb = core.bodies.slot_of(body_b);
+	if (old_sa == kInvalidIndex || old_sb == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (is_terrain_owned_body(core, body_a) || is_terrain_owned_body(core, body_b)) return ErrorCode::InvalidState;
+	if (welded_shape.is_valid() && !core.shapes.is_alive(welded_shape)) return ErrorCode::InvalidHandle;
+
+	const uint32_t old_last = static_cast<uint32_t>(core.bodies.size() - 1u);
+	const spatial::SpaceBounds old_bounds_a = compute_body_space_bounds(core, old_sa);
+	const spatial::SpaceBounds old_bounds_b = compute_body_space_bounds(core, old_sb);
+	const Result<matter::WeldBodyResult> res = core.bodies.weld_bodies_conserving_momentum(body_a, body_b, welded_shape);
+	if (!res.ok()) return res.error();
+
+	cleanup_body_attachments(core, body_b, true);
+	core.manifold_cache.invalidate_slot(old_sa);
+	core.manifold_cache.invalidate_slot(old_sb);
+	if (old_sb != old_last) {
+		remap_constraint_slots(core, old_last, old_sb);
+		(void)core.manifold_cache.remap_slot(old_last, old_sb);
+		sync_single_body_bounds(core, old_sb);
+	}
+	core.broadphase.remove_body(old_last);
+	sync_single_body_bounds(core, core.bodies.slot_of(body_a));
+	core.broadphase.optimize();
+	wake_dynamic_in_bounds(core, old_bounds_a, 0.15);
+	wake_dynamic_in_bounds(core, old_bounds_b, 0.15);
+	return Result<void>::success();
+}
+
+uint32_t core_destroy_bodies_batch(
+	WorldCore &core, std::span<const BodyHandle> bodies, bool quiet_no_wake) noexcept {
+	uint32_t removed = 0u;
+	core::AlignedBuffer<spatial::SpaceBounds> wake_boxes;
+	for (const BodyHandle handle : bodies) {
+		const uint32_t dead_slot = core.bodies.slot_of(handle);
+		if (dead_slot == kInvalidIndex || is_terrain_owned_body(core, handle)) continue;
+		if (!quiet_no_wake) (void)wake_boxes.try_push_back(compute_body_space_bounds(core, dead_slot));
+		cleanup_body_attachments(core, handle, !quiet_no_wake);
+		const uint32_t last_slot = static_cast<uint32_t>(core.bodies.size() - 1u);
+		if (!core.bodies.destroy(handle)) continue;
+		core.manifold_cache.invalidate_slot(dead_slot);
+		if (dead_slot != last_slot) {
+			remap_constraint_slots(core, last_slot, dead_slot);
+			(void)core.manifold_cache.remap_slot(last_slot, dead_slot);
+			sync_single_body_bounds(core, dead_slot);
+		}
+		core.broadphase.remove_body(last_slot);
+		++removed;
+	}
+	if (removed > 0u) {
+		core.broadphase.optimize();
+		if (!quiet_no_wake) {
+			for (const spatial::SpaceBounds &b : wake_boxes.span()) wake_dynamic_in_bounds(core, b, 0.15);
+		}
+	}
+	return removed;
+}
+
+uint32_t core_drain_contact_events(WorldCore &core, std::span<ContactEventReport> out_events) noexcept {
+	const std::size_t total = core.contact_events.size();
+	if (total == 0u || out_events.empty()) return 0u;
+	const std::size_t count = std::min(total, out_events.size());
+	for (std::size_t i = 0u; i < count; ++i) {
+		const matter::ContactEvent &ev = core.contact_events[i];
+		out_events[i] = ContactEventReport{
+			ev.body_a, ev.body_b, ev.sub_shape_a, ev.sub_shape_b,
+			ev.material_a, ev.material_b, to_world_pos(ev.world_point), to_vec3f(ev.world_normal),
+			ev.normal_impulse, ev.tangent_impulse, ev.dissipated_energy_j,
+			ev.penetration_depth, ev.closing_speed, ev.is_sensor, ev.is_new};
+	}
+	const std::size_t rem = total - count;
+	if (rem == 0u) {
+		core.contact_events.clear();
+	} else {
+		std::memmove(core.contact_events.data(), core.contact_events.data() + count, rem * sizeof(matter::ContactEvent));
+		(void)core.contact_events.try_resize(rem);
+	}
+	return static_cast<uint32_t>(count);
+}
+
+// ---- Wave 2 Extended Joint Ops ----
+
+Result<void> core_set_joint_enabled(WorldCore &core, ConstraintHandle joint, bool enabled) noexcept {
+	if (!core.constraints.set_enabled(joint, enabled)) return ErrorCode::InvalidHandle;
+	if (enabled) {
+		for (const JointMeta &jm : core.joint_meta.span()) {
+			if (jm.handle != joint) continue;
+			if (jm.body_a.is_valid()) (void)core.bodies.activate(jm.body_a);
+			if (jm.body_b.is_valid()) (void)core.bodies.activate(jm.body_b);
+			break;
+		}
+	}
+	return Result<void>::success();
+}
+
+bool core_is_joint_enabled(const WorldCore &core, ConstraintHandle joint) noexcept {
+	return core.constraints.is_enabled(joint);
+}
+
+Result<void> core_set_joint_motor(
+	WorldCore &core, ConstraintHandle joint, JointMotorMode mode, float target, float max_effort) noexcept {
+	if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(JointMotorMode::Position) ||
+	    !std::isfinite(target) || !std::isfinite(max_effort) || max_effort < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (!core.constraints.set_motor(
+		    joint, static_cast<rigid::MotorMode>(static_cast<uint8_t>(mode)), target, max_effort)) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (mode != JointMotorMode::Off) {
+		for (const JointMeta &jm : core.joint_meta.span()) {
+			if (jm.handle != joint) continue;
+			if (jm.body_a.is_valid()) (void)core.bodies.activate(jm.body_a);
+			if (jm.body_b.is_valid()) (void)core.bodies.activate(jm.body_b);
+			break;
+		}
+	}
+	return Result<void>::success();
+}
+
+Result<void> core_set_joint_limits(
+	WorldCore &core, ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept {
+	if (!std::isfinite(min_limit) || !std::isfinite(max_limit)) return ErrorCode::InvalidArgument;
+	if (!core.constraints.set_limits(joint, has_limits, min_limit, max_limit)) return ErrorCode::InvalidHandle;
+	return Result<void>::success();
+}
+
+Result<void> core_rebind_joint(
+	WorldCore &core, ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
+	BodyHandle new_b, Vec3f new_local_pos_b, bool preserve_warm_start) noexcept {
+	if (!new_a.is_valid() && !new_b.is_valid()) return ErrorCode::InvalidArgument;
+	if (new_a.is_valid() && new_a == new_b) return ErrorCode::InvalidArgument;
+	if (!is_finite3f(new_local_pos_a) || !is_finite3f(new_local_pos_b)) return ErrorCode::InvalidArgument;
+	const uint32_t sa = new_a.is_valid() ? core.bodies.slot_of(new_a) : kInvalidIndex;
+	const uint32_t sb = new_b.is_valid() ? core.bodies.slot_of(new_b) : kInvalidIndex;
+	if ((new_a.is_valid() && sa == kInvalidIndex) || (new_b.is_valid() && sb == kInvalidIndex)) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!core.constraints.rebind(joint, sa, to_vec3(new_local_pos_a), sb, to_vec3(new_local_pos_b), preserve_warm_start)) {
+		return ErrorCode::InvalidHandle;
+	}
+	const rigid::ConstraintEntry *ce = core.constraints.find(joint);
+	for (JointMeta &jm : core.joint_meta.span()) {
+		if (jm.handle != joint) continue;
+		if (jm.body_a.is_valid() && jm.body_a != new_a && jm.body_a != new_b) (void)core.bodies.activate(jm.body_a);
+		if (jm.body_b.is_valid() && jm.body_b != new_a && jm.body_b != new_b) (void)core.bodies.activate(jm.body_b);
+		jm.body_a = new_a;
+		jm.body_b = new_b;
+		if (ce != nullptr && ce->desc.kind != rigid::ConstraintKind::Pulley) {
+			if ((sa == kInvalidIndex) != (sb == kInvalidIndex)) {
+				const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
+				const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f(
+					to_vec3((sa != kInvalidIndex) ? new_local_pos_a : new_local_pos_b));
+				jm.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
+				jm.has_world_anchor = true;
+			} else {
+				jm.has_world_anchor = false;
+			}
+		}
+		break;
+	}
+	if (new_a.is_valid()) (void)core.bodies.activate(new_a);
+	if (new_b.is_valid()) (void)core.bodies.activate(new_b);
+	return Result<void>::success();
+}
+
+// ---- Wave 2 Extended Soft Body Ops ----
+
+Result<SoftBodyHandle> core_create_cable_soft_body(
+	WorldCore &core, const WorldPos &origin, uint32_t num_verts, Vec3f start_local, Vec3f end_local,
+	float total_mass, float stretch_compliance, float bend_compliance, bool tension_only) noexcept {
+	const matter::SpacePos orig = to_space_pos(origin);
+	if (!orig.is_finite() || num_verts < 2u || !is_finite3f(start_local) || !is_finite3f(end_local) ||
+	    !std::isfinite(total_mass) || total_mass <= 0.0f ||
+	    !std::isfinite(stretch_compliance) || stretch_compliance < 0.0f ||
+	    !std::isfinite(bend_compliance) || bend_compliance < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	soft::SoftBodySim sb;
+	sb.set_origin(orig);
+	soft::SoftBodyConfig cfg{};
+	cfg.substeps = 2u;
+	cfg.iterations = 4u;
+	sb.set_config(cfg);
+	if (const Result<void> r = sb.build_cable_1d(
+		    num_verts, to_vec3(start_local), to_vec3(end_local),
+		    total_mass, stretch_compliance, bend_compliance, tension_only); !r.ok()) {
+		return r.error();
+	}
+	return core.soft_bodies.insert(std::move(sb));
+}
+
+Result<void> core_set_soft_body_sleeping(WorldCore &core, SoftBodyHandle sb, bool sleeping) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	sim->set_sleeping(sleeping);
+	return Result<void>::success();
+}
+
+bool core_is_soft_body_sleeping(const WorldCore &core, SoftBodyHandle sb) noexcept {
+	const soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	return sim != nullptr && sim->is_sleeping();
+}
+
+Result<void> core_add_soft_body_ignored_body(WorldCore &core, SoftBodyHandle sb, BodyHandle body) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (!core.bodies.is_alive(body)) return ErrorCode::InvalidHandle;
+	return sim->add_ignored_body(body);
+}
+
+Result<uint32_t> core_detach_soft_body_pins(WorldCore &core, SoftBodyHandle sb, BodyHandle body) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	return sim->detach_pins_for_body(body);
+}
+
+Result<void> core_set_soft_tether_rest_length(
+	WorldCore &core, SoftBodyHandle sb, uint32_t pin_index, float new_rest_len) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	return sim->set_tether_rest_length(pin_index, new_rest_len);
+}
+
+// ---- Wave 2 Extended Character Ops ----
+
+Result<void> core_apply_character_impulse(WorldCore &core, CharacterHandle ch, Vec3d impulse) noexcept {
+	if (!is_safe_ext_vec3d(impulse)) return ErrorCode::InvalidArgument;
+	return core.characters.apply_impulse(ch, to_dvec3(impulse));
+}
+
+Result<void> core_apply_character_force(WorldCore &core, CharacterHandle ch, Vec3d force) noexcept {
+	if (!is_safe_ext_vec3d(force)) return ErrorCode::InvalidArgument;
+	return core.characters.apply_force(ch, to_dvec3(force));
+}
+
+Result<void> core_set_character_mass(WorldCore &core, CharacterHandle ch, float mass_kg) noexcept {
+	return core.characters.set_mass(ch, mass_kg);
+}
+
+Result<void> core_set_character_up(WorldCore &core, CharacterHandle ch, Vec3f up_unit, bool use_override) noexcept {
+	if (!is_finite3f(up_unit)) return ErrorCode::InvalidArgument;
+	return core.characters.set_up(ch, to_vec3(up_unit), use_override);
+}
+
+Result<void> core_set_character_zero_g(WorldCore &core, CharacterHandle ch, bool zero_g) noexcept {
+	return core.characters.set_zero_g(ch, zero_g);
+}
+
+Result<void> core_set_character_frame(
+	WorldCore &core, CharacterHandle ch, BodyHandle ref_body, bool seated, bool preserve_world_pose) noexcept {
+	return core.characters.set_frame_attachment(ch, ref_body, seated, preserve_world_pose, core.bodies);
+}
+
+Result<void> core_detach_character_frame(WorldCore &core, CharacterHandle ch) noexcept {
+	return core.characters.detach_frame(ch, core.bodies);
+}
+
+Result<bool> core_set_character_shape(
+	WorldCore &core, CharacterHandle ch, float half_height, float radius) noexcept {
+	if (!core.characters.is_alive(ch)) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(half_height) || half_height < 0.0f || !std::isfinite(radius) || radius <= 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	return core.characters.set_shape(ch, half_height, radius, core.bodies, core.shapes, core.broadphase);
+}
+
+Result<void> core_set_character_ignored_bodies(
+	WorldCore &core, CharacterHandle ch, std::span<const BodyHandle> bodies) noexcept {
+	return core.characters.set_ignored_bodies(ch, bodies);
+}
+
+Result<void> core_solve_character_tether(
+	WorldCore &core, CharacterHandle ch, BodyHandle anchor_body, Vec3f local_anchor,
+	float max_length, float compliance, double dt) noexcept {
+	if (!is_finite3f(local_anchor) || !std::isfinite(max_length) || !std::isfinite(compliance) || !std::isfinite(dt)) {
+		return ErrorCode::InvalidArgument;
+	}
+	return core.characters.solve_character_tether(ch, anchor_body, to_vec3(local_anchor), max_length, compliance, dt, core.bodies);
 }
 
 } // namespace boil::world

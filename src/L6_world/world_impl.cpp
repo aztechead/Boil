@@ -64,12 +64,14 @@ inline constexpr double kMaxPhysicalMag = 1.0e100;
 	    !is_finite3f(d.path_p0) || !is_finite3f(d.path_p1) || !is_valid_quatf(d.ref_rel_rot)) return false;
 	const float vals[] = {d.min_limit, d.max_limit, d.twist_min, d.twist_max, d.ratio, d.frequency_hz, d.damping_ratio,
 		d.motor_target, d.motor_kp, d.motor_kd, d.motor_max_effort, d.secondary_motor_target,
-		d.secondary_motor_kp, d.secondary_motor_kd, d.secondary_motor_max_effort, d.break_force, d.break_torque};
+		d.secondary_motor_kp, d.secondary_motor_kd, d.secondary_motor_max_effort, d.break_force, d.break_torque,
+		d.fatigue_threshold_n, d.fatigue_decay_rate, d.yield_force_n};
 	for (const float v : vals) if (!std::isfinite(v)) return false;
 	for (int i = 0; i < 6; ++i) if (!std::isfinite(d.dof_min[i]) || !std::isfinite(d.dof_max[i])) return false;
 	if (d.frequency_hz < 0.0f || d.damping_ratio < 0.0f || d.motor_kp < 0.0f || d.motor_kd < 0.0f ||
 	    d.motor_max_effort < 0.0f || d.secondary_motor_kp < 0.0f || d.secondary_motor_kd < 0.0f ||
-	    d.secondary_motor_max_effort < 0.0f || d.break_force < 0.0f || d.break_torque < 0.0f) return false;
+	    d.secondary_motor_max_effort < 0.0f || d.break_force < 0.0f || d.break_torque < 0.0f ||
+	    d.fatigue_threshold_n < 0.0f || d.fatigue_decay_rate < 0.0f || d.yield_force_n < 0.0f) return false;
 	if (d.has_world_anchor && !is_safe_space_pos(to_space_pos(d.world_anchor))) return false;
 	if (d.has_fixed_points && (!is_safe_space_pos(to_space_pos(d.fixed_point_a)) || !is_safe_space_pos(to_space_pos(d.fixed_point_b))))
 		return false;
@@ -286,6 +288,9 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	out.min_substeps = desc.min_substeps;
 	out.internal_angular_momentum = to_dvec3(desc.internal_angular_momentum);
 	out.initial_surface_temp_k = desc.initial_surface_temp_k;
+	out.can_sleep = desc.can_sleep; out.is_sensor = desc.is_sensor;
+	out.collision_group = desc.collision_group; out.collision_subgroup = desc.collision_subgroup;
+	out.solid_id = desc.solid_id; out.part_tag = desc.part_tag;
 
 	const bool dyn = (desc.motion_type == MotionType::Dynamic);
 	const bool auto_m = dyn && (desc.mass == 0.0f);
@@ -377,6 +382,8 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	out.secondary_motor.kp = d.secondary_motor_kp; out.secondary_motor.kd = d.secondary_motor_kd;
 	out.secondary_motor.max_force_torque = d.secondary_motor_max_effort;
 	out.break_force = d.break_force; out.break_torque = d.break_torque;
+	out.fatigue_threshold_n = d.fatigue_threshold_n; out.fatigue_decay_rate = d.fatigue_decay_rate;
+	out.yield_force_n = d.yield_force_n; out.collide_connected = d.collide_connected;
 	if (d.dof_limited_mask != 0u) {
 		out.dof_limited_mask = static_cast<uint8_t>(d.dof_limited_mask & 0x3Fu);
 		for (int i = 0; i < 6; ++i) { out.dof_min[i] = d.dof_min[i]; out.dof_max[i] = d.dof_max[i]; }

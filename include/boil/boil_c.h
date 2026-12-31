@@ -468,6 +468,216 @@ BoilStatus boil_hair_get_vertices(
 	const BoilWorld *world, BoilHandle hair, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count);
 bool boil_hair_destroy(BoilWorld *world, BoilHandle hair);
 
+/* ---- Additive ABI v2 Extensions (Contacts, Checkpoints, Compounds, Soil/Scour, EVA, Ackermann, Rails) ---- */
+
+typedef struct BoilContactEvent {
+	BoilHandle body_a;
+	BoilHandle body_b;
+	uint64_t sub_shape_a;
+	uint64_t sub_shape_b;
+	uint32_t material_a;
+	uint32_t material_b;
+	BoilWorldPos world_point;
+	BoilVec3f world_normal;
+	float normal_impulse;
+	float tangent_impulse;
+	float dissipated_energy_j;
+	float penetration_depth;
+	float closing_speed;
+	bool is_sensor;
+	bool is_new;
+} BoilContactEvent;
+
+typedef struct BoilJointReactionEx {
+	float linear_impulse;
+	float angular_impulse;
+	bool broken;
+	float motor_work_joules;
+	float positive_motor_work_joules;
+	BoilVec3f linear_impulse_vec;
+	BoilVec3f angular_impulse_vec;
+	float peak_substep_impulse;
+	float overload_fraction;
+	float yield_work_joules;
+	bool solved;
+} BoilJointReactionEx;
+
+typedef struct BoilBodyThermalState {
+	float surface_temp_k;
+	float dynamic_pressure_pa;
+	float heat_dose_j_m2;
+	float total_ablated_kg;
+} BoilBodyThermalState;
+
+typedef struct BoilPlumeScourReport {
+	bool hit;
+	bool hit_water;
+	BoilWorldPos impact_point;
+	float impact_distance_m;
+	float impingement_pressure_pa;
+	float submerged_depth_m;
+	float spray_flux_kg_s;
+	float eroded_volume_m3;
+} BoilPlumeScourReport;
+
+typedef struct BoilOverlapHit {
+	BoilHandle body;
+	uint64_t sub_shape;
+	uint32_t material_id;
+	BoilWorldPos point;
+	BoilVec3f normal;
+	float penetration;
+} BoilOverlapHit;
+
+typedef struct BoilCompoundChildDesc {
+	BoilHandle shape;
+	BoilVec3f local_pos;
+	BoilQuatf local_rot;
+	BoilVec3f local_scale;
+} BoilCompoundChildDesc;
+
+typedef struct BoilFrozenCoastState {
+	BoilWorldPos primary_pos;
+	BoilVec3d primary_vel;
+	BoilVec3d rel_pos;
+	BoilVec3d rel_vel;
+	BoilQuatd rotation;
+	BoilVec3d angular_velocity;
+} BoilFrozenCoastState;
+
+typedef struct BoilCharacterStateEx {
+	BoilWorldPos position;
+	BoilVec3d velocity;
+	BoilVec3f ground_normal;
+	uint8_t ground_state;
+	BoilHandle support_body;
+	bool walked_stairs;
+	BoilWorldPos ground_point;
+	BoilVec3d ground_velocity;
+	uint32_t ground_material;
+	float hardest_impact_speed;
+	BoilVec3f reaction_impulse;
+	bool zero_g;
+	bool seated;
+} BoilCharacterStateEx;
+
+/* World Determinism, Checkpoints & Contact Drain */
+uint64_t boil_world_state_hash(const BoilWorld *world);
+BoilStatus boil_world_export_checkpoint(
+	const BoilWorld *world, uint8_t *out_bytes, uint32_t max_bytes, uint32_t *out_size);
+BoilStatus boil_world_import_checkpoint(BoilWorld *world, const uint8_t *in_bytes, uint32_t byte_count);
+BoilStatus boil_world_drain_contacts(
+	BoilWorld *world, BoilContactEvent *out_events, uint32_t max_events, uint32_t *out_count);
+void boil_world_optimize_broadphase(BoilWorld *world);
+
+/* Compounds, Decorators & Body Mutations / Fracture / Thermal */
+BoilStatus boil_shape_create_compound(
+	BoilWorld *world, const BoilCompoundChildDesc *children, uint32_t child_count, BoilHandle *out_shape);
+BoilStatus boil_shape_set_compound_child_enabled(
+	BoilWorld *world, BoilHandle compound, uint32_t child_index, bool enabled);
+BoilStatus boil_shape_create_offset_com(
+	BoilWorld *world, BoilHandle child, BoilVec3f com_offset, BoilHandle *out_shape);
+BoilStatus boil_body_set_motion_type(
+	BoilWorld *world, BoilHandle body, BoilMotionType motion_type, float mass_if_dynamic, BoilVec3f inertia_if_dynamic);
+BoilStatus boil_body_set_shape(BoilWorld *world, BoilHandle body, BoilHandle shape);
+BoilStatus boil_body_set_active(BoilWorld *world, BoilHandle body, bool active);
+bool boil_body_is_active(const BoilWorld *world, BoilHandle body);
+BoilStatus boil_body_set_can_sleep(BoilWorld *world, BoilHandle body, bool can_sleep);
+BoilStatus boil_body_set_dof_mask(BoilWorld *world, BoilHandle body, uint8_t dof_mask);
+BoilStatus boil_body_set_solver_overrides(
+	BoilWorld *world, BoilHandle body, uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps);
+BoilStatus boil_body_set_mass_props_conserving(
+	BoilWorld *world, BoilHandle body, float new_mass, BoilVec3f new_inertia_diag, BoilVec3d com_shift_local);
+BoilStatus boil_body_set_inertia_tensor_3x3(
+	BoilWorld *world, BoilHandle body, float ixx, float iyy, float izz, float ixy, float ixz, float iyz);
+BoilStatus boil_body_set_internal_angular_momentum(BoilWorld *world, BoilHandle body, BoilVec3d local_L);
+BoilStatus boil_body_get_internal_angular_momentum(const BoilWorld *world, BoilHandle body, BoilVec3d *out_local_L);
+BoilStatus boil_body_set_thermal_ablation(
+	BoilWorld *world, BoilHandle body, bool enabled, float nose_radius_m, float area_m2, float ablation_temp_k,
+	float heat_of_ablation, float specific_heat, float emissivity, float min_dry_mass_kg);
+BoilStatus boil_body_get_thermal_state(
+	const BoilWorld *world, BoilHandle body, BoilBodyThermalState *out_state);
+BoilStatus boil_body_eject_mass(
+	BoilWorld *world, BoilHandle body, double mass_kg, BoilVec3d local_offset, BoilVec3d exhaust_vel_world);
+BoilStatus boil_body_split_conserving(
+	BoilWorld *world, BoilHandle parent, double mass_fraction_a, BoilVec3d local_offset_a,
+	BoilVec3d separation_impulse_world, BoilHandle shape_a, BoilHandle shape_b,
+	BoilHandle *out_child_a, BoilHandle *out_child_b);
+BoilStatus boil_body_weld_conserving(
+	BoilWorld *world, BoilHandle body_a, BoilHandle body_b, BoilHandle welded_shape);
+
+/* Joint Runtime Mutators, Rebind & Full Reaction */
+BoilStatus boil_joint_get_reaction_ex(const BoilWorld *world, BoilHandle joint, BoilJointReactionEx *out_reaction);
+BoilStatus boil_joint_set_enabled(BoilWorld *world, BoilHandle joint, bool enabled);
+bool boil_joint_is_enabled(const BoilWorld *world, BoilHandle joint);
+BoilStatus boil_joint_set_motor(BoilWorld *world, BoilHandle joint, uint8_t mode, float target, float max_effort);
+BoilStatus boil_joint_set_limits(BoilWorld *world, BoilHandle joint, bool has_limits, float min_limit, float max_limit);
+BoilStatus boil_joint_rebind(
+	BoilWorld *world, BoilHandle joint, BoilHandle new_a, BoilVec3f new_local_pos_a,
+	BoilHandle new_b, BoilVec3f new_local_pos_b, bool preserve_warm_start);
+
+/* Soft Body Cables, Detach & Tether Remap */
+BoilStatus boil_soft_create_cable(
+	BoilWorld *world, BoilWorldPos origin, uint32_t num_verts, BoilVec3f start_local, BoilVec3f end_local,
+	float total_mass, float stretch_compliance, float bend_compliance, bool tension_only, BoilHandle *out_sb);
+BoilStatus boil_soft_detach_pins(BoilWorld *world, BoilHandle sb, BoilHandle body, uint32_t *out_removed);
+BoilStatus boil_soft_set_tether_length(BoilWorld *world, BoilHandle sb, uint32_t pin_index, float new_rest_len);
+
+/* Character Frame, EVA, Resize, Tether & Extended Readout */
+BoilStatus boil_character_get_state_ex(const BoilWorld *world, BoilHandle ch, BoilCharacterStateEx *out_state);
+BoilStatus boil_character_apply_impulse(BoilWorld *world, BoilHandle ch, BoilVec3d impulse);
+BoilStatus boil_character_set_up(BoilWorld *world, BoilHandle ch, BoilVec3f up_unit, bool use_override);
+BoilStatus boil_character_set_zero_g(BoilWorld *world, BoilHandle ch, bool zero_g);
+BoilStatus boil_character_set_frame(
+	BoilWorld *world, BoilHandle ch, BoilHandle ref_body, bool seated, bool preserve_world_pose);
+BoilStatus boil_character_detach_frame(BoilWorld *world, BoilHandle ch);
+BoilStatus boil_character_set_shape(
+	BoilWorld *world, BoilHandle ch, float half_height, float radius, bool *out_resized);
+BoilStatus boil_character_solve_tether(
+	BoilWorld *world, BoilHandle ch, BoilHandle anchor_body, BoilVec3f local_anchor,
+	float max_length, float compliance, double dt);
+
+/* Ackermann / Contact-Width / ABS / Bekker Vehicle Creation */
+BoilStatus boil_vehicle_create_ex(
+	BoilWorld *world, uint8_t kind, BoilHandle chassis, const BoilWheelDesc *wheels,
+	const float *contact_widths, const bool *is_handbraked, const float *steer_scales,
+	uint32_t wheel_count, float max_drive_torque, bool enable_ackermann, bool enable_abs,
+	float bekker_compaction_resistance, BoilHandle *out_vehicle);
+
+/* Terrain Soil, Scour, LevelPad, Talus, EditLog & Spherical Planets */
+BoilStatus boil_terrain_relax_talus(
+	BoilWorld *world, BoilHandle terrain, BoilWorldPos center, float radius_m, uint32_t iterations, uint32_t *out_cells);
+BoilStatus boil_terrain_apply_level_pad(
+	BoilWorld *world, BoilHandle terrain, BoilWorldPos center, float radius_m, float blend_width_m,
+	float target_height_m, bool harden_pad, uint32_t *out_cells);
+BoilStatus boil_terrain_carve_rut(
+	BoilWorld *world, BoilHandle terrain, BoilWorldPos contact_world, float wheel_width_m, float sinkage_m);
+BoilStatus boil_terrain_evaluate_plume_scour(
+	BoilWorld *world, BoilHandle terrain, BoilWorldPos nozzle_world, BoilVec3f plume_dir_unit,
+	float thrust_n, float nozzle_exit_radius, float dt, bool carve_terrain, BoilPlumeScourReport *out_report);
+BoilStatus boil_spherical_terrain_create(
+	BoilWorld *world, BoilWorldPos center, double radius_m, uint32_t face_res, uint32_t material_id, BoilHandle *out_terrain);
+BoilStatus boil_spherical_terrain_sample_altitude(
+	const BoilWorld *world, BoilHandle terrain, BoilWorldPos world_pos, double *out_altitude);
+BoilStatus boil_spherical_terrain_apply_crater(
+	BoilWorld *world, BoilHandle terrain, BoilWorldPos world_point, float kinetic_energy_j, float footprint_radius,
+	BoilCraterReport *out_report);
+
+/* Wake Occlusion, Orbital Rails & Rich Queries */
+float boil_aero_evaluate_wake_occlusion(const BoilWorld *world, BoilHandle target, BoilVec3f flow_dir_world);
+BoilStatus boil_orbital_freeze_to_rails(
+	const BoilWorld *world, BoilHandle body, BoilWorldPos primary_pos, BoilVec3d primary_vel,
+	BoilFrozenCoastState *out_state);
+BoilStatus boil_orbital_thaw_from_rails(
+	BoilWorld *world, BoilHandle body, const BoilFrozenCoastState *state, double dt, double mu_gm,
+	BoilWorldPos primary_pos_end, BoilVec3d primary_vel_end);
+BoilStatus boil_query_shape_cast_capsule(
+	const BoilWorld *world, BoilWorldPos origin, BoilQuatd rotation, float half_height, float radius,
+	BoilVec3d displacement, BoilHandle ignore_body, BoilRayHit *out_hit);
+BoilStatus boil_query_closest_point(
+	const BoilWorld *world, BoilWorldPos probe, double max_radius, BoilHandle ignore_body,
+	BoilOverlapHit *out_hit, bool *out_found);
+
 #ifdef __cplusplus
 }
 #endif

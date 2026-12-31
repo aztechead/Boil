@@ -479,6 +479,9 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 
 	// Pass 1: Excavate parabolic bowl on all cube faces whose bounding cone intersects the crater,
 	// and gather candidate rim vertices with exact solid-angle weights.
+	double best_dist = std::numeric_limits<double>::infinity();
+	uint32_t best_idx = 0u;
+	double best_omega = 0.0;
 	for (uint32_t face = 0u; face < kFaceCount; ++face) {
 		const math::SimdDVec3 face_center(kFaceCenters[face][0], kFaceCenters[face][1], kFaceCenters[face][2]);
 		if (angular_distance(face_center, impact_dir) > cone_limit) {
@@ -490,11 +493,16 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 				const double u = static_cast<double>(ix) * inv_n;
 				const math::SimdDVec3 dir = face_uv_to_dir(face, u, v);
 				const double surf_dist = angular_distance(dir, impact_dir) * base_r;
+				const uint32_t idx = static_cast<uint32_t>(vertex_index(face, ix, iy));
+				const double d_omega = vertex_solid_angle(ix, iy, res);
+				if (surf_dist < best_dist) {
+					best_dist = surf_dist;
+					best_idx = idx;
+					best_omega = d_omega;
+				}
 				if (surf_dist > rim_outer_m) {
 					continue;
 				}
-				const uint32_t idx = static_cast<uint32_t>(vertex_index(face, ix, iy));
-				const double d_omega = vertex_solid_angle(ix, iy, res);
 				const double h_orig = static_cast<double>(m_elevations[idx]);
 
 				if (surf_dist < radius_m) {
@@ -517,6 +525,18 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 					}
 				}
 			}
+		}
+	}
+
+	// Sub-cell bowl fallback when a crater falls strictly between vertices of a coarse/even grid.
+	if (modified == 0u && std::isfinite(best_dist) && best_dist <= cell_arc_m) {
+		const double h_orig = static_cast<double>(m_elevations[best_idx]);
+		const float h_new_f = static_cast<float>(h_orig - depth_m);
+		const double dh = h_orig - static_cast<double>(h_new_f);
+		if (dh > 0.0 && std::isfinite(h_new_f)) {
+			m_elevations[best_idx] = h_new_f;
+			excavated_vol += -shell_volume_delta(best_omega, base_r + h_orig, -dh);
+			++modified;
 		}
 	}
 

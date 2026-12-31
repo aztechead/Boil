@@ -550,6 +550,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const math::SimdVec3 inv_i = is_dyn ? invi_col[slot] : math::SimdVec3::zero();
 		const uint8_t dof = dof_col[slot];
 		const BodyHandle bh = bodies.handle_at_slot(slot);
+		if (soft.is_ignored_body(bh)) continue;
 
 		const float bound_r = rec->local_bounds.half_extents().length() + rec->local_bounds.center().length() + thickness + 0.05f;
 		const float r_sq_max = bound_r * bound_r;

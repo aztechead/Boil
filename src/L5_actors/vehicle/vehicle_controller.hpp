@@ -54,6 +54,8 @@ struct WheelConfig {
 	int8_t track_side = 0;             // Tracked: -1=left, +1=right, 0=infer from local_attach.x
 	bool is_driven = true;
 	bool is_steerable = false;
+	bool is_handbraked = true;          // Allows rear-only handbrake when front wheels set false
+	float steer_scale = 1.0f;          // Allows 4WS/6WS counter-steering (negative) or proportional steer
 	bool use_sphere_cast = false;
 };
 
@@ -87,6 +89,12 @@ struct VehicleConfig {
 	float lean_max_rad = units::deg_to_rad(35.0f);
 	float lean_kp = 6000.0f;           // Motorcycle lean-assist proportional gain (N*m/rad)
 	float lean_kd = 900.0f;            // Motorcycle lean-assist derivative gain (N*m*s/rad)
+	bool enable_ackermann = true;      // Exact Ackermann steering geometry & r_i/R differential drive ratio
+	float fixed_axle_z_ref = 0.0f;     // Explicit non-steering axle z coordinate (m) when auto_fixed_axle is false
+	bool auto_fixed_axle = true;       // Infer fixed axle z from average z of non-steerable wheels
+	bool enable_abs = false;           // ABS slip-release service brake modulation
+	float abs_slip_threshold = 0.22f;  // Target peak braking slip ratio for ABS modulation
+	float bekker_compaction_resistance = 0.0f; // Dimensionless Bekker soil compaction rolling resistance coeff
 	spatial::QueryFilter query_filter{};
 };
 
