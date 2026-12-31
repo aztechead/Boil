@@ -2,6 +2,12 @@ namespace blood_showcase
 
 pub const EARTH_RADIUS_M: f64 = 6371000.0
 pub const CELL_1E15: i64 = 244140625000i64
+pub const DZHAN_IX: f64 = 0.30
+pub const DZHAN_IY: f64 = 1.00
+pub const DZHAN_IZ: f64 = 1.25
+pub const DZHAN_W0_X: f64 = 0.06
+pub const DZHAN_W0_Y: f64 = 14.0
+pub const DZHAN_W0_Z: f64 = 0.0
 pub const PI_F: f32 = 3.14159265
 pub const TWO_PI_F: f32 = 6.2831853
 
@@ -19,6 +25,7 @@ pub enum SceneKind {
     SpaceOrbit
     StressBench
     DiversStress
+    ParachuteCluster
 }
 
 pub fn SceneKind.title(k: SceneKind) -> str {
@@ -35,6 +42,7 @@ pub fn SceneKind.title(k: SceneKind) -> str {
         .SpaceOrbit => "10. Keplerian Orbit, Atmosphere & 10^15 m Relativistic Ship",
         .StressBench => "11. Live Stress, Thermal & Power Benchmark (Batch Spawn)",
         .DiversStress => "12. Divers Stress (Driftfall Coastal Headland @ 120 Hz)",
+        .ParachuteCluster => "13. Parachute Cluster (3 Canopies + 5,000 kg Multi-Part Lander)",
     }
 }
 
@@ -52,6 +60,7 @@ pub fn SceneKind.short_label(k: SceneKind) -> str {
         .SpaceOrbit => "10. Space 10^15m",
         .StressBench => "11. Stress Bench",
         .DiversStress => "12. Divers Stress",
+        .ParachuteCluster => "13. Chute Cluster",
     }
 }
 
@@ -69,6 +78,7 @@ pub fn SceneKind.action_label(k: SceneKind) -> str {
         .SpaceOrbit => "Fire Laser Pulse [Space]",
         .StressBench => "Burst +Impulse [Space]",
         .DiversStress => "Launch +4 Divers [Space]",
+        .ParachuteCluster => "Gust / Re-Drop [Space]",
     }
 }
 
@@ -85,7 +95,8 @@ pub fn scene_at(idx: u32) -> SceneKind {
         8u32 => .SoftHair,
         9u32 => .SpaceOrbit,
         10u32 => .StressBench,
-        _ => .DiversStress,
+        11u32 => .DiversStress,
+        _ => .ParachuteCluster,
     }
 }
 
@@ -119,6 +130,11 @@ pub enum BodyVisualKind {
     DiverDebrisCap
     DiverDebrisSph
     DiverDebrisFloat
+    LanderHull
+    LanderHeatshield
+    LanderCollar
+    LanderPod
+    LanderStrut
 }
 
 @derive(Copy)
@@ -355,6 +371,17 @@ pub struct ShowcaseState {
     pub ship_overlap_cnt: u32
     pub last_ray: BoilRayHit
     pub ray_pulse: u32
+    pub dzhan_handle: BoilHandle
+    pub dzhan_stem_y_sign: i32
+    pub dzhan_flips: i32
+    pub dzhan_L0: f64
+    pub dzhan_L_cur: f64
+    pub dzhan_L_drift_pct: f64
+    pub dzhan_ke_rot: f64
+    pub dzhan_ke_rot0: f64
+    pub dzhan_stem_dir: (f64, f64, f64)
+    pub dzhan_bar_dir: (f64, f64, f64)
+    pub dzhan_trace: Vec<f32>
 
     // 11. Stress Benchmark
     pub stress_bodies_spawned: u32
@@ -393,6 +420,40 @@ pub struct ShowcaseState {
     pub divers_sh_dcap: BoilHandle
     pub divers_sh_dsph: BoilHandle
     pub divers_sh_dfloat: BoilHandle
+
+    // 13. Parachute Cluster (3 massive 9x9 XPBD canopies + 5,000 kg multi-part lander)
+    pub chute_craft: BoilHandle
+    pub chute_craft_parts: Vec<BoilHandle>
+    pub chute_craft_joints: Vec<BoilHandle>
+    pub chute_craft_x: f64
+    pub chute_craft_y: f64
+    pub chute_craft_z: f64
+    pub chute_craft_vy: f64
+    pub chute_craft_rot: BoilQuatd
+    pub chute_craft_mass: f32
+    pub chute_sb_0: BoilHandle
+    pub chute_sb_1: BoilHandle
+    pub chute_sb_2: BoilHandle
+    pub chute_orig_0: BoilVec3f
+    pub chute_orig_1: BoilVec3f
+    pub chute_orig_2: BoilVec3f
+    pub chute_verts_0: Vec<BoilVec3f>
+    pub chute_verts_1: Vec<BoilVec3f>
+    pub chute_verts_2: Vec<BoilVec3f>
+    pub chute_nx: u32
+    pub chute_nz: u32
+    pub chute_spacing: f32
+    pub chute_init_y: f32
+    pub chute_canopy_min_y: f32
+    pub chute_canopy_max_y: f32
+    pub chute_canopy_mean_y: f32
+    pub chute_span_x: f32
+    pub chute_wind_x: f32
+    pub chute_gust_timer: u32
+    pub chute_gust_dir: f32
+    pub chute_phase: u32
+    pub chute_touchdown_frame: u64
+    pub chute_finite_ok: bool
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {
@@ -430,6 +491,10 @@ pub fn quat_rotate_vec3d(q: BoilQuatd, vx: f64, vy: f64, vz: f64) -> BoilVec3d {
         vy + q.w * ty + (q.z * tx - q.x * tz),
         vz + q.w * tz + (q.x * ty - q.y * tx),
     )
+}
+
+pub fn quat_inv_rotate_vec3d(q: BoilQuatd, vx: f64, vy: f64, vz: f64) -> BoilVec3d {
+    quat_rotate_vec3d(BoilQuatd { x: -q.x, y: -q.y, z: -q.z, w: q.w }, vx, vy, vz)
 }
 
 pub fn unwrap_delta(cur: f32, prev: f32) -> f32 {

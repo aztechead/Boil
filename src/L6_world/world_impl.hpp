@@ -124,6 +124,8 @@ struct WorldCore {
 	PowerProfile power_profile = PowerProfile::Balanced;
 	bool enable_metal_gpu = true;
 	bool gpu_render_active = false;
+	bool enable_relativity = false;
+	double speed_of_light = units::kSpeedOfLight;
 
 	geom::ShapeStore shapes;
 	matter::MaterialTable materials;
@@ -352,5 +354,36 @@ bool core_destroy_ragdoll(WorldCore &core, RagdollHandle ragdoll) noexcept;
 	const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter) noexcept;
 [[nodiscard]] uint32_t core_overlap_sphere(
 	const WorldCore &core, const WorldPos &center, double radius, const QueryFilterDesc &filter, std::span<BodyHandle> out_bodies) noexcept;
+
+// ---- Generational Primitive World Extensions (world_ext_ops.cpp) ----
+
+void integrate_rotation_with_rotor(
+	math::DQuat &io_rot,
+	math::SimdDVec3 &io_omega,
+	const math::SimdVec3 &inv_inertia_diag,
+	uint8_t dof_mask,
+	double dt_sub,
+	const math::SimdDVec3 &internal_ang_mom_local) noexcept;
+
+[[nodiscard]] Result<void> core_set_compound_child_enabled(
+	WorldCore &core, ShapeHandle compound, uint32_t child_index, bool enabled) noexcept;
+[[nodiscard]] Result<void> core_set_body_solver_overrides(
+	WorldCore &core, BodyHandle body, uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps) noexcept;
+[[nodiscard]] Result<void> core_set_body_internal_angular_momentum(
+	WorldCore &core, BodyHandle body, Vec3d local_L) noexcept;
+[[nodiscard]] Result<void> core_set_body_mass_properties_conserving_momentum(
+	WorldCore &core, BodyHandle body, float new_mass, Vec3f new_inertia_diag, Vec3d com_shift_local) noexcept;
+[[nodiscard]] Result<double> core_get_body_proper_time(const WorldCore &core, BodyHandle body) noexcept;
+[[nodiscard]] Result<float> core_get_body_surface_temp_k(const WorldCore &core, BodyHandle body) noexcept;
+[[nodiscard]] Result<void> core_set_aero_surface_deflection(
+	WorldCore &core, uint32_t surface_index, float deflection_rad) noexcept;
+[[nodiscard]] Result<uint32_t> core_add_hydro_surface(
+	WorldCore &core, FluidHandle water, const AeroSurfaceDesc &surface) noexcept;
+[[nodiscard]] Result<void> core_set_hydro_surface_deflection(
+	WorldCore &core, FluidHandle water, uint32_t surface_index, float deflection_rad) noexcept;
+[[nodiscard]] Result<void> core_set_body_buoyancy_params(
+	WorldCore &core, FluidHandle water, BodyHandle body, float displaced_volume_m3, float ballast_mass_kg,
+	Vec3f cob_offset_local, Vec3f added_mass_diag) noexcept;
+[[nodiscard]] uint64_t core_world_state_hash(const WorldCore &core) noexcept;
 
 } // namespace boil::world

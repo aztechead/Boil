@@ -102,6 +102,12 @@ inline constexpr double kMaxPhysicalMagnitude = 1.0e100;
 	if (!std::isfinite(desc.angular_damping) || desc.angular_damping < 0.0f) {
 		return ErrorCode::InvalidArgument;
 	}
+	if (!is_safe_vec3d(desc.internal_angular_momentum)) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (!std::isfinite(desc.initial_surface_temp_k) || desc.initial_surface_temp_k < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
 	return validate_mass_properties(desc.motion_type, desc.dof_mask, desc.mass, desc.inertia_diag);
 }
 
@@ -247,6 +253,11 @@ BodyHandle BodyStore::create_unchecked_reserved(const BodyCreateDesc &desc) noex
 	(void)m_layer.try_push_back(desc.layer);
 	(void)m_mask.try_push_back(desc.mask);
 	(void)m_collision_group.try_push_back(desc.collision_group);
+	(void)m_internal_ang_mom.try_push_back(is_static ? math::SimdDVec3::zero() : desc.internal_angular_momentum);
+	(void)m_proper_time.try_push_back(0.0);
+	(void)m_surface_temp_k.try_push_back(desc.initial_surface_temp_k);
+	(void)m_solver_overrides.try_push_back(
+		pack_solver_overrides(desc.min_velocity_iters, desc.min_position_iters, desc.min_substeps));
 	(void)m_user_data.try_push_back(desc.user_data);
 	(void)m_sleep_timer.try_push_back(0.0f);
 	(void)m_island_id.try_push_back(kInvalidIndex);
@@ -553,6 +564,7 @@ void BodyStore::integrate_active_free_motion(double dt, math::SimdDVec3 uniform_
 	const math::SimdVec3 *BOIL_RESTRICT inv_inertia = m_inv_inertia_diag.data();
 	const float *BOIL_RESTRICT lin_damp = m_linear_damping.data();
 	const float *BOIL_RESTRICT ang_damp = m_angular_damping.data();
+	const math::SimdDVec3 *BOIL_RESTRICT internal_ang_mom = m_internal_ang_mom.data();
 	const uint8_t *BOIL_RESTRICT motion_type = m_motion_type.data();
 	const uint8_t *BOIL_RESTRICT dof_mask = m_dof_mask.data();
 
@@ -601,14 +613,21 @@ void BodyStore::integrate_active_free_motion(double dt, math::SimdDVec3 uniform_
 		math::DQuat q = rot[s];
 		math::SimdDVec3 w = mask_angular_dof(ang_vel[s], dof);
 		if (rot_dofs == kDofRotationMask) {
+			const math::SimdDVec3 l_int = internal_ang_mom[s];
+			const bool has_rotor = l_int.length_sq() > 0.0;
 			w *= ang_half_damp;
 			math::SimdDVec3 ang_mom = compute_world_angular_momentum(q, inv_i, w) + tau * half_dt;
-			w = apply_world_inv_inertia(q, inv_i, ang_mom, dof);
+			if (has_rotor) {
+				ang_mom += q.rotate(l_int);
+			}
+			w = apply_world_inv_inertia(q, inv_i, has_rotor ? (ang_mom - q.rotate(l_int)) : ang_mom, dof);
 			const math::DQuat q_mid = q.integrate_angular_velocity(w, half_dt);
-			const math::SimdDVec3 w_mid = apply_world_inv_inertia(q_mid, inv_i, ang_mom, dof);
+			const math::SimdDVec3 w_mid = apply_world_inv_inertia(
+				q_mid, inv_i, has_rotor ? (ang_mom - q_mid.rotate(l_int)) : ang_mom, dof);
 			q = q.integrate_angular_velocity(w_mid, dt);
 			ang_mom += tau * half_dt;
-			w = apply_world_inv_inertia(q, inv_i, ang_mom, dof) * ang_half_damp;
+			w = apply_world_inv_inertia(
+				q, inv_i, has_rotor ? (ang_mom - q.rotate(l_int)) : ang_mom, dof) * ang_half_damp;
 			ang_vel[s] = mask_angular_dof(w, dof);
 			rot[s] = q;
 		} else if (rot_dofs != 0u) {

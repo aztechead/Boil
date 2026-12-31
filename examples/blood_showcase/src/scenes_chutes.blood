@@ -1,0 +1,400 @@
+namespace blood_showcase
+
+// Scene 13: Heavy Complex Multi-Part Lander Craft (5,000 kg) + 3 Massive Interacting XPBD Parachutes
+// - Built from existing exported C11 ABI v2 primitives so it links cleanly against vendor/lib/libboil.a:
+//   * 9-part rigidly joined complex craft (octagonal convex-hull pressure cabin, tapered heatshield,
+//     docking collar, 2 side propellant pods, 4 landing struts) totaling exactly 5,000 kg.
+//   * 3 closely clustered 9x9 (81 verts each = 243 total) 5.6 m x 5.6 m XPBD cloth canopies at y ~ 32.6 m
+//     with all 12 corner risers pinned to the craft's upper riser rings (pin_top_corners = false).
+//   * Sea-level atmosphere (rho = 1.225 kg/m^3) with gentle breeze; floor clamped at world y = 0.0 m.
+//   * Note: Soft-vs-soft spatial-hash collision activates automatically once Wave 3C's libboil.a is linked.
+//     dynamic sphere hull collider (boil_soft_set_sphere) is not yet exported in C ABI v2, so hull center
+//     is tracked cleanly each frame ready for immediate hookup once exposed.
+
+pub const CHUTE_NX: u32 = 9u32
+pub const CHUTE_NZ: u32 = 9u32
+pub const CHUTE_SPACING: f32 = 0.70
+pub const CHUTE_CRAFT_MASS_KG: f32 = 5000.0
+pub const CHUTE_DROP_ALT_M: f64 = 26.0
+pub const CHUTE_CANOPY_MASS_KG: f32 = 28.0
+pub const CHUTE_PIN_COMPLIANCE: f32 = 0.0090
+pub const CHUTE_BASE_WIND_X: f32 = 3.2
+
+pub const CHUTE_PHASE_DESCENT: u32 = 0u32
+pub const CHUTE_PHASE_TOUCHDOWN: u32 = 1u32
+pub const CHUTE_PHASE_DRAPE: u32 = 2u32
+
+pub fn chute_phase_name(phase: u32) -> str {
+    match phase {
+        0u32 => "DESCENT",
+        1u32 => "TOUCHDOWN",
+        _ => "DRAPE",
+    }
+}
+
+pub fn chute_anchor_local(canopy_idx: u32, corner_idx: u32) -> BoilVec3f {
+    // 12 riser attachment lugs distributed across the craft's upper riser deck / harness bar (y_local = +1.48).
+    let (cx, cz, hx, hz) = match canopy_idx {
+        0u32 => (-1.35f32, -0.10f32, 0.95f32, 0.85f32),
+        1u32 => (0.00f32, 0.12f32, 1.05f32, 0.95f32),
+        _ => (1.35f32, -0.05f32, 0.95f32, 0.85f32),
+    }
+    let sx: f32 = if (corner_idx == 1u32 || corner_idx == 3u32) { 1.0 } else { -1.0 }
+    let sz: f32 = if (corner_idx == 2u32 || corner_idx == 3u32) { 1.0 } else { -1.0 }
+    vec3f(cx + sx * hx, 1.48, cz + sz * hz)
+}
+
+fn chute_corner_vertex(corner_idx: u32, nx: u32, nz: u32) -> u32 {
+    match corner_idx {
+        0u32 => 0u32,
+        1u32 => nx - 1u32,
+        2u32 => (nz - 1u32) * nx,
+        _ => nz * nx - 1u32,
+    }
+}
+
+fn chute_create_part(
+    w: World,
+    shape: BoilHandle,
+    pos: BoilWorldPos,
+    mass: f32,
+    mat_id: u32,
+) -> BoilHandle needs { BoilC } {
+    if !BoilHandle.is_valid(shape) { return BoilHandle.invalid() }
+    let desc = BoilC.body_desc_default()
+    desc.shape = shape
+    desc.position = pos
+    desc.rotation = BoilQuatd {}
+    desc.linear_velocity = vec3d(0.0, 0.0, 0.0)
+    desc.motion_type = .Dynamic
+    desc.motion_quality = .Discrete
+    desc.mass = mass
+    desc.material_id = mat_id
+    // Layer 1, mask bit 0 only: collide cleanly with ground plane (layer 0), never self-collide sibling craft parts!
+    desc.layer = 1u16
+    desc.collision_mask = 1u64
+    desc.linear_damping = 0.05
+    desc.angular_damping = 0.12
+    desc.start_active = true
+    let body = BoilHandle.invalid()
+    if BoilC.body_create(w.handle, desc, mut body) == .Ok { body } else { BoilHandle.invalid() }
+}
+
+fn chute_join_fixed(w: World, core: BoilHandle, child: BoilHandle, offset: BoilVec3f) -> BoilHandle needs { BoilC } {
+    let jd = BoilC.joint_desc_default()
+    jd.kind = JOINT_FIXED
+    jd.body_a = core
+    jd.body_b = child
+    jd.local_pos_a = offset
+    jd.local_pos_b = vec3f(0.0, 0.0, 0.0)
+    jd.break_force = 1.0e30
+    jd.break_torque = 1.0e30
+    w.create_joint(jd)
+}
+
+pub fn ShowcaseState.setup_parachute_cluster(mut s: ShowcaseState) needs { BoilC } {
+    s.chute_nx = CHUTE_NX
+    s.chute_nz = CHUTE_NZ
+    s.chute_spacing = CHUTE_SPACING
+    s.chute_craft_mass = CHUTE_CRAFT_MASS_KG
+    s.chute_wind_x = CHUTE_BASE_WIND_X
+    s.chute_gust_timer = 0u32
+    s.chute_gust_dir = 1.0
+    s.chute_phase = CHUTE_PHASE_DESCENT
+    s.chute_touchdown_frame = 0u64
+    s.chute_finite_ok = true
+    s.chute_craft_parts.clear()
+    s.chute_craft_joints.clear()
+    s.chute_verts_0.clear()
+    s.chute_verts_1.clear()
+    s.chute_verts_2.clear()
+    s.bodies.clear()
+
+    // Flat landing desert ground plane at y = 0.0 m
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+
+    // Sea-level Earth atmosphere (rho = 1.225 kg/m^3) with gentle breeze
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(s.chute_wind_x, 0.0, 0.45),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+
+    // -------------------------------------------------------------------------
+    // 1. Heavy Complex Multi-Part Lander Craft (5,000 kg total, 9 rigid parts)
+    // -------------------------------------------------------------------------
+    let cy = CHUTE_DROP_ALT_M
+    let craft_mat = s.world.register_material(BoilMaterialDesc {
+        friction_static: 0.78,
+        friction_kinetic: 0.65,
+        restitution: 0.05,
+        density: 2400.0,
+        hardness: 150000.0,
+        compaction: 0.1,
+        angle_of_repose_rad: 0.55,
+        drag_coeff: 0.85,
+    })
+
+    // 16-vertex octagonal frustum hull convex mesh (base r=1.32 m, top r=1.02 m, y in [-0.88, +0.88])
+    let hull_pts: Vec<BoilVec3f> = Vec.new()
+    let k: i64 = 0i64
+    while k < 8i64 {
+        let ang = k.to_f32() * (TWO_PI_F / 8.0) + (PI_F / 8.0)
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        hull_pts.push(vec3f(ca * 1.32, -0.88, sa * 1.32))
+        hull_pts.push(vec3f(ca * 1.02, 0.88, sa * 1.02))
+        k = k + 1i64
+    }
+    let sh_hull = BoilHandle.invalid()
+    if BoilC.shape_create_convex_hull(s.world.handle, hull_pts.view_of(), std.ffi.CSize.from_u64(hull_pts.len()), 0.04, mut sh_hull) != .Ok {
+        let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.22, 0.88, 1.22), 0.04, mut sh_hull)
+    }
+    let sh_heat = BoilHandle.invalid()
+    let _ = BoilC.shape_create_tapered_cylinder(s.world.handle, 0.26, 1.48, 1.88, 0.04, mut sh_heat)
+    let sh_collar = BoilHandle.invalid()
+    let _ = BoilC.shape_create_cylinder(s.world.handle, 0.28, 0.66, 0.02, mut sh_collar)
+    let sh_pod = BoilHandle.invalid()
+    let _ = BoilC.shape_create_tapered_cylinder(s.world.handle, 0.68, 0.40, 0.44, 0.03, mut sh_pod)
+    let sh_strut = BoilHandle.invalid()
+    let _ = BoilC.shape_create_capsule(s.world.handle, 0.56, 0.14, mut sh_strut)
+
+    let id_q = BoilQuatd {}
+    // Core octagonal pressure hull: 2,200 kg
+    let core = chute_create_part(s.world, sh_hull, BoilWorldPos.local(0.0, cy, 0.0), 2200.0, craft_mat)
+    s.chute_craft = core
+    s.chute_craft_parts.push(core)
+    s.bodies.push(SceneBody { handle: core, kind: .LanderHull, half_w: 1.32, half_h: 0.88, x: 0.0, y: cy, z: 0.0, angle_z: 0.0, init_x: 0.0, init_y: cy })
+
+    // Bottom wide ablative heatshield (y in [-1.46, -0.94], 0.06 m clear of hull): 1,100 kg
+    let off_heat = vec3f(0.0, -1.20, 0.0)
+    let b_heat = chute_create_part(s.world, sh_heat, BoilWorldPos.local(0.0, cy - 1.20, 0.0), 1100.0, craft_mat)
+    s.chute_craft_parts.push(b_heat)
+    s.chute_craft_joints.push(chute_join_fixed(s.world, core, b_heat, off_heat))
+    s.bodies.push(SceneBody { handle: b_heat, kind: .LanderHeatshield, half_w: 1.88, half_h: 0.26, x: 0.0, y: cy - 1.20, z: 0.0, angle_z: 0.0, init_x: 0.0, init_y: cy - 1.20 })
+
+    // Upper docking collar & riser ring (y in [+0.94, +1.50], 0.06 m clear of hull): 300 kg
+    let off_col = vec3f(0.0, 1.22, 0.0)
+    let b_col = chute_create_part(s.world, sh_collar, BoilWorldPos.local(0.0, cy + 1.22, 0.0), 300.0, craft_mat)
+    s.chute_craft_parts.push(b_col)
+    s.chute_craft_joints.push(chute_join_fixed(s.world, core, b_col, off_col))
+    s.bodies.push(SceneBody { handle: b_col, kind: .LanderCollar, half_w: 0.66, half_h: 0.28, x: 0.0, y: cy + 1.22, z: 0.0, angle_z: 0.0, init_x: 0.0, init_y: cy + 1.22 })
+
+    // 2 side propellant pods (clear of hull & heatshield): 2 x 400 kg = 800 kg
+    let pod_xs = [-1.92f64, 1.92f64]
+    let pi: u64 = 0u64
+    while pi < 2u64 {
+        let px = pod_xs[pi]
+        let bp = chute_create_part(s.world, sh_pod, BoilWorldPos.local(px, cy + 0.02, 0.0), 400.0, craft_mat)
+        s.chute_craft_parts.push(bp)
+        s.chute_craft_joints.push(chute_join_fixed(s.world, core, bp, vec3f(px.to_f32(), 0.02, 0.0)))
+        s.bodies.push(SceneBody { handle: bp, kind: .LanderPod, half_w: 0.44, half_h: 0.68, x: px, y: cy + 0.02, z: 0.0, angle_z: 0.0, init_x: px, init_y: cy + 0.02 })
+        pi = pi + 1u64
+    }
+
+    // 4 landing struts (0.24 m clear of heatshield, lowest foot point at y_local = -1.90 m): 4 x 150 kg = 600 kg
+    let sx_arr = [-1.60f64, 1.60f64, -1.60f64, 1.60f64]
+    let sz_arr = [-1.60f64, -1.60f64, 1.60f64, 1.60f64]
+    let li: u64 = 0u64
+    while li < 4u64 {
+        let lx = sx_arr[li]
+        let lz = sz_arr[li]
+        let bl = chute_create_part(s.world, sh_strut, BoilWorldPos.local(lx, cy - 1.20, lz), 150.0, craft_mat)
+        s.chute_craft_parts.push(bl)
+        s.chute_craft_joints.push(chute_join_fixed(s.world, core, bl, vec3f(lx.to_f32(), -1.20, lz.to_f32())))
+        s.bodies.push(SceneBody { handle: bl, kind: .LanderStrut, half_w: 0.14, half_h: 0.70, x: lx, y: cy - 1.20, z: lz, angle_z: 0.0, init_x: lx, init_y: cy - 1.20 })
+        li = li + 1u64
+    }
+
+    // Give the heavy craft an initial gentle downward settling nudge? No, pure gravity from rest!
+    s.chute_craft_x = 0.0
+    s.chute_craft_y = cy
+    s.chute_craft_z = 0.0
+    s.chute_craft_vy = 0.0
+    s.chute_craft_rot = id_q
+
+    // -------------------------------------------------------------------------
+    // 2. 3 Massive Interacting XPBD Soft-Body Parachutes (9x9 each = 243 verts)
+    // -------------------------------------------------------------------------
+    let half_span = ((CHUTE_NX - 1u32).to_f32() * CHUTE_SPACING) * 0.5
+    // Closely clustered centers (x = -1.8, 0.0, +1.8) with slight Y/Z stagger for clean collision normals!
+    s.chute_orig_0 = vec3f(-1.8 - half_span, 32.4, -half_span - 0.15)
+    s.chute_orig_1 = vec3f(0.0 - half_span, 32.8, -half_span + 0.15)
+    s.chute_orig_2 = vec3f(1.8 - half_span, 32.6, -half_span - 0.05)
+    s.chute_init_y = 32.6
+
+    // pin_top_corners MUST be false so corners stay dynamic and pull two-way against the 5,000 kg craft!
+    s.chute_sb_0 = s.world.create_cloth(
+        BoilWorldPos.local(s.chute_orig_0.x.to_f64(), s.chute_orig_0.y.to_f64(), s.chute_orig_0.z.to_f64()),
+        CHUTE_NX, CHUTE_NZ, CHUTE_SPACING, CHUTE_CANOPY_MASS_KG, false, true,
+    )
+    s.chute_sb_1 = s.world.create_cloth(
+        BoilWorldPos.local(s.chute_orig_1.x.to_f64(), s.chute_orig_1.y.to_f64(), s.chute_orig_1.z.to_f64()),
+        CHUTE_NX, CHUTE_NZ, CHUTE_SPACING, CHUTE_CANOPY_MASS_KG, false, true,
+    )
+    s.chute_sb_2 = s.world.create_cloth(
+        BoilWorldPos.local(s.chute_orig_2.x.to_f64(), s.chute_orig_2.y.to_f64(), s.chute_orig_2.z.to_f64()),
+        CHUTE_NX, CHUTE_NZ, CHUTE_SPACING, CHUTE_CANOPY_MASS_KG, false, true,
+    )
+
+    // Floor Y is local relative to each canopy's origin -> world floor y = 0.0!
+    let _ = s.world.soft_set_floor(s.chute_sb_0, true, -s.chute_orig_0.y)
+    let _ = s.world.soft_set_floor(s.chute_sb_1, true, -s.chute_orig_1.y)
+    let _ = s.world.soft_set_floor(s.chute_sb_2, true, -s.chute_orig_2.y)
+
+    // Pin all 4 corners of each canopy (12 riser pins total!) to the craft's top riser deck rings
+    let ci: u32 = 0u32
+    while ci < 4u32 {
+        let v_idx = chute_corner_vertex(ci, CHUTE_NX, CHUTE_NZ)
+        let _ = s.world.soft_pin_vertex(s.chute_sb_0, v_idx, core, chute_anchor_local(0u32, ci), CHUTE_PIN_COMPLIANCE)
+        let _ = s.world.soft_pin_vertex(s.chute_sb_1, v_idx, core, chute_anchor_local(1u32, ci), CHUTE_PIN_COMPLIANCE)
+        let _ = s.world.soft_pin_vertex(s.chute_sb_2, v_idx, core, chute_anchor_local(2u32, ci), CHUTE_PIN_COMPLIANCE)
+        ci = ci + 1u32
+    }
+
+    // Pre-allocate vertex readback buffers (81 verts each = 243 total)
+    let nv = CHUTE_NX * CHUTE_NZ
+    let vi: u32 = 0u32
+    while vi < nv {
+        s.chute_verts_0.push(BoilVec3f {})
+        s.chute_verts_1.push(BoilVec3f {})
+        s.chute_verts_2.push(BoilVec3f {})
+        vi = vi + 1u32
+    }
+    s.sync_parachute_cluster()
+}
+
+pub fn ShowcaseState.trigger_chute_action(mut s: ShowcaseState) needs { BoilC } {
+    // Airborne -> crosswind gust pulse; landed -> clean re-drop from altitude y = 26 m!
+    if s.chute_craft_y > 4.5 && s.chute_phase == CHUTE_PHASE_DESCENT {
+        s.chute_gust_dir = -s.chute_gust_dir
+        s.chute_wind_x = 12.0 * s.chute_gust_dir
+        s.chute_gust_timer = 75u32
+        let _ = s.world.set_wind(vec3f(s.chute_wind_x, 0.0, 2.5 * s.chute_gust_dir))
+        // Apply lateral puff impulse across center vertices of each canopy so gust visibly blooms/sways!
+        let mid_v = (s.chute_nz / 2u32) * s.chute_nx + (s.chute_nx / 2u32)
+        let imp = vec3f(6.0 * s.chute_gust_dir, 4.0, 1.5 * s.chute_gust_dir)
+        let _ = BoilC.soft_apply_impulse(s.world.handle, move s.chute_sb_0, mid_v, move imp)
+        let _ = BoilC.soft_apply_impulse(s.world.handle, move s.chute_sb_1, mid_v, move vec3f(-3.0 * s.chute_gust_dir, 5.5, 2.0 * s.chute_gust_dir))
+        let _ = BoilC.soft_apply_impulse(s.world.handle, move s.chute_sb_2, mid_v, move vec3f(7.5 * s.chute_gust_dir, 4.5, -1.5 * s.chute_gust_dir))
+    } else {
+        s.load_scene(.ParachuteCluster)
+    }
+}
+
+pub fn ShowcaseState.sync_parachute_cluster(mut s: ShowcaseState) needs { BoilC } {
+    // Decay crosswind gust smoothly back to ambient desert breeze
+    if s.chute_gust_timer > 0u32 {
+        s.chute_gust_timer = s.chute_gust_timer - 1u32
+        if s.chute_gust_timer == 0u32 {
+            s.chute_wind_x = CHUTE_BASE_WIND_X
+            let _ = s.world.set_wind(vec3f(s.chute_wind_x, 0.0, 0.45))
+        }
+    }
+
+    let ok = true
+    if BoilHandle.is_valid(s.chute_craft) {
+        let p = s.world.pose(s.chute_craft)
+        let v = s.world.velocity(s.chute_craft)
+        if !is_finite_pose(p) || !std.f64.is_finite(v.y) {
+            ok = false
+        } else {
+            s.chute_craft_x = world_pos_x(p.position)
+            s.chute_craft_y = world_pos_y(p.position)
+            s.chute_craft_z = world_pos_z(p.position)
+            s.chute_craft_vy = v.y
+            s.chute_craft_rot = p.rotation
+        }
+    } else {
+        ok = false
+    }
+
+    let n0 = s.world.soft_get_vertices(s.chute_sb_0, mut s.chute_verts_0.view_of_mut())
+    let n1 = s.world.soft_get_vertices(s.chute_sb_1, mut s.chute_verts_1.view_of_mut())
+    let n2 = s.world.soft_get_vertices(s.chute_sb_2, mut s.chute_verts_2.view_of_mut())
+
+    let min_x: f32 = 9999.0
+    let max_x: f32 = -9999.0
+    let min_y: f32 = 9999.0
+    let max_y: f32 = -9999.0
+    let sum_y: f32 = 0.0
+    let total_v: u32 = 0u32
+
+    let i: u32 = 0u32
+    while i < n0 {
+        let lv = s.chute_verts_0[i.to_u64()]
+        if !std.f32.is_finite(lv.x) || !std.f32.is_finite(lv.y) || !std.f32.is_finite(lv.z) {
+            ok = false
+        } else {
+            let wx = s.chute_orig_0.x + lv.x
+            let wy = s.chute_orig_0.y + lv.y
+            if wx < min_x { min_x = wx }
+            if wx > max_x { max_x = wx }
+            if wy < min_y { min_y = wy }
+            if wy > max_y { max_y = wy }
+            sum_y = sum_y + wy
+            total_v = total_v + 1u32
+        }
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < n1 {
+        let lv = s.chute_verts_1[i.to_u64()]
+        if !std.f32.is_finite(lv.x) || !std.f32.is_finite(lv.y) || !std.f32.is_finite(lv.z) {
+            ok = false
+        } else {
+            let wx = s.chute_orig_1.x + lv.x
+            let wy = s.chute_orig_1.y + lv.y
+            if wx < min_x { min_x = wx }
+            if wx > max_x { max_x = wx }
+            if wy < min_y { min_y = wy }
+            if wy > max_y { max_y = wy }
+            sum_y = sum_y + wy
+            total_v = total_v + 1u32
+        }
+        i = i + 1u32
+    }
+    i = 0u32
+    while i < n2 {
+        let lv = s.chute_verts_2[i.to_u64()]
+        if !std.f32.is_finite(lv.x) || !std.f32.is_finite(lv.y) || !std.f32.is_finite(lv.z) {
+            ok = false
+        } else {
+            let wx = s.chute_orig_2.x + lv.x
+            let wy = s.chute_orig_2.y + lv.y
+            if wx < min_x { min_x = wx }
+            if wx > max_x { max_x = wx }
+            if wy < min_y { min_y = wy }
+            if wy > max_y { max_y = wy }
+            sum_y = sum_y + wy
+            total_v = total_v + 1u32
+        }
+        i = i + 1u32
+    }
+
+    s.chute_finite_ok = ok
+    if total_v > 0u32 {
+        s.chute_canopy_min_y = min_y
+        s.chute_canopy_max_y = max_y
+        s.chute_canopy_mean_y = sum_y / total_v.to_f32()
+        s.chute_span_x = max_x - min_x
+    }
+
+    // Track flight phase: DESCENT -> TOUCHDOWN -> DRAPE
+    if s.chute_phase == CHUTE_PHASE_DESCENT && s.chute_craft_y < 2.6 && std.f64.abs(s.chute_craft_vy) < 4.5 {
+        s.chute_phase = CHUTE_PHASE_TOUCHDOWN
+        s.chute_touchdown_frame = s.frame
+    } else if s.chute_phase == CHUTE_PHASE_TOUCHDOWN && (s.frame > s.chute_touchdown_frame + 36u64 || s.chute_canopy_mean_y < 7.0) {
+        s.chute_phase = CHUTE_PHASE_DRAPE
+    }
+}

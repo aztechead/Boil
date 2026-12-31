@@ -216,7 +216,7 @@ struct SweepContext {
 	SimdDVec3 n{};
 	double push = 0.0;
 	for (const uint32_t slot : ctx.scratch.span()) {
-		if (depenetrate_slot(ctx, pos, slot, filter, 1.0, n, push)) return true;
+		if (depenetrate_slot(ctx, pos, slot, filter, 1.0, n, push) && push > ctx.skin + 2.0e-3) return true;
 	}
 	return false;
 }
@@ -423,7 +423,8 @@ void record_push_impulse(
 	const double down_dist = step_up_dist + static_cast<double>(ctx.cfg.stick_to_floor_dist) + ctx.skin;
 	const GroundProbeResult land = probe_ground(ctx, fwd_pos, down_dist);
 	if (!land.hit || land.initial_overlap) return false;
-	const SpacePos land_pos = fwd_pos.translated(-ctx.up * std::max(0.0, land.hit_dist - ctx.skin));
+	const double land_backoff = ctx.skin / std::max(0.4, SimdDVec3::dot(land.normal, ctx.up));
+	const SpacePos land_pos = fwd_pos.translated(-ctx.up * std::max(0.0, land.hit_dist - land_backoff));
 	const double foot_offset = static_cast<double>(std::max(0.0f, ctx.cfg.half_height) + std::max(0.0f, ctx.cfg.radius));
 	const double step_h_pre = SimdDVec3::dot(land_pos - pre_pos, ctx.up);
 	const double step_h_base = SimdDVec3::dot(land_pos - step_base_pos, ctx.up);
@@ -657,6 +658,16 @@ uint32_t CharacterSystem::update_one(
 				static_cast<double>(std::max(0.0f, cfg.radius)) * 2.0 + skin, sep_n, sep_push);
 			pos.advance(sep_n * std::max(skin, sep_push));
 			const double sep_ndu = SimdDVec3::dot(sep_n, up);
+			const bool can_step_ov = was_grounded || (accept_pre_ground && pre_ground.state == GroundState::OnSteepGround);
+			if (!stepped_stairs && !leaving_ground && can_step_ov && cfg.max_step_height > 0.0f &&
+			    sep_ndu < cos_max_slope && sep_ndu > -0.25) {
+				SpacePos land_pos{};
+				GroundProbeResult land_ground{};
+				const SimdDVec3 step_h = rem_disp - up * SimdDVec3::dot(rem_disp, up);
+				if (try_walk_stairs(ctx, step_base_pos, pos, step_h, land_pos, land_ground)) {
+					pos = land_pos; stair_ground = land_ground; stepped_stairs = true; break;
+				}
+			}
 			if (SimdDVec3::dot(rem_disp, sep_n) < 0.0 || (sep_ndu > 0.0 && sep_ndu < cos_max_slope && !allow_upward_climb)) {
 				push_plane_unique(hit_normals, plane_count, sep_n);
 			}
@@ -670,7 +681,12 @@ uint32_t CharacterSystem::update_one(
 		if (!stepped_stairs && !leaving_ground && can_step && cfg.max_step_height > 0.0f && ndu < cos_max_slope && ndu > -0.25) {
 			SpacePos land_pos{};
 			GroundProbeResult land_ground{};
-			if (try_walk_stairs(ctx, step_base_pos, pos, leftover - up * SimdDVec3::dot(leftover, up), land_pos, land_ground)) {
+			SimdDVec3 step_horiz = leftover - up * SimdDVec3::dot(leftover, up);
+			if (step_horiz.length_sq() <= 1.0e-6) {
+				const SimdDVec3 rh = rem_disp - up * SimdDVec3::dot(rem_disp, up);
+				if (const double rhl = rh.length(); rhl > kMinDispLen) step_horiz = (rh / rhl) * std::min(rhl, 0.02);
+			}
+			if (try_walk_stairs(ctx, step_base_pos, pos, step_horiz, land_pos, land_ground)) {
 				pos = land_pos; stair_ground = land_ground; stepped_stairs = true; break;
 			}
 		}

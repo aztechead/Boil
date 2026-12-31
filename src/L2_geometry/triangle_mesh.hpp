@@ -193,6 +193,33 @@ struct alignas(16) CompoundChild {
 	LocalBounds child_bounds = LocalBounds::empty(); // in compound-local space
 };
 
+/// O(1) incremental FP64 parallel-axis mass, center-of-mass, and inertia accumulator about body origin.
+struct IncrementalMassAccumulator {
+	double total_mass = 0.0;
+	double sx = 0.0;
+	double sy = 0.0;
+	double sz = 0.0;
+	double j00 = 0.0;
+	double j01 = 0.0;
+	double j02 = 0.0;
+	double j11 = 0.0;
+	double j12 = 0.0;
+	double j22 = 0.0;
+
+	void reset() noexcept;
+	void add_part(
+		double mass,
+		math::SimdDVec3 local_com,
+		const math::SimdMat44 &inertia_about_part_com,
+		const math::DQuat &local_rot = math::DQuat::identity()) noexcept;
+	void remove_part(
+		double mass,
+		math::SimdDVec3 local_com,
+		const math::SimdMat44 &inertia_about_part_com,
+		const math::DQuat &local_rot = math::DQuat::identity()) noexcept;
+	[[nodiscard]] MassProperties finalize() const noexcept;
+};
+
 /// BVH4-accelerated flat compound layout with 64-bit hierarchical `SubShapeId` child path encoding.
 class CompoundLayout {
 public:
@@ -217,7 +244,21 @@ public:
 		math::SimdVec3 scale,
 		const LocalBounds &child_local_bounds) noexcept;
 
-	/// Refits the compound BVH4 over the current `child_bounds`.
+	/// Returns whether child `index` is currently enabled in the packed active-child bitset.
+	[[nodiscard]] bool is_child_enabled(uint32_t index) const noexcept {
+		if (index >= static_cast<uint32_t>(m_children.size())) {
+			return false;
+		}
+		return (m_enabled_words[index >> 6u] & (1ull << (index & 63u))) != 0ull;
+	}
+
+	/// Returns the number of currently enabled children in O(1).
+	[[nodiscard]] uint32_t active_child_count() const noexcept { return m_active_child_count; }
+
+	/// Enables or disables child `index` in O(1) bitset time and runs an O(log N) ancestor-only BVH4 refit.
+	[[nodiscard]] Result<void> set_child_enabled(uint32_t index, bool enabled) noexcept;
+
+	/// Refits the compound BVH4 over the current active child bounds.
 	[[nodiscard]] Result<void> refit() noexcept;
 
 	/// Encodes `child_index` into the lowest `child_id_bits()` bits above any nested `SubShapeIdBuilder`-encoded
@@ -235,7 +276,7 @@ public:
 	template <typename Visitor>
 	void query_aabb(const LocalBounds &box, Visitor &&on_child) const noexcept {
 		m_bvh.query_aabb(box, [&](uint32_t idx) noexcept {
-			if (!m_child_bounds[idx].overlaps(box)) {
+			if (!is_child_enabled(idx) || !m_child_bounds[idx].overlaps(box)) {
 				if constexpr (std::is_convertible_v<std::invoke_result_t<Visitor &, uint32_t>, bool>) {
 					return true;
 				} else {
@@ -250,6 +291,13 @@ public:
 	void query_sphere(math::SimdVec3 center, float radius, Visitor &&on_child) const noexcept {
 		const float r_sq = radius * radius;
 		m_bvh.query_sphere(center, radius, [&](uint32_t idx) noexcept {
+			if (!is_child_enabled(idx)) {
+				if constexpr (std::is_convertible_v<std::invoke_result_t<Visitor &, uint32_t>, bool>) {
+					return true;
+				} else {
+					return;
+				}
+			}
 			const LocalBounds &b = m_child_bounds[idx];
 			const math::SimdVec3 dx = math::SimdVec3::max(math::SimdVec3::max(b.min - center, math::SimdVec3::zero()), center - b.max);
 			if (dx.length_sq() > r_sq) {
@@ -265,7 +313,12 @@ public:
 
 	template <typename RayChildFn>
 	float query_ray(const Ray3f &ray, RayChildFn &&on_child) const noexcept {
-		return m_bvh.query_ray(ray, std::forward<RayChildFn>(on_child));
+		return m_bvh.query_ray(ray, [&](uint32_t idx, float &io_best_t) noexcept {
+			if (!is_child_enabled(idx)) {
+				return;
+			}
+			on_child(idx, io_best_t);
+		});
 	}
 
 	[[nodiscard]] bool empty() const noexcept { return m_children.empty(); }
@@ -273,13 +326,17 @@ public:
 	[[nodiscard]] uint32_t child_id_bits() const noexcept { return m_child_id_bits; }
 	[[nodiscard]] const CompoundChild &child(uint32_t index) const noexcept { return m_children[index]; }
 	[[nodiscard]] std::span<const CompoundChild> children() const noexcept { return m_children.span(); }
-	[[nodiscard]] const LocalBounds &bounds() const noexcept { return m_bvh.root_bounds(); }
+	[[nodiscard]] const LocalBounds &bounds() const noexcept { return m_local_bounds; }
 	[[nodiscard]] const Bvh4Tree &bvh() const noexcept { return m_bvh; }
 
 private:
 	core::AlignedBuffer<CompoundChild, BOIL_SIMD_ALIGN> m_children;
 	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> m_child_bounds;
+	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> m_active_bounds;
+	core::AlignedBuffer<uint64_t, 16> m_enabled_words;
 	Bvh4Tree m_bvh;
+	LocalBounds m_local_bounds = LocalBounds::empty();
+	uint32_t m_active_child_count = 0u;
 	uint32_t m_child_id_bits = 1u;
 };
 

@@ -87,6 +87,7 @@ fn register_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 48u32 }, nom, Msg.SelectScene { kind: .SpaceOrbit })
     v.key(.Char { ch: 45u32 }, nom, Msg.SelectScene { kind: .StressBench })
     v.key(.Char { ch: 61u32 }, nom, Msg.SelectScene { kind: .DiversStress }) // =
+    v.key(.Char { ch: 93u32 }, nom, Msg.SelectScene { kind: .ParachuteCluster }) // ]
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
@@ -140,12 +141,12 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (12 scenes + controls) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (13 scenes + controls) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-                v.text("lbl_sc", "SCENES (Keys 1-9, 0, -, =)", sub_st)
+                v.text("lbl_sc", "SCENES (1-9, 0, -, =, ])", sub_st)
                 let idx: u32 = 0u32
-                while idx < 12u32 {
+                while idx < 13u32 {
                     let k = scene_at(idx)
                     scene_btn(mut v, "sc_${idx}", SceneKind.short_label(k), s.scene == k, Msg.SelectScene { kind: k })
                     idx = idx + 1u32
@@ -276,6 +277,9 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro2", "Alt: ${fmt_fixed(s.probe_alt_m / 1000.0, 1)}km rho=${fmt_fixed(s.air_probe.density.to_f64(), 3)}", mono_st)
                         v.text("ro3", "Ship cell_x: ${s.ship_cell_x}", mono_st)
                         v.text("ro4", "Ray hit: ${s.last_ray.hit} ovlp=${s.ship_overlap_cnt}", mono_st)
+                        v.text("ro5", "Flips: ${s.dzhan_flips}", mono_st)
+                        v.text("ro6", "|L| drift: ${fmt_fixed(s.dzhan_L_drift_pct, 4)}%", mono_st)
+                        v.text("ro7", "KE_rot: ${fmt_fixed(s.dzhan_ke_rot, 2)} J", mono_st)
                     }
                     .StressBench => {
                         let cap = stress_draw_cap()
@@ -295,16 +299,39 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro7", "Profile: ${power_profile_name(s.profile)} [P]", mono_st)
                         v.text("ro8", "[Space]+4 | [R] Reset | [P] Prof", sub_st)
                     }
+                    .ParachuteCluster => {
+                        let nv_tot = s.chute_nx * s.chute_nz * 3u32
+                        v.text("ro1", "Canopies: 3 (${nv_tot} verts)", mono_st)
+                        v.text("ro2", "Craft: ${fmt_fixed(s.chute_craft_mass.to_f64(), 0)} kg (9 parts)", mono_st)
+                        v.text("ro3", "Alt: ${fmt_fixed(s.chute_craft_y, 2)} m | vy: ${fmt_fixed(s.chute_craft_vy, 2)}", mono_st)
+                        v.text("ro4", "Canopy Span: ${fmt_fixed(s.chute_span_x.to_f64(), 2)} m", mono_st)
+                        v.text("ro5", "Canopy Y: ${fmt_fixed(s.chute_canopy_min_y.to_f64(), 1)}..${fmt_fixed(s.chute_canopy_max_y.to_f64(), 1)} m", mono_st)
+                        v.text("ro6", "Phase: ${chute_phase_name(s.chute_phase)}", mono_st)
+                        v.text("ro7", "Wind X: ${fmt_fixed(s.chute_wind_x.to_f64(), 1)} m/s", mono_st)
+                        v.text("ro8", "[Space] Gust/Drop | [R] Reset", sub_st)
+                    }
                 }
             }
 
             // Right Live Viewport rendered 100% via uncapped ui.View.tris (ZERO dropped tris!)
             v.col("viewport", ui.Box { style: vp_st, w: .Fill, h: .Fill }) { mut v =>
                 let cw: f32 = 988.0
-                let ch: f32 = 668.0
+                let ch: f32 = if s.scene == .SpaceOrbit { 640.0 } else { 668.0 }
                 let tris: Vec<ui.engine.TriInst> = Vec.new()
                 build_scene_tris(s, cw, ch, mut tris)
                 v.tris(tris.view_of())
+                if s.scene == .SpaceOrbit {
+                    let dz_bar_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0 },
+                        bg: Option.Some(ui.Color.srgb(14u8, 22u8, 36u8, 0.98)),
+                        border_w: 1.0,
+                        border: Option.Some(ui.Color.srgb(54u8, 128u8, 178u8, 0.85)),
+                    })
+                    v.row("dzhan_bar", ui.Box { style: dz_bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("dzhan_title", "ZERO-G DZHANIBEKOV T-HANDLE (I1 < I2 < I3)", mono_st)
+                        v.text("dzhan_stats", "Flips: ${s.dzhan_flips} | |L| drift: ${fmt_fixed(s.dzhan_L_drift_pct, 4)}% | KE_rot: ${fmt_fixed(s.dzhan_ke_rot, 2)} J", mono_st)
+                    }
+                }
             }
         }
 
@@ -317,6 +344,12 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                 let right_d = "Sim: 120 Hz | Step: ${fmt_fixed(s.divers_step_ms, 2)} ms | Rate: ${fmt_fixed(tps, 1)} ticks/s (Target >= 120) | Profile: ${power_profile_name(s.profile)}"
                 v.text("tel_l", left_d, mono_st)
                 v.text("tel_r", right_d, mono_st)
+            } else if s.scene == .ParachuteCluster {
+                let nv_tot = s.chute_nx * s.chute_nz * 3u32
+                let left_c = "Canopies: 3 (${nv_tot} verts) | Craft: ${fmt_fixed(s.chute_craft_mass.to_f64(), 0)} kg | Alt: ${fmt_fixed(s.chute_craft_y, 2)} m | vy: ${fmt_fixed(s.chute_craft_vy, 2)} m/s | Canopy Span: ${fmt_fixed(s.chute_span_x.to_f64(), 2)} m | Phase: ${chute_phase_name(s.chute_phase)}"
+                let right_c = "step:${fmt_fixed(t.step_time_us, 1)}us soft:${fmt_fixed(t.soft_us, 1)} act:${t.active_bodies} f:${s.frame}"
+                v.text("tel_l", left_c, mono_st)
+                v.text("tel_r", right_c, mono_st)
             } else {
                 let left_t = "step:${fmt_fixed(t.step_time_us, 1)}us  bp:${fmt_fixed(t.broadphase_us, 1)}  np:${fmt_fixed(t.narrowphase_us, 1)}  slv:${fmt_fixed(t.solver_us, 1)}  soft:${fmt_fixed(t.soft_us, 1)}  fl:${fmt_fixed(t.fluid_us, 1)}  ter:${fmt_fixed(t.terrain_us, 1)}"
                 v.text("tel_l", left_t, mono_st)
@@ -380,7 +413,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (12 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (13 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

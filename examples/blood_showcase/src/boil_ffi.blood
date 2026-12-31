@@ -940,6 +940,13 @@ pub fn World.velocity(w: World, body: BoilHandle) -> BoilVec3d needs { BoilC } {
     lin
 }
 
+pub fn World.angular_velocity(w: World, body: BoilHandle) -> BoilVec3d needs { BoilC } {
+    let lin = vec3d(0.0, 0.0, 0.0)
+    let ang = vec3d(0.0, 0.0, 0.0)
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) { let _ = BoilC.body_get_velocity(w.handle, move body, mut lin, mut ang) }
+    ang
+}
+
 pub fn World.set_velocity(w: World, body: BoilHandle, linear: BoilVec3d, angular: BoilVec3d) -> BoilStatus needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
     BoilC.body_set_velocity(w.handle, move body, move linear, move angular, true)

@@ -42,6 +42,7 @@ struct WheelConfig {
 	float damper_c = 3500.0f;          // Linear damper coefficient (N*s/m)
 	float bump_stop_k = 120000.0f;     // Compression-only bump stop stiffness (N/m, GRD-07)
 	float wheel_radius = 0.40f;        // Rolling radius (m, GRD-01)
+	float contact_width = 0.0f;        // Lateral tire patch width (m); <= 1e-4 uses single center ray
 	float wheel_inertia = 1.5f;        // Rotational inertia about axle (kg*m^2)
 	float max_steer_rad = units::deg_to_rad(30.0f);
 	float caster_trail = 0.03f;        // Self-aligning caster trail (m, GRD-16)

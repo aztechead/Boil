@@ -164,6 +164,14 @@ public:
 	[[nodiscard]] std::span<const float> vel_x() const noexcept { sync_from_gpu(); return m_vel_x.span(); }
 	[[nodiscard]] std::span<const float> vel_y() const noexcept { sync_from_gpu(); return m_vel_y.span(); }
 	[[nodiscard]] std::span<const float> vel_z() const noexcept { sync_from_gpu(); return m_vel_z.span(); }
+	[[nodiscard]] std::span<const float> inv_masses() const noexcept { return m_inv_mass.span(); }
+	[[nodiscard]] std::span<float> pos_x_mut() noexcept { sync_from_gpu(); return m_pos_x.span(); }
+	[[nodiscard]] std::span<float> pos_y_mut() noexcept { sync_from_gpu(); return m_pos_y.span(); }
+	[[nodiscard]] std::span<float> pos_z_mut() noexcept { sync_from_gpu(); return m_pos_z.span(); }
+	[[nodiscard]] std::span<float> vel_x_mut() noexcept { sync_from_gpu(); return m_vel_x.span(); }
+	[[nodiscard]] std::span<float> vel_y_mut() noexcept { sync_from_gpu(); return m_vel_y.span(); }
+	[[nodiscard]] std::span<float> vel_z_mut() noexcept { sync_from_gpu(); return m_vel_z.span(); }
+	void mark_dirty_for_gpu() noexcept { m_gpu.dirty_verts = true; m_gpu_dirty_cpu = false; }
 
 private:
 	struct ColorRange { uint32_t offset = 0u, count = 0u; };

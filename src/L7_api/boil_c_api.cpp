@@ -296,6 +296,11 @@ uint32_t boil_world_active_body_count(const BoilWorld *world) {
 	return world->world->active_body_count();
 }
 
+uint64_t boil_world_state_hash(const BoilWorld *world) {
+	if (!world || !world->world) return 0u;
+	return world->world->state_hash();
+}
+
 BoilStatus boil_terrain_create(
 	BoilWorld *world, BoilWorldPos origin, uint32_t width, uint32_t height,
 	BoilVec3f cell_scale, const float *initial_heights, bool deformable, BoilHandle *out_terrain) {

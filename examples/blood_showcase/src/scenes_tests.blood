@@ -644,3 +644,89 @@ test "divers_stress_emulation_proof" {
         assert s.profile != prof0
     }
 }
+
+test "dzhanibekov_implicit_flip_proof" {
+    provide { BoilC } {
+        let s = create_state(.SpaceOrbit)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.dzhan_handle)
+        let p0 = s.world.pose(s.dzhan_handle)
+        assert p0.position.cell_x == CELL_1E15
+        assert s.dzhan_L0 > 13.9 && s.dzhan_L0 < 14.1
+        assert s.dzhan_ke_rot0 > 97.9 && s.dzhan_ke_rot0 < 98.1
+
+        let w0_world = s.world.angular_velocity(s.dzhan_handle)
+        let wl0 = quat_inv_rotate_vec3d(p0.rotation, w0_world.x, w0_world.y, w0_world.z)
+        let l0_v = quat_rotate_vec3d(p0.rotation, DZHAN_IX * wl0.x, DZHAN_IY * wl0.y, DZHAN_IZ * wl0.z)
+
+        let max_l_vec_drift_pct = 0.0
+        let max_ke_drift_pct = 0.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let p = s.world.pose(s.dzhan_handle)
+            assert is_finite_pose(p)
+            assert p.position.cell_x == CELL_1E15
+            let ww = s.world.angular_velocity(s.dzhan_handle)
+            assert std.f64.is_finite(ww.x) && std.f64.is_finite(ww.y) && std.f64.is_finite(ww.z)
+            let wl = quat_inv_rotate_vec3d(p.rotation, ww.x, ww.y, ww.z)
+            let lv = quat_rotate_vec3d(p.rotation, DZHAN_IX * wl.x, DZHAN_IY * wl.y, DZHAN_IZ * wl.z)
+            let dx = lv.x - l0_v.x
+            let dy = lv.y - l0_v.y
+            let dz = lv.z - l0_v.z
+            let vec_drift_pct = (std.f64.sqrt(dx * dx + dy * dy + dz * dz) / s.dzhan_L0) * 100.0
+            if vec_drift_pct > max_l_vec_drift_pct { max_l_vec_drift_pct = vec_drift_pct }
+            let ke_drift_pct = (std.f64.abs(s.dzhan_ke_rot - s.dzhan_ke_rot0) / s.dzhan_ke_rot0) * 100.0
+            if ke_drift_pct > max_ke_drift_pct { max_ke_drift_pct = ke_drift_pct }
+            assert s.dzhan_L_drift_pct < 0.5
+            f = f + 1u64
+        }
+
+        assert s.dzhan_flips >= 2i32
+        assert s.dzhan_L_drift_pct < 0.5
+        assert max_l_vec_drift_pct < 0.5
+        assert max_ke_drift_pct < 0.5
+        assert s.dzhan_trace.len() >= 100u64
+    }
+}
+
+test "parachute_cluster_heavy_craft_proof" {
+    provide { BoilC } {
+        let s = create_state(.ParachuteCluster)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.chute_craft)
+        assert s.chute_craft_parts.len() == 9u64
+        assert s.chute_craft_joints.len() == 8u64
+        assert s.chute_verts_0.len() == 81u64
+        assert s.chute_verts_1.len() == 81u64
+        assert s.chute_verts_2.len() == 81u64
+        assert s.chute_craft_mass == 5000.0
+
+        let init_mean_y = s.chute_canopy_mean_y
+        let min_canopy_y: f32 = 9999.0
+
+        // Step 300 frames (5.0 s): craft descends under 3 canopies, lands near y = 0, canopies drop & drape!
+        let f: u64 = 0u64
+        while f < 300u64 {
+            s.step_frame()
+            assert s.chute_finite_ok
+            assert s.stress_finite_ok
+            if s.chute_canopy_min_y < min_canopy_y { min_canopy_y = s.chute_canopy_min_y }
+            f = f + 1u64
+        }
+
+        // Verify craft touched down near ground, all 243 canopy vertices stayed above floor, and canopies collapsed downward.
+        assert s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5
+        assert min_canopy_y >= -0.15
+        assert s.chute_canopy_mean_y < init_mean_y - 12.0
+        assert s.chute_phase != CHUTE_PHASE_DESCENT
+
+        // Verify [Space] after landing re-drops cleanly from y = 26 m, and mid-descent [Space] applies crosswind gust!
+        s.trigger_action()
+        assert s.chute_craft_y > 24.0
+        assert s.chute_phase == CHUTE_PHASE_DESCENT
+        let w0 = s.chute_wind_x
+        s.trigger_action()
+        assert s.chute_wind_x != w0 && s.chute_gust_timer > 0u32
+    }
+}

@@ -282,6 +282,10 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	out.quality = static_cast<matter::MotionQuality>(static_cast<uint8_t>(desc.motion_quality));
 	out.dof_mask = desc.dof_mask; out.linear_damping = desc.linear_damping; out.angular_damping = desc.angular_damping;
 	out.start_active = desc.start_active; out.user_data = desc.user_data;
+	out.min_velocity_iters = desc.min_velocity_iters; out.min_position_iters = desc.min_position_iters;
+	out.min_substeps = desc.min_substeps;
+	out.internal_angular_momentum = to_dvec3(desc.internal_angular_momentum);
+	out.initial_surface_temp_k = desc.initial_surface_temp_k;
 
 	const bool dyn = (desc.motion_type == MotionType::Dynamic);
 	const bool auto_m = dyn && (desc.mass == 0.0f);
@@ -398,11 +402,14 @@ void swap_remove_if(Vec &vec, Pred &&pred) noexcept {
 } // namespace
 
 Result<WorldCore *> create_world_core(const WorldDesc &desc) noexcept {
-	if (!is_finite3d(desc.uniform_gravity)) return ErrorCode::InvalidArgument;
+	if (!is_finite3d(desc.uniform_gravity) || !std::isfinite(desc.speed_of_light) || desc.speed_of_light <= 0.0) {
+		return ErrorCode::InvalidArgument;
+	}
 	WorldCore *core = new (std::nothrow) WorldCore(make_scheduler_config(desc.worker_threads));
 	if (core == nullptr) return ErrorCode::OutOfMemory;
 	core->power_profile = desc.power_profile; core->enable_metal_gpu = desc.enable_metal_gpu;
 	core->gpu_render_active = desc.gpu_render_active;
+	core->enable_relativity = desc.enable_relativity; core->speed_of_light = desc.speed_of_light;
 	core->gravity.set_uniform_gravity(to_dvec3(desc.uniform_gravity));
 	const std::size_t body_cap = std::min<std::size_t>(std::max<uint32_t>(desc.max_bodies, 64u), 65536u);
 	const uint32_t contact_cap = std::min<uint32_t>(std::max<uint32_t>(desc.max_contacts, 128u), 131072u);

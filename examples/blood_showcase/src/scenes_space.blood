@@ -57,6 +57,37 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
     s.bodies.push(SceneBody { handle: s.ship_pod_b, kind: .ShipPod, half_w: 2.5, half_h: 1.8, x: 1.0e15 + 8.0, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15 + 8.0, init_y: 0.0 })
     s.ship_cell_x = CELL_1E15
 
+    // Zero-g Dzhanibekov T-handle in the same CELL_1E15 deep-space region (offset +20m in Y so raycast/overlap stay clean).
+    // Exact triaxial principal moments I1 < I2 < I3 = (0.30, 1.00, 1.25) satisfying I1 + I2 >= I3 (MSP-10); zero damping; collision_mask = 0.
+    // Fast spin about unstable intermediate axis +Y with tiny +X perturbation -> implicit 180-deg flips purely from Boil Euler integration.
+    let dzhan_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.95, 0.72, 0.22), 0.02, mut dzhan_sh)
+    let ddesc = BoilC.body_desc_default()
+    ddesc.shape = dzhan_sh
+    ddesc.position = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, 20.0, 0.0)
+    ddesc.rotation = BoilQuatd {}
+    ddesc.linear_velocity = vec3d(0.0, 0.0, 0.0)
+    ddesc.angular_velocity = vec3d(DZHAN_W0_X, DZHAN_W0_Y, DZHAN_W0_Z)
+    ddesc.motion_type = .Dynamic
+    ddesc.motion_quality = .Discrete
+    ddesc.mass = 1.0
+    ddesc.inertia_diag = vec3f(DZHAN_IX.to_f32(), DZHAN_IY.to_f32(), DZHAN_IZ.to_f32())
+    ddesc.linear_damping = 0.0
+    ddesc.angular_damping = 0.0
+    ddesc.collision_mask = 0u64
+    ddesc.layer = 0u16
+    ddesc.start_active = true
+    let dh = BoilHandle.invalid()
+    if BoilHandle.is_valid(dzhan_sh) && BoilC.body_create(s.world.handle, ddesc, mut dh) == .Ok {
+        s.dzhan_handle = dh
+    } else {
+        s.dzhan_handle = BoilHandle.invalid()
+    }
+    s.dzhan_stem_y_sign = 1i32
+    s.dzhan_flips = 0i32
+    s.dzhan_trace.clear()
+    s.sample_dzhanibekov(true)
+
     // Sibling world: visual Keplerian orbit around planetary GravitySource!
     match World.create_ex(s.profile, vec3d(0.0, 0.0, 0.0), false, 64u32) {
         .Some(aw) => s.aux_world = aw,
@@ -98,6 +129,62 @@ pub fn ShowcaseState.ping_interstellar_ray(mut s: ShowcaseState) needs { BoilC }
     s.ray_pulse = 45u32
 }
 
+pub fn ShowcaseState.sample_dzhanibekov(mut s: ShowcaseState, init_baseline: bool) needs { BoilC } {
+    if !BoilHandle.is_valid(s.dzhan_handle) { return }
+    let p = s.world.pose(s.dzhan_handle)
+    let q = p.rotation
+    let w_world = s.world.angular_velocity(s.dzhan_handle)
+    let wl = quat_inv_rotate_vec3d(q, w_world.x, w_world.y, w_world.z)
+    let ll_x = DZHAN_IX * wl.x
+    let ll_y = DZHAN_IY * wl.y
+    let ll_z = DZHAN_IZ * wl.z
+    let l_world = quat_rotate_vec3d(q, ll_x, ll_y, ll_z)
+    let l_mag = std.f64.sqrt(l_world.x * l_world.x + l_world.y * l_world.y + l_world.z * l_world.z)
+    let ke = 0.5 * (DZHAN_IX * wl.x * wl.x + DZHAN_IY * wl.y * wl.y + DZHAN_IZ * wl.z * wl.z)
+
+    let stem = quat_rotate_vec3d(q, 0.0, 1.0, 0.0)
+    let bar = quat_rotate_vec3d(q, 1.0, 0.0, 0.0)
+    s.dzhan_stem_dir = (stem.x, stem.y, stem.z)
+    s.dzhan_bar_dir = (bar.x, bar.y, bar.z)
+
+    if init_baseline {
+        s.dzhan_L0 = l_mag
+        s.dzhan_L_cur = l_mag
+        s.dzhan_L_drift_pct = 0.0
+        s.dzhan_ke_rot0 = ke
+        s.dzhan_ke_rot = ke
+        s.dzhan_stem_y_sign = if stem.y < 0.0 { -1i32 } else { 1i32 }
+        s.dzhan_flips = 0i32
+        s.dzhan_trace.clear()
+        s.dzhan_trace.push(stem.y.to_f32())
+        return
+    }
+
+    s.dzhan_L_cur = l_mag
+    s.dzhan_ke_rot = ke
+    s.dzhan_L_drift_pct = if s.dzhan_L0 > 1.0e-12 {
+        (std.f64.abs(l_mag - s.dzhan_L0) / s.dzhan_L0) * 100.0
+    } else {
+        0.0
+    }
+
+    if s.dzhan_stem_y_sign > 0i32 && stem.y < -0.7 {
+        s.dzhan_stem_y_sign = -1i32
+        s.dzhan_flips = s.dzhan_flips + 1i32
+    } else if s.dzhan_stem_y_sign < 0i32 && stem.y > 0.7 {
+        s.dzhan_stem_y_sign = 1i32
+        s.dzhan_flips = s.dzhan_flips + 1i32
+    }
+
+    s.dzhan_trace.push(stem.y.to_f32())
+    if s.dzhan_trace.len() > 160u64 {
+        let trimmed: Vec<f32> = Vec.new()
+        let ti: u64 = 1u64
+        while ti < s.dzhan_trace.len() { trimmed.push(s.dzhan_trace[ti]); ti = ti + 1u64 }
+        s.dzhan_trace = move trimmed
+    }
+}
+
 pub fn ShowcaseState.sync_space_orbit(mut s: ShowcaseState) needs { BoilC } {
     s.probe_alt_m = s.probe_alt_m - 2500.0
     if s.probe_alt_m < 0.0 { s.probe_alt_m = 200000.0 }
@@ -124,6 +211,7 @@ pub fn ShowcaseState.sync_space_orbit(mut s: ShowcaseState) needs { BoilC } {
         s.ship_cell_x = pa.position.cell_x
         s.ship_speed_x = s.world.velocity(s.ship_pod_a).x
     }
+    s.sample_dzhanibekov(false)
 }
 
 pub fn stress_draw_cap() -> u64 { 2500u64 }

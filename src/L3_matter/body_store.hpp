@@ -65,6 +65,11 @@ struct BodyCreateDesc {
 	float angular_damping = 0.0f;
 	bool start_active = true;
 	uint64_t user_data = 0u;
+	uint8_t min_velocity_iters = 0u;
+	uint8_t min_position_iters = 0u;
+	uint8_t min_substeps = 0u;
+	math::SimdDVec3 internal_angular_momentum = math::SimdDVec3::zero();
+	float initial_surface_temp_k = 293.15f;
 };
 
 struct MassTransferResult {
@@ -143,6 +148,26 @@ public:
 		math::SimdDVec3 packet_velocity,
 		math::SimdDVec3 world_offset_from_com = math::SimdDVec3::zero()) noexcept;
 
+	/// Mutates mass, principal inertia, and optional body-local COM shift while conserving linear momentum
+	/// (or shifting COM velocity to v_old + omega x r_shift when com_shift_local is non-zero) and total angular
+	/// momentum L_world = R * (I * omega_local + L_int) with internal rotor L_int held invariant.
+	[[nodiscard]] Result<MassTransferResult> set_mass_properties_conserving_momentum(
+		BodyHandle h,
+		float new_mass,
+		math::SimdVec3 new_inertia_diag,
+		math::SimdDVec3 com_shift_local = math::SimdDVec3::zero()) noexcept;
+
+	/// Packs per-body solver floor overrides: bits[0..7]=vel_iters, [8..15]=pos_iters, [16..23]=substeps; 0=world default.
+	[[nodiscard]] static constexpr uint32_t pack_solver_overrides(
+		uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps = 0u) noexcept {
+		return static_cast<uint32_t>(min_vel_iters) |
+		       (static_cast<uint32_t>(min_pos_iters) << 8u) |
+		       (static_cast<uint32_t>(min_substeps) << 16u);
+	}
+
+	/// Deterministic FNV-1a/SplitMix64 state hash over all live bodies sorted by (handle.index, handle.generation).
+	[[nodiscard]] uint64_t compute_deterministic_state_hash() const noexcept;
+
 	// Hot SoA columns (64-byte aligned)
 	[[nodiscard]] std::span<SpacePos> positions() noexcept { return m_pos.span(); }
 	[[nodiscard]] std::span<const SpacePos> positions() const noexcept { return m_pos.span(); }
@@ -190,6 +215,24 @@ public:
 	[[nodiscard]] std::span<const uint32_t> collision_groups() const noexcept { return m_collision_group.span(); }
 	bool set_collision_group(BodyHandle handle, uint32_t group) noexcept;
 
+	[[nodiscard]] std::span<math::SimdDVec3> internal_ang_moms() noexcept { return m_internal_ang_mom.span(); }
+	[[nodiscard]] std::span<const math::SimdDVec3> internal_ang_moms() const noexcept { return m_internal_ang_mom.span(); }
+	bool set_internal_angular_momentum(BodyHandle h, math::SimdDVec3 L_local) noexcept;
+
+	[[nodiscard]] std::span<double> proper_times() noexcept { return m_proper_time.span(); }
+	[[nodiscard]] std::span<const double> proper_times() const noexcept { return m_proper_time.span(); }
+
+	[[nodiscard]] std::span<float> surface_temps_k() noexcept { return m_surface_temp_k.span(); }
+	[[nodiscard]] std::span<const float> surface_temps_k() const noexcept { return m_surface_temp_k.span(); }
+	bool set_surface_temp_k(BodyHandle h, float temp_k) noexcept;
+
+	[[nodiscard]] std::span<const uint32_t> solver_overrides() const noexcept { return m_solver_overrides.span(); }
+	bool set_solver_overrides(
+		BodyHandle h,
+		uint8_t min_vel_iters,
+		uint8_t min_pos_iters,
+		uint8_t min_substeps = 0u) noexcept;
+
 	// Cold SoA columns (16-byte aligned)
 	[[nodiscard]] std::span<uint64_t> user_data() noexcept { return m_user_data.span(); }
 	[[nodiscard]] std::span<const uint64_t> user_data() const noexcept { return m_user_data.span(); }
@@ -232,6 +275,10 @@ private:
 		fn(m_layer);
 		fn(m_mask);
 		fn(m_collision_group);
+		fn(m_internal_ang_mom);
+		fn(m_proper_time);
+		fn(m_surface_temp_k);
+		fn(m_solver_overrides);
 		fn(m_user_data);
 		fn(m_sleep_timer);
 		fn(m_island_id);
@@ -266,6 +313,10 @@ private:
 	core::AlignedBuffer<CollisionLayer, kBodyHotColumnAlign> m_layer;
 	core::AlignedBuffer<CollisionMask, kBodyHotColumnAlign> m_mask;
 	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_collision_group;
+	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_internal_ang_mom;
+	core::AlignedBuffer<double, kBodyHotColumnAlign> m_proper_time;
+	core::AlignedBuffer<float, kBodyHotColumnAlign> m_surface_temp_k;
+	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_solver_overrides;
 
 	// Cold SoA columns
 	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> m_user_data;

@@ -89,6 +89,7 @@ struct WheelGroundHit {
 	const WheelConfig &wc,
 	const SpacePos &attach_world,
 	const SimdDVec3 &susp_dir_world,
+	const SimdDVec3 &wheel_right_world,
 	const spatial::QueryFilter &filter,
 	const BodyStore &bodies,
 	const geom::ShapeStore &shapes,
@@ -125,25 +126,73 @@ struct WheelGroundHit {
 
 	const double ray_len = max_len + radius;
 	const SimdDVec3 end_pt = susp_dir_world * ray_len;
+	const bool multi_patch = (wc.contact_width > 1.0e-4f);
+	const double half_w = 0.5 * static_cast<double>(wc.contact_width);
+	const SimdDVec3 right_dir = wheel_right_world.normalized_or(SimdDVec3::unit_x());
+
 	SpaceBounds bounds = SpaceBounds::from_center_extents(attach_world, SimdDVec3::splat(0.05));
 	bounds.expand_to_include(SpaceBounds::from_center_extents(attach_world.translated(end_pt), SimdDVec3::splat(0.05)));
+	if (multi_patch) {
+		const SimdDVec3 left_off = -right_dir * half_w;
+		const SimdDVec3 right_off = right_dir * half_w;
+		bounds.expand_to_include(SpaceBounds::from_center_extents(attach_world.translated(left_off), SimdDVec3::splat(0.05)));
+		bounds.expand_to_include(SpaceBounds::from_center_extents(attach_world.translated(right_off), SimdDVec3::splat(0.05)));
+		bounds.expand_to_include(SpaceBounds::from_center_extents(attach_world.translated(end_pt + left_off), SimdDVec3::splat(0.05)));
+		bounds.expand_to_include(SpaceBounds::from_center_extents(attach_world.translated(end_pt + right_off), SimdDVec3::splat(0.05)));
+	}
 	bounds.pad(0.05);
 	scratch.gather(bounds, filter, broadphase);
 	const std::span<const uint32_t> cands = scratch.span();
 	if (cands.empty()) {
 		return out;
 	}
-	const SpaceRay ray{attach_world, susp_dir_world, ray_len};
-	const SpaceRayHit hit = QueryEngine::ray_cast_closest(ray, filter, bodies, shapes, cands);
-	if (!hit.hit) {
+
+	if (!multi_patch) {
+		const SpaceRay ray{attach_world, susp_dir_world, ray_len};
+		const SpaceRayHit hit = QueryEngine::ray_cast_closest(ray, filter, bodies, shapes, cands);
+		if (!hit.hit) {
+			return out;
+		}
+		out.hit = true;
+		out.slot = hit.body_slot;
+		out.body = hit.body;
+		out.point = hit.point;
+		out.normal = SimdDVec3::from_vec3f(hit.normal).normalized_or(SimdDVec3::unit_y());
+		out.susp_len = std::clamp(hit.t - radius, 0.0, max_len);
 		return out;
 	}
+
+	// Cast 3 lateral patch rays across tire width; order center first so flat-ground ties stay centered.
+	constexpr double kPatchNormalBlendHeight = 0.05;
+	const double offsets[3] = {0.0, -half_w, half_w};
+	SpaceRayHit hits[3]{};
+	int best_idx = -1;
+	for (int p = 0; p < 3; ++p) {
+		const SpaceRay ray{attach_world.translated(right_dir * offsets[p]), susp_dir_world, ray_len};
+		hits[p] = QueryEngine::ray_cast_closest(ray, filter, bodies, shapes, cands);
+		if (hits[p].hit && (best_idx < 0 || hits[p].t < hits[best_idx].t)) {
+			best_idx = p;
+		}
+	}
+	if (best_idx < 0) {
+		return out;
+	}
+
+	// Blend normals across all valid patch hits within 0.05 m of the shallowest hit.
+	const double best_t = hits[best_idx].t;
+	const SimdDVec3 best_normal = SimdDVec3::from_vec3f(hits[best_idx].normal).normalized_or(SimdDVec3::unit_y());
+	SimdDVec3 blended_normal = SimdDVec3::zero();
+	for (int p = 0; p < 3; ++p) {
+		if (hits[p].hit && (hits[p].t - best_t) <= kPatchNormalBlendHeight) {
+			blended_normal += SimdDVec3::from_vec3f(hits[p].normal).normalized_or(SimdDVec3::unit_y());
+		}
+	}
 	out.hit = true;
-	out.slot = hit.body_slot;
-	out.body = hit.body;
-	out.point = hit.point;
-	out.normal = SimdDVec3::from_vec3f(hit.normal).normalized_or(SimdDVec3::unit_y());
-	out.susp_len = std::clamp(hit.t - radius, 0.0, max_len);
+	out.slot = hits[best_idx].body_slot;
+	out.body = hits[best_idx].body;
+	out.point = hits[best_idx].point;
+	out.normal = blended_normal.normalized_or(best_normal);
+	out.susp_len = std::clamp(best_t - radius, 0.0, max_len);
 	return out;
 }
 
@@ -176,6 +225,7 @@ ErrorCode VehicleController::configure(
 		    !std::isfinite(wc.damper_c) || wc.damper_c < 0.0f ||
 		    !std::isfinite(wc.bump_stop_k) || wc.bump_stop_k < 0.0f ||
 		    !std::isfinite(wc.wheel_radius) || wc.wheel_radius <= 0.0f ||
+		    !std::isfinite(wc.contact_width) || wc.contact_width < 0.0f ||
 		    !std::isfinite(wc.wheel_inertia) || wc.wheel_inertia <= 0.0f ||
 		    !std::isfinite(wc.max_steer_rad) || wc.max_steer_rad < 0.0f ||
 		    !std::isfinite(wc.caster_trail) ||
@@ -300,6 +350,7 @@ void VehicleController::update(
 	const SimdDVec3 right_local = SimdDVec3::from_vec3f(m_config.local_right);
 	const SimdDVec3 chassis_up_w = chassis_rot.rotate(up_local);
 	const SimdDVec3 chassis_fwd_w = chassis_rot.rotate(fwd_local);
+	const SimdDVec3 chassis_right_w = chassis_rot.rotate(right_local);
 	const SimdDVec3 world_up = SimdDVec3::unit_y();
 
 	spatial::QueryFilter filter = m_config.query_filter;
@@ -344,13 +395,23 @@ void VehicleController::update(
 	WheelGroundHit inline_hits[kInlineWheelHitCap]{};
 	const bool use_hit_cache = (num_wheels <= kInlineWheelHitCap);
 	CandidateScratch scratch{};
+	auto compute_steer_rad = [&](const WheelConfig &wc) noexcept -> double {
+		return (m_config.kind != VehicleKind::Tracked && wc.is_steerable)
+			? (steer_in * static_cast<double>(wc.max_steer_rad))
+			: 0.0;
+	};
+	auto probe_wheel = [&](const WheelConfig &wc, double steer_rad) noexcept -> WheelGroundHit {
+		const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
+		const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
+		const DQuat steer_q = DQuat::from_axis_angle(up_local, steer_rad);
+		const SimdDVec3 wheel_right_w = chassis_rot.rotate(steer_q.rotate(right_local)).normalized_or(chassis_right_w);
+		return query_wheel_ground(wc, attach_world, susp_dir_w, wheel_right_w, filter, bodies, shapes, broadphase, scratch);
+	};
 	uint32_t grounded_count = 0u;
 	if (use_hit_cache) {
 		for (uint32_t i = 0u; i < num_wheels; ++i) {
 			const WheelConfig &wc = m_wheel_configs[i];
-			const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
-			const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
-			inline_hits[i] = query_wheel_ground(wc, attach_world, susp_dir_w, filter, bodies, shapes, broadphase, scratch);
+			inline_hits[i] = probe_wheel(wc, compute_steer_rad(wc));
 			if (inline_hits[i].hit) ++grounded_count;
 		}
 	}
@@ -363,9 +424,7 @@ void VehicleController::update(
 
 		const bool was_grounded = ws.grounded;
 		const double prev_len = static_cast<double>(ws.suspension_len);
-		const double steer_rad = (m_config.kind != VehicleKind::Tracked && wc.is_steerable)
-			? (steer_in * static_cast<double>(wc.max_steer_rad))
-			: 0.0;
+		const double steer_rad = compute_steer_rad(wc);
 		ws.steer_angle_rad = static_cast<float>(steer_rad);
 
 		// Compute per-wheel drive & brake torques.
@@ -386,9 +445,7 @@ void VehicleController::update(
 		if (use_hit_cache) {
 			hit = inline_hits[i];
 		} else {
-			const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
-			const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
-			hit = query_wheel_ground(wc, attach_world, susp_dir_w, filter, bodies, shapes, broadphase, scratch);
+			hit = probe_wheel(wc, steer_rad);
 			if (hit.hit) ++grounded_count;
 		}
 

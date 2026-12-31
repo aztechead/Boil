@@ -394,6 +394,7 @@ struct HullLocalSupport {
 		if (comp == nullptr || comp->empty()) return out;
 		double best_d = max_dist;
 		(void)comp->bvh().query_closest(p.to_vec3f(), static_cast<float>(std::min(max_dist * max_dist, 1.0e30)), [&](uint32_t idx, float &io_dsq) noexcept {
+			if (!comp->is_child_enabled(idx)) return;
 			const geom::CompoundChild &ch = comp->child(idx);
 			const SimdDVec3 s = SimdDVec3::from_vec3f(ch.scale);
 			if (!has_valid_scale(s)) return;

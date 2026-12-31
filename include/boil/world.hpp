@@ -67,6 +67,7 @@ public:
 	[[nodiscard]] Result<ShapeHandle> create_scaled_shape(ShapeHandle child, Vec3f scale) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_transformed_shape(ShapeHandle child, Vec3f local_pos, Quatf local_rot) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_offset_com_shape(ShapeHandle child, Vec3f com_offset) noexcept;
+	[[nodiscard]] Result<void> set_compound_child_enabled(ShapeHandle compound, uint32_t child_index, bool enabled) noexcept;
 	bool destroy_shape(ShapeHandle shape) noexcept;
 
 	// ---- Rigid Bodies (Single & SoA Batch) ----
@@ -87,6 +88,14 @@ public:
 	Result<void> apply_torque(BodyHandle body, Vec3d torque) noexcept;
 	Result<void> apply_impulse(BodyHandle body, Vec3d impulse) noexcept;
 	Result<void> apply_impulse_at_offset(BodyHandle body, Vec3d impulse, Vec3d local_offset) noexcept;
+	[[nodiscard]] Result<void> set_body_solver_overrides(
+		BodyHandle body, uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps = 0u) noexcept;
+	[[nodiscard]] Result<void> set_body_internal_angular_momentum(BodyHandle body, Vec3d local_L) noexcept;
+	[[nodiscard]] Result<void> set_body_mass_properties_conserving_momentum(
+		BodyHandle body, float new_mass, Vec3f new_inertia_diag, Vec3d com_shift_local = Vec3d::zero()) noexcept;
+	[[nodiscard]] Result<double> get_body_proper_time(BodyHandle body) const noexcept;
+	[[nodiscard]] Result<float> get_body_surface_temp_k(BodyHandle body) const noexcept;
+	[[nodiscard]] uint64_t state_hash() const noexcept;
 
 	// ---- Constraints (All 12 Joint Types) ----
 
@@ -114,6 +123,13 @@ public:
 	Result<void> set_atmosphere(const AtmosphereDesc &desc) noexcept;
 	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
+	[[nodiscard]] Result<void> set_aero_surface_deflection(uint32_t surface_index, float deflection_rad) noexcept;
+	[[nodiscard]] Result<uint32_t> add_hydro_surface(FluidHandle water, const AeroSurfaceDesc &surface) noexcept;
+	[[nodiscard]] Result<void> set_hydro_surface_deflection(
+		FluidHandle water, uint32_t surface_index, float deflection_rad) noexcept;
+	[[nodiscard]] Result<void> set_body_buoyancy_params(
+		FluidHandle water, BodyHandle body, float displaced_volume_m3, float ballast_mass_kg,
+		Vec3f cob_offset_local = Vec3f::zero(), Vec3f added_mass_diag = Vec3f::zero()) noexcept;
 	[[nodiscard]] AirSampleReport sample_air(const WorldPos &pos) const noexcept;
 
 	// ---- Soft Matter, Strand Hair & Actors (Characters, Vehicles, Ragdolls) ----

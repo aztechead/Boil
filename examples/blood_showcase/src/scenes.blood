@@ -160,6 +160,17 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         ship_overlap_cnt: 0u32,
         last_ray: BoilRayHit {},
         ray_pulse: 0u32,
+        dzhan_handle: BoilHandle.invalid(),
+        dzhan_stem_y_sign: 1i32,
+        dzhan_flips: 0i32,
+        dzhan_L0: 0.0,
+        dzhan_L_cur: 0.0,
+        dzhan_L_drift_pct: 0.0,
+        dzhan_ke_rot: 0.0,
+        dzhan_ke_rot0: 0.0,
+        dzhan_stem_dir: (0.0, 1.0, 0.0),
+        dzhan_bar_dir: (1.0, 0.0, 0.0),
+        dzhan_trace: Vec.new(),
 
         stress_bodies_spawned: 0u32,
         stress_finite_ok: true,
@@ -196,6 +207,39 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         divers_sh_dcap: BoilHandle.invalid(),
         divers_sh_dsph: BoilHandle.invalid(),
         divers_sh_dfloat: BoilHandle.invalid(),
+
+        chute_craft: BoilHandle.invalid(),
+        chute_craft_parts: Vec.new(),
+        chute_craft_joints: Vec.new(),
+        chute_craft_x: 0.0,
+        chute_craft_y: 26.0,
+        chute_craft_z: 0.0,
+        chute_craft_vy: 0.0,
+        chute_craft_rot: BoilQuatd {},
+        chute_craft_mass: 5000.0,
+        chute_sb_0: BoilHandle.invalid(),
+        chute_sb_1: BoilHandle.invalid(),
+        chute_sb_2: BoilHandle.invalid(),
+        chute_orig_0: BoilVec3f {},
+        chute_orig_1: BoilVec3f {},
+        chute_orig_2: BoilVec3f {},
+        chute_verts_0: Vec.new(),
+        chute_verts_1: Vec.new(),
+        chute_verts_2: Vec.new(),
+        chute_nx: 9u32,
+        chute_nz: 9u32,
+        chute_spacing: 0.70,
+        chute_init_y: 32.6,
+        chute_canopy_min_y: 32.4,
+        chute_canopy_max_y: 32.8,
+        chute_canopy_mean_y: 32.6,
+        chute_span_x: 9.2,
+        chute_wind_x: 2.0,
+        chute_gust_timer: 0u32,
+        chute_gust_dir: 1.0,
+        chute_phase: 0u32,
+        chute_touchdown_frame: 0u64,
+        chute_finite_ok: true,
     }
     s.load_scene(initial)
     s
@@ -219,6 +263,7 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.cloth_h_verts.clear()
     s.hair_verts.clear()
     s.orbit_trail.clear()
+    s.dzhan_trace.clear()
     s.air_curve.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
@@ -230,6 +275,11 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.divers_water_surface.clear()
     s.divers_crafts.clear()
     s.divers_markers.clear()
+    s.chute_craft_parts.clear()
+    s.chute_craft_joints.clear()
+    s.chute_verts_0.clear()
+    s.chute_verts_1.clear()
+    s.chute_verts_2.clear()
 }
 
 pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { BoilC } {
@@ -246,6 +296,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.cloth_h_verts.clear()
     s.hair_verts.clear()
     s.orbit_trail.clear()
+    s.dzhan_trace.clear()
     s.air_curve.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
@@ -257,6 +308,11 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.divers_water_surface.clear()
     s.divers_crafts.clear()
     s.divers_markers.clear()
+    s.chute_craft_parts.clear()
+    s.chute_craft_joints.clear()
+    s.chute_verts_0.clear()
+    s.chute_verts_1.clear()
+    s.chute_verts_2.clear()
 
     // Clear all latched directional keys and handbrake whenever switching scenes or resetting.
     s.input_left = false
@@ -291,6 +347,16 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.orbit_sat = BoilHandle.invalid()
     s.ship_pod_a = BoilHandle.invalid()
     s.ship_pod_b = BoilHandle.invalid()
+    s.dzhan_handle = BoilHandle.invalid()
+    s.dzhan_stem_y_sign = 1i32
+    s.dzhan_flips = 0i32
+    s.dzhan_L0 = 0.0
+    s.dzhan_L_cur = 0.0
+    s.dzhan_L_drift_pct = 0.0
+    s.dzhan_ke_rot = 0.0
+    s.dzhan_ke_rot0 = 0.0
+    s.dzhan_stem_dir = (0.0, 1.0, 0.0)
+    s.dzhan_bar_dir = (1.0, 0.0, 0.0)
     s.j_pendulum = BoilHandle.invalid()
     s.j_windmill = BoilHandle.invalid()
     s.j_spring = BoilHandle.invalid()
@@ -310,6 +376,14 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.stress_bodies_spawned = 0u32
     s.stress_finite_ok = true
     s.stress_peak_us = 0.0
+    s.chute_craft = BoilHandle.invalid()
+    s.chute_sb_0 = BoilHandle.invalid()
+    s.chute_sb_1 = BoilHandle.invalid()
+    s.chute_sb_2 = BoilHandle.invalid()
+    s.chute_phase = 0u32
+    s.chute_touchdown_frame = 0u64
+    s.chute_gust_timer = 0u32
+    s.chute_finite_ok = true
 
     let gravity = match kind {
         .SpaceOrbit => vec3d(0.0, 0.0, 0.0),
@@ -342,6 +416,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
         .SpaceOrbit => s.setup_space_orbit(),
         .StressBench => s.setup_stress_bench(),
         .DiversStress => s.setup_divers_stress(),
+        .ParachuteCluster => s.setup_parachute_cluster(),
     }
     s.sync_from_boil()
 }
@@ -360,6 +435,7 @@ pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
         .SpaceOrbit => s.ping_interstellar_ray(),
         .StressBench => s.stress_burst_impulse(),
         .DiversStress => s.spawn_diver_wave(4u32),
+        .ParachuteCluster => s.trigger_chute_action(),
     }
     s.sync_from_boil()
 }
@@ -401,7 +477,9 @@ pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
         .Pyramid => 2u32,
         .Joints => 2u32,
         .Ragdoll => 2u32,
+        .SpaceOrbit => 4u32,
         .StressBench => 1u32,
+        .ParachuteCluster => 2u32,
         _ => 1u32,
     }
     let _ = s.world.step(1.0 / 60.0, substeps)
@@ -535,6 +613,7 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
         .SoftHair => s.sync_soft_hair(),
         .SpaceOrbit => s.sync_space_orbit(),
         .DiversStress => s.sync_divers_visuals(),
+        .ParachuteCluster => s.sync_parachute_cluster(),
         _ => {}
     }
 }
@@ -555,7 +634,7 @@ pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64
 
 pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: bool) -> u8 needs { BoilC, std.sys.Stdio } {
     let abi = World.abi_version()
-    print_str("Boil Physics Showcase — Blood 0.0.28 (12-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
+    print_str("Boil Physics Showcase — Blood 0.0.28 (13-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
     let sep = "-------------------------------------------------------------------------------------------------------------\n"
     print_str(sep)
 
@@ -924,9 +1003,10 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     let orbit_dr = s.orbit_max_r - s.orbit_min_r
     let ok10 = orbit_dr < 0.25 && rho0 > 1.20 && rho0 < 1.25 && rho_h > 0.42 && rho_h < 0.48 && rho_orb == 0.0 &&
         ship_max_sep_err < 0.01 && std.f64.abs(s.ship_speed_x - 30000.0) < 1.0 &&
-        init_ray_hit && init_ray_cell == CELL_1E15 && s.last_ray.hit && s.last_ray.point.cell_x == pa_end.position.cell_x
+        init_ray_hit && init_ray_cell == CELL_1E15 && s.last_ray.hit && s.last_ray.point.cell_x == pa_end.position.cell_x &&
+        s.dzhan_flips >= 2i32 && s.dzhan_L_drift_pct < 0.5
     if !ok10 { all_ok = false }
-    print_str("10. Space    | dr=${fmt_fixed(orbit_dr, 5)} rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} sep_e=${fmt_fixed(ship_max_sep_err, 4)} cell=${init_ray_cell}->${s.last_ray.point.cell_x} | ok=${ok10}\n")
+    print_str("10. Space    | dr=${fmt_fixed(orbit_dr, 5)} rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} sep_e=${fmt_fixed(ship_max_sep_err, 4)} cell=${init_ray_cell}->${s.last_ray.point.cell_x} flips=${s.dzhan_flips} L_drift=${fmt_fixed(s.dzhan_L_drift_pct, 4)}% | ok=${ok10}\n")
 
     // 11. Live Stress Benchmark (1,000 batch bodies + floor + burst + <1ms/step)
     s.stress_target = 1000u32
@@ -977,6 +1057,23 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
         s.divers_terrain_rev_cur > s.divers_terrain_rev_init
     if !ok12 { all_ok = false }
     print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)})\n")
+
+    // 13. Parachute Cluster (3 massive 9x9 canopies = 243 verts + 5,000 kg multi-part craft, 300 frames = 5.0 s)
+    s.load_scene(.ParachuteCluster)
+    let ch_finite = true
+    let ch_min_y: f32 = 9999.0
+    let ch_init_mean = s.chute_canopy_mean_y
+    f = 0u64
+    while f < 300u64 {
+        s.step_frame()
+        if !s.chute_finite_ok || !s.stress_finite_ok { ch_finite = false }
+        if s.chute_canopy_min_y < ch_min_y { ch_min_y = s.chute_canopy_min_y }
+        f = f + 1u64
+    }
+    let ch_drop = ch_init_mean - s.chute_canopy_mean_y
+    let ok13 = ch_finite && s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5 && ch_min_y >= -0.15 && ch_drop > 12.0
+    if !ok13 { all_ok = false }
+    print_str("13. Chutes   | craft_y=${fmt_fixed(s.chute_craft_y, 2)}m vy=${fmt_fixed(s.chute_craft_vy, 2)} min_y=${fmt_fixed(ch_min_y.to_f64(), 3)} mean=${fmt_fixed(s.chute_canopy_mean_y.to_f64(), 2)}m span=${fmt_fixed(s.chute_span_x.to_f64(), 2)}m phase=${chute_phase_name(s.chute_phase)} fin=${ch_finite} | ok=${ok13}\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")

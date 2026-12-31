@@ -128,7 +128,7 @@ bool core_is_joint_broken(const WorldCore &core, ConstraintHandle joint) noexcep
 Result<JointReactionReport> core_get_joint_reaction(const WorldCore &core, ConstraintHandle joint) noexcept {
 	const rigid::ConstraintReaction *r = core.constraints.reaction(joint);
 	if (r == nullptr) return ErrorCode::InvalidHandle;
-	return JointReactionReport{r->linear_impulse, r->angular_impulse, r->broken};
+	return JointReactionReport{r->linear_impulse, r->angular_impulse, r->broken, r->motor_work_joules, r->positive_motor_work_joules};
 }
 
 // ---- Soft Body Ops ----
@@ -301,7 +301,7 @@ Result<VehicleHandle> core_create_vehicle(WorldCore &core, const VehicleDesc &de
 		wc.local_attach = to_vec3(wd.local_attach); wc.suspension_dir = to_vec3(wd.suspension_dir);
 		wc.min_len = wd.min_len; wc.max_len = wd.max_len; wc.spring_k = wd.spring_k;
 		wc.damper_c = wd.damper_c; wc.bump_stop_k = wd.bump_stop_k;
-		wc.wheel_radius = wd.wheel_radius; wc.wheel_inertia = wd.wheel_inertia;
+		wc.wheel_radius = wd.wheel_radius; wc.contact_width = wd.contact_width; wc.wheel_inertia = wd.wheel_inertia;
 		wc.max_steer_rad = wd.max_steer_rad; wc.max_brake_torque = wd.max_brake_torque;
 		wc.grip_long = wd.grip_long; wc.grip_lat = wd.grip_lat;
 		wc.is_driven = wd.is_driven; wc.is_steerable = wd.is_steerable;
@@ -745,6 +745,10 @@ Result<void> core_add_aero_surface(WorldCore &core, const AeroSurfaceDesc &surfa
 	as.local_normal = to_vec3(surface.local_normal); as.local_chord_axis = to_vec3(surface.local_chord);
 	as.area = surface.area; as.cl_slope = surface.cl_slope;
 	as.stall_angle_rad = surface.stall_angle_rad; as.cd0 = surface.cd0; as.aspect_ratio = surface.aspect_ratio;
+	as.oswald_efficiency = surface.oswald_efficiency;
+	as.control_deflection_rad = surface.control_deflection_rad;
+	as.control_effectiveness = surface.control_effectiveness;
+	as.cm0 = surface.cm0; as.chord_len = surface.chord_len;
 	auto res = core.air.add_aero_surface(as);
 	return res.ok() ? core.aero_meta.try_push_back(AeroSurfaceMeta{res.value(), surface.body}) : Result<void>(res.error());
 }

@@ -166,13 +166,29 @@ void solve_single_island(
 	const std::span<spatial::ContactManifold> lm_span(work.local_manifolds);
 	const std::span<rigid::ConstraintEntry> lc_span(work.local_constraints);
 	rigid::ContactSolverConfig cs_cfg{};
+
+	uint32_t max_min_vel = 0u, max_min_pos = 0u, max_min_sub = 0u;
+	const auto overrides = core.bodies.solver_overrides();
+	const std::size_t body_slot_count = core.bodies.size();
+	for (uint32_t b = 0u; b < real_body_count; ++b) {
+		const uint32_t s = all_body_slots[island.body_offset + b];
+		if (s < body_slot_count && s < overrides.size()) {
+			const uint32_t ov = overrides[s];
+			if (ov != 0u) {
+				max_min_vel = std::max(max_min_vel, ov & 0xFFu);
+				max_min_pos = std::max(max_min_pos, (ov >> 8u) & 0xFFu);
+				max_min_sub = std::max(max_min_sub, (ov >> 16u) & 0xFFu);
+			}
+		}
+	}
+	const uint32_t local_substeps = (max_min_sub > 1u) ? std::min(max_min_sub, 8u) : 1u;
+	const uint32_t vel_iters = std::max(std::max(1u, budget.velocity_solver_iters), max_min_vel) * local_substeps;
+	const uint32_t pos_iters = std::max(budget.position_solver_iters, max_min_pos) * local_substeps;
+
 	work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold);
 	rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_f);
 	work.solver.warm_start(lb_span, work.compiled_contacts);
 	rigid::ConstraintSolver::warm_start(lb_span, lc_span);
-
-	const uint32_t vel_iters = std::max(1u, budget.velocity_solver_iters);
-	const uint32_t pos_iters = budget.position_solver_iters;
 	const bool use_parallel = (work.compiled_contacts.size() >= cs_cfg.parallel_threshold && inner_scheduler != nullptr);
 	if (lc_span.empty()) {
 		work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, use_parallel ? inner_scheduler : nullptr, cs_cfg.parallel_threshold);
@@ -200,6 +216,7 @@ void solve_single_island(
 	auto body_lin_vels = core.bodies.linear_velocities();
 	auto body_ang_vels = core.bodies.angular_velocities();
 	const auto body_inv_inertias = core.bodies.inv_inertia_diags();
+	const auto body_internal_ang_moms = core.bodies.internal_ang_moms();
 	const auto body_dofs = core.bodies.dof_masks();
 	const auto body_mtypes = core.bodies.motion_types();
 	const auto staged_deltas = core.scratch_pos_deltas.span();
@@ -216,14 +233,15 @@ void solve_single_island(
 		const math::SimdDVec3 new_vel = mask_linear_dof(dv_f32.length_sq() > 0.0f ? (body_lin_vels[slot] + math::SimdDVec3::from_vec3f(dv_f32)) : body_lin_vels[slot], dof);
 		const math::SimdDVec3 new_omega = mask_angular_dof(dw_f32.length_sq() > 0.0f ? (body_ang_vels[slot] + math::SimdDVec3::from_vec3f(dw_f32)) : body_ang_vels[slot], dof);
 		const math::SimdVec3 pos_corr_f32 = local.pos - work.init_pos[b];
-		work.pos_deltas[b] = local.vel * dt_f + pos_corr_f32;
 		body_lin_vels[slot] = new_vel;
 		body_ang_vels[slot] = new_omega;
+		work.pos_deltas[b] = local.vel * dt_f + pos_corr_f32;
 		if (slot < staged_deltas.size() && slot < staged_flags.size()) {
 			staged_deltas[slot] = mask_linear_dof(new_vel * dt_sub + math::SimdDVec3::from_vec3f(pos_corr_f32), dof);
 			staged_flags[slot] = 1u;
 		}
-		integrate_rotation_conserving_angular_momentum(body_rotations[slot], body_ang_vels[slot], body_inv_inertias[slot], dof, dt_sub);
+		const math::SimdDVec3 l_int = (slot < body_internal_ang_moms.size()) ? body_internal_ang_moms[slot] : math::SimdDVec3::zero();
+		integrate_rotation_with_rotor(body_rotations[slot], body_ang_vels[slot], body_inv_inertias[slot], dof, dt_sub, l_int);
 		const math::SimdQuat drot = local.rot * work.init_rot[b].conjugate();
 		if (1.0f - std::abs(drot.w()) > 1.0e-9f) body_rotations[slot] = (math::DQuat::from_quat_f32(drot) * body_rotations[slot]).normalized();
 	}

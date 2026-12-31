@@ -69,7 +69,8 @@ struct AirSample {
 	double altitude = 0.0;                                    // m above sea level
 	float density = 0.0f;                                     // kg / m^3 (0 in vacuum)
 	float pressure = 0.0f;                                    // Pa (0 in vacuum)
-	float speed_of_sound = 0.0f;                              // m / s (0 in vacuum)
+	float speed_of_sound = 340.3f;                            // m / s (0 in vacuum)
+	float temperature_k = 288.15f;                            // K (ISA sea level 288.15 K; 0 in vacuum)
 	math::SimdVec3 wind_velocity = math::SimdVec3::zero();    // ambient + gust + local wake (m / s)
 };
 
@@ -84,8 +85,12 @@ struct AeroSurface {
 	float stall_angle_rad = units::deg_to_rad(15.0f);         // peak lift angle of attack (rad)
 	float cd0 = 0.02f;                                        // zero-lift parasitic drag coefficient
 	float aspect_ratio = 6.0f;                                // wing aspect ratio AR = b^2 / S
-	float oswald_efficiency = 0.8f;                           // span efficiency e in (0, 1]
+	float oswald_efficiency = 0.85f;                          // span efficiency e in (0, 1]
 	float cd_flat_plate = 1.28f;                              // post-stall perpendicular drag coefficient
+	float control_deflection_rad = 0.0f;                      // live aileron/elevator/rudder deflection (rad)
+	float control_effectiveness = 0.6f;                       // effective zero-lift AoA shift per rad
+	float cm0 = 0.0f;                                         // camber pitching moment coefficient
+	float chord_len = 1.0f;                                   // reference chord length (m)
 };
 using AeroSurfaceDesc = AeroSurface;
 
@@ -137,6 +142,7 @@ public:
 	/// Passing body_slot == kInvalidIndex to set_aero_surface deactivates that surface cleanly.
 	[[nodiscard]] Result<uint32_t> add_aero_surface(const AeroSurface &surface) noexcept;
 	[[nodiscard]] Result<void> set_aero_surface(uint32_t index, const AeroSurface &surface) noexcept;
+	bool set_aero_surface_deflection(uint32_t idx, float deflection_rad) noexcept;
 	void deactivate_aero_surface(uint32_t index) noexcept;
 	void clear_aero_surfaces() noexcept { m_aero_surfaces.clear(); }
 	[[nodiscard]] std::size_t aero_surface_count() const noexcept { return m_aero_surfaces.size(); }

@@ -15,6 +15,14 @@ extern "C" {
 
 #define BOIL_C_ABI_VERSION 2u
 
+#ifndef BOIL_C_API
+#if defined(__clang__)
+#define BOIL_C_API __attribute__((visibility("default")))
+#else
+#define BOIL_C_API
+#endif
+#endif
+
 typedef struct BoilWorld BoilWorld;
 
 typedef struct BoilHandle {
@@ -191,6 +199,7 @@ BoilStatus boil_body_set_velocity(BoilWorld *world, BoilHandle body, BoilVec3d l
 BoilStatus boil_body_apply_impulse(BoilWorld *world, BoilHandle body, BoilVec3d impulse);
 uint32_t boil_world_body_count(const BoilWorld *world);
 uint32_t boil_world_active_body_count(const BoilWorld *world);
+BOIL_C_API uint64_t boil_world_state_hash(const BoilWorld *world);
 
 /* Terrain & Fluids */
 BoilStatus boil_terrain_create(

@@ -3,6 +3,7 @@
 
 #include "L6_world/frame_integration_stage.hpp"
 
+#include "L3_matter/relativity.hpp"
 #include "L4_spatial/swept_ccd.hpp"
 
 #include <algorithm>
@@ -141,8 +142,9 @@ void sync_frame_attached_bodies(WorldCore &core) noexcept {
 	if (any_moved) core.broadphase.optimize();
 }
 
-void integrate_rotation_conserving_angular_momentum(
-	math::DQuat &io_rot, math::SimdDVec3 &io_omega, const math::SimdVec3 &inv_i, uint8_t dof, double dt_sub) noexcept {
+void integrate_rotation_with_rotor(
+	math::DQuat &io_rot, math::SimdDVec3 &io_omega, const math::SimdVec3 &inv_i,
+	uint8_t dof, double dt_sub, const math::SimdDVec3 &internal_ang_mom_local) noexcept {
 	if (dt_sub <= 0.0) return;
 	const uint8_t rot_dofs = static_cast<uint8_t>(dof & matter::kDofRotationMask);
 	if (rot_dofs == 0u) { io_omega = math::SimdDVec3::zero(); return; }
@@ -155,45 +157,61 @@ void integrate_rotation_conserving_angular_momentum(
 		const double min_i = std::min({ix, iy, iz});
 		const double max_i = std::max({ix, iy, iz});
 		const double aspect = (min_i > 0.0) ? (max_i / min_i) : 1.0;
+		const bool has_rotor = (internal_ang_mom_local.length_sq() > 0.0);
 		const math::SimdDVec3 lw = io_rot.inv_rotate(w);
-		const math::SimdDVec3 ang_mom = io_rot.rotate(math::SimdDVec3(lw.x() * ix, lw.y() * iy, lw.z() * iz));
+		const math::SimdDVec3 l_spin0(lw.x() * ix, lw.y() * iy, lw.z() * iz);
+		const math::SimdDVec3 ang_mom = io_rot.rotate(has_rotor ? (l_spin0 + internal_ang_mom_local) : l_spin0);
 
-		// Closed-form Poinsot solution for axisymmetric bodies (exact |L| & KE for any aspect ratio and dt).
-		const double sym_eps = 1.0e-5 * max_i;
-		int sym_axis = -1;
-		double ia = 0.0, it = 0.0, lw_a = 0.0;
-		if (std::abs(iy - iz) <= sym_eps) { sym_axis = 0; ia = ix; it = 0.5 * (iy + iz); lw_a = lw.x(); }
-		else if (std::abs(ix - iz) <= sym_eps) { sym_axis = 1; ia = iy; it = 0.5 * (ix + iz); lw_a = lw.y(); }
-		else if (std::abs(ix - iy) <= sym_eps) { sym_axis = 2; ia = iz; it = 0.5 * (ix + iy); lw_a = lw.z(); }
-		if (sym_axis >= 0 && it > 0.0) {
-			const math::SimdDVec3 w_space = ang_mom / it;
-			const double wb_mag = (1.0 - ia / it) * lw_a;
-			const math::SimdDVec3 e_a = (sym_axis == 0) ? math::SimdDVec3::unit_x()
-				: ((sym_axis == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z());
-			const math::DQuat q_space = math::DQuat::from_rotation_vector(w_space * dt_sub);
-			const math::DQuat q_body = math::DQuat::from_rotation_vector(e_a * (wb_mag * dt_sub));
-			io_rot = (q_space * io_rot * q_body).normalized();
-			io_omega = apply_world_inv_inertia_f64(io_rot, inv_i, ang_mom, dof);
-			return;
+		// Closed-form Poinsot solution for torque-free axisymmetric bodies without internal rotors.
+		if (!has_rotor) {
+			const double sym_eps = 1.0e-5 * max_i;
+			int sym_axis = -1;
+			double ia = 0.0, it = 0.0, lw_a = 0.0;
+			if (std::abs(iy - iz) <= sym_eps) { sym_axis = 0; ia = ix; it = 0.5 * (iy + iz); lw_a = lw.x(); }
+			else if (std::abs(ix - iz) <= sym_eps) { sym_axis = 1; ia = iy; it = 0.5 * (ix + iz); lw_a = lw.y(); }
+			else if (std::abs(ix - iy) <= sym_eps) { sym_axis = 2; ia = iz; it = 0.5 * (ix + iy); lw_a = lw.z(); }
+			if (sym_axis >= 0 && it > 0.0) {
+				const math::SimdDVec3 w_space = ang_mom / it;
+				const double wb_mag = (1.0 - ia / it) * lw_a;
+				const math::SimdDVec3 e_a = (sym_axis == 0) ? math::SimdDVec3::unit_x()
+					: ((sym_axis == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z());
+				const math::DQuat q_space = math::DQuat::from_rotation_vector(w_space * dt_sub);
+				const math::DQuat q_body = math::DQuat::from_rotation_vector(e_a * (wb_mag * dt_sub));
+				io_rot = (q_space * io_rot * q_body).normalized();
+				io_omega = apply_world_inv_inertia_f64(io_rot, inv_i, ang_mom, dof);
+				return;
+			}
 		}
 
-		// Substepped torque-free midpoint Euler for triaxial / slender bodies (guards |L| and KE_rot).
+		auto solve_omega = [&](const math::DQuat &q) noexcept -> math::SimdDVec3 {
+			const math::SimdDVec3 l_spin = has_rotor ? (ang_mom - q.rotate(internal_ang_mom_local)) : ang_mom;
+			return apply_world_inv_inertia_f64(q, inv_i, l_spin, dof);
+		};
+		auto body_ke = [&](const math::DQuat &q, const math::SimdDVec3 &omega) noexcept -> double {
+			const math::SimdDVec3 l_spin = has_rotor ? (ang_mom - q.rotate(internal_ang_mom_local)) : ang_mom;
+			return 0.5 * math::SimdDVec3::dot(omega, l_spin);
+		};
+
+		// Substepped torque-free midpoint Euler conserving L_world = q * (I * w_local + L_int) and KE_rot.
 		const double w_mag = w.length();
-		const double angle = w_mag * dt_sub;
+		const double rotor_rate = (has_rotor && min_i > 0.0) ? (internal_ang_mom_local.length() / min_i) : 0.0;
+		const double angle = std::max(w_mag, rotor_rate) * dt_sub;
 		uint32_t n_sub = 1u;
-		if (angle > 0.25 || (aspect > 10.0 && angle > 0.05)) {
+		if (has_rotor) {
+			n_sub = static_cast<uint32_t>(std::clamp(std::ceil(angle / 0.05), 2.0, 64.0));
+		} else if (angle > 0.25 || (aspect > 10.0 && angle > 0.05)) {
 			n_sub = static_cast<uint32_t>(std::clamp(std::ceil(angle / 0.08), 2.0, 32.0));
 		}
-		const double ke0 = 0.5 * math::SimdDVec3::dot(w, ang_mom);
+		const double ke0 = body_ke(io_rot, w);
 		const double h = dt_sub / static_cast<double>(n_sub);
 		math::SimdDVec3 w_cur = w;
 		for (uint32_t s = 0u; s < n_sub; ++s) {
 			const math::DQuat q_prev = io_rot;
 			const math::DQuat q_mid = io_rot.integrate_angular_velocity(w_cur, 0.5 * h);
-			const math::SimdDVec3 w_mid = apply_world_inv_inertia_f64(q_mid, inv_i, ang_mom, dof);
+			const math::SimdDVec3 w_mid = solve_omega(q_mid);
 			math::DQuat q_next = io_rot.integrate_angular_velocity(w_mid, h);
-			math::SimdDVec3 w_next = apply_world_inv_inertia_f64(q_next, inv_i, ang_mom, dof);
-			if (aspect > 10.0 && ke0 > 0.0 && 0.5 * math::SimdDVec3::dot(w_next, ang_mom) > ke0 * 1.02) {
+			math::SimdDVec3 w_next = solve_omega(q_next);
+			if (aspect > 10.0 && ke0 > 0.0 && body_ke(q_next, w_next) > ke0 * 1.02) {
 				// Refine this substep further so slender triaxial rods stay on their energy ellipsoid.
 				const uint32_t fine = 8u;
 				const double hf = h / static_cast<double>(fine);
@@ -201,10 +219,10 @@ void integrate_rotation_conserving_angular_momentum(
 				w_next = w_cur;
 				for (uint32_t f = 0u; f < fine; ++f) {
 					const math::DQuat qm = q_next.integrate_angular_velocity(w_next, 0.5 * hf);
-					const math::SimdDVec3 wm = apply_world_inv_inertia_f64(qm, inv_i, ang_mom, dof);
+					const math::SimdDVec3 wm = solve_omega(qm);
 					const math::DQuat qcand = q_next.integrate_angular_velocity(wm, hf);
-					const math::SimdDVec3 wcand = apply_world_inv_inertia_f64(qcand, inv_i, ang_mom, dof);
-					if (0.5 * math::SimdDVec3::dot(wcand, ang_mom) <= ke0 * 1.05) {
+					const math::SimdDVec3 wcand = solve_omega(qcand);
+					if (body_ke(qcand, wcand) <= ke0 * 1.05) {
 						q_next = qcand;
 						w_next = wcand;
 					} else {
@@ -220,6 +238,11 @@ void integrate_rotation_conserving_angular_momentum(
 		io_rot = io_rot.integrate_angular_velocity(w, dt_sub);
 		io_omega = w;
 	}
+}
+
+void integrate_rotation_conserving_angular_momentum(
+	math::DQuat &io_rot, math::SimdDVec3 &io_omega, const math::SimdVec3 &inv_i, uint8_t dof, double dt_sub) noexcept {
+	integrate_rotation_with_rotor(io_rot, io_omega, inv_i, dof, dt_sub, math::SimdDVec3::zero());
 }
 
 void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
@@ -395,7 +418,24 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		const math::SimdDVec3 f_acc = (inv_m > 0.0) ? (forces[s] * inv_m) : math::SimdDVec3::zero();
 		const double ld = static_cast<double>(lin_damps[s]);
 		const double lin_damp = (ld > 0.0) ? std::exp(-ld * dt_sub) : 1.0;
-		lin_vels[s] = mask_linear_dof(lin_vels[s] * lin_damp + (g_acc + f_acc) * dt_sub, dof);
+		if (core.enable_relativity) {
+			const double c = core.speed_of_light;
+			math::SimdDVec3 v_new = math::SimdDVec3::zero();
+			if (inv_m > 0.0) {
+				const double m = 1.0 / inv_m;
+				const math::SimdDVec3 v_damp = mask_linear_dof(lin_vels[s] * lin_damp, dof);
+				const math::SimdDVec3 p0 = matter::relativity::velocity_to_proper_momentum(v_damp, m, c);
+				const math::SimdDVec3 dp = mask_linear_dof(forces[s] + g_acc * m, dof) * dt_sub;
+				v_new = mask_linear_dof(matter::relativity::proper_momentum_to_velocity(p0 + dp, m, c), dof);
+			}
+			lin_vels[s] = v_new;
+			auto ptimes = core.bodies.proper_times();
+			if (s < ptimes.size()) {
+				ptimes[s] += dt_sub / matter::relativity::lorentz_gamma(v_new, c);
+			}
+		} else {
+			lin_vels[s] = mask_linear_dof(lin_vels[s] * lin_damp + (g_acc + f_acc) * dt_sub, dof);
+		}
 
 		const math::SimdDVec3 ang_acc = apply_world_inv_inertia_f64(rotations[s], inv_inertias[s], ext_torque, dof);
 		const double ad = static_cast<double>(ang_damps[s]);
@@ -465,7 +505,9 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 	auto rotations = core.bodies.rotations();
 	auto lin_vels = core.bodies.linear_velocities();
 	auto ang_vels = core.bodies.angular_velocities();
+	const auto inv_masses = core.bodies.inv_masses();
 	const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto internal_ang_moms = core.bodies.internal_ang_moms();
 	const auto dofs = core.bodies.dof_masks();
 	const auto mtypes = core.bodies.motion_types();
 	const auto verlet_grav = core.scratch_verlet_grav.span();
@@ -484,7 +526,13 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 		const uint8_t dof = dofs[slot];
 		math::SimdDVec3 v = lin_vels[slot];
 		if (use_verlet && slot < verlet_grav.size() && slot < free_flags.size()) {
-			v = mask_linear_dof(v - verlet_grav[slot] * half_dt, dof);
+			if (core.enable_relativity && inv_masses[slot] > 0.0f) {
+				const double m = 1.0 / static_cast<double>(inv_masses[slot]);
+				v = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
+					v, verlet_grav[slot] * (-m * half_dt), m, core.speed_of_light), dof);
+			} else {
+				v = mask_linear_dof(v - verlet_grav[slot] * half_dt, dof);
+			}
 			lin_vels[slot] = v;
 			free_flags[slot] = 1u;
 		}
@@ -492,7 +540,8 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 			staged_deltas[slot] = mask_linear_dof(v * dt_sub, dof);
 			staged_flags[slot] = 1u;
 		}
-		integrate_rotation_conserving_angular_momentum(rotations[slot], ang_vels[slot], inv_inertias[slot], dof, dt_sub);
+		const math::SimdDVec3 l_int = (slot < internal_ang_moms.size()) ? internal_ang_moms[slot] : math::SimdDVec3::zero();
+		integrate_rotation_with_rotor(rotations[slot], ang_vels[slot], inv_inertias[slot], dof, dt_sub, l_int);
 	}
 }
 
@@ -501,6 +550,7 @@ void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
 	const auto free_flags = core.scratch_free_body_flags.span();
 	const auto positions = core.bodies.positions();
 	auto lin_vels = core.bodies.linear_velocities();
+	const auto inv_masses = core.bodies.inv_masses();
 	const auto mtypes = core.bodies.motion_types();
 	const auto dofs = core.bodies.dof_masks();
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
@@ -508,7 +558,13 @@ void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
 
 	for (const uint32_t s : core.bodies.active_slots()) {
 		if (s >= free_flags.size() || free_flags[s] == 0u || mtypes[s] != kDynamic) continue;
-		lin_vels[s] = mask_linear_dof(lin_vels[s] + core.gravity.acceleration_at(positions[s]) * half_dt, dofs[s]);
+		if (core.enable_relativity && inv_masses[s] > 0.0f) {
+			const double m = 1.0 / static_cast<double>(inv_masses[s]);
+			lin_vels[s] = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
+				lin_vels[s], core.gravity.acceleration_at(positions[s]) * (m * half_dt), m, core.speed_of_light), dofs[s]);
+		} else {
+			lin_vels[s] = mask_linear_dof(lin_vels[s] + core.gravity.acceleration_at(positions[s]) * half_dt, dofs[s]);
+		}
 	}
 }
 

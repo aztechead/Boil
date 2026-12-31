@@ -45,10 +45,8 @@ static_assert(sizeof(WaterGpuParams) == 48u && alignof(WaterGpuParams) == 16u);
 }
 
 // Clips a convex polygon against half-space dot(plane_n, p) <= plane_d (submerged side).
-uint32_t clip_poly_below_plane(
-	const SimdVec3 *in_v, uint32_t in_n, SimdVec3 plane_n, float plane_d, SimdVec3 *out_v) noexcept
-{
-	if (in_n == 0u) { return 0u; }
+uint32_t clip_poly_below_plane(const SimdVec3 *in_v, uint32_t in_n, SimdVec3 plane_n, float plane_d, SimdVec3 *out_v) noexcept {
+	if (in_n == 0u) return 0u;
 	uint32_t out_n = 0u;
 	SimdVec3 prev = in_v[in_n - 1u];
 	float prev_sd = SimdVec3::dot(plane_n, prev) - plane_d;
@@ -59,8 +57,7 @@ uint32_t clip_poly_below_plane(
 		const bool curr_in = curr_sd <= 0.0f;
 		if (curr_in != prev_in && out_n < kMaxClipVerts) {
 			const float denom = prev_sd - curr_sd;
-			const float t = (std::fabs(denom) > 1.0e-12f) ? std::clamp(prev_sd / denom, 0.0f, 1.0f) : 0.0f;
-			out_v[out_n++] = prev + (curr - prev) * t;
+			out_v[out_n++] = prev + (curr - prev) * ((std::fabs(denom) > 1.0e-12f) ? std::clamp(prev_sd / denom, 0.0f, 1.0f) : 0.0f);
 		}
 		if (curr_in && out_n < kMaxClipVerts) out_v[out_n++] = curr;
 		prev = curr; prev_sd = curr_sd; prev_in = curr_in;
@@ -133,25 +130,18 @@ void eval_hull_submersion(const geom::ConvexHull &hull, SimdVec3 pos, SimdQuat r
 	if (v_sub > 0.0f) { out.volume_sub += v_sub; out.cob_weighted += moment; }
 }
 
-void eval_axial_submersion(
-	float half_h, float r_top, float r_bot, bool caps,
-	SimdVec3 pos, SimdQuat rot, SimdVec3 plane_n, float plane_d, SubmersionResult &out) noexcept
-{
+void eval_axial_submersion(float half_h, float r_top, float r_bot, bool caps, SimdVec3 pos, SimdQuat rot, SimdVec3 plane_n, float plane_d, SubmersionResult &out) noexcept {
 	constexpr uint32_t kSlices = 16u;
 	const SimdVec3 up = rot.rotate(SimdVec3::unit_y());
 	const float total_len = 2.0f * half_h + (caps ? (r_top + r_bot) : 0.0f);
-	if (total_len <= 0.0f) { return; }
-	const float y_min = -half_h - (caps ? r_bot : 0.0f);
-	const float dy = total_len / static_cast<float>(kSlices);
-	const float r_max = std::max(r_top, r_bot);
-	out.area_ref += std::max(units::kPiF * r_max * r_max, 2.0f * r_max * total_len);
-	out.radius_eff = std::max(out.radius_eff, r_max);
+	if (total_len <= 0.0f) return;
+	const float y_min = -half_h - (caps ? r_bot : 0.0f), dy = total_len / static_cast<float>(kSlices), r_max = std::max(r_top, r_bot);
+	out.area_ref += std::max(units::kPiF * r_max * r_max, 2.0f * r_max * total_len); out.radius_eff = std::max(out.radius_eff, r_max);
 	for (uint32_t i = 0u; i < kSlices; ++i) {
 		const float yl = y_min + (static_cast<float>(i) + 0.5f) * dy;
-		float r = 0.0f;
-		if (yl < -half_h) { r = std::sqrt(std::max(0.0f, r_bot * r_bot - (-half_h - yl) * (-half_h - yl))); }
-		else if (yl > half_h) { r = std::sqrt(std::max(0.0f, r_top * r_top - (yl - half_h) * (yl - half_h))); }
-		else { r = r_bot + (r_top - r_bot) * ((half_h > 0.0f) ? ((yl + half_h) / (2.0f * half_h)) : 0.5f); }
+		const float r = (yl < -half_h) ? std::sqrt(std::max(0.0f, r_bot * r_bot - (-half_h - yl) * (-half_h - yl)))
+			: (yl > half_h) ? std::sqrt(std::max(0.0f, r_top * r_top - (yl - half_h) * (yl - half_h)))
+			: (r_bot + (r_top - r_bot) * ((half_h > 0.0f) ? ((yl + half_h) / (2.0f * half_h)) : 0.5f));
 		const float v_slice = units::kPiF * r * r * dy;
 		out.volume_total += v_slice;
 		const SimdVec3 ps = pos + up * yl;
@@ -221,42 +211,25 @@ void eval_shape_submersion(
 	return nx < 0x10000ull && nz < 0x10000ull && (nx + 1u) * (nz + 1u) <= 0x0FFFFFFFull;
 }
 
-inline void clamp_passive_wrench_6dof(
-	SimdDVec3 v0, const math::DQuat &rot, SimdDVec3 w_world, double inv_m, SimdVec3 inv_i,
-	double dt, SimdDVec3 &io_f, SimdDVec3 &io_tau) noexcept {
-	const SimdDVec3 w0 = rot.inv_rotate(w_world), tl = rot.inv_rotate(io_tau), ii(inv_i);
-	const double a = dt * dt * (inv_m * io_f.length_sq() + ii.x() * tl.x() * tl.x() + ii.y() * tl.y() * tl.y() + ii.z() * tl.z() * tl.z());
-	if (!std::isfinite(a) || a <= 0.0) { if (!std::isfinite(a)) { io_f = io_tau = SimdDVec3::zero(); } return; }
-	const double b = dt * (SimdDVec3::dot(v0, io_f) + SimdDVec3::dot(w0, tl));
-	if (!std::isfinite(b) || b >= 0.0) { io_f = io_tau = SimdDVec3::zero(); return; }
-	if (2.0 * b + a > 0.0) { const double alpha = std::clamp(-b / a, 0.0, 1.0); io_f *= alpha; io_tau *= alpha; }
-}
-
-void write_3d_impulse_fp16(
-	uint16_t *buf, uint32_t dx, uint32_t dy, uint32_t dz,
-	int32_t cx, int32_t cy, int32_t cz, float r_cells, float falloff, const SimdVec3 &vel, float dye) noexcept
-{
+void write_3d_impulse_fp16(uint16_t *buf, uint32_t dx, uint32_t dy, uint32_t dz, int32_t cx, int32_t cy, int32_t cz, float r_cells, float falloff, const SimdVec3 &vel, float dye) noexcept {
 	const int32_t r = std::max(1, static_cast<int32_t>(std::ceil(r_cells)));
 	const float r2_max = std::max(1.0f, r_cells * r_cells);
-	if (cx < -r || cy < -r || cz < -r ||
-	    cx >= static_cast<int32_t>(dx) + r || cy >= static_cast<int32_t>(dy) + r || cz >= static_cast<int32_t>(dz) + r) { return; }
+	if (cx < -r || cy < -r || cz < -r || cx >= static_cast<int32_t>(dx) + r || cy >= static_cast<int32_t>(dy) + r || cz >= static_cast<int32_t>(dz) + r) return;
 	const int32_t x0 = std::max(1, cx - r), x1 = std::min(static_cast<int32_t>(dx) - 2, cx + r);
 	const int32_t y0 = std::max(1, cy - r), y1 = std::min(static_cast<int32_t>(dy) - 2, cy + r);
 	const int32_t z0 = std::max(1, cz - r), z1 = std::min(static_cast<int32_t>(dz) - 2, cz + r);
-	for (int32_t z = z0; z <= z1; ++z) {
-		for (int32_t y = y0; y <= y1; ++y) {
+	for (int32_t z = z0; z <= z1; ++z)
+		for (int32_t y = y0; y <= y1; ++y)
 			for (int32_t x = x0; x <= x1; ++x) {
 				const float d2 = static_cast<float>((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz));
-				if (d2 > r2_max) { continue; }
+				if (d2 > r2_max) continue;
 				const float w = fast_exp_neg(falloff * d2 / r2_max);
 				const uint32_t o = voxel_idx(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), dx, dy) * 4u;
 				buf[o + 0u] = f32_to_f16(std::clamp(f16_to_f32(buf[o + 0u]) + vel.x() * w, -64.0f, 64.0f));
 				buf[o + 1u] = f32_to_f16(std::clamp(f16_to_f32(buf[o + 1u]) + vel.y() * w, -64.0f, 64.0f));
 				buf[o + 2u] = f32_to_f16(std::clamp(f16_to_f32(buf[o + 2u]) + vel.z() * w, -64.0f, 64.0f));
-				if (dye != 0.0f) { buf[o + 3u] = f32_to_f16(f16_to_f32(buf[o + 3u]) + dye * w); }
+				if (dye != 0.0f) buf[o + 3u] = f32_to_f16(f16_to_f32(buf[o + 3u]) + dye * w);
 			}
-		}
-	}
 }
 
 } // namespace
@@ -264,7 +237,8 @@ void write_3d_impulse_fp16(
 WaterSolver::~WaterSolver() noexcept { shutdown(); }
 
 WaterSolver::WaterSolver(WaterSolver &&o) noexcept
-	: m_desc(o.m_desc), m_last_stats(o.m_last_stats), m_sw_nx(o.m_sw_nx), m_sw_nz(o.m_sw_nz), m_sw_dx(o.m_sw_dx),
+	: m_desc(o.m_desc), m_last_stats(o.m_last_stats), m_hydro_surfaces(std::move(o.m_hydro_surfaces)), m_buoyancy_params(std::move(o.m_buoyancy_params)),
+	  m_sw_nx(o.m_sw_nx), m_sw_nz(o.m_sw_nz), m_sw_dx(o.m_sw_dx),
 	  m_sw_origin_x(o.m_sw_origin_x), m_sw_origin_z(o.m_sw_origin_z), m_eta(std::move(o.m_eta)), m_vx(std::move(o.m_vx)), m_vz(std::move(o.m_vz)),
 	  m_runtime(o.m_runtime), m_owns_runtime(o.m_owns_runtime), m_gpu_ready(o.m_gpu_ready), m_initialized(o.m_initialized),
 	  m_pso_advect(o.m_pso_advect), m_pso_divergence(o.m_pso_divergence), m_pso_jacobi(o.m_pso_jacobi), m_pso_project(o.m_pso_project),
@@ -334,7 +308,38 @@ void WaterSolver::release_gpu() noexcept {
 }
 void WaterSolver::shutdown() noexcept {
 	release_gpu(); m_eta.release(); m_vx.release(); m_vz.release(); m_dispatch_scratch.release(); m_binding_scratch.release();
+	m_hydro_surfaces.release(); m_buoyancy_params.release();
 	m_sw_nx = m_sw_nz = 0u; m_last_stats = {}; m_initialized = false;
+}
+
+Result<uint32_t> WaterSolver::add_hydro_surface(const HydroSurface &s) noexcept {
+	if (!s.body.is_valid() || !std::isfinite(s.spec.area) || s.spec.area < 0.0f || !s.spec.local_cp.is_finite() ||
+	    !s.spec.local_normal.is_finite() || !s.spec.local_chord.is_finite() || !std::isfinite(s.spec.control_deflection_rad)) return ErrorCode::InvalidArgument;
+	const uint32_t idx = static_cast<uint32_t>(m_hydro_surfaces.size());
+	const ErrorCode err = m_hydro_surfaces.try_push_back(s);
+	return (err == ErrorCode::Ok) ? Result<uint32_t>(idx) : Result<uint32_t>(err);
+}
+
+bool WaterSolver::set_hydro_surface_deflection(uint32_t idx, float rad) noexcept {
+	if (idx >= m_hydro_surfaces.size() || !std::isfinite(rad)) return false;
+	m_hydro_surfaces[idx].spec.control_deflection_rad = rad;
+	return true;
+}
+
+Result<void> WaterSolver::set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept {
+	if (!body.is_valid()) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(p.displaced_volume_m3) || p.displaced_volume_m3 < 0.0f || !std::isfinite(p.ballast_mass_kg) || p.ballast_mass_kg < 0.0f ||
+	    !p.cob_offset_local.is_finite() || !p.added_mass_diag.is_finite() ||
+	    p.added_mass_diag.x() < 0.0f || p.added_mass_diag.y() < 0.0f || p.added_mass_diag.z() < 0.0f) return ErrorCode::InvalidArgument;
+	for (BuoyancyBodyEntry &e : m_buoyancy_params.span())
+		if (e.body == body) { e.params = p; return Result<void>::success(); }
+	const ErrorCode err = m_buoyancy_params.try_push_back(BuoyancyBodyEntry{body, p});
+	return (err == ErrorCode::Ok) ? Result<void>::success() : Result<void>(err);
+}
+
+const BuoyancyBodyParams *WaterSolver::find_buoyancy_params(BodyHandle body) const noexcept {
+	for (const BuoyancyBodyEntry &e : m_buoyancy_params.span()) if (e.body == body) return &e.params;
+	return nullptr;
 }
 void WaterSolver::clear_3d_buffers() noexcept {
 	if (!m_gpu_ready || m_runtime == nullptr) return;
@@ -382,78 +387,60 @@ void WaterSolver::resample_3d_buffers(uint32_t ox, uint32_t oy, uint32_t oz, uin
 }
 
 void WaterSolver::reset() noexcept {
-	if (!m_eta.empty()) { std::memset(m_eta.data(), 0, m_eta.size() * sizeof(float)); }
-	if (!m_vx.empty()) { std::memset(m_vx.data(), 0, m_vx.size() * sizeof(float)); }
-	if (!m_vz.empty()) { std::memset(m_vz.data(), 0, m_vz.size() * sizeof(float)); }
-	clear_3d_buffers();
-	m_last_stats = {};
+	if (!m_eta.empty()) std::memset(m_eta.data(), 0, m_eta.size() * sizeof(float));
+	if (!m_vx.empty()) std::memset(m_vx.data(), 0, m_vx.size() * sizeof(float));
+	if (!m_vz.empty()) std::memset(m_vz.data(), 0, m_vz.size() * sizeof(float));
+	clear_3d_buffers(); m_last_stats = {};
 }
 
 void WaterSolver::step_shallow_water(float dt) noexcept {
-	if (!m_initialized || !std::isfinite(dt) || dt <= 0.0f || m_sw_nx < 2u || m_sw_nz < 2u) { return; }
+	if (!m_initialized || !std::isfinite(dt) || dt <= 0.0f || m_sw_nx < 2u || m_sw_nz < 2u) return;
 	const float h0 = m_desc.rest_depth, dx = m_sw_dx, inv_dx = 1.0f / dx;
-	const float dt_cfl = 0.45f * dx / std::max(std::sqrt(m_desc.gravity * h0), 1.0e-3f);
-	const float ratio = dt / dt_cfl;
+	const float dt_cfl = 0.45f * dx / std::max(std::sqrt(m_desc.gravity * h0), 1.0e-3f), ratio = dt / dt_cfl;
 	const uint32_t substeps = (std::isfinite(ratio) && ratio >= 1.0f) ? static_cast<uint32_t>(std::min(std::ceil(ratio), 16.0f)) : 1u;
-	const float sub_dt = dt / static_cast<float>(substeps);
-	const float g_k = m_desc.gravity * sub_dt * inv_dx, h_k = h0 * sub_dt * inv_dx;
-	const float v_damp = std::exp(-std::max(0.0f, m_desc.viscosity) * sub_dt);
-	const float e_damp = std::exp(-std::max(0.0f, m_desc.viscosity * 0.25f) * sub_dt);
-	const float eta_max = 0.85f * h0;
+	const float sub_dt = dt / static_cast<float>(substeps), g_k = m_desc.gravity * sub_dt * inv_dx, h_k = h0 * sub_dt * inv_dx;
+	const float v_damp = std::exp(-std::max(0.0f, m_desc.viscosity) * sub_dt), e_damp = std::exp(-std::max(0.0f, m_desc.viscosity * 0.25f) * sub_dt), eta_max = 0.85f * h0;
 	const uint32_t nx = m_sw_nx, nz = m_sw_nz, vxs = nx + 1u;
 	float *eta = m_eta.data(), *vx = m_vx.data(), *vz = m_vz.data();
 	for (uint32_t s = 0u; s < substeps; ++s) {
 		for (uint32_t z = 0u; z < nz; ++z) {
-			const uint32_t re = z * nx, rv = z * vxs;
-			vx[rv] = vx[rv + nx] = 0.0f;
-			for (uint32_t x = 1u; x < nx; ++x) { vx[rv + x] = (vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp; }
+			const uint32_t re = z * nx, rv = z * vxs; vx[rv] = vx[rv + nx] = 0.0f;
+			for (uint32_t x = 1u; x < nx; ++x) vx[rv + x] = (vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp;
 		}
-		for (uint32_t x = 0u; x < nx; ++x) { vz[x] = vz[nz * nx + x] = 0.0f; }
-		for (uint32_t z = 1u; z < nz; ++z) {
+		for (uint32_t x = 0u; x < nx; ++x) vz[x] = vz[nz * nx + x] = 0.0f;
+		for (uint32_t z = 1u; z < nz; ++z)
 			for (uint32_t x = 0u; x < nx; ++x) { const uint32_t i = z * nx + x; vz[i] = (vz[i] - g_k * (eta[i] - eta[i - nx])) * v_damp; }
-		}
 		for (uint32_t z = 0u; z < nz; ++z) {
 			const bool spz = (z < 3u || z + 3u >= nz);
 			for (uint32_t x = 0u; x < nx; ++x) {
 				const uint32_t i = z * nx + x, rv = z * vxs + x;
 				float hn = (eta[i] - h_k * ((vx[rv + 1u] - vx[rv]) + (vz[i + nx] - vz[i]))) * e_damp;
-				if (spz || x < 3u || x + 3u >= nx) { hn *= 0.985f; }
+				if (spz || x < 3u || x + 3u >= nx) hn *= 0.985f;
 				eta[i] = std::clamp(hn, -eta_max, eta_max);
 			}
 		}
 	}
 }
 
-void WaterSolver::inject_body_displacement(
-	const matter::SpacePos &world_p, const SimdVec3 &body_vel, float radius, float strength) noexcept
-{
-	if (!m_initialized || radius <= 0.0f || strength <= 0.0f) { return; }
+void WaterSolver::inject_body_displacement(const matter::SpacePos &world_p, const SimdVec3 &body_vel, float radius, float strength) noexcept {
+	if (!m_initialized || radius <= 0.0f || strength <= 0.0f) return;
 	const SimdDVec3 lp = world_p - m_desc.origin;
-	const float lx = static_cast<float>(lp.x()), lz = static_cast<float>(lp.z());
-	const float r_eff = std::max(radius, m_sw_dx * 1.1f), inv_r = 1.0f / r_eff, inv_r2 = inv_r * inv_r;
-	const float vhx = body_vel.x(), vhz = body_vel.z(), vy = body_vel.y();
-	const float h_spd = std::sqrt(vhx * vhx + vhz * vhz);
+	const float lx = static_cast<float>(lp.x()), lz = static_cast<float>(lp.z()), r_eff = std::max(radius, m_sw_dx * 1.1f), inv_r = 1.0f / r_eff, inv_r2 = inv_r * inv_r;
+	const float vhx = body_vel.x(), vhz = body_vel.z(), vy = body_vel.y(), h_spd = std::sqrt(vhx * vhx + vhz * vhz);
 	const float dir_x = (h_spd > 1.0e-4f) ? (vhx / h_spd) : 0.0f, dir_z = (h_spd > 1.0e-4f) ? (vhz / h_spd) : 0.0f;
-
 	const int32_t x0 = std::max(1, static_cast<int32_t>(std::floor((lx - 2.2f * r_eff - m_sw_origin_x) / m_sw_dx)));
 	const int32_t x1 = std::min(static_cast<int32_t>(m_sw_nx) - 2, static_cast<int32_t>(std::ceil((lx + 2.2f * r_eff - m_sw_origin_x) / m_sw_dx)));
 	const int32_t z0 = std::max(1, static_cast<int32_t>(std::floor((lz - 2.2f * r_eff - m_sw_origin_z) / m_sw_dx)));
 	const int32_t z1 = std::min(static_cast<int32_t>(m_sw_nz) - 2, static_cast<int32_t>(std::ceil((lz + 2.2f * r_eff - m_sw_origin_z) / m_sw_dx)));
-	const float eta_max = 0.85f * m_desc.rest_depth;
-	const float bow_amp = strength * 0.25f * std::min(h_spd, 12.0f);
-	const float splash_amp = strength * 0.15f * std::clamp(-vy, -8.0f, 8.0f);
-
+	const float eta_max = 0.85f * m_desc.rest_depth, bow_amp = strength * 0.25f * std::min(h_spd, 12.0f), splash_amp = strength * 0.15f * std::clamp(-vy, -8.0f, 8.0f);
 	for (int32_t z = z0; z <= z1; ++z) {
 		const float dz = m_sw_origin_z + (static_cast<float>(z) + 0.5f) * m_sw_dx - lz;
 		for (int32_t x = x0; x <= x1; ++x) {
-			const float dx = m_sw_origin_x + (static_cast<float>(x) + 0.5f) * m_sw_dx - lx;
-			const float r2 = dx * dx + dz * dz;
-			if (r2 > 4.84f * r_eff * r_eff) { continue; }
-			const float w = fast_exp_neg(r2 * inv_r2);
-			const float proj = (dx * dir_x + dz * dir_z) * inv_r;
+			const float dx = m_sw_origin_x + (static_cast<float>(x) + 0.5f) * m_sw_dx - lx, r2 = dx * dx + dz * dz;
+			if (r2 > 4.84f * r_eff * r_eff) continue;
+			const float w = fast_exp_neg(r2 * inv_r2), proj = (dx * dir_x + dz * dir_z) * inv_r, rad = strength * 0.18f * std::max(0.0f, -vy) * inv_r * w;
 			const uint32_t idx = static_cast<uint32_t>(z) * m_sw_nx + static_cast<uint32_t>(x);
 			m_eta[idx] = std::clamp(m_eta[idx] + (bow_amp * proj + splash_amp * (1.0f - 0.5f * r2 * inv_r2)) * w, -eta_max, eta_max);
-			const float rad = strength * 0.18f * std::max(0.0f, -vy) * inv_r * w;
 			m_vx[static_cast<uint32_t>(z) * (m_sw_nx + 1u) + static_cast<uint32_t>(x)] += strength * 0.35f * vhx * w + rad * dx;
 			m_vz[idx] += strength * 0.35f * vhz * w + rad * dz;
 		}
@@ -514,22 +501,16 @@ Result<void> WaterSolver::step(float dt, const substrate::AdaptiveBudget &budget
 	return step_3d_gpu(dt, budget);
 }
 
-void WaterSolver::sample_surface_and_grad(
-	float local_x, float local_z, float &out_eta, float &out_dx, float &out_dz, float &out_vx, float &out_vz) const noexcept
-{
+void WaterSolver::sample_surface_and_grad(float local_x, float local_z, float &out_eta, float &out_dx, float &out_dz, float &out_vx, float &out_vz) const noexcept {
 	out_eta = out_dx = out_dz = out_vx = out_vz = 0.0f;
-	if (m_sw_nx < 2u || m_sw_nz < 2u) { return; }
-	const float inv_dx = 1.0f / m_sw_dx;
-	const float gx = (local_x - m_sw_origin_x) * inv_dx, gz = (local_z - m_sw_origin_z) * inv_dx;
-	if (gx < 0.0f || gz < 0.0f || gx > static_cast<float>(m_sw_nx) || gz > static_cast<float>(m_sw_nz)) { return; }
+	if (m_sw_nx < 2u || m_sw_nz < 2u) return;
+	const float inv_dx = 1.0f / m_sw_dx, gx = (local_x - m_sw_origin_x) * inv_dx, gz = (local_z - m_sw_origin_z) * inv_dx;
+	if (gx < 0.0f || gz < 0.0f || gx > static_cast<float>(m_sw_nx) || gz > static_cast<float>(m_sw_nz)) return;
 	auto bilerp = [](const float *f, uint32_t w, uint32_t h, float fx, float fz) noexcept {
-		const float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1u));
-		const float cz = std::clamp(fz, 0.0f, static_cast<float>(h - 1u));
-		const uint32_t x0 = static_cast<uint32_t>(cx), z0 = static_cast<uint32_t>(cz);
-		const uint32_t x1 = std::min(x0 + 1u, w - 1u), z1 = std::min(z0 + 1u, h - 1u);
+		const float cx = std::clamp(fx, 0.0f, static_cast<float>(w - 1u)), cz = std::clamp(fz, 0.0f, static_cast<float>(h - 1u));
+		const uint32_t x0 = static_cast<uint32_t>(cx), z0 = static_cast<uint32_t>(cz), x1 = std::min(x0 + 1u, w - 1u), z1 = std::min(z0 + 1u, h - 1u);
 		const float tx = cx - static_cast<float>(x0), tz = cz - static_cast<float>(z0);
-		const float a = f[z0 * w + x0] + (f[z0 * w + x1] - f[z0 * w + x0]) * tx;
-		const float b = f[z1 * w + x0] + (f[z1 * w + x1] - f[z1 * w + x0]) * tx;
+		const float a = f[z0 * w + x0] + (f[z0 * w + x1] - f[z0 * w + x0]) * tx, b = f[z1 * w + x0] + (f[z1 * w + x1] - f[z1 * w + x0]) * tx;
 		return a + (b - a) * tz;
 	};
 	const float ex = gx - 0.5f, ez = gz - 0.5f;
@@ -540,81 +521,58 @@ void WaterSolver::sample_surface_and_grad(
 	out_vz = bilerp(m_vz.data(), m_sw_nx, m_sw_nz + 1u, ex, gz);
 }
 
-void WaterSolver::world_to_3d_coords(
-	float lx, float ly, float lz, float &out_gx, float &out_gy, float &out_gz,
-	float &out_ec_x, float &out_ec_y, float &out_ec_z) const noexcept
-{
-	const float span_x = static_cast<float>(m_desc.dim_x) * m_desc.cell_size;
-	const float span_z = static_cast<float>(m_desc.dim_z) * m_desc.cell_size;
-	out_ec_x = span_x / static_cast<float>(m_active_3d_x);
-	out_ec_y = m_desc.rest_depth / static_cast<float>(m_active_3d_y);
-	out_ec_z = span_z / static_cast<float>(m_active_3d_z);
-	out_gx = (lx + 0.5f * span_x) / out_ec_x - 0.5f;
-	out_gy = (ly - (m_desc.surface_y - m_desc.rest_depth)) / out_ec_y - 0.5f;
-	out_gz = (lz + 0.5f * span_z) / out_ec_z - 0.5f;
+void WaterSolver::world_to_3d_coords(float lx, float ly, float lz, float &out_gx, float &out_gy, float &out_gz, float &out_ec_x, float &out_ec_y, float &out_ec_z) const noexcept {
+	const float span_x = static_cast<float>(m_desc.dim_x) * m_desc.cell_size, span_z = static_cast<float>(m_desc.dim_z) * m_desc.cell_size;
+	out_ec_x = span_x / static_cast<float>(m_active_3d_x); out_ec_y = m_desc.rest_depth / static_cast<float>(m_active_3d_y); out_ec_z = span_z / static_cast<float>(m_active_3d_z);
+	out_gx = (lx + 0.5f * span_x) / out_ec_x - 0.5f; out_gy = (ly - (m_desc.surface_y - m_desc.rest_depth)) / out_ec_y - 0.5f; out_gz = (lz + 0.5f * span_z) / out_ec_z - 0.5f;
 }
 
 SimdVec3 WaterSolver::combine_water_vel(float vx, float vz, const SimdVec3 &v3) const noexcept {
-	if (!m_last_stats.used_3d_gpu || m_active_3d_x == 0u) { return SimdVec3(vx, 0.0f, vz); }
-	return SimdVec3(combine_vel_axis(vx, v3.x()), v3.y(), combine_vel_axis(vz, v3.z()));
+	return (!m_last_stats.used_3d_gpu || m_active_3d_x == 0u) ? SimdVec3(vx, 0.0f, vz) : SimdVec3(combine_vel_axis(vx, v3.x()), v3.y(), combine_vel_axis(vz, v3.z()));
 }
 
 SimdVec3 WaterSolver::sample_3d_vel_pressure(float lx, float ly, float lz, float *out_p) const noexcept {
-	if (out_p != nullptr) { *out_p = 0.0f; }
-	if (!m_gpu_ready || !m_last_stats.used_3d_gpu || m_active_3d_x == 0u) { return SimdVec3::zero(); }
+	if (out_p != nullptr) *out_p = 0.0f;
+	if (!m_gpu_ready || !m_last_stats.used_3d_gpu || m_active_3d_x == 0u) return SimdVec3::zero();
 	float gx = 0.0f, gy = 0.0f, gz = 0.0f, ecx = 0.0f, ecy = 0.0f, ecz = 0.0f;
 	world_to_3d_coords(lx, ly, lz, gx, gy, gz, ecx, ecy, ecz);
-	const int32_t ix = static_cast<int32_t>(std::floor(gx + 0.5f));
-	const int32_t iy = static_cast<int32_t>(std::floor(gy + 0.5f));
-	const int32_t iz = static_cast<int32_t>(std::floor(gz + 0.5f));
-	if (ix < 0 || iy < 0 || iz < 0 || ix >= static_cast<int32_t>(m_active_3d_x) ||
-	    iy >= static_cast<int32_t>(m_active_3d_y) || iz >= static_cast<int32_t>(m_active_3d_z)) { return SimdVec3::zero(); }
-	const uint32_t idx = voxel_idx(static_cast<uint32_t>(ix), static_cast<uint32_t>(iy), static_cast<uint32_t>(iz),
-		m_active_3d_x, m_active_3d_y);
+	const int32_t ix = static_cast<int32_t>(std::floor(gx + 0.5f)), iy = static_cast<int32_t>(std::floor(gy + 0.5f)), iz = static_cast<int32_t>(std::floor(gz + 0.5f));
+	if (ix < 0 || iy < 0 || iz < 0 || ix >= static_cast<int32_t>(m_active_3d_x) || iy >= static_cast<int32_t>(m_active_3d_y) || iz >= static_cast<int32_t>(m_active_3d_z)) return SimdVec3::zero();
+	const uint32_t idx = voxel_idx(static_cast<uint32_t>(ix), static_cast<uint32_t>(iy), static_cast<uint32_t>(iz), m_active_3d_x, m_active_3d_y);
 	const auto *vel = static_cast<const uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a));
-	if (out_p != nullptr) {
-		const auto *pres = static_cast<const uint16_t *>(m_runtime->buffer_contents(m_last_p_in_b ? m_buf_p_b : m_buf_p_a));
-		*out_p = f16_to_f32(pres[idx]);
-	}
+	if (out_p != nullptr) *out_p = f16_to_f32(static_cast<const uint16_t *>(m_runtime->buffer_contents(m_last_p_in_b ? m_buf_p_b : m_buf_p_a))[idx]);
 	return SimdVec3(f16_to_f32(vel[idx * 4u + 0u]), f16_to_f32(vel[idx * 4u + 1u]), f16_to_f32(vel[idx * 4u + 2u]));
 }
 
 WaterSample WaterSolver::sample_water(const matter::SpacePos &world_p, const matter::GravityField *gravity) const noexcept {
 	WaterSample out{};
-	if (!m_initialized) { return out; }
+	if (!m_initialized) return out;
 	const SimdDVec3 lp = world_p - m_desc.origin;
-	const double min_x = static_cast<double>(m_sw_origin_x), max_x = min_x + static_cast<double>(m_sw_nx) * static_cast<double>(m_sw_dx);
-	const double min_z = static_cast<double>(m_sw_origin_z), max_z = min_z + static_cast<double>(m_sw_nz) * static_cast<double>(m_sw_dx);
-	if (!lp.is_finite() || lp.x() < min_x || lp.x() > max_x || lp.z() < min_z || lp.z() > max_z) {
-		out.surface_y = m_desc.surface_y;
-		return out;
-	}
+	const double min_x = m_sw_origin_x, max_x = min_x + static_cast<double>(m_sw_nx) * m_sw_dx;
+	const double min_z = m_sw_origin_z, max_z = min_z + static_cast<double>(m_sw_nz) * m_sw_dx;
+	if (!lp.is_finite() || lp.x() < min_x || lp.x() > max_x || lp.z() < min_z || lp.z() > max_z) { out.surface_y = m_desc.surface_y; return out; }
 	const float lx = static_cast<float>(lp.x()), ly = static_cast<float>(lp.y()), lz = static_cast<float>(lp.z());
 	float eta = 0.0f, dx = 0.0f, dz = 0.0f, vx = 0.0f, vz = 0.0f, p3 = 0.0f;
 	sample_surface_and_grad(lx, lz, eta, dx, dz, vx, vz);
 	const SimdVec3 v3 = sample_3d_vel_pressure(lx, ly, lz, &p3);
-	out.surface_y = m_desc.surface_y + eta;
-	out.depth = out.surface_y - ly;
-	out.submerged = (out.depth > 0.0f);
+	out.surface_y = m_desc.surface_y + eta; out.depth = out.surface_y - ly; out.submerged = (out.depth > 0.0f);
 	if (out.submerged) {
 		const float g_mag = sample_g_mag(gravity, world_p, m_desc.gravity);
 		out.velocity = combine_water_vel(vx, vz, v3);
 		out.pressure = m_desc.density_kg_m3 * (g_mag * out.depth + std::fabs(p3));
-	}
+		out.pressure_pa = 101325.0f + m_desc.density_kg_m3 * g_mag * std::max(0.0f, out.depth);
+	} else out.pressure_pa = 101325.0f;
 	return out;
 }
 
 void WaterSolver::inject_3d_world_nudge(const SimdDVec3 &lp, const SimdVec3 &vel, float radius, float weight) noexcept {
-	if (!m_gpu_ready || !m_last_stats.used_3d_gpu || m_active_3d_x == 0u) { return; }
+	if (!m_gpu_ready || !m_last_stats.used_3d_gpu || m_active_3d_x == 0u) return;
 	float gx = 0.0f, gy = 0.0f, gz = 0.0f, ecx = 0.0f, ecy = 0.0f, ecz = 0.0f;
 	world_to_3d_coords(static_cast<float>(lp.x()), static_cast<float>(lp.y()), static_cast<float>(lp.z()), gx, gy, gz, ecx, ecy, ecz);
 	const int32_t ix = std::clamp(static_cast<int32_t>(std::floor(gx + 0.5f)), 0, static_cast<int32_t>(m_active_3d_x) - 1);
 	const int32_t iy = std::clamp(static_cast<int32_t>(std::floor(gy + 0.5f)), 0, static_cast<int32_t>(m_active_3d_y) - 1);
 	const int32_t iz = std::clamp(static_cast<int32_t>(std::floor(gz + 0.5f)), 0, static_cast<int32_t>(m_active_3d_z) - 1);
-	const float ec_ref = std::max(0.5f * (ecx + ecz), 1.0e-4f);
-	write_3d_impulse_fp16(static_cast<uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a)),
-		m_active_3d_x, m_active_3d_y, m_active_3d_z, ix, iy, iz,
-		std::clamp(radius / ec_ref, 1.0f, 8.0f), 1.0f, vel * weight, 0.0f);
+	write_3d_impulse_fp16(static_cast<uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a)), m_active_3d_x, m_active_3d_y, m_active_3d_z, ix, iy, iz, std::clamp(radius / std::max(0.5f * (ecx + ecz), 1.0e-4f), 1.0f, 8.0f), 1.0f, vel * weight, 0.0f);
 }
 
 [[nodiscard]] inline bool in_tank_aabb(const SimdDVec3 &lp, double r, double x0, double x1, double z0, double z1, double y0, double y1) noexcept {
@@ -656,10 +614,8 @@ uint32_t WaterSolver::wake_sleeping_in_waves(
 	return woken;
 }
 
-void WaterSolver::couple_bodies(
-	const matter::BodyStore &bodies, const geom::ShapeStore &shapes, float dt,
-	core::AlignedBuffer<matter::FluidWrench> &out_wrenches, const matter::GravityField *gravity) noexcept
-{
+void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::ShapeStore &shapes, float dt,
+	core::AlignedBuffer<matter::FluidWrench> &out_wrenches, const matter::GravityField *gravity) noexcept {
 	out_wrenches.clear();
 	if (!m_initialized || dt <= 0.0f) return;
 	const auto pos_col = bodies.positions(); const auto rot_col = bodies.rotations();
@@ -667,96 +623,130 @@ void WaterSolver::couple_bodies(
 	const auto invm_col = bodies.inv_masses(); const auto invi_col = bodies.inv_inertia_diags();
 	const auto mt_col = bodies.motion_types(); const auto sh_col = bodies.shapes();
 	const float rho = m_desc.density_kg_m3, safe_dt = std::max(dt, 1.0e-5f);
+	const uint8_t dyn_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
 	const double x0 = m_sw_origin_x, x1 = x0 + static_cast<double>(m_sw_nx) * m_sw_dx;
 	const double z0 = m_sw_origin_z, z1 = z0 + static_cast<double>(m_sw_nz) * m_sw_dx;
 	const double y0 = m_desc.surface_y - m_desc.rest_depth, y1 = m_desc.surface_y + std::max(4.0, 0.85 * m_desc.rest_depth);
+	const bool has_hydro = !m_hydro_surfaces.empty(), has_buoy_ov = !m_buoyancy_params.empty();
+	core::AlignedBuffer<uint32_t, 64> slot_to_wrench;
+	if (has_hydro && slot_to_wrench.try_resize(bodies.size(), kInvalidIndex) != ErrorCode::Ok) return;
 	for (const uint32_t slot : bodies.active_slots()) {
 		const uint8_t mt = mt_col[slot];
 		if (mt == static_cast<uint8_t>(matter::MotionType::Static)) continue;
+		const BuoyancyBodyParams *bp = has_buoy_ov ? find_buoyancy_params(bodies.handle_at_slot(slot)) : nullptr;
 		const SimdDVec3 lpd = pos_col[slot] - m_desc.origin;
 		const geom::ShapeRecord *rec = lpd.is_finite() ? shapes.find(sh_col[slot]) : nullptr;
-		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane) continue;
-		if (!in_tank_aabb(lpd, shape_bound_pad(rec), x0, x1, z0, z1, y0, y1)) continue;
+		const bool has_shape = (rec != nullptr && rec->kind != geom::ShapeKind::Empty && rec->kind != geom::ShapeKind::Plane);
+		if (!lpd.is_finite() || (!has_shape && bp == nullptr)) continue;
+		const SimdDVec3 g_vec = (gravity != nullptr) ? gravity->acceleration_at(pos_col[slot]) : SimdDVec3(0.0, -static_cast<double>(m_desc.gravity), 0.0);
+		const double r_pad = has_shape ? shape_bound_pad(rec) : 0.0;
+		const bool in_tank = in_tank_aabb(lpd, r_pad, x0, x1, z0, z1, y0, y1);
+		if (!in_tank && (bp == nullptr || bp->ballast_mass_kg <= 0.0f || mt != dyn_tag)) continue;
 		const SimdVec3 lp = lpd.to_vec3f(), bv = vel_col[slot].to_vec3f(), bw = ang_col[slot].to_vec3f();
 		const SimdQuat rot = rot_col[slot].to_quat_f32();
 		float eta = 0.0f, dx = 0.0f, dz = 0.0f, wx = 0.0f, wz = 0.0f;
-		sample_surface_and_grad(lp.x(), lp.z(), eta, dx, dz, wx, wz);
-		const float sx = std::clamp(dx, -0.75f, 0.75f), sz = std::clamp(dz, -0.75f, 0.75f);
-		const SimdVec3 pn = SimdVec3(-sx, 1.0f, -sz).normalized();
+		if (in_tank) sample_surface_and_grad(lp.x(), lp.z(), eta, dx, dz, wx, wz);
+		const SimdVec3 pn = SimdVec3(-std::clamp(dx, -0.75f, 0.75f), 1.0f, -std::clamp(dz, -0.75f, 0.75f)).normalized();
 		const float pd = SimdVec3::dot(pn, SimdVec3(lp.x(), m_desc.surface_y + eta, lp.z()));
-
 		SubmersionResult sub{};
-		eval_shape_submersion(shapes, sh_col[slot], lp, rot, SimdVec3::splat(1.0f), pn, pd, 0u, sub);
-		if (sub.volume_total <= 0.0f || sub.volume_sub <= 1.0e-7f) { continue; }
-		const float frac = std::clamp(sub.volume_sub / sub.volume_total, 0.0f, 1.0f);
-		const SimdVec3 cob = sub.cob_weighted / sub.volume_sub, r_cb = cob - lp;
-
+		if (in_tank && has_shape) eval_shape_submersion(shapes, sh_col[slot], lp, rot, SimdVec3::splat(1.0f), pn, pd, 0u, sub);
+		if (bp != nullptr && bp->displaced_volume_m3 > 0.0f) {
+			const float old_sub = sub.volume_sub;
+			const float g_frac = (sub.volume_total > 0.0f) ? std::clamp(old_sub / sub.volume_total, 0.0f, 1.0f) : ((in_tank && lp.y() < m_desc.surface_y + eta) ? 1.0f : 0.0f);
+			sub.volume_total = bp->displaced_volume_m3; sub.volume_sub = bp->displaced_volume_m3 * g_frac;
+			if (sub.area_ref <= 0.0f) { sub.area_ref = std::pow(sub.volume_total, 2.0f / 3.0f); sub.radius_eff = std::pow(sub.volume_total, 1.0f / 3.0f); }
+			if (old_sub > 1.0e-7f) sub.cob_weighted = sub.cob_weighted * (sub.volume_sub / old_sub);
+			else if (sub.volume_sub > 0.0f) sub.cob_weighted = lp * sub.volume_sub;
+		}
+		const bool has_ballast = (bp != nullptr && bp->ballast_mass_kg > 0.0f && mt == dyn_tag);
+		if ((sub.volume_total <= 0.0f || sub.volume_sub <= 1.0e-7f) && !has_ballast) continue;
+		const float frac = (sub.volume_total > 0.0f) ? std::clamp(sub.volume_sub / sub.volume_total, 0.0f, 1.0f) : 0.0f;
+		const SimdVec3 cob_geom = (sub.volume_sub > 1.0e-7f) ? (sub.cob_weighted / sub.volume_sub) : lp;
+		const SimdVec3 r_cb = (cob_geom - lp) + ((bp != nullptr) ? rot.rotate(bp->cob_offset_local) : SimdVec3::zero());
 		float ec = 0.0f, dxc = 0.0f, dzc = 0.0f, wxc = 0.0f, wzc = 0.0f;
-		sample_surface_and_grad(cob.x(), cob.z(), ec, dxc, dzc, wxc, wzc);
-		const SimdVec3 v_water = combine_water_vel(wxc, wzc, sample_3d_vel_pressure(cob.x(), cob.y(), cob.z(), nullptr));
-
-		const float bv_len_sq = bv.length_sq();
-		if (bv_len_sq > 1.0e-6f) {
-			const float hull_r = std::max(sub.radius_eff, 0.5f * m_sw_dx);
-			const float inj = std::clamp(dt * 3.0f * (0.25f + 0.75f * frac), 0.0f, 0.35f);
+		if (frac > 0.0f) sample_surface_and_grad(cob_geom.x(), cob_geom.z(), ec, dxc, dzc, wxc, wzc);
+		const SimdVec3 v_water = (frac > 0.0f) ? combine_water_vel(wxc, wzc, sample_3d_vel_pressure(cob_geom.x(), cob_geom.y(), cob_geom.z(), nullptr)) : SimdVec3::zero();
+		if (frac > 0.0f && bv.length_sq() > 1.0e-6f) {
+			const float hull_r = std::max(sub.radius_eff, 0.5f * m_sw_dx), inj = std::clamp(dt * 3.0f * (0.25f + 0.75f * frac), 0.0f, 0.35f);
 			inject_body_displacement(pos_col[slot], bv, hull_r, inj);
-			if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && bv_len_sq > 1.0e-2f) {
-				inject_3d_world_nudge(lpd, bv, hull_r, inj * 0.5f);
+			if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && bv.length_sq() > 1.0e-2f) inject_3d_world_nudge(lpd, bv, hull_r, inj * 0.5f);
+		}
+		if (mt != dyn_tag) continue;
+		const SimdVec3 v_rel = (bv + SimdVec3::cross(bw, r_cb)) - v_water; const float v_len = v_rel.length();
+		SimdDVec3 f_diss_d = SimdDVec3::zero(), t_diss_d = SimdDVec3::zero(), f_buoy_d = SimdDVec3::zero();
+		if (frac > 0.0f) {
+			const float fb = rho * sub.volume_sub * static_cast<float>(g_vec.length());
+			const float area = std::max(sub.area_ref * std::pow(frac, 2.0f / 3.0f), 1.0e-4f);
+			SimdVec3 f_drag = -v_rel * (0.5f * rho * m_desc.drag_coefficient * area * v_len + rho * m_desc.viscosity * area * 4.0f);
+			const SimdVec3 ii = invi_col[slot];
+			if (invm_col[slot] > 0.0f && v_len > 1.0e-6f) {
+				const SimdVec3 rxu_l = rot.inv_rotate(SimdVec3::cross(r_cb, v_rel / v_len));
+				const double k_eff = static_cast<double>(invm_col[slot]) + rxu_l.x() * rxu_l.x() * ii.x() + rxu_l.y() * rxu_l.y() * ii.y() + rxu_l.z() * rxu_l.z() * ii.z();
+				const float max_d = (k_eff > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(v_len) / (k_eff * safe_dt)) : 0.0f, fl = f_drag.length();
+				if (!std::isfinite(fl) || fl > max_d) f_drag = (std::isfinite(fl) && fl > 0.0f) ? (f_drag * (max_d / fl)) : SimdVec3::zero();
 			}
+			SimdVec3 td = SimdVec3::zero();
+			if (const float wl = bw.length(); wl > 1.0e-6f) {
+				const float r3 = std::max(sub.radius_eff * sub.radius_eff * sub.radius_eff, 0.01f);
+				td = -bw * (rho * m_desc.angular_drag * area * r3 * (0.5f * wl + 0.5f));
+				const SimdVec3 wh_l = rot.inv_rotate(bw / wl);
+				const double k_w = wh_l.x() * wh_l.x() * ii.x() + wh_l.y() * wh_l.y() * ii.y() + wh_l.z() * wh_l.z() * ii.z();
+				const float max_t = (k_w > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(wl) / (k_w * safe_dt)) : 0.0f, tl = td.length();
+				if (!std::isfinite(tl) || tl > max_t) td = (std::isfinite(tl) && tl > 0.0f) ? (td * (max_t / tl)) : SimdVec3::zero();
+			}
+			f_diss_d = SimdDVec3::from_vec3f(f_drag); t_diss_d = SimdDVec3::from_vec3f(SimdVec3::cross(r_cb, f_drag) + td);
+			clamp_passive_wrench_6dof(SimdDVec3::from_vec3f(bv - v_water), rot_col[slot], ang_col[slot], invm_col[slot], ii, safe_dt, f_diss_d, t_diss_d);
+			f_buoy_d = SimdDVec3::from_vec3f(pn * fb);
 		}
-		if (mt != static_cast<uint8_t>(matter::MotionType::Dynamic)) { continue; }
-
-		const float fb = rho * sub.volume_sub * sample_g_mag(gravity, pos_col[slot], m_desc.gravity);
-		const SimdVec3 v_rel = (bv + SimdVec3::cross(bw, r_cb)) - v_water;
-		const float v_len = v_rel.length();
-		const float area = std::max(sub.area_ref * std::pow(frac, 2.0f / 3.0f), 1.0e-4f);
-		SimdVec3 f_drag = -v_rel * (0.5f * rho * m_desc.drag_coefficient * area * v_len + rho * m_desc.viscosity * area * 4.0f);
-		const SimdVec3 ii = invi_col[slot];
-		if (invm_col[slot] > 0.0f && v_len > 1.0e-6f) {
-			const SimdVec3 u_drag = v_rel / v_len, rxu_l = rot.inv_rotate(SimdVec3::cross(r_cb, u_drag));
-			const double k_eff = static_cast<double>(invm_col[slot]) + rxu_l.x() * rxu_l.x() * ii.x() + rxu_l.y() * rxu_l.y() * ii.y() + rxu_l.z() * rxu_l.z() * ii.z();
-			const float max_d = (k_eff > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(v_len) / (k_eff * static_cast<double>(safe_dt))) : 0.0f, fl = f_drag.length();
-			if (!std::isfinite(fl) || fl > max_d) f_drag = (std::isfinite(fl) && fl > 0.0f) ? (f_drag * (max_d / fl)) : SimdVec3::zero();
+		const SimdDVec3 f_bal_d = has_ballast ? (g_vec * static_cast<double>(bp->ballast_mass_kg)) : SimdDVec3::zero();
+		const uint32_t out_idx = static_cast<uint32_t>(out_wrenches.size());
+		if (out_wrenches.try_push_back(matter::FluidWrench{slot, frac, 0.5f * rho * v_len * v_len, 0u, f_buoy_d + f_bal_d + f_diss_d, SimdDVec3::cross(SimdDVec3::from_vec3f(r_cb), f_buoy_d) + t_diss_d}) == ErrorCode::Ok && has_hydro)
+			slot_to_wrench[slot] = out_idx;
+	}
+	if (has_hydro) {
+		const auto active_flags = bodies.active_flags();
+		for (const HydroSurface &hs : m_hydro_surfaces.span()) {
+			const uint32_t slot = bodies.slot_of(hs.body);
+			if (slot == kInvalidIndex || active_flags[slot] == 0u || mt_col[slot] != dyn_tag || invm_col[slot] <= 0.0f || hs.spec.area <= 0.0f) continue;
+			const SimdDVec3 r_cp_d = rot_col[slot].rotate(SimdDVec3(hs.spec.local_cp));
+			const WaterSample ws = sample_water(pos_col[slot].translated(r_cp_d), gravity);
+			if (!ws.submerged) continue;
+			uint32_t w_idx = slot_to_wrench[slot];
+			const float surf_sub = (w_idx != kInvalidIndex && out_wrenches[w_idx].submerged_fraction > 0.0f) ? out_wrenches[w_idx].submerged_fraction : 1.0f;
+			const double eff_rho = static_cast<double>(rho) * static_cast<double>(surf_sub);
+			const FluidSurfaceEval ev = evaluate_fluid_surface(hs.spec, rot_col[slot], vel_col[slot], ang_col[slot], SimdDVec3(ws.velocity), eff_rho, 1480.0, invm_col[slot], invi_col[slot], safe_dt);
+			const double v_cp_sq = (SimdDVec3(ws.velocity) - (vel_col[slot] + SimdDVec3::cross(ang_col[slot], r_cp_d))).length_sq();
+			const float q_cp = static_cast<float>(std::min(0.5 * eff_rho * v_cp_sq, 1.0e30));
+			if (w_idx == kInvalidIndex) {
+				if (out_wrenches.try_push_back(matter::FluidWrench{slot, surf_sub, q_cp, 0u, ev.force_world, ev.torque_world}) == ErrorCode::Ok) slot_to_wrench[slot] = static_cast<uint32_t>(out_wrenches.size()) - 1u;
+			} else { out_wrenches[w_idx].force += ev.force_world; out_wrenches[w_idx].torque += ev.torque_world; out_wrenches[w_idx].dynamic_pressure = std::max(out_wrenches[w_idx].dynamic_pressure, q_cp); }
 		}
-		SimdVec3 td = SimdVec3::zero();
-		if (const float wl = bw.length(); wl > 1.0e-6f) {
-			const float r3 = std::max(sub.radius_eff * sub.radius_eff * sub.radius_eff, 0.01f);
-			td = -bw * (rho * m_desc.angular_drag * area * r3 * (0.5f * wl + 0.5f));
-			const SimdVec3 wh_l = rot.inv_rotate(bw / wl);
-			const double k_w = wh_l.x() * wh_l.x() * ii.x() + wh_l.y() * wh_l.y() * ii.y() + wh_l.z() * wh_l.z() * ii.z();
-			const float max_t = (k_w > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(wl) / (k_w * static_cast<double>(safe_dt))) : 0.0f, tl = td.length();
-			if (!std::isfinite(tl) || tl > max_t) td = (std::isfinite(tl) && tl > 0.0f) ? (td * (max_t / tl)) : SimdVec3::zero();
+	}
+	if (has_buoy_ov) {
+		for (matter::FluidWrench &w : out_wrenches.span()) {
+			const uint32_t slot = w.body_slot;
+			const BuoyancyBodyParams *bp = (w.submerged_fraction > 0.0f && invm_col[slot] > 0.0f) ? find_buoyancy_params(bodies.handle_at_slot(slot)) : nullptr;
+			if (bp == nullptr || (bp->added_mass_diag.x() <= 0.0f && bp->added_mass_diag.y() <= 0.0f && bp->added_mass_diag.z() <= 0.0f)) continue;
+			const double m = 1.0 / static_cast<double>(invm_col[slot]), frac = w.submerged_fraction;
+			const SimdDVec3 g_vec = (gravity != nullptr) ? gravity->acceleration_at(pos_col[slot]) : SimdDVec3(0.0, -static_cast<double>(m_desc.gravity), 0.0);
+			const SimdDVec3 fl = rot_col[slot].inv_rotate(w.force), gl = rot_col[slot].inv_rotate(g_vec);
+			const double ax = std::max(0.0, static_cast<double>(bp->added_mass_diag.x()) * frac), ay = std::max(0.0, static_cast<double>(bp->added_mass_diag.y()) * frac), az = std::max(0.0, static_cast<double>(bp->added_mass_diag.z()) * frac);
+			w.force = rot_col[slot].rotate(SimdDVec3((fl.x() + m * gl.x()) * (m / (m + ax)) - m * gl.x(), (fl.y() + m * gl.y()) * (m / (m + ay)) - m * gl.y(), (fl.z() + m * gl.z()) * (m / (m + az)) - m * gl.z()));
 		}
-		SimdDVec3 f_diss_d = SimdDVec3::from_vec3f(f_drag), t_diss_d = SimdDVec3::from_vec3f(SimdVec3::cross(r_cb, f_drag) + td);
-		clamp_passive_wrench_6dof(SimdDVec3::from_vec3f(bv - v_water), rot_col[slot], ang_col[slot], invm_col[slot], ii, safe_dt, f_diss_d, t_diss_d);
-		const SimdDVec3 f_buoy_d = SimdDVec3::from_vec3f(pn * fb);
-		const SimdDVec3 total_f = f_buoy_d + f_diss_d, total_tau = SimdDVec3::cross(SimdDVec3::from_vec3f(r_cb), f_buoy_d) + t_diss_d;
-		(void)out_wrenches.try_push_back(matter::FluidWrench{slot, frac, 0.5f * rho * v_len * v_len, 0u, total_f, total_tau});
 	}
 }
 
-Result<void> WaterSolver::inject_3d_velocity_impulse(
-	uint32_t cx, uint32_t cy, uint32_t cz, float radius_cells, const SimdVec3 &vel, float dye) noexcept
-{
-	if (!m_gpu_ready || m_runtime == nullptr) { return ErrorCode::InvalidState; }
-	const uint32_t dx = (m_active_3d_x > 0u) ? m_active_3d_x : m_desc.dim_x;
-	const uint32_t dy = (m_active_3d_y > 0u) ? m_active_3d_y : m_desc.dim_y;
-	const uint32_t dz = (m_active_3d_z > 0u) ? m_active_3d_z : m_desc.dim_z;
+Result<void> WaterSolver::inject_3d_velocity_impulse(uint32_t cx, uint32_t cy, uint32_t cz, float radius_cells, const SimdVec3 &vel, float dye) noexcept {
+	if (!m_gpu_ready || m_runtime == nullptr) return ErrorCode::InvalidState;
+	const uint32_t dx = (m_active_3d_x > 0u) ? m_active_3d_x : m_desc.dim_x, dy = (m_active_3d_y > 0u) ? m_active_3d_y : m_desc.dim_y, dz = (m_active_3d_z > 0u) ? m_active_3d_z : m_desc.dim_z;
 	m_active_3d_x = dx; m_active_3d_y = dy; m_active_3d_z = dz;
-	write_3d_impulse_fp16(static_cast<uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a)),
-		dx, dy, dz, static_cast<int32_t>(cx), static_cast<int32_t>(cy), static_cast<int32_t>(cz),
-		radius_cells, 2.0f, vel, dye);
+	write_3d_impulse_fp16(static_cast<uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a)), dx, dy, dz, static_cast<int32_t>(cx), static_cast<int32_t>(cy), static_cast<int32_t>(cz), radius_cells, 2.0f, vel, dye);
 	return Result<void>::success();
 }
 
-Result<void> WaterSolver::measure_3d_divergence(
-	float &out_pre_rms_div, float &out_post_rms_div, float &out_post_max_div, uint32_t &out_nonfinite_count) const noexcept
-{
-	out_pre_rms_div = out_post_rms_div = out_post_max_div = 0.0f;
-	out_nonfinite_count = 0u;
-	if (!m_gpu_ready || m_runtime == nullptr || m_active_3d_x < 3u || m_active_3d_y < 3u || m_active_3d_z < 3u) {
-		return ErrorCode::InvalidState;
-	}
+Result<void> WaterSolver::measure_3d_divergence(float &out_pre_rms_div, float &out_post_rms_div, float &out_post_max_div, uint32_t &out_nonfinite_count) const noexcept {
+	out_pre_rms_div = out_post_rms_div = out_post_max_div = 0.0f; out_nonfinite_count = 0u;
+	if (!m_gpu_ready || m_runtime == nullptr || m_active_3d_x < 3u || m_active_3d_y < 3u || m_active_3d_z < 3u) return ErrorCode::InvalidState;
 	const uint32_t dx = m_active_3d_x, dy = m_active_3d_y, dz = m_active_3d_z;
 	const auto *vel = static_cast<const uint16_t *>(m_runtime->buffer_contents(m_buf_vel_a));
 	const auto *div_buf = static_cast<const uint16_t *>(m_runtime->buffer_contents(m_buf_div));
@@ -770,22 +760,18 @@ Result<void> WaterSolver::measure_3d_divergence(
 		pre_sq += static_cast<double>(pre) * static_cast<double>(pre);
 	}
 	uint64_t interior = 0u;
-	for (uint32_t z = 1u; z + 1u < dz; ++z) {
-		for (uint32_t y = 1u; y + 1u < dy; ++y) {
+	for (uint32_t z = 1u; z + 1u < dz; ++z)
+		for (uint32_t y = 1u; y + 1u < dy; ++y)
 			for (uint32_t x = 1u; x + 1u < dx; ++x) {
 				const uint32_t c_i = voxel_idx(x, y, z, dx, dy) * 4u;
-				const float d =
-					(f16_to_f32(vel[voxel_idx(x + 1u, y, z, dx, dy) * 4u + 0u]) - f16_to_f32(vel[c_i + 0u])) +
+				const float d = (f16_to_f32(vel[voxel_idx(x + 1u, y, z, dx, dy) * 4u + 0u]) - f16_to_f32(vel[c_i + 0u])) +
 					(f16_to_f32(vel[voxel_idx(x, y + 1u, z, dx, dy) * 4u + 1u]) - f16_to_f32(vel[c_i + 1u])) +
 					(f16_to_f32(vel[voxel_idx(x, y, z + 1u, dx, dy) * 4u + 2u]) - f16_to_f32(vel[c_i + 2u]));
 				if (std::isfinite(d)) { post_sq += static_cast<double>(d) * d; max_post = std::max(max_post, std::fabs(d)); ++interior; }
 			}
-		}
-	}
 	out_pre_rms_div = static_cast<float>(std::sqrt(pre_sq / static_cast<double>(std::max<uint64_t>(count, 1u))));
 	out_post_rms_div = static_cast<float>(std::sqrt(post_sq / static_cast<double>(std::max<uint64_t>(interior, 1u))));
-	out_post_max_div = max_post;
-	out_nonfinite_count = bad;
+	out_post_max_div = max_post; out_nonfinite_count = bad;
 	return Result<void>::success();
 }
 

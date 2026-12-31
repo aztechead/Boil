@@ -644,6 +644,7 @@ void compute_support_aabb(SupportFn sup, SimdDVec3 &out_min, SimdDVec3 &out_max)
 		if (!comp || comp->empty()) return out;
 		LocalSweepHit best, first_outward; double best_t = max_t;
 		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
+			if (!comp->is_child_enabled(i)) continue;
 			const geom::CompoundChild &ch = comp->child(i);
 			LocalSweepHit cand = sweep_shape_a_against_shape_b(ch.shape, tf_a * SimdMat44::from_rotation_translation(ch.rot, ch.pos) * SimdMat44::scale(ch.scale), disp_a_rel_b, h_b, shapes, tf_b, best_t, depth + 1u);
 			if (cand.hit || cand.initial_overlap) cand.sub_a = comp->encode_child_sub_shape(i, cand.sub_a);

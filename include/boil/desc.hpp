@@ -49,6 +49,8 @@ struct WorldDesc {
 	bool gpu_render_active = false;
 	const char *metallib_path = nullptr; // optional explicit path to boil.metallib
 	Vec3d uniform_gravity = Vec3d{0.0, -units::kGravityEarth, 0.0};
+	bool enable_relativity = false;
+	double speed_of_light = 299792458.0;
 };
 
 struct FrameDesc {
@@ -130,6 +132,11 @@ struct BodyDesc {
 	float angular_damping = 0.05f;
 	bool start_active = true;
 	uint64_t user_data = 0u;
+	uint8_t min_velocity_iters = 0u;
+	uint8_t min_position_iters = 0u;
+	uint8_t min_substeps = 0u;
+	Vec3d internal_angular_momentum = Vec3d::zero();
+	float initial_surface_temp_k = 293.15f;
 };
 
 enum class JointKind : uint8_t {
@@ -207,6 +214,8 @@ struct JointReactionReport {
 	float linear_impulse = 0.0f;
 	float angular_impulse = 0.0f;
 	bool broken = false;
+	float motor_work_joules = 0.0f;
+	float positive_motor_work_joules = 0.0f;
 };
 
 struct CompoundChildDesc {
@@ -277,6 +286,11 @@ struct AeroSurfaceDesc {
 	float stall_angle_rad = 0.2617994f; // 15 deg
 	float cd0 = 0.02f;
 	float aspect_ratio = 6.0f;
+	float oswald_efficiency = 0.85f;
+	float control_deflection_rad = 0.0f;
+	float control_effectiveness = 0.6f;
+	float cm0 = 0.0f;
+	float chord_len = 1.0f;
 };
 
 struct CharacterDesc {
@@ -331,6 +345,7 @@ struct WheelDesc {
 	float grip_lat = 1.2f;
 	bool is_driven = true;
 	bool is_steerable = false;
+	float contact_width = 0.0f;
 };
 
 struct VehicleDesc {
@@ -399,6 +414,7 @@ struct WaterSampleReport {
 	Vec3f velocity{};
 	float pressure = 0.0f;
 	bool submerged = false;
+	float pressure_pa = 101325.0f;
 };
 
 struct AirSampleReport {
@@ -407,6 +423,7 @@ struct AirSampleReport {
 	float pressure = 0.0f;
 	float speed_of_sound = 0.0f;
 	Vec3f wind_velocity{};
+	float temperature_k = 288.15f;
 };
 
 } // namespace boil

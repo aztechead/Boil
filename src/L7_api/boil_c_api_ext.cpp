@@ -60,7 +60,7 @@ constexpr boil::WheelDesc from_c_wheel_desc(const BoilWheelDesc &d) noexcept {
 		from_c_vec3f(d.local_attach), from_c_vec3f(d.suspension_dir),
 		d.min_len, d.max_len, d.spring_k, d.damper_c, d.bump_stop_k,
 		d.wheel_radius, d.wheel_inertia, d.max_steer_rad, d.max_brake_torque,
-		d.grip_long, d.grip_lat, d.is_driven, d.is_steerable,
+		d.grip_long, d.grip_lat, d.is_driven, d.is_steerable, 0.0f,
 	};
 }
 
@@ -350,10 +350,16 @@ BoilStatus boil_aero_add_surface(
 	BoilWorld *world, BoilHandle body, BoilVec3f local_cp, BoilVec3f local_normal, BoilVec3f local_chord,
 	float area, float cl_slope, float stall_angle_rad, float cd0, float aspect_ratio) {
 	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
-	const boil::AeroSurfaceDesc surf{
-		from_c_handle<boil::BodyTag>(body), from_c_vec3f(local_cp), from_c_vec3f(local_normal),
-		from_c_vec3f(local_chord), area, cl_slope, stall_angle_rad, cd0, aspect_ratio,
-	};
+	boil::AeroSurfaceDesc surf{};
+	surf.body = from_c_handle<boil::BodyTag>(body);
+	surf.local_cp = from_c_vec3f(local_cp);
+	surf.local_normal = from_c_vec3f(local_normal);
+	surf.local_chord = from_c_vec3f(local_chord);
+	surf.area = area;
+	surf.cl_slope = cl_slope;
+	surf.stall_angle_rad = stall_angle_rad;
+	surf.cd0 = cd0;
+	surf.aspect_ratio = aspect_ratio;
 	return to_status(world->world->add_aero_surface(surf));
 }
 

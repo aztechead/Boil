@@ -79,6 +79,22 @@ public:
 	/// `item_bounds.size()` must match `item_count()`.
 	[[nodiscard]] Result<void> refit(std::span<const LocalBounds> item_bounds) noexcept;
 
+	/// Lazily constructs parent-link and item-to-leaf metadata for O(log N) incremental refits.
+	/// Static meshes never allocate these buffers unless requested.
+	[[nodiscard]] Result<void> ensure_incremental_index() noexcept;
+
+	/// Recomputes only the leaf containing `item_index` and walks its ancestor chain to root,
+	/// early-exiting immediately when an ancestor's union bounds are unchanged.
+	/// Lazily calls `ensure_incremental_index()` when needed; returns `false` if unbuilt,
+	/// out of range, or indexing failed.
+	bool refit_item(uint32_t item_index, std::span<const LocalBounds> all_item_bounds) noexcept;
+
+	/// Incrementally refits each dirty item index in `dirty_items` via the ancestor-only path.
+	void refit_items(std::span<const uint32_t> dirty_items, std::span<const LocalBounds> all_item_bounds) noexcept;
+
+	/// Releases optional incremental refit index buffers without altering tree topology.
+	void clear_incremental_index() noexcept;
+
 	/// Ratio of current refitted SAH surface-area cost to the last build's SAH cost (1.0 when freshly built).
 	[[nodiscard]] float sah_bloat_ratio() const noexcept {
 		return (m_build_sah_cost > 0.0f) ? (m_cur_sah_cost / m_build_sah_cost) : 1.0f;
@@ -120,6 +136,7 @@ public:
 			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
 
 			const math::SimdUVec4 hit =
+				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z) &
 				bmin_x.cmp_le(q_max_x) & bmax_x.cmp_ge(q_min_x) &
 				bmin_y.cmp_le(q_max_y) & bmax_y.cmp_ge(q_min_y) &
 				bmin_z.cmp_le(q_max_z) & bmax_z.cmp_ge(q_min_z) &
@@ -186,7 +203,9 @@ public:
 			const math::SimdVec4 dz = math::SimdVec4::max(math::SimdVec4::max(bmin_z - cz, zero), cz - bmax_z);
 			const math::SimdVec4 dist_sq = math::SimdVec4::fma(dz, dz, math::SimdVec4::fma(dy, dy, dx * dx));
 
-			const math::SimdUVec4 hit = dist_sq.cmp_le(r_sq) & ~ch_vec.cmp_eq(k_invalid);
+			const math::SimdUVec4 hit =
+				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z) &
+				dist_sq.cmp_le(r_sq) & ~ch_vec.cmp_eq(k_invalid);
 
 			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
 			const uint32_t hit_count = math::SimdUVec4::sort4_true(hit, lane_ids);
@@ -277,7 +296,9 @@ public:
 
 			math::SimdVec4 tmin = zero;
 			math::SimdVec4 tmax = math::SimdVec4::splat(best_t);
-			math::SimdUVec4 valid = ~ch_vec.cmp_eq(k_invalid);
+			math::SimdUVec4 valid =
+				~ch_vec.cmp_eq(k_invalid) &
+				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z);
 
 			if (active_x) {
 				const math::SimdVec4 tx0 = (bmin_x - orig_x) * inv_x;
@@ -401,17 +422,25 @@ public:
 			}
 
 			const Bvh4Node &node = m_nodes[entry.index];
-			const math::SimdVec4 imin_x = math::SimdVec4::load4(node.min_x) - he_x;
-			const math::SimdVec4 imin_y = math::SimdVec4::load4(node.min_y) - he_y;
-			const math::SimdVec4 imin_z = math::SimdVec4::load4(node.min_z) - he_z;
-			const math::SimdVec4 imax_x = math::SimdVec4::load4(node.max_x) + he_x;
-			const math::SimdVec4 imax_y = math::SimdVec4::load4(node.max_y) + he_y;
-			const math::SimdVec4 imax_z = math::SimdVec4::load4(node.max_z) + he_z;
+			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+			const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+			const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+			const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+			const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+			const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+			const math::SimdVec4 imin_x = bmin_x - he_x;
+			const math::SimdVec4 imin_y = bmin_y - he_y;
+			const math::SimdVec4 imin_z = bmin_z - he_z;
+			const math::SimdVec4 imax_x = bmax_x + he_x;
+			const math::SimdVec4 imax_y = bmax_y + he_y;
+			const math::SimdVec4 imax_z = bmax_z + he_z;
 			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
 
 			math::SimdVec4 tmin = zero;
 			math::SimdVec4 tmax = math::SimdVec4::splat(io_max_t);
-			math::SimdUVec4 valid = ~ch_vec.cmp_eq(k_invalid);
+			math::SimdUVec4 valid =
+				~ch_vec.cmp_eq(k_invalid) &
+				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z);
 
 			if (active_x) {
 				const math::SimdVec4 tx0 = (imin_x - orig_x) * inv_x;
@@ -511,7 +540,9 @@ public:
 			const math::SimdVec4 dz = math::SimdVec4::max(math::SimdVec4::max(bmin_z - pz, zero), pz - bmax_z);
 			const math::SimdVec4 dist_sq = math::SimdVec4::fma(dz, dz, math::SimdVec4::fma(dy, dy, dx * dx));
 
-			const math::SimdUVec4 hit = dist_sq.cmp_le(math::SimdVec4::splat(best_dist_sq)) & ~ch_vec.cmp_eq(k_invalid);
+			const math::SimdUVec4 hit =
+				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z) &
+				dist_sq.cmp_le(math::SimdVec4::splat(best_dist_sq)) & ~ch_vec.cmp_eq(k_invalid);
 			math::SimdVec4 d_sorted = dist_sq;
 			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
 			const uint32_t hit_count = math::sort4_true_ascending(hit, d_sorted, lane_ids);
@@ -544,6 +575,10 @@ public:
 private:
 	core::AlignedBuffer<Bvh4Node, BOIL_CACHE_LINE_SIZE> m_nodes;
 	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> m_item_indices;
+	core::AlignedBuffer<uint32_t, 16> m_parent_node;
+	core::AlignedBuffer<uint8_t, 16> m_parent_lane;
+	core::AlignedBuffer<uint32_t, 16> m_item_to_node;
+	core::AlignedBuffer<uint8_t, 16> m_item_to_lane;
 	LocalBounds m_root_bounds = LocalBounds::empty();
 	uint32_t m_item_count = 0u;
 	uint32_t m_max_depth = 0u;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/domain_stage.hpp"
+#include "L5_domains/soft/soft_collision.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -139,6 +140,46 @@ void step_domains_and_actors(
 			(void)sb.step(sp, &core.scheduler, sb_gpu, &core.bodies);
 			if (sb.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
+			}
+		}
+		const std::size_t soft_count = core.soft_bodies.size();
+		if (soft_count >= 2u) {
+			auto softs = core.soft_bodies.dense_span();
+			const soft::SoftCollisionConfig sc_cfg{};
+			struct SoftOrderEntry {
+				uint32_t slot = kInvalidIndex;
+				uint32_t dense = 0u;
+				spatial::SpaceBounds padded_bounds{};
+			};
+			core::AlignedBuffer<SoftOrderEntry> entries;
+			if (entries.try_reserve(soft_count) == ErrorCode::Ok) {
+				for (std::size_t i = 0u; i < soft_count; ++i) {
+					if (softs[i].vertex_count() == 0u) {
+						continue;
+					}
+					spatial::SpaceBounds b = softs[i].aggregate_bounds();
+					if (!b.is_valid()) {
+						continue;
+					}
+					b.pad(static_cast<double>(sc_cfg.contact_thickness));
+					(void)entries.try_push_back(SoftOrderEntry{
+						core.soft_bodies.handle_at(i).index,
+						static_cast<uint32_t>(i),
+						b});
+				}
+				std::sort(entries.begin(), entries.end(), [](const SoftOrderEntry &lhs, const SoftOrderEntry &rhs) noexcept {
+					return lhs.slot < rhs.slot;
+				});
+				const std::size_t n = entries.size();
+				for (std::size_t i = 0u; i < n; ++i) {
+					for (std::size_t j = i + 1u; j < n; ++j) {
+						if (!entries[i].padded_bounds.overlaps(entries[j].padded_bounds)) {
+							continue;
+						}
+						(void)soft::resolve_soft_body_pair_collisions(
+							softs[entries[i].dense], softs[entries[j].dense], sc_cfg, dt_sub_f);
+					}
+				}
 			}
 		}
 		for (soft::HairSim &hair : core.hairs.dense_span()) {

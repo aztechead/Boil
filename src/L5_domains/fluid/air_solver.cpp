@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L5_domains/fluid/air_solver.hpp"
+#include "L5_domains/fluid/fluid_surface.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -172,17 +173,6 @@ inline void estimate_shape_drag_geometry(const geom::ShapeStore &shapes, ShapeHa
 	return true;
 }
 
-inline void clamp_passive_wrench_6dof(
-	math::SimdDVec3 v0, const math::DQuat &rot, math::SimdDVec3 w_world, double inv_m, math::SimdVec3 inv_i,
-	double dt, math::SimdDVec3 &io_f, math::SimdDVec3 &io_tau) noexcept {
-	const math::SimdDVec3 w0 = rot.inv_rotate(w_world), tl = rot.inv_rotate(io_tau), ii(inv_i);
-	const double a = dt * dt * (inv_m * io_f.length_sq() + ii.x() * tl.x() * tl.x() + ii.y() * tl.y() * tl.y() + ii.z() * tl.z() * tl.z());
-	if (!std::isfinite(a) || a <= 0.0) { if (!std::isfinite(a)) { io_f = io_tau = math::SimdDVec3::zero(); } return; }
-	const double b = dt * (math::SimdDVec3::dot(v0, io_f) + math::SimdDVec3::dot(w0, tl));
-	if (!std::isfinite(b) || b >= 0.0) { io_f = io_tau = math::SimdDVec3::zero(); return; }
-	if (2.0 * b + a > 0.0) { const double alpha = std::clamp(-b / a, 0.0, 1.0); io_f *= alpha; io_tau *= alpha; }
-}
-
 } // namespace
 
 AirSolver::~AirSolver() noexcept { shutdown(); }
@@ -286,6 +276,12 @@ Result<void> AirSolver::set_aero_surface(uint32_t index, const AeroSurface &surf
 	return Result<void>::success();
 }
 
+bool AirSolver::set_aero_surface_deflection(uint32_t idx, float deflection_rad) noexcept {
+	if (idx >= m_aero_surfaces.size() || !std::isfinite(deflection_rad) || m_aero_surfaces[idx].body_slot == kInvalidIndex) return false;
+	m_aero_surfaces[idx].control_deflection_rad = deflection_rad;
+	return true;
+}
+
 void AirSolver::deactivate_aero_surface(uint32_t index) noexcept {
 	if (index >= m_aero_surfaces.size()) return;
 	m_aero_surfaces[index].body_slot = kInvalidIndex;
@@ -293,36 +289,10 @@ void AirSolver::deactivate_aero_surface(uint32_t index) noexcept {
 }
 
 void AirSolver::evaluate_surface_coefficients(const AeroSurface &surface, float alpha_rad, float &out_cl, float &out_cd) noexcept {
-	const float sin_a = std::sin(alpha_rad);
-	const float cos_a = std::cos(alpha_rad);
-	const float abs_sin_a = std::abs(sin_a);
-	const float alpha_abs = std::atan2(abs_sin_a, std::abs(cos_a));
-	const float sign = (sin_a >= 0.0f) ? 1.0f : -1.0f;
-
-	const float stall = std::clamp(surface.stall_angle_rad, units::deg_to_rad(2.0f), units::deg_to_rad(45.0f));
-	const float cl_slope = std::max(surface.cl_slope, 0.0f);
-	const float cl_peak = cl_slope * std::sin(stall);
-
-	float cl_abs = 0.0f;
-	float stall_blend = 0.0f;
-	if (alpha_abs <= stall) {
-		// Exact thin-airfoil linear-sine region below stall.
-		cl_abs = cl_slope * abs_sin_a;
-	} else {
-		// Smooth Hermite rollover from peak lift at stall to flat-plate sin(2*alpha) post-stall.
-		constexpr float kRolloverSpan = units::deg_to_rad(15.0f);
-		const float t = std::clamp((alpha_abs - stall) / kRolloverSpan, 0.0f, 1.0f);
-		stall_blend = t * t * (3.0f - 2.0f * t);
-		const float cl_sep = std::min(std::sin(2.0f * alpha_abs), cl_peak);
-		cl_abs = (1.0f - stall_blend) * cl_peak + stall_blend * std::max(cl_sep, 0.0f);
-	}
-
-	out_cl = sign * cl_abs;
-	const float ar = std::max(surface.aspect_ratio, 0.1f);
-	const float oswald = std::clamp(surface.oswald_efficiency, 0.05f, 1.0f);
-	const float cd_induced = (out_cl * out_cl) / (units::kPiF * ar * oswald);
-	const float cd_plate = std::max(surface.cd_flat_plate, 0.0f) * (abs_sin_a * abs_sin_a) * stall_blend;
-	out_cd = std::max(surface.cd0, 0.0f) + cd_induced + cd_plate;
+	evaluate_polar_coefficients(
+		surface.cl_slope, surface.stall_angle_rad, surface.cd0,
+		surface.aspect_ratio, surface.oswald_efficiency, surface.cd_flat_plate,
+		alpha_rad, out_cl, out_cd);
 }
 
 const AirWakeCell *AirSolver::active_wake_cells() const noexcept {
@@ -391,7 +361,7 @@ math::SimdVec3 AirSolver::sample_wake_trilinear(const matter::SpacePos &world_po
 }
 
 AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcept {
-	AirSample out{};
+	AirSample out{0.0, 0.0f, 0.0f, 0.0f, 0.0f, math::SimdVec3::zero()};
 	if (!world_pos.is_finite()) return out;
 	if (m_desc.spherical) {
 		out.altitude = (world_pos - m_desc.planet_center).length() - m_desc.planet_radius;
@@ -418,9 +388,17 @@ AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcep
 
 	out.density = static_cast<float>(m_desc.sea_level_density * baro_ratio * taper);
 	out.pressure = static_cast<float>(m_desc.sea_level_pressure * baro_ratio * taper);
-	if (out.density <= 0.0f) return AirSample{out.altitude, 0.0f, 0.0f, 0.0f, math::SimdVec3::zero()};
+	if (out.density <= 0.0f) return AirSample{out.altitude, 0.0f, 0.0f, 0.0f, 0.0f, math::SimdVec3::zero()};
 
-	out.speed_of_sound = static_cast<float>(std::sqrt(std::max(m_desc.adiabatic_index * m_desc.gas_constant_r * m_desc.temperature_k, 0.0)));
+	// ISA lapse rate (-6.5 K/km) up to 11 km tropopause (216.65 K stratosphere).
+	constexpr double kTropopauseAltM = 11'000.0;
+	constexpr double kIsaLapseKPerM = 0.0065;
+	constexpr double kStratosphereTempK = 216.65;
+	const double h_trop = std::clamp(out.altitude, 0.0, kTropopauseAltM);
+	const double t_min = std::min(m_desc.temperature_k, kStratosphereTempK);
+	const double temp_k = std::max(m_desc.temperature_k - kIsaLapseKPerM * h_trop, t_min);
+	out.temperature_k = static_cast<float>(temp_k);
+	out.speed_of_sound = static_cast<float>(std::sqrt(std::max(m_desc.adiabatic_index * m_desc.gas_constant_r * temp_k, 0.0)));
 	out.wind_velocity = m_desc.ambient_wind + sample_gust(world_pos) + sample_wake_trilinear(world_pos);
 	return out;
 }
@@ -688,50 +666,31 @@ Result<void> AirSolver::compute_body_wrenches(
 		const AirSample air = sample_air(positions[slot].translated(r_cp_d));
 		if (air.density <= 0.0f) continue;
 
-		const math::SimdDVec3 v_rel_d = math::SimdDVec3(air.wind_velocity) - (lin_vels[slot] + math::SimdDVec3::cross(ang_vels[slot], r_cp_d));
+		const math::SimdDVec3 fluid_vel(air.wind_velocity);
+		const math::SimdDVec3 v_rel_d = fluid_vel - (lin_vels[slot] + math::SimdDVec3::cross(ang_vels[slot], r_cp_d));
 		const double speed_sq_d = v_rel_d.length_sq();
 		if (speed_sq_d <= static_cast<double>(kMinFlowSpeed) * static_cast<double>(kMinFlowSpeed)) continue;
-		const double speed_d = std::sqrt(speed_sq_d);
-		const math::SimdDVec3 flow_dir_d = v_rel_d / speed_d;
-		const math::SimdVec3 flow_dir = flow_dir_d.to_vec3f();
-		const math::SimdVec3 normal_w = rot.rotate(math::SimdDVec3(surf.local_normal)).to_vec3f().normalized_or(math::SimdVec3::unit_y());
-		const math::SimdVec3 chord_raw = rot.rotate(math::SimdDVec3(surf.local_chord_axis)).to_vec3f();
-		const math::SimdVec3 chord_w = (chord_raw - normal_w * math::SimdVec3::dot(chord_raw, normal_w)).normalized_or(normal_w.perpendicular());
 
-		const float sin_a = math::SimdVec3::dot(flow_dir, normal_w);
-		const float alpha_rad = std::atan2(sin_a, -math::SimdVec3::dot(flow_dir, chord_w));
-		float cl = 0.0f, cd = 0.0f;
-		evaluate_surface_coefficients(surf, alpha_rad, cl, cd);
-
-		const math::SimdDVec3 ii_d(inv_inertias[slot]);
-		auto eff_inv_mass = [&](const math::SimdDVec3 &dir) noexcept {
-			const math::SimdDVec3 rxd_l = rot.inv_rotate(math::SimdDVec3::cross(r_cp_d, dir));
-			return static_cast<double>(inv_masses[slot]) + rxd_l.x() * rxd_l.x() * ii_d.x() + rxd_l.y() * rxd_l.y() * ii_d.y() + rxd_l.z() * rxd_l.z() * ii_d.z();
+		const FluidSurfaceSpec spec{
+			surf.local_cp, surf.local_normal, surf.local_chord_axis, surf.area,
+			surf.cl_slope, surf.stall_angle_rad, surf.cd0, surf.aspect_ratio,
+			surf.oswald_efficiency, surf.control_deflection_rad,
+			surf.control_effectiveness, surf.cm0, surf.chord_len
 		};
-		const math::SimdDVec3 lift_dir_d((normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero()));
-		const double k_drag = eff_inv_mass(flow_dir_d), k_lift = eff_inv_mass(lift_dir_d);
-		const double max_drag_d = (k_drag > 1.0e-12) ? (0.85 * speed_d / (k_drag * safe_dt)) : 0.0;
-		const double max_lift_d = (k_lift > 1.0e-12) ? (0.85 * speed_d / (k_lift * safe_dt)) : 0.0;
-		const double q_dyn_d = 0.5 * static_cast<double>(air.density) * speed_sq_d;
-		const float q_dyn = static_cast<float>(std::min(q_dyn_d, 1.0e30));
-		double f_drag_mag = q_dyn_d * static_cast<double>(cd) * static_cast<double>(surf.area);
-		if (!std::isfinite(f_drag_mag) || f_drag_mag > max_drag_d) f_drag_mag = max_drag_d;
+		const FluidSurfaceEval eval = evaluate_fluid_surface(
+			spec, rot, lin_vels[slot], ang_vels[slot], fluid_vel,
+			static_cast<double>(air.density), static_cast<double>(air.speed_of_sound),
+			static_cast<double>(inv_masses[slot]), inv_inertias[slot], safe_dt);
+		const float q_dyn = static_cast<float>(std::min(0.5 * static_cast<double>(air.density) * speed_sq_d, 1.0e30));
 		uint32_t w_idx = slot_to_wrench[slot];
-		if (w_idx != kInvalidIndex) f_drag_mag = std::min(f_drag_mag, std::max(0.0, max_drag_d - std::max(0.0, math::SimdDVec3::dot(out_wrenches[w_idx].force, flow_dir_d))));
-		double f_lift_mag = q_dyn_d * static_cast<double>(cl) * static_cast<double>(surf.area);
-		f_lift_mag = std::isfinite(f_lift_mag) ? std::clamp(f_lift_mag, -max_lift_d, max_lift_d) : 0.0;
-		math::SimdDVec3 f_d = flow_dir_d * f_drag_mag + lift_dir_d * f_lift_mag;
-		math::SimdDVec3 tau_d = math::SimdDVec3::cross(r_cp_d, f_d);
-		clamp_passive_wrench_6dof(lin_vels[slot] - math::SimdDVec3(air.wind_velocity), rot, ang_vels[slot], inv_masses[slot], inv_inertias[slot], safe_dt, f_d, tau_d);
-
 		if (w_idx == kInvalidIndex) {
 			w_idx = static_cast<uint32_t>(out_wrenches.size());
-			const ErrorCode err = out_wrenches.try_push_back(matter::FluidWrench{slot, 0.0f, q_dyn, 0u, f_d, tau_d});
+			const ErrorCode err = out_wrenches.try_push_back(matter::FluidWrench{slot, 0.0f, q_dyn, 0u, eval.force_world, eval.torque_world});
 			if (err != ErrorCode::Ok) return err;
 			slot_to_wrench[slot] = w_idx;
 		} else {
-			out_wrenches[w_idx].force += f_d;
-			out_wrenches[w_idx].torque += tau_d;
+			out_wrenches[w_idx].force += eval.force_world;
+			out_wrenches[w_idx].torque += eval.torque_world;
 			out_wrenches[w_idx].dynamic_pressure = std::max(out_wrenches[w_idx].dynamic_pressure, q_dyn);
 		}
 	}

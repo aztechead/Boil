@@ -45,6 +45,25 @@ struct DirtyTerrainRegion {
 	uint64_t revision = 0u;
 };
 
+/// Emitted by L5A DeformableTerrain/KineticAblationModel -> L6 World -> BodyStore (crust peel-off ejecta).
+struct alignas(16) EjectaSpawn {
+	SpacePos world_pos = SpacePos::origin();
+	math::SimdDVec3 velocity = math::SimdDVec3::zero();
+	math::SimdDVec3 angular_velocity = math::SimdDVec3::zero();
+	float radius = 0.25f;
+	float mass = 1.0f;
+	MaterialId material = kDefaultMaterialId;
+};
+
+/// Emitted by L5A FluidMedia (Sutton-Graves atmospheric heating) -> L6 World -> BodyStore.
+struct alignas(16) ThermalLoad {
+	uint32_t body_slot = kInvalidIndex;
+	float heat_flux_w_m2 = 0.0f;
+	float mach_number = 0.0f;
+	float ablated_mass_kg = 0.0f;
+	float surface_temp_k = 293.15f;
+};
+
 /// Island-local FP32 NEON solver body projected from BodyStore's FP64 SpacePos/DQuat/SimdDVec3.
 /// Caches world-space inverse inertia tensor so both velocity and position solvers avoid recomputing it.
 struct alignas(16) LocalSolverBody {

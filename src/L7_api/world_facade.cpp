@@ -209,6 +209,10 @@ Result<ShapeHandle> World::create_offset_com_shape(ShapeHandle child, Vec3f com_
 	return world::core_create_offset_com_shape(*m_impl->core, child, com_offset);
 }
 
+Result<void> World::set_compound_child_enabled(ShapeHandle compound, uint32_t child_index, bool enabled) noexcept {
+	return world::core_set_compound_child_enabled(*m_impl->core, compound, child_index, enabled);
+}
+
 bool World::destroy_shape(ShapeHandle shape) noexcept {
 	return world::core_destroy_shape(*m_impl->core, shape);
 }
@@ -312,6 +316,33 @@ Result<void> World::apply_impulse_at_offset(BodyHandle body, Vec3d impulse, Vec3
 		: ErrorCode::InvalidArgument;
 }
 
+Result<void> World::set_body_solver_overrides(
+	BodyHandle body, uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps) noexcept {
+	return world::core_set_body_solver_overrides(*m_impl->core, body, min_vel_iters, min_pos_iters, min_substeps);
+}
+
+Result<void> World::set_body_internal_angular_momentum(BodyHandle body, Vec3d local_L) noexcept {
+	return world::core_set_body_internal_angular_momentum(*m_impl->core, body, local_L);
+}
+
+Result<void> World::set_body_mass_properties_conserving_momentum(
+	BodyHandle body, float new_mass, Vec3f new_inertia_diag, Vec3d com_shift_local) noexcept {
+	return world::core_set_body_mass_properties_conserving_momentum(
+		*m_impl->core, body, new_mass, new_inertia_diag, com_shift_local);
+}
+
+Result<double> World::get_body_proper_time(BodyHandle body) const noexcept {
+	return world::core_get_body_proper_time(*m_impl->core, body);
+}
+
+Result<float> World::get_body_surface_temp_k(BodyHandle body) const noexcept {
+	return world::core_get_body_surface_temp_k(*m_impl->core, body);
+}
+
+uint64_t World::state_hash() const noexcept {
+	return world::core_world_state_hash(*m_impl->core);
+}
+
 // ---- Constraints (All 12 Joint Types) ----
 
 Result<ConstraintHandle> World::create_joint(const JointDesc &desc) noexcept {
@@ -380,7 +411,7 @@ Result<WaterSampleReport> World::sample_water(FluidHandle water, const WorldPos 
 	}
 	const fluid::WaterSample s = ws->sample_water(world::to_space_pos(pos), &m_impl->core->gravity);
 	const float depth = s.submerged ? std::max(0.0f, s.depth) : 0.0f;
-	return WaterSampleReport{s.surface_y, depth, world::to_vec3f(s.velocity), s.pressure, s.submerged};
+	return WaterSampleReport{s.surface_y, depth, world::to_vec3f(s.velocity), s.pressure, s.submerged, s.pressure_pa};
 }
 
 Result<void> World::set_atmosphere(const AtmosphereDesc &desc) noexcept {
@@ -395,12 +426,32 @@ Result<void> World::add_aero_surface(const AeroSurfaceDesc &surface) noexcept {
 	return world::core_add_aero_surface(*m_impl->core, surface);
 }
 
+Result<void> World::set_aero_surface_deflection(uint32_t surface_index, float deflection_rad) noexcept {
+	return world::core_set_aero_surface_deflection(*m_impl->core, surface_index, deflection_rad);
+}
+
+Result<uint32_t> World::add_hydro_surface(FluidHandle water, const AeroSurfaceDesc &surface) noexcept {
+	return world::core_add_hydro_surface(*m_impl->core, water, surface);
+}
+
+Result<void> World::set_hydro_surface_deflection(
+	FluidHandle water, uint32_t surface_index, float deflection_rad) noexcept {
+	return world::core_set_hydro_surface_deflection(*m_impl->core, water, surface_index, deflection_rad);
+}
+
+Result<void> World::set_body_buoyancy_params(
+	FluidHandle water, BodyHandle body, float displaced_volume_m3, float ballast_mass_kg,
+	Vec3f cob_offset_local, Vec3f added_mass_diag) noexcept {
+	return world::core_set_body_buoyancy_params(
+		*m_impl->core, water, body, displaced_volume_m3, ballast_mass_kg, cob_offset_local, added_mass_diag);
+}
+
 AirSampleReport World::sample_air(const WorldPos &pos) const noexcept {
 	if (!m_impl->core->has_atmosphere) {
 		return AirSampleReport{};
 	}
 	const fluid::AirSample s = m_impl->core->air.sample_air(world::to_space_pos(pos));
-	return AirSampleReport{s.altitude, s.density, s.pressure, s.speed_of_sound, world::to_vec3f(s.wind_velocity)};
+	return AirSampleReport{s.altitude, s.density, s.pressure, s.speed_of_sound, world::to_vec3f(s.wind_velocity), s.temperature_k};
 }
 
 // ---- Soft Matter, Strand Hair & Actors (Characters, Vehicles, Ragdolls) ----

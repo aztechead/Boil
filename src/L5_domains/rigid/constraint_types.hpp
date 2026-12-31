@@ -119,10 +119,12 @@ struct ConstraintDesc {
 	bool enabled = true;
 };
 
-/// Last-step solved impulse magnitude and breakage status for a constraint.
+/// Last-step solved impulse magnitude, motor mechanical work, and breakage status for a constraint.
 struct ConstraintReaction {
-	float linear_impulse = 0.0f;   // N*s
-	float angular_impulse = 0.0f;  // N*m*s
+	float linear_impulse = 0.0f;              // N*s
+	float angular_impulse = 0.0f;             // N*m*s
+	float motor_work_joules = 0.0f;           // Net motor mechanical work over current substep (J)
+	float positive_motor_work_joules = 0.0f;  // Positive motor input work over current substep (J)
 	bool broken = false;
 };
 

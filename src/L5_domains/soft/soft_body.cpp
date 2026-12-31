@@ -539,7 +539,7 @@ void SoftBodySim::solve_bends_cpu(float inv_dt_sq) noexcept {
 		const float c = std::remainder(theta - b.rest_angle, kTwoPi);
 		const math::SimdVec3 g3 = n1 * (-e_len / l1), g4 = n2 * (-e_len / l2);
 		const float t3 = math::SimdVec3::dot(eh, p3r) / e_len, t4 = math::SimdVec3::dot(eh, p4r) / e_len;
-		const math::SimdVec3 g2 = g3 * (-t3) + g4 * (-t4), g1 = g3 * (t3 - 1.0f) + g4 * (t4 - 1.0f);
+		const math::SimdVec3 g2 = g3 * (-t3) + g4 * (-t4), g1 = -(g2 + g3 + g4);
 		const float alpha = b.compliance * inv_dt_sq;
 		const float denom = w0 * g1.length_sq() + w1 * g2.length_sq() + w2 * g3.length_sq() + w3 * g4.length_sq() + alpha;
 		if (denom <= 1e-12f) continue;

@@ -45,16 +45,108 @@ void commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_flag
 	}
 }
 
-[[nodiscard]] BOIL_FORCE_INLINE double compute_safe_toi(
-	const spatial::CcdHit &hit, double sweep_vn, double dt, float linear_slop_fraction = 0.25f) noexcept {
-	if (hit.initial_overlap) return 0.0;
-	double safe_toi = std::clamp(static_cast<double>(hit.toi), 0.0, 1.0);
+[[nodiscard]] BOIL_FORCE_INLINE double compute_safe_toi_f64(
+	bool initial_overlap, double toi_f64, double sweep_vn, double dt, float linear_slop_fraction = 0.25f) noexcept {
+	if (initial_overlap) return 0.0;
+	double safe_toi = std::clamp(toi_f64, 0.0, 1.0);
 	if (sweep_vn > 1.0e-12 && dt > 0.0) {
 		const double travel = sweep_vn * dt;
 		const double slop = std::max(1.5e-3, 1.0e-3 * std::clamp(static_cast<double>(linear_slop_fraction), 0.0, 1.0));
 		safe_toi = std::max(0.0, safe_toi - std::min(slop, 0.05 * travel) / travel);
 	}
 	return safe_toi;
+}
+
+[[nodiscard]] bool is_single_convex_primitive(geom::ShapeKind k) noexcept {
+	return k == geom::ShapeKind::Sphere || k == geom::ShapeKind::Box ||
+	       k == geom::ShapeKind::Capsule || k == geom::ShapeKind::TaperedCapsule ||
+	       k == geom::ShapeKind::Cylinder || k == geom::ShapeKind::TaperedCylinder ||
+	       k == geom::ShapeKind::Triangle;
+}
+
+[[nodiscard]] bool ray_slab_f64_ccd(
+	const math::SimdDVec3 &orig, const math::SimdDVec3 &dir,
+	const math::SimdDVec3 &bmin, const math::SimdDVec3 &bmax,
+	double max_t, double &out_enter, double &out_exit) noexcept {
+	double t0 = 0.0, t1 = max_t;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		const double d = dir[i], o = orig[i], lo = bmin[i], hi = bmax[i];
+		if (std::abs(d) <= 1.0e-30) {
+			if (o < lo || o > hi) return false;
+			continue;
+		}
+		double ta = (lo - o) / d, tb = (hi - o) / d;
+		if (ta > tb) std::swap(ta, tb);
+		t0 = std::max(t0, ta);
+		t1 = std::min(t1, tb);
+		if (t0 > t1) return false;
+	}
+	out_enter = t0;
+	out_exit = t1;
+	return true;
+}
+
+/// High-precision FP64-windowed swept CCD pair test: for extreme speeds (e.g. 0.99c ~= 5,000 km/frame)
+/// narrows the relative displacement in FP64 down to a ~32 m local window before calling SweptCcd,
+/// eliminating FP32 origin/TOI quantization loss across megameter frames at interstellar coordinates.
+[[nodiscard]] spatial::CcdHit sweep_pair_high_prec(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b, double dt,
+	const spatial::SpaceBounds &bounds_a, const spatial::SpaceBounds &bounds_b,
+	double max_t, double &out_toi_f64) noexcept {
+	const auto lin_vels = core.bodies.linear_velocities();
+	const math::SimdDVec3 va = lin_vels[slot_a], vb = lin_vels[slot_b];
+	const math::SimdDVec3 rel_disp_ab = (va - vb) * dt;
+	const double rel_len = rel_disp_ab.length();
+	if (rel_len > 1.0e4 && bounds_a.is_valid() && bounds_b.is_valid() &&
+	    !is_body_shape_unbounded(core, slot_a) && !is_body_shape_unbounded(core, slot_b)) {
+		const geom::ShapeRecord *rec_a = core.shapes.find(core.bodies.shapes()[slot_a]);
+		const geom::ShapeRecord *rec_b = core.shapes.find(core.bodies.shapes()[slot_b]);
+		if (rec_a != nullptr && rec_b != nullptr) {
+			const bool a_prim = is_single_convex_primitive(rec_a->kind);
+			const bool b_prim = is_single_convex_primitive(rec_b->kind);
+			if (a_prim || b_prim) {
+				const bool swapped = !a_prim;
+				const uint32_t sa = swapped ? slot_b : slot_a;
+				const uint32_t sb = swapped ? slot_a : slot_b;
+				const geom::ShapeRecord *r_sa = swapped ? rec_b : rec_a;
+				const spatial::SpaceBounds &b_sa = swapped ? bounds_b : bounds_a;
+				const spatial::SpaceBounds &b_sb = swapped ? bounds_a : bounds_b;
+				const math::SimdDVec3 disp_rel = swapped ? -rel_disp_ab : rel_disp_ab;
+				const math::SimdDVec3 diff_c = b_sb.center - b_sa.center;
+				const math::SimdDVec3 diff_he = b_sa.half_extents + b_sb.half_extents + math::SimdDVec3::splat(0.1);
+				double t_enter = 0.0, t_exit = 0.0;
+				if (!ray_slab_f64_ccd(math::SimdDVec3::zero(), disp_rel, diff_c - diff_he, diff_c + diff_he, max_t, t_enter, t_exit)) {
+					out_toi_f64 = 1.0;
+					return spatial::CcdHit{};
+				}
+				const double pad_t = std::min(1.0, 16.0 / rel_len);
+				const double t0 = std::max(0.0, t_enter - pad_t);
+				const double t1 = std::min(max_t, t_exit + pad_t);
+				if (t1 < t0) {
+					out_toi_f64 = 1.0;
+					return spatial::CcdHit{};
+				}
+				const matter::SpacePos start_sa = core.bodies.positions()[sa].translated(disp_rel * t0);
+				const spatial::CcdHit sub = spatial::SweptCcd::sweep_convex_against_body(
+					r_sa->primitive, start_sa, core.bodies.rotations()[sa], disp_rel * (t1 - t0),
+					sb, core.bodies, core.shapes, 1.0);
+				if (!sub.hit && !sub.initial_overlap) {
+					out_toi_f64 = 1.0;
+					return spatial::CcdHit{};
+				}
+				const double exact_toi = std::clamp(t0 + static_cast<double>(sub.toi) * (t1 - t0), 0.0, 1.0);
+				out_toi_f64 = exact_toi;
+				const math::SimdDVec3 v_sb = swapped ? va : vb;
+				return spatial::CcdHit{sub.hit, sub.initial_overlap, static_cast<float>(exact_toi),
+					slot_a, slot_b, swapped ? sub.sub_b : sub.sub_a, swapped ? sub.sub_a : sub.sub_b,
+					sub.contact_point.translated(v_sb * (dt * exact_toi)), swapped ? -sub.normal : sub.normal};
+			}
+		}
+	}
+	const spatial::CcdHit hit = spatial::SweptCcd::sweep_body_pair(
+		slot_a, slot_b, core.bodies, core.shapes, dt, bounds_a, bounds_b, max_t);
+	out_toi_f64 = static_cast<double>(hit.toi);
+	return hit;
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE bool pair_needs_ccd_rel_vel(
@@ -153,8 +245,9 @@ void resolve_ccd_pair_hit(
 	const uint8_t dof_a = dofs[slot_a];
 	const uint8_t dof_b = b_valid ? dofs[slot_b] : uint8_t{0u};
 
-	// Frame-attached moving Static walls or Kinematic pistons carry nonzero velocity; handle directly.
-	if ((b_stat && vb.length_sq() > 0.0) || a_kin) {
+	// Frame-attached moving Static walls, Kinematic pistons, or extreme-speed FP64 sweeps advance using exact double safe_t.
+	const bool high_speed_exact = ((va - vb).length() * dt > 1.0e4);
+	if ((b_stat && vb.length_sq() > 0.0) || a_kin || high_speed_exact) {
 		if (safe_t > 0.0) {
 			positions[slot_a].advance(mask_linear_dof(va * (dt * safe_t), dof_a));
 		}
@@ -162,7 +255,16 @@ void resolve_ccd_pair_hit(
 		const double vn = math::SimdDVec3::dot(va - vb, n);
 		const double e = std::clamp(static_cast<double>(restitution), 0.0, 1.0);
 		if (vn > 0.0) {
-			if (a_dyn) {
+			if (a_dyn && b_dyn && high_speed_exact) {
+				const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
+				const double inv_b = static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq();
+				const double inv_sum = inv_a + inv_b;
+				if (inv_sum > 1.0e-12) {
+					const double j = (1.0 + e) * vn / inv_sum;
+					lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+					lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
+				}
+			} else if (a_dyn) {
 				const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
 				if (inv_a > 1.0e-12) {
 					const double j = (1.0 + e) * vn / inv_a;
@@ -224,7 +326,7 @@ void advance_remaining_continuous_ccd(
 		}
 		spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), !a_kin, true, !a_kin};
 		spatial::CcdHit hit{};
-		double best_t = 1.0, q_max = 1.0;
+		double best_t = 1.0, q_max = 1.0, best_toi_f64 = 1.0;
 
 		core.broadphase.query_swept_aabb(
 			bounds_a, v_cur * rem_dt, filter, q_max,
@@ -238,11 +340,13 @@ void advance_remaining_continuous_ccd(
 				const bool b_stat = (mtypes[slot_b] == static_cast<uint8_t>(matter::MotionType::Static));
 				const spatial::SpaceBounds bounds_b = (b_stat && have_cached_bounds)
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
-				const spatial::CcdHit cand = spatial::SweptCcd::sweep_body_pair(
-					slot_a, slot_b, core.bodies, core.shapes, rem_dt, bounds_a, bounds_b, best_t);
-				if (cand.hit && (!hit.hit || cand.toi < hit.toi || (cand.toi == hit.toi && slot_b < hit.slot_b))) {
+				double cand_toi_f64 = 1.0;
+				const spatial::CcdHit cand = sweep_pair_high_prec(
+					core, slot_a, slot_b, rem_dt, bounds_a, bounds_b, best_t, cand_toi_f64);
+				if (cand.hit && (!hit.hit || cand_toi_f64 < best_toi_f64 || (cand_toi_f64 == best_toi_f64 && slot_b < hit.slot_b))) {
 					hit = cand;
-					best_t = std::min(best_t, std::min(1.0, static_cast<double>(cand.toi) + 1.0e-7));
+					best_toi_f64 = cand_toi_f64;
+					best_t = std::min(best_t, std::min(1.0, cand_toi_f64 + 1.0e-12));
 					io_max_t = std::min(io_max_t, best_t);
 				}
 			});
@@ -256,7 +360,7 @@ void advance_remaining_continuous_ccd(
 		const bool b_dyn = (slot_b < body_count && mtypes[slot_b] == kDynamic);
 		const math::SimdDVec3 vb = (slot_b < body_count) ? lin_vels[slot_b] : math::SimdDVec3::zero();
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
-		const double safe_t = compute_safe_toi(hit, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
+		const double safe_t = compute_safe_toi_f64(hit.initial_overlap, best_toi_f64, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
 		const MaterialId mat_b = (slot_b < body_count) ? materials[slot_b] : kDefaultMaterialId;
 		const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
 
@@ -349,8 +453,10 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 	}
 
 	const uint32_t ccd_count = static_cast<uint32_t>(core.scratch_ccd_slots.size());
+	core::AlignedBuffer<double> hit_tois_f64;
 	if (core.scratch_ccd_handled.try_resize(body_count, 0u) != ErrorCode::Ok ||
-	    core.scratch_ccd_hits.try_resize(ccd_count) != ErrorCode::Ok) {
+	    core.scratch_ccd_hits.try_resize(ccd_count) != ErrorCode::Ok ||
+	    hit_tois_f64.try_resize(ccd_count, 1.0) != ErrorCode::Ok) {
 		commit_staged_positions(core, {});
 		return;
 	}
@@ -433,7 +539,7 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				? std::min(1.0 + max_other_speed / std::max(speed_a, 1.0), 2.5) : 1.0;
 			const CollisionMask bit_a = (layers[slot_a] < 64u) ? (1ull << layers[slot_a]) : 0ull;
 			spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), !a_kin, true, !a_kin};
-			double best_t = 1.0, query_max_t = 1.0;
+			double best_t = 1.0, query_max_t = 1.0, best_toi_f64 = 1.0;
 
 			auto test_candidate = [&](uint32_t slot_b, double &io_max_t) noexcept {
 				if (slot_b == slot_a || slot_b >= body_count) return;
@@ -444,11 +550,13 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, lin_vels[slot_a], vb, dt_sub)) return;
 				const spatial::SpaceBounds bounds_b = have_cached_bounds
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
-				const spatial::CcdHit hit = spatial::SweptCcd::sweep_body_pair(
-					slot_a, slot_b, core.bodies, core.shapes, dt_sub, bounds_a, bounds_b, best_t);
-				if (hit.hit && (!best.hit || hit.toi < best.toi || (hit.toi == best.toi && slot_b < best.slot_b))) {
+				double cand_toi_f64 = 1.0;
+				const spatial::CcdHit hit = sweep_pair_high_prec(
+					core, slot_a, slot_b, dt_sub, bounds_a, bounds_b, best_t, cand_toi_f64);
+				if (hit.hit && (!best.hit || cand_toi_f64 < best_toi_f64 || (cand_toi_f64 == best_toi_f64 && slot_b < best.slot_b))) {
 					best = hit;
-					best_t = std::min(best_t, std::min(1.0, static_cast<double>(hit.toi) + 1.0e-7));
+					best_toi_f64 = cand_toi_f64;
+					best_t = std::min(best_t, std::min(1.0, cand_toi_f64 + 1.0e-12));
 					io_max_t = std::min(io_max_t, best_t);
 				}
 			};
@@ -471,6 +579,7 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				}
 			}
 			core.scratch_ccd_hits[idx] = best;
+			hit_tois_f64[idx] = best_toi_f64;
 		}
 	};
 
@@ -503,7 +612,7 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		const spatial::CcdHit &hb = core.scratch_ccd_hits[ib];
 		if (ha.hit != hb.hit) return ha.hit;
 		if (!ha.hit) return core.scratch_ccd_slots[ia] < core.scratch_ccd_slots[ib];
-		if (ha.toi != hb.toi) return ha.toi < hb.toi;
+		if (hit_tois_f64[ia] != hit_tois_f64[ib]) return hit_tois_f64[ia] < hit_tois_f64[ib];
 		const uint32_t sa = core.scratch_ccd_slots[ia], sb = core.scratch_ccd_slots[ib];
 		const uint32_t min_a = std::min(sa, ha.slot_b), min_b = std::min(sb, hb.slot_b);
 		if (min_a != min_b) return min_a < min_b;
@@ -566,7 +675,8 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		const MaterialId mat_b = b_valid ? materials[slot_b] : kDefaultMaterialId;
 		const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(best.normal).normalized_or(math::SimdDVec3::unit_y());
-		const double safe_toi_a = compute_safe_toi(best, math::SimdDVec3::dot(v_a - v_b, n), dt_sub, 0.25f);
+		const double safe_toi_a = compute_safe_toi_f64(
+			best.initial_overlap, hit_tois_f64[idx], math::SimdDVec3::dot(v_a - v_b, n), dt_sub, 0.25f);
 
 		emit_ccd_impact_event(core, slot_a, slot_b, best, v_a, v_b, mat_b, mat.restitution);
 		resolve_ccd_pair_hit(core, slot_a, slot_b, best, dt_sub, mat.restitution, v_a, v_b, safe_toi_a);
