@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace boil::matter {
 
@@ -48,9 +49,19 @@ struct alignas(16) SpacePos {
 
 	void canonicalize() noexcept {
 		auto norm_axis = [](int64_t &c, double &l) noexcept {
+			if (!std::isfinite(l)) {
+				return;
+			}
 			if (l >= kSpaceHalfCell || l < -kSpaceHalfCell) {
 				const double shift = std::floor((l + kSpaceHalfCell) * kSpaceInvCellSize);
+				if (!std::isfinite(shift) || std::abs(shift) >= 9.0e18) {
+					return;
+				}
 				const int64_t dc = static_cast<int64_t>(shift);
+				if ((dc > 0 && c > std::numeric_limits<int64_t>::max() - dc) ||
+				    (dc < 0 && c < std::numeric_limits<int64_t>::min() - dc)) {
+					return;
+				}
 				c += dc;
 				l -= static_cast<double>(dc) * kSpaceCellSize;
 			}
@@ -73,12 +84,21 @@ struct alignas(16) SpacePos {
 		return copy;
 	}
 
+	/// Overflow-safe widened cell difference converted to double (avoids signed int64_t UB at extreme coordinates).
+	[[nodiscard]] static constexpr double diff_cells_to_double(int64_t a, int64_t b) noexcept {
+		if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+		    (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+			return static_cast<double>(a) - static_cast<double>(b);
+		}
+		return static_cast<double>(a - b);
+	}
+
 	/// Exact relative vector (this - other): subtracts integer cells BEFORE multiplying by 4096 m,
 	/// preserving sub-millimeter precision even at 10^15 m from the global origin (NUM-11).
 	[[nodiscard]] math::SimdDVec3 operator-(const SpacePos &other) const noexcept {
-		const double dx = static_cast<double>(cx - other.cx) * kSpaceCellSize + (lx - other.lx);
-		const double dy = static_cast<double>(cy - other.cy) * kSpaceCellSize + (ly - other.ly);
-		const double dz = static_cast<double>(cz - other.cz) * kSpaceCellSize + (lz - other.lz);
+		const double dx = diff_cells_to_double(cx, other.cx) * kSpaceCellSize + (lx - other.lx);
+		const double dy = diff_cells_to_double(cy, other.cy) * kSpaceCellSize + (ly - other.ly);
+		const double dz = diff_cells_to_double(cz, other.cz) * kSpaceCellSize + (lz - other.lz);
 		return math::SimdDVec3(dx, dy, dz);
 	}
 

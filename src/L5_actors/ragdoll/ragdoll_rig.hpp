@@ -63,6 +63,10 @@ enum class RagdollDriveMode : uint8_t {
 /// and emitting clean RagdollJointSpec records for L6_world constraint wiring.
 class BOIL_EXPORT RagdollRig {
 public:
+	/// Default dedicated layer used when `self_collide == false` and caller passes `kDefaultLayer`,
+	/// preventing adjacent overlapping capsule sockets from exploding while preserving ground/world collision.
+	static constexpr CollisionLayer kDefaultRagdollLayer = 62u;
+
 	RagdollRig() noexcept = default;
 
 	/// Validates bone hierarchy (single root at index 0, parent_index < self, positive mass/radius).
@@ -78,7 +82,8 @@ public:
 		matter::BodyStore &bodies,
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
-		CollisionMask mask = kAllLayersMask) noexcept;
+		CollisionMask mask = kAllLayersMask,
+		bool self_collide = false) noexcept;
 
 	[[nodiscard]] static Result<RagdollRig> create_humanoid_16(
 		const matter::SpacePos &root_pos,
@@ -86,7 +91,8 @@ public:
 		matter::BodyStore &bodies,
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
-		CollisionMask mask = kAllLayersMask) noexcept;
+		CollisionMask mask = kAllLayersMask,
+		bool self_collide = false) noexcept;
 
 	/// Drives bones toward target world-space rotations and positions using implicit velocity PD
 	/// (`SoftPD`) or direct kinematic pose assignment (`HardKinematic`).
@@ -112,11 +118,15 @@ public:
 		return (index < m_bones.size()) ? m_bones[index].body : BodyHandle::invalid();
 	}
 	[[nodiscard]] std::span<const RagdollBoneState> bones() const noexcept { return m_bones.span(); }
+	[[nodiscard]] std::span<const BodyHandle> bone_bodies() const noexcept { return m_bone_bodies.span(); }
+	[[nodiscard]] std::span<const ShapeHandle> bone_shapes() const noexcept { return m_bone_shapes.span(); }
 	[[nodiscard]] std::span<const BoneSpec> specs() const noexcept { return m_specs.span(); }
 	[[nodiscard]] std::span<const RagdollJointSpec> joint_specs() const noexcept { return m_joints.span(); }
 
 private:
 	core::AlignedBuffer<RagdollBoneState> m_bones;
+	core::AlignedBuffer<BodyHandle> m_bone_bodies;
+	core::AlignedBuffer<ShapeHandle> m_bone_shapes;
 	core::AlignedBuffer<BoneSpec> m_specs;
 	core::AlignedBuffer<RagdollJointSpec> m_joints;
 };

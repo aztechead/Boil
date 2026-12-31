@@ -51,6 +51,19 @@ Result<void> GravityField::set_source(uint32_t index, const GravitySource &sourc
 	return Result<void>::success();
 }
 
+Result<void> GravityField::set_source_center(uint32_t id, const SpacePos &center) noexcept {
+	if (id >= m_sources.size()) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!center.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	GravitySource &src = m_sources[id];
+	src.center = center;
+	src.center.canonicalize();
+	return Result<void>::success();
+}
+
 Result<void> GravityField::set_source_active(uint32_t index, bool active) noexcept {
 	if (index >= m_sources.size()) {
 		return ErrorCode::InvalidHandle;
@@ -182,7 +195,13 @@ math::SimdDVec3 GravityField::acceleration_at(const SpacePos &pos) const noexcep
 }
 
 double GravityField::potential_at(const SpacePos &pos) const noexcept {
-	double phi = -math::SimdDVec3::dot(m_uniform_gravity, pos.to_dvec3());
+	double phi = 0.0;
+	if (m_uniform_gravity.x() != 0.0 || m_uniform_gravity.y() != 0.0 || m_uniform_gravity.z() != 0.0) {
+		const double uni = -math::SimdDVec3::dot(m_uniform_gravity, pos.to_dvec3());
+		if (std::isfinite(uni)) {
+			phi = uni;
+		}
+	}
 	for (const GravitySource &src : m_sources.span()) {
 		phi += source_potential(src, pos);
 	}

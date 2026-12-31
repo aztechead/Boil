@@ -20,7 +20,6 @@ using bp_detail::is_valid_finite_bounds;
 using bp_detail::kBvhLocalMinPad;
 using bp_detail::kBvhLocalRelPad;
 using bp_detail::kMaxLocalQueryRange;
-using bp_detail::kMaxRayShiftDistance;
 using bp_detail::kParallelGrainSize;
 using bp_detail::kTlasMaxStack;
 using bp_detail::layer_bit;
@@ -158,9 +157,12 @@ void query_sector_aabb(
 void SpaceBroadphase::TreeLayer::query_aabb_cb(
 	const SpaceBounds &box, const QueryFilter &f, void (*on_slot)(void *, uint32_t), void *user) const noexcept {
 	if (!box.is_valid()) return;
-	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull && bounds_overlap_conservative(overflow_bounds, box))) {
+	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull &&
+	                       (overflow_has_unbounded || bounds_overlap_conservative(overflow_bounds, box)))) {
 		for (const ItemEntry &e : overflow) {
-			if (entry_matches_filter(e, f, is_static) && overlaps_valid(box, e.bounds)) on_slot(user, e.slot);
+			if (entry_matches_filter(e, f, is_static) && (e.is_unbounded != 0u || overlaps_valid(box, e.bounds))) {
+				on_slot(user, e.slot);
+			}
 		}
 	}
 	const bool tlas_valid = !tlas_needs_rebuild && !tlas_needs_refit;
@@ -176,9 +178,12 @@ void SpaceBroadphase::TreeLayer::query_aabb_cb(
 void SpaceBroadphase::TreeLayer::query_sphere_cb(
 	const matter::SpacePos &c, double r, const QueryFilter &f, void (*on_slot)(void *, uint32_t), void *user) const noexcept {
 	const double pad = std::max(1.0e-9, r * 1.0e-12);
-	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull && sphere_overlaps_bounds_f64(c, r, overflow_bounds, pad))) {
+	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull &&
+	                       (overflow_has_unbounded || sphere_overlaps_bounds_f64(c, r, overflow_bounds, pad)))) {
 		for (const ItemEntry &e : overflow) {
-			if (entry_matches_filter(e, f, is_static) && sphere_overlaps_bounds_f64(c, r, e.bounds)) on_slot(user, e.slot);
+			if (entry_matches_filter(e, f, is_static) && (e.is_unbounded != 0u || sphere_overlaps_bounds_f64(c, r, e.bounds))) {
+				on_slot(user, e.slot);
+			}
 		}
 	}
 	const bool tlas_valid = !tlas_needs_rebuild && !tlas_needs_refit;
@@ -207,10 +212,12 @@ void SpaceBroadphase::TreeLayer::query_ray_cb(
 	const SpaceRay &orig_ray, const SpaceRay &unit_ray, const QueryFilter &f,
 	void (*on_slot)(void *, uint32_t), void *user) const noexcept {
 	double t0 = 0.0, t1 = 0.0;
-	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull && intersect_ray_bounds_f64(unit_ray, overflow_bounds, t0, t1, true))) {
+	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull &&
+	                       (overflow_has_unbounded || intersect_ray_bounds_f64(unit_ray, overflow_bounds, t0, t1, true)))) {
 		for (const ItemEntry &e : overflow) {
 			double ht0 = 0.0, ht1 = 0.0;
-			if (entry_matches_filter(e, f, is_static) && intersect_ray_bounds_f64(orig_ray, e.bounds, ht0, ht1, false)) {
+			if (entry_matches_filter(e, f, is_static) &&
+			    (e.is_unbounded != 0u || intersect_ray_bounds_f64(orig_ray, e.bounds, ht0, ht1, false))) {
 				on_slot(user, e.slot);
 			}
 		}
@@ -228,16 +235,39 @@ void SpaceBroadphase::TreeLayer::query_ray_cb(
 				}
 			};
 			const double span = t_exit - t_enter;
-			if (!sec.bvh.empty() && !sec.needs_rebuild && !sec.needs_refit &&
-			    t_enter <= kMaxRayShiftDistance && span <= kMaxLocalQueryRange) {
-				const matter::SpacePos shifted = (t_enter > 0.0)
-					? unit_ray.origin.translated(unit_ray.direction * t_enter)
-					: unit_ray.origin;
+			if (!sec.bvh.empty() && !sec.needs_rebuild && !sec.needs_refit && span <= kMaxLocalQueryRange && t_enter < 1.0e18) {
+				matter::SpacePos shifted = unit_ray.origin;
+				if (t_enter > 0.0) {
+					const math::SimdDVec3 step = unit_ray.direction * t_enter;
+					if (max_abs3(step) < 1.0e18) {
+						const double cx_d = std::floor(step.x() * matter::kSpaceInvCellSize + 0.5);
+						const double cy_d = std::floor(step.y() * matter::kSpaceInvCellSize + 0.5);
+						const double cz_d = std::floor(step.z() * matter::kSpaceInvCellSize + 0.5);
+						shifted = matter::SpacePos::from_cell_and_local(
+							unit_ray.origin.cx + static_cast<int64_t>(cx_d),
+							unit_ray.origin.cy + static_cast<int64_t>(cy_d),
+							unit_ray.origin.cz + static_cast<int64_t>(cz_d),
+							unit_ray.origin.lx + (step.x() - cx_d * matter::kSpaceCellSize),
+							unit_ray.origin.ly + (step.y() - cy_d * matter::kSpaceCellSize),
+							unit_ray.origin.lz + (step.z() - cz_d * matter::kSpaceCellSize));
+					} else {
+						shifted = unit_ray.origin.translated(step);
+					}
+				}
 				const math::SimdDVec3 local_o = shifted - sec.origin;
-				if (max_abs3(local_o) <= kMaxLocalQueryRange) {
-					const float lmax = static_cast<float>(span * (1.0 + 1.0e-5) + kBvhLocalMinPad);
-					sec.bvh.query_ray(geom::Ray3f{local_o.to_vec3f(), unit_ray.direction.to_vec3f(), lmax},
-						[&](uint32_t idx, float &) noexcept { check(idx); });
+				const double err_pad = (t_enter > 0.0) ? (1.0e-14 * t_enter) : 0.0;
+				if (max_abs3(local_o) <= kMaxLocalQueryRange && err_pad <= kMaxLocalQueryRange) {
+					if (err_pad <= static_cast<double>(kBvhLocalMinPad) * 0.5) {
+						const float lmax = static_cast<float>(span * (1.0 + 1.0e-5) + kBvhLocalMinPad);
+						sec.bvh.query_ray(geom::Ray3f{local_o.to_vec3f(), unit_ray.direction.to_vec3f(), lmax},
+							[&](uint32_t idx, float &) noexcept { check(idx); });
+					} else {
+						const math::SimdVec3 o3 = local_o.to_vec3f();
+						const math::SimdVec3 e3 = math::SimdVec3::splat(static_cast<float>(err_pad) + kBvhLocalMinPad);
+						float lmax = static_cast<float>((span + 2.0 * err_pad) * (1.0 + 1.0e-5) + kBvhLocalMinPad);
+						sec.bvh.query_swept_aabb(o3 - e3, o3 + e3, unit_ray.direction.to_vec3f(), lmax,
+							[&](uint32_t idx, float &) noexcept { check(idx); });
+					}
 					return;
 				}
 			}
@@ -250,11 +280,11 @@ void SpaceBroadphase::TreeLayer::query_swept_aabb_cb(
 	double &io_max_t, void (*on_slot)(void *, uint32_t, double &), void *user) const noexcept {
 	double t0 = 0.0, t1 = 0.0;
 	if (overflow_dirty || ((overflow_layer_bits_or & f.layer_mask) != 0ull &&
-	                       intersect_swept_bounds_f64(start, disp, io_max_t, overflow_bounds, t0, t1, true))) {
+	                       (overflow_has_unbounded || intersect_swept_bounds_f64(start, disp, io_max_t, overflow_bounds, t0, t1, true)))) {
 		for (const ItemEntry &e : overflow) {
 			double ht0 = 0.0, ht1 = 0.0;
 			if (entry_matches_filter(e, f, is_static) &&
-			    intersect_swept_bounds_f64(start, disp, io_max_t, e.bounds, ht0, ht1, false)) {
+			    (e.is_unbounded != 0u || intersect_swept_bounds_f64(start, disp, io_max_t, e.bounds, ht0, ht1, false))) {
 				on_slot(user, e.slot, io_max_t);
 			}
 		}
@@ -306,8 +336,9 @@ void SpaceBroadphase::collect_pairs_for_slot(
 	if (slot_a >= m_records.size()) return;
 	const BodyRecord &rec_a = m_records[slot_a];
 	if (rec_a.in_use == 0u || rec_a.is_static != 0u) return;
+	const bool unb_a = (rec_a.is_unbounded != 0u);
 	const SpaceBounds &ba = rec_a.bounds;
-	if (!ba.is_valid()) return;
+	if (!unb_a && !ba.is_valid()) return;
 	const auto active_flags = bodies.active_flags();
 
 	auto scan_layer = [&](const TreeLayer *tl, bool dynamic_target) noexcept {
@@ -325,14 +356,24 @@ void SpaceBroadphase::collect_pairs_for_slot(
 			return !(b_active && slot_a >= m.slot);
 		};
 		if (tl->overflow_dirty ||
-		    ((tl->overflow_layer_bits_or & rec_a.mask) != 0ull && bounds_overlap_conservative(tl->overflow_bounds, ba))) {
+		    ((tl->overflow_layer_bits_or & rec_a.mask) != 0ull &&
+		     (unb_a || tl->overflow_has_unbounded || bounds_overlap_conservative(tl->overflow_bounds, ba)))) {
 			for (const ItemEntry &b : tl->overflow) {
 				if (dynamic_target && b.slot == slot_a) continue;
 				if (!layers_allow_pair(rec_a.layer, rec_a.mask, b.layer, b.mask)) continue;
 				const bool b_active = dynamic_target && (b.slot < active_flags.size() && active_flags[b.slot] != 0u);
 				if (b_active && slot_a >= b.slot) continue;
-				if (overlaps_valid(ba, b.bounds)) emit_slot(b.slot);
+				if (unb_a || b.is_unbounded != 0u || overlaps_valid(ba, b.bounds)) emit_slot(b.slot);
 			}
+		}
+		if (unb_a) {
+			for (const Sector &sec : tl->sectors) {
+				if ((sec.layer_bits_or & rec_a.mask) == 0ull) continue;
+				for (uint32_t idx = 0u, n = static_cast<uint32_t>(sec.metas.size()); idx < n; ++idx) {
+					if (allow_meta(sec.metas[idx], idx)) emit_slot(sec.metas[idx].slot);
+				}
+			}
+			return;
 		}
 		const bool tlas_valid = !tl->tlas_needs_rebuild && !tl->tlas_needs_refit;
 		visit_sectors(tl->sectors.span(), tl->tlas_nodes.span(), tlas_valid, rec_a.mask,

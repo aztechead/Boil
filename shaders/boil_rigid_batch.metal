@@ -238,8 +238,61 @@ kernel void boil_rigid_scatter(
 	sorted_bodies[dst] = gid;
 }
 
+// Pre-pass counting exact overlapping dynamic neighbors per body so Jacobi impulses use
+// symmetric pair weights max(contact_counts[i], contact_counts[j]) for exact Δp_i + Δp_j == 0.
+kernel void boil_rigid_count_contacts(
+	device const float4 *pos_sorted_in [[buffer(0)]],
+	device const float4 *vel_sorted_in [[buffer(1)]],
+	device const uint2 *cell_range [[buffer(2)]],
+	device const uint *cell_key [[buffer(3)]],
+	device const atomic_uint *max_radius_bits [[buffer(4)]],
+	device uint *contact_counts [[buffer(5)]],
+	constant BoilRigidBatchParams &params [[buffer(6)]],
+	uint gid [[thread_position_in_grid]])
+{
+	if (gid >= params.body_count) { return; }
+	const float4 pr_i = pos_sorted_in[gid];
+	const float inv_m_i = vel_sorted_in[gid].w;
+	if (inv_m_i <= 0.0f) {
+		contact_counts[gid] = 0u;
+		return;
+	}
+
+	const float3 p_i = pr_i.xyz;
+	const float r_i = max(pr_i.w, 1e-4f);
+	const float max_r = as_type<float>(atomic_load_explicit(max_radius_bits, memory_order_relaxed));
+	const float reach = r_i + max_r + 1e-4f;
+	const int3 lo = boil_pos_to_cell(p_i - float3(reach), params.inv_cell_size);
+	const int3 hi = boil_pos_to_cell(p_i + float3(reach), params.inv_cell_size);
+	const uint table_mask = params.table_size - 1u;
+
+	uint hit_count = 0u;
+	for (int dz = lo.z; dz <= hi.z; ++dz) {
+		for (int dy = lo.y; dy <= hi.y; ++dy) {
+			for (int dx = lo.x; dx <= hi.x; ++dx) {
+				const int3 c = int3(dx, dy, dz);
+				const uint h = boil_hash_cell(c, table_mask);
+				const uint2 range = cell_range[h];
+				if (range.x == kBoilRigidEmptyCell) { continue; }
+				const uint target_key = boil_pack_cell_key(c);
+
+				for (uint k = range.x; k < range.y; ++k) {
+					if (k == gid || cell_key[k] != target_key) { continue; }
+					const float4 pr_j = pos_sorted_in[k];
+					const float3 diff = p_i - pr_j.xyz;
+					const float min_d = r_i + max(pr_j.w, 1e-4f);
+					if (dot(diff, diff) >= min_d * min_d) { continue; }
+					if (inv_m_i + vel_sorted_in[k].w <= 0.0f) { continue; }
+					++hit_count;
+				}
+			}
+		}
+	}
+	contact_counts[gid] = hit_count;
+}
+
 // Executes in sorted spatial order: coalesced reads, packed cell_key exact dedup, deferred vel load,
-// and tight AABB neighbor range driven by the GPU-computed global max radius.
+// tight AABB neighbor range driven by the GPU-computed global max radius, and symmetric pair weighting.
 kernel void boil_rigid_jacobi_collide(
 	device const float4 *pos_sorted_in [[buffer(0)]],
 	device const float4 *vel_sorted_in [[buffer(1)]],
@@ -248,7 +301,8 @@ kernel void boil_rigid_jacobi_collide(
 	device const uint2 *cell_range [[buffer(4)]],
 	device const uint *cell_key [[buffer(5)]],
 	device const atomic_uint *max_radius_bits [[buffer(6)]],
-	constant BoilRigidBatchParams &params [[buffer(7)]],
+	device const uint *contact_counts [[buffer(7)]],
+	constant BoilRigidBatchParams &params [[buffer(8)]],
 	uint gid [[thread_position_in_grid]])
 {
 	if (gid >= params.body_count) { return; }
@@ -264,68 +318,67 @@ kernel void boil_rigid_jacobi_collide(
 		return;
 	}
 
-	const float max_r = as_type<float>(atomic_load_explicit(max_radius_bits, memory_order_relaxed));
-	const float reach = r_i + max_r + 1e-4f;
-	const int3 lo = boil_pos_to_cell(p_i - float3(reach), params.inv_cell_size);
-	const int3 hi = boil_pos_to_cell(p_i + float3(reach), params.inv_cell_size);
-	const uint table_mask = params.table_size - 1u;
+	const uint my_count = contact_counts[gid];
+	if (my_count > 0u) {
+		const float max_r = as_type<float>(atomic_load_explicit(max_radius_bits, memory_order_relaxed));
+		const float reach = r_i + max_r + 1e-4f;
+		const int3 lo = boil_pos_to_cell(p_i - float3(reach), params.inv_cell_size);
+		const int3 hi = boil_pos_to_cell(p_i + float3(reach), params.inv_cell_size);
+		const uint table_mask = params.table_size - 1u;
 
-	float3 pos_corr = float3(0.0f);
-	float3 dv_acc = float3(0.0f);
-	uint hit_count = 0u;
+		float3 pos_corr = float3(0.0f);
+		float3 dv_acc = float3(0.0f);
 
-	for (int dz = lo.z; dz <= hi.z; ++dz) {
-		for (int dy = lo.y; dy <= hi.y; ++dy) {
-			for (int dx = lo.x; dx <= hi.x; ++dx) {
-				const int3 c = int3(dx, dy, dz);
-				const uint h = boil_hash_cell(c, table_mask);
-				const uint2 range = cell_range[h];
-				if (range.x == kBoilRigidEmptyCell) { continue; }
-				const uint target_key = boil_pack_cell_key(c);
+		for (int dz = lo.z; dz <= hi.z; ++dz) {
+			for (int dy = lo.y; dy <= hi.y; ++dy) {
+				for (int dx = lo.x; dx <= hi.x; ++dx) {
+					const int3 c = int3(dx, dy, dz);
+					const uint h = boil_hash_cell(c, table_mask);
+					const uint2 range = cell_range[h];
+					if (range.x == kBoilRigidEmptyCell) { continue; }
+					const uint target_key = boil_pack_cell_key(c);
 
-				for (uint k = range.x; k < range.y; ++k) {
-					if (k == gid || cell_key[k] != target_key) { continue; }
-					const float4 pr_j = pos_sorted_in[k];
-					const float3 diff = p_i - pr_j.xyz;
-					const float min_d = r_i + max(pr_j.w, 1e-4f);
-					const float d2 = dot(diff, diff);
-					if (d2 >= min_d * min_d) { continue; }
+					for (uint k = range.x; k < range.y; ++k) {
+						if (k == gid || cell_key[k] != target_key) { continue; }
+						const float4 pr_j = pos_sorted_in[k];
+						const float3 diff = p_i - pr_j.xyz;
+						const float min_d = r_i + max(pr_j.w, 1e-4f);
+						const float d2 = dot(diff, diff);
+						if (d2 >= min_d * min_d) { continue; }
 
-					const float4 vm_j = vel_sorted_in[k];
-					const float inv_m_sum = inv_m_i + vm_j.w;
-					if (inv_m_sum <= 0.0f) { continue; }
+						const float4 vm_j = vel_sorted_in[k];
+						const float inv_m_sum = inv_m_i + vm_j.w;
+						if (inv_m_sum <= 0.0f) { continue; }
 
-					const float inv_dist = (d2 > 1e-10f) ? rsqrt(d2) : 0.0f;
-					const float dist = d2 * inv_dist;
-					const float3 n = (d2 > 1e-10f) ? (diff * inv_dist) : ((gid < k) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f));
-					const float w_share = inv_m_i / inv_m_sum;
-					pos_corr += n * ((min_d - dist) * w_share * params.relax);
-					const float3 dv = v_i - vm_j.xyz;
-					const float vn = dot(dv, n);
-					if (vn < 0.0f) {
-						const float j_n = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w_share;
-						dv_acc += n * j_n;
-						const float3 vt = dv - n * vn;
-						const float vt_d2 = dot(vt, vt);
-						if (vt_d2 > 1e-12f && params.friction > 0.0f) {
-							const float vt_inv = rsqrt(vt_d2);
-							const float vt_len = vt_d2 * vt_inv;
-							dv_acc -= (vt * vt_inv) * min(vt_len * w_share, params.friction * j_n);
+						const uint pair_deg = max(my_count, contact_counts[k]);
+						const float pair_scale = 1.0f / max(1.0f, float(pair_deg) * 0.5f);
+						const float inv_dist = (d2 > 1e-10f) ? rsqrt(d2) : 0.0f;
+						const float dist = d2 * inv_dist;
+						const float3 n = (d2 > 1e-10f) ? (diff * inv_dist) : ((gid < k) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f));
+						const float w_share = inv_m_i / inv_m_sum;
+						pos_corr += n * ((min_d - dist) * w_share * params.relax * pair_scale);
+						const float3 dv = v_i - vm_j.xyz;
+						const float vn = dot(dv, n);
+						if (vn < 0.0f) {
+							const float j_n = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w_share * pair_scale;
+							dv_acc += n * j_n;
+							const float3 vt = dv - n * vn;
+							const float vt_d2 = dot(vt, vt);
+							if (vt_d2 > 1e-12f && params.friction > 0.0f) {
+								const float vt_inv = rsqrt(vt_d2);
+								const float vt_len = vt_d2 * vt_inv;
+								dv_acc -= (vt * vt_inv) * min(vt_len * w_share * pair_scale, params.friction * j_n);
+							}
 						}
 					}
-					++hit_count;
 				}
 			}
 		}
-	}
 
-	if (hit_count > 0u) {
-		const float inv_scale = 1.0f / max(1.0f, float(hit_count) * 0.5f);
-		float3 corr = pos_corr * inv_scale;
-		const float corr_len = length(corr);
-		if (corr_len > params.max_corr) { corr *= (params.max_corr / corr_len); }
-		p_i += corr;
-		v_i += dv_acc * inv_scale;
+		const float corr_len = length(pos_corr);
+		if (corr_len > params.max_corr) { pos_corr *= (params.max_corr / corr_len); }
+		p_i += pos_corr;
+		v_i += dv_acc;
 	}
 	boil_apply_domain_bounds(p_i, v_i, r_i, params);
 	boil_sanitize(p_i, v_i, r_i, params.floor_y);

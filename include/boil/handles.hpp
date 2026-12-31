@@ -37,6 +37,7 @@ struct SoftBodyTag {};
 struct HairTag {};
 struct CharacterTag {};
 struct VehicleTag {};
+struct RagdollTag {};
 
 using BodyHandle = Handle<BodyTag>;
 using ShapeHandle = Handle<ShapeTag>;
@@ -48,6 +49,7 @@ using SoftBodyHandle = Handle<SoftBodyTag>;
 using HairHandle = Handle<HairTag>;
 using CharacterHandle = Handle<CharacterTag>;
 using VehicleHandle = Handle<VehicleTag>;
+using RagdollHandle = Handle<RagdollTag>;
 
 /// 64-bit hierarchical sub-shape path (eliminates Jolt's 32-bit SubShapeID ceiling).
 struct SubShapeId {

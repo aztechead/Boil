@@ -56,7 +56,8 @@ constexpr float kEpsSq = 1.0e-12f;
 	return std::max(lo, std::min(v, hi));
 }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_polyhedral_kind(ShapeKind k) noexcept {
-	return k == ShapeKind::Box || k == ShapeKind::Triangle || k == ShapeKind::ConvexHull;
+	return k == ShapeKind::Box || k == ShapeKind::Triangle || k == ShapeKind::ConvexHull ||
+	       k == ShapeKind::Cylinder || k == ShapeKind::TaperedCylinder;
 }
 [[nodiscard]] BOIL_FORCE_INLINE LocalBounds pad_bounds(const LocalBounds &b, float m) noexcept {
 	return {b.min - SimdVec3::splat(m), b.max + SimdVec3::splat(m)};
@@ -413,25 +414,28 @@ void collide_convex_with_triangle(
 	const HeightFieldGrid &hf, uint32_t gx, uint32_t gy, uint32_t tri_half, SimdVec3 n) noexcept {
 	const uint32_t cx = hf.width() - 1u, cz = hf.height() - 1u;
 	const SimdVec3 sc = hf.cell_scale();
-	auto tri_n = [&](uint32_t ngx, uint32_t ngy, uint32_t half) noexcept {
-		const SimdVec3 p00(0.0f, hf.height_at(ngx, ngy) * sc.y(), 0.0f);
-		const SimdVec3 p10(sc.x(), hf.height_at(ngx + 1u, ngy) * sc.y(), 0.0f);
-		const SimdVec3 p01(0.0f, hf.height_at(ngx, ngy + 1u) * sc.y(), sc.z());
-		const SimdVec3 p11(sc.x(), hf.height_at(ngx + 1u, ngy + 1u) * sc.y(), sc.z());
-		return ((half == 0u) ? SimdVec3::cross(p01 - p00, p11 - p00) : SimdVec3::cross(p11 - p00, p10 - p00)).normalized_or(SimdVec3::unit_y());
+	auto pt = [&](uint32_t ix, uint32_t iy) noexcept {
+		return SimdVec3(static_cast<float>(ix) * sc.x(), hf.height_at(ix, iy) * sc.y(), static_cast<float>(iy) * sc.z());
 	};
-	auto active = [&](bool ok, uint32_t ngx, uint32_t ngy, uint32_t half) noexcept {
-		return !ok || hf.is_hole_cell(ngx, ngy) || SimdVec3::dot(n, tri_n(ngx, ngy, half)) <= TriangleMesh::kDefaultActiveEdgeCosThreshold;
+	auto active = [&](bool ok, uint32_t ngx, uint32_t ngy, uint32_t half,
+	                  uint32_t opp_x, uint32_t opp_y, uint32_t sh_x, uint32_t sh_y) noexcept {
+		if (!ok || hf.is_hole_cell(ngx, ngy)) return true;
+		const SimdVec3 p00 = pt(ngx, ngy), p11 = pt(ngx + 1u, ngy + 1u);
+		const SimdVec3 nn = ((half == 0u) ? SimdVec3::cross(pt(ngx, ngy + 1u) - p00, p11 - p00)
+		                                  : SimdVec3::cross(p11 - p00, pt(ngx + 1u, ngy) - p00)).normalized_or(SimdVec3::unit_y());
+		// Suppress coplanar and concave dihedral seams (neighbor opposite vertex lies above current triangle plane).
+		if (SimdVec3::dot(n, nn) > TriangleMesh::kDefaultActiveEdgeCosThreshold) return false;
+		return SimdVec3::dot(n, pt(opp_x, opp_y) - pt(sh_x, sh_y)) <= 1.0e-6f;
 	};
 	uint8_t m = 0u;
 	if (tri_half == 0u) {
-		m |= active(gx > 0u, gx - 1u, gy, 1u) ? 1u : 0u;
-		m |= active(gy + 1u < cz, gx, gy + 1u, 1u) ? 2u : 0u;
-		m |= active(true, gx, gy, 1u) ? 4u : 0u;
+		m |= (gx > 0u ? active(true, gx - 1u, gy, 1u, gx - 1u, gy, gx, gy) : true) ? 1u : 0u;
+		m |= active(gy + 1u < cz, gx, gy + 1u, 1u, gx + 1u, gy + 2u, gx, gy + 1u) ? 2u : 0u;
+		m |= active(true, gx, gy, 1u, gx + 1u, gy, gx, gy) ? 4u : 0u;
 	} else {
-		m |= active(true, gx, gy, 0u) ? 1u : 0u;
-		m |= active(gx + 1u < cx, gx + 1u, gy, 0u) ? 2u : 0u;
-		m |= active(gy > 0u, gx, gy - 1u, 0u) ? 4u : 0u;
+		m |= active(true, gx, gy, 0u, gx, gy + 1u, gx, gy) ? 1u : 0u;
+		m |= active(gx + 1u < cx, gx + 1u, gy, 0u, gx + 2u, gy + 1u, gx + 1u, gy) ? 2u : 0u;
+		m |= (gy > 0u ? active(true, gx, gy - 1u, 0u, gx, gy - 1u, gx, gy) : true) ? 4u : 0u;
 	}
 	return m;
 }
@@ -577,6 +581,76 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 		build_26_dirs(dirs);
 		const ConvexSupportRef sup{&ctx};
 		for (uint32_t i = 0u; i < 26u; ++i) hit |= eval_pt(sup.as_support()(dirs[i]), false, SimdVec3::zero(), 0.0f);
+	}
+	// Sample overlapping active SDF bricks projected onto shape A so large boxes/convexes detect interior SDF bumps.
+	LocalBounds box_sdf = pad_bounds(compute_world_bounds_arvo(ctx.bounds_a, inv_b), slop);
+	bool can_scan = box_sdf.is_valid();
+	if (can_scan && sdf->background_value() >= 0.0f) {
+		const LocalBounds ab = sdf->active_bounds();
+		if (!ab.is_valid()) can_scan = false;
+		else {
+			box_sdf.min = SimdVec3::max(box_sdf.min, ab.min - SimdVec3::splat(slop));
+			box_sdf.max = SimdVec3::min(box_sdf.max, ab.max + SimdVec3::splat(slop));
+			can_scan = box_sdf.is_valid();
+		}
+	}
+	if (can_scan) {
+		const SimdMat44 inv_a = ctx.tf_a_is_rigid ? am.inversed_rigid() : am.inversed_4x4();
+		const ConvexHull *hull = (k == ShapeKind::ConvexHull) ? ctx.shapes->hull(ctx.rec_a->payload_index) : nullptr;
+		auto probe_sdf_pt = [&](SimdVec3 ps) noexcept {
+			auto test_clamped = [&](SimdVec3 cand_s) noexcept {
+				const SimdVec3 pw = ctx.tf_b_mat->transform_point(cand_s);
+				const SimdVec3 pl = inv_a.transform_point(pw);
+				if (k == ShapeKind::Box) {
+					test_local(SimdVec3::clamp(pl, -prim.data.box.half_extents, prim.data.box.half_extents));
+				} else if (k == ShapeKind::ConvexHull) {
+					if (hull && hull->valid() && hull->contains_point(pl, slop)) hit |= eval_pt(pw, false, SimdVec3::zero(), 0.0f);
+				} else {
+					test_local(geom::closest_point(prim, pl).point);
+				}
+			};
+			test_clamped(ps);
+			if (const geom::SdfSample s = sdf->sample_sdf(ps); s.valid && s.distance > 0.0f) {
+				test_clamped(ps - s.normal * s.distance);
+			}
+		};
+		const geom::BrickCoord bmin = sdf->world_to_brick(box_sdf.min), bmax = sdf->world_to_brick(box_sdf.max);
+		const int64_t nx = static_cast<int64_t>(bmax.x) - bmin.x + 1;
+		const int64_t ny = static_cast<int64_t>(bmax.y) - bmin.y + 1;
+		const int64_t nz = static_cast<int64_t>(bmax.z) - bmin.z + 1;
+		if (nx > 0 && ny > 0 && nz > 0 && nx * ny * nz <= 512) {
+			const bool fine = (nx * ny * nz <= 64);
+			for (int32_t bz = bmin.z; bz <= bmax.z; ++bz) {
+				for (int32_t by = bmin.y; by <= bmax.y; ++by) {
+					for (int32_t bx = bmin.x; bx <= bmax.x; ++bx) {
+						const geom::BrickCoord bc{bx, by, bz};
+						const geom::OccupancyState st = sdf->brick_state(bc);
+						if (st == geom::OccupancyState::Empty || st == geom::OccupancyState::Unloaded) continue;
+						const LocalBounds bb = sdf->brick_bounds(bc);
+						const LocalBounds ov{SimdVec3::max(bb.min, box_sdf.min), SimdVec3::min(bb.max, box_sdf.max)};
+						if (!ov.is_valid()) continue;
+						probe_sdf_pt(ov.center());
+						if (fine && st == geom::OccupancyState::Mixed) {
+							const SimdVec3 c = ov.center(), q = ov.half_extents() * 0.5f;
+							for (int sx = -1; sx <= 1; sx += 2)
+								for (int sy = -1; sy <= 1; sy += 2)
+									for (int sz = -1; sz <= 1; sz += 2)
+										probe_sdf_pt(c + SimdVec3(q.x() * static_cast<float>(sx), q.y() * static_cast<float>(sy), q.z() * static_cast<float>(sz)));
+						}
+					}
+				}
+			}
+		} else if (k == ShapeKind::Box) {
+			const SimdVec3 h = prim.data.box.half_extents;
+			for (int u = -2; u <= 2; ++u) {
+				for (int v = -2; v <= 2; ++v) {
+					const float fu = static_cast<float>(u) * (1.0f / 3.0f), fv = static_cast<float>(v) * (1.0f / 3.0f);
+					test_local(SimdVec3(fu * h.x(), -h.y(), fv * h.z())); test_local(SimdVec3(fu * h.x(), h.y(), fv * h.z()));
+					test_local(SimdVec3(-h.x(), fu * h.y(), fv * h.z())); test_local(SimdVec3(h.x(), fu * h.y(), fv * h.z()));
+					test_local(SimdVec3(fu * h.x(), fv * h.y(), -h.z())); test_local(SimdVec3(fu * h.x(), fv * h.y(), h.z()));
+				}
+			}
+		}
 	}
 	if (!hit) (void)eval_pt(ctx.bounds_a.center(), false, SimdVec3::zero(), 0.0f);
 	clusters.flush(ctx);

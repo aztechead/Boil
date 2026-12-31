@@ -78,7 +78,7 @@ struct AeroSurface {
 	uint32_t body_slot = kInvalidIndex;
 	math::SimdVec3 local_cp = math::SimdVec3::zero();         // center of pressure in body local frame (m)
 	math::SimdVec3 local_normal = math::SimdVec3::unit_y();   // surface lift-up normal (local)
-	math::SimdVec3 local_chord_axis = math::SimdVec3::unit_z(); // forward chord direction (local)
+	math::SimdVec3 local_chord_axis = math::SimdVec3::unit_x(); // forward chord direction (local)
 	float area = 1.0f;                                        // planform area (m^2)
 	float cl_slope = units::kTwoPiF;                          // thin-airfoil slope dC_L / dalpha (1 / rad)
 	float stall_angle_rad = units::deg_to_rad(15.0f);         // peak lift angle of attack (rad)
@@ -124,7 +124,7 @@ public:
 	/// Grid dimensions remain unchanged until re-initialized via init().
 	void set_atmosphere(const AtmosphereDesc &desc) noexcept;
 	[[nodiscard]] const AtmosphereDesc &atmosphere() const noexcept { return m_desc; }
-	void set_ambient_wind(math::SimdVec3 wind) noexcept { m_desc.ambient_wind = wind; }
+	void set_ambient_wind(math::SimdVec3 wind) noexcept;
 	void set_wake_grid_origin(const matter::SpacePos &origin) noexcept { m_desc.grid_origin = origin; }
 
 	/// Default bluff-body drag coefficient (0.47 = standard smooth sphere) and rotational drag factor.
@@ -134,8 +134,10 @@ public:
 	[[nodiscard]] float body_angular_damping() const noexcept { return m_angular_drag_coeff; }
 
 	/// Registers or updates aerodynamic lifting surfaces attached to BodyStore slots.
+	/// Passing body_slot == kInvalidIndex to set_aero_surface deactivates that surface cleanly.
 	[[nodiscard]] Result<uint32_t> add_aero_surface(const AeroSurface &surface) noexcept;
 	[[nodiscard]] Result<void> set_aero_surface(uint32_t index, const AeroSurface &surface) noexcept;
+	void deactivate_aero_surface(uint32_t index) noexcept;
 	void clear_aero_surfaces() noexcept { m_aero_surfaces.clear(); }
 	[[nodiscard]] std::size_t aero_surface_count() const noexcept { return m_aero_surfaces.size(); }
 	[[nodiscard]] const core::AlignedBuffer<AeroSurface, 16> &aero_surfaces() const noexcept { return m_aero_surfaces; }
@@ -164,6 +166,13 @@ public:
 		double dt,
 		const substrate::AdaptiveBudget &budget = substrate::AdaptiveBudget{},
 		double *out_gpu_ms = nullptr) noexcept;
+
+	/// Wakes sleeping Dynamic bodies when wind produces aerodynamic force above threshold (N).
+	/// Early-returns 0 when ambient_wind.length_sq() <= 1.0 (m/s)^2.
+	uint32_t wake_bodies_in_wind(
+		matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		float force_threshold_n = 1.0f) const noexcept;
 
 	/// Computes drag, rotational air damping, and AeroSurface wrenches for all active Dynamic bodies.
 	/// Bodies in vacuum orbit (density == 0) emit zero wrenches.

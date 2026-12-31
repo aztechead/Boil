@@ -42,9 +42,10 @@ public:
 	[[nodiscard]] ErrorCode try_reserve_sources(std::size_t capacity) noexcept;
 	[[nodiscard]] Result<uint32_t> add_source(const GravitySource &source) noexcept;
 	[[nodiscard]] Result<void> set_source(uint32_t index, const GravitySource &source) noexcept;
+	[[nodiscard]] Result<void> set_source_center(uint32_t id, const SpacePos &center) noexcept;
 	[[nodiscard]] Result<void> set_source_active(uint32_t index, bool active) noexcept;
 	[[nodiscard]] Result<GravitySource> source(uint32_t index) const noexcept;
-	[[nodiscard]] std::size_t source_count() const noexcept { return m_sources.size(); }
+	[[nodiscard]] uint32_t source_count() const noexcept { return static_cast<uint32_t>(m_sources.size()); }
 	void clear_sources() noexcept { m_sources.clear(); }
 
 	/// Total gravitational acceleration at `pos` (superposition of uniform + active sources, ORB-01/03/04/05).

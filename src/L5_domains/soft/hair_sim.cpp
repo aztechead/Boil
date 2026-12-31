@@ -85,7 +85,7 @@ HairSim::HairSim(HairSim &&o) noexcept
 	, m_seg_rest_len(std::move(o.m_seg_rest_len)), m_skip_rest_len(std::move(o.m_skip_rest_len))
 	, m_lra_rest_len(std::move(o.m_lra_rest_len)), m_spheres(std::move(o.m_spheres))
 	, m_config(o.m_config), m_origin(o.m_origin)
-	, m_last_used_gpu(o.m_last_used_gpu), m_last_gpu_ms(o.m_last_gpu_ms), m_gpu(o.m_gpu) {
+	, m_last_used_gpu(o.m_last_used_gpu), m_last_gpu_ms(o.m_last_gpu_ms), m_gpu(std::move(o.m_gpu)) {
 	o.m_gpu = GpuState{};
 }
 
@@ -100,7 +100,7 @@ HairSim &HairSim::operator=(HairSim &&o) noexcept {
 		m_lra_rest_len = std::move(o.m_lra_rest_len); m_spheres = std::move(o.m_spheres);
 		m_config = o.m_config; m_origin = o.m_origin;
 		m_last_used_gpu = o.m_last_used_gpu; m_last_gpu_ms = o.m_last_gpu_ms;
-		m_gpu = o.m_gpu; o.m_gpu = GpuState{};
+		m_gpu = std::move(o.m_gpu); o.m_gpu = GpuState{};
 	}
 	return *this;
 }
@@ -112,10 +112,32 @@ void HairSim::clear() noexcept {
 	m_inv_mass.clear(); m_strand_offsets.clear(); (void)m_strand_offsets.try_push_back(0u);
 	m_seg_rest_len.clear(); m_skip_rest_len.clear(); m_lra_rest_len.clear(); m_spheres.clear();
 	m_last_used_gpu = false; m_last_gpu_ms = 0.0;
-	m_gpu.dirty_verts = m_gpu.dirty_topology = m_gpu.dirty_spheres = true;
+	m_gpu.dirty_verts = m_gpu.dirty_topology = m_gpu.dirty_spheres = m_gpu.dirty_gpu_from_cpu = true;
+	m_gpu.dirty_cpu_from_gpu = false;
 }
 
-void HairSim::detach_metal() noexcept { release_gpu_buffers(); }
+void HairSim::detach_metal() noexcept {
+	sync_from_gpu();
+	release_gpu_buffers();
+}
+
+void HairSim::sync_from_gpu_slow() const noexcept {
+	if (!m_gpu.dirty_cpu_from_gpu || m_gpu.runtime == nullptr) return;
+	if (m_gpu.runtime->is_deferred_batch_active()) return;
+	const std::size_t nb = static_cast<std::size_t>(vertex_count()) * sizeof(float);
+	if (nb > 0u) {
+		std::memcpy(m_pos_x.data(), m_gpu.runtime->buffer_contents(m_gpu.pos_x), nb);
+		std::memcpy(m_pos_y.data(), m_gpu.runtime->buffer_contents(m_gpu.pos_y), nb);
+		std::memcpy(m_pos_z.data(), m_gpu.runtime->buffer_contents(m_gpu.pos_z), nb);
+		std::memcpy(m_prev_x.data(), m_gpu.runtime->buffer_contents(m_gpu.prev_x), nb);
+		std::memcpy(m_prev_y.data(), m_gpu.runtime->buffer_contents(m_gpu.prev_y), nb);
+		std::memcpy(m_prev_z.data(), m_gpu.runtime->buffer_contents(m_gpu.prev_z), nb);
+		std::memcpy(m_vel_x.data(), m_gpu.runtime->buffer_contents(m_gpu.vel_x), nb);
+		std::memcpy(m_vel_y.data(), m_gpu.runtime->buffer_contents(m_gpu.vel_y), nb);
+		std::memcpy(m_vel_z.data(), m_gpu.runtime->buffer_contents(m_gpu.vel_z), nb);
+	}
+	m_gpu.dirty_cpu_from_gpu = false;
+}
 
 void HairSim::release_gpu_buffers() noexcept {
 	if (m_gpu.runtime != nullptr) {
@@ -147,6 +169,7 @@ Result<uint32_t> HairSim::add_strand(
 	std::span<const math::SimdVec3> pts, float mass_per_vertex, bool pin_root) noexcept {
 	if (pts.size() < 2u || !std::isfinite(mass_per_vertex) || mass_per_vertex <= 0.0f) return ErrorCode::InvalidArgument;
 	for (const math::SimdVec3 &pt : pts) if (!pt.is_finite()) return ErrorCode::InvalidArgument;
+	sync_from_gpu();
 	const uint32_t sid = strand_count();
 	const float inv_m = 1.0f / mass_per_vertex;
 	float cum = 0.0f;
@@ -167,7 +190,7 @@ Result<uint32_t> HairSim::add_strand(
 		if (!ok) return ErrorCode::OutOfMemory;
 	}
 	if (m_strand_offsets.try_push_back(vertex_count()) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
-	m_gpu.dirty_verts = m_gpu.dirty_topology = true;
+	m_gpu.dirty_verts = m_gpu.dirty_topology = m_gpu.dirty_gpu_from_cpu = true;
 	return sid;
 }
 
@@ -185,14 +208,33 @@ bool HairSim::set_sphere_collider(uint32_t i, math::SimdVec3 center, float radiu
 }
 
 void HairSim::clear_sphere_colliders() noexcept { m_spheres.clear(); m_gpu.dirty_spheres = true; }
+void HairSim::clear_head_colliders() noexcept { clear_sphere_colliders(); }
+
+void HairSim::set_wind(math::SimdVec3 wind_vel, float air_density) noexcept {
+	if (wind_vel.is_finite()) m_config.wind_vel = wind_vel;
+	if (std::isfinite(air_density)) m_config.air_density = std::max(0.0f, air_density);
+}
+
+Result<void> HairSim::set_single_head_collider(math::SimdVec3 local_center, float radius) noexcept {
+	if (!local_center.is_finite() || !std::isfinite(radius) || radius < 0.0f) return ErrorCode::InvalidArgument;
+	if (m_spheres.size() == 1u) {
+		m_spheres[0] = HairSphereCollider{local_center, radius};
+		m_gpu.dirty_spheres = true;
+		return Result<void>::success();
+	}
+	if (m_spheres.size() > 1u) m_spheres.clear();
+	return add_sphere_collider(local_center, radius);
+}
 
 void HairSim::set_vertex_position(uint32_t v, math::SimdVec3 p) noexcept {
 	if (v >= vertex_count() || !p.is_finite()) return;
+	sync_from_gpu();
 	m_pos_x[v] = m_prev_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = p.z();
-	m_gpu.dirty_verts = true;
+	m_gpu.dirty_verts = m_gpu.dirty_gpu_from_cpu = true;
 }
 
 spatial::SpaceBounds HairSim::aggregate_bounds() const noexcept {
+	sync_from_gpu();
 	const uint32_t nv = vertex_count();
 	if (nv == 0u) return spatial::SpaceBounds::empty();
 	float min_x = m_pos_x[0], max_x = m_pos_x[0], min_y = m_pos_y[0], max_y = m_pos_y[0], min_z = m_pos_z[0], max_z = m_pos_z[0];
@@ -206,6 +248,7 @@ spatial::SpaceBounds HairSim::aggregate_bounds() const noexcept {
 }
 
 bool HairSim::all_finite() const noexcept {
+	sync_from_gpu();
 	for (uint32_t i = 0u; i < vertex_count(); ++i) {
 		if (!std::isfinite(m_pos_x[i]) || !std::isfinite(m_pos_y[i]) || !std::isfinite(m_pos_z[i]) ||
 		    !std::isfinite(m_vel_x[i]) || !std::isfinite(m_vel_y[i]) || !std::isfinite(m_vel_z[i])) return false;
@@ -278,6 +321,7 @@ Result<void> HairSim::step(const HairStepParams &params, substrate::JobScheduler
 }
 
 Result<void> HairSim::step_cpu(float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler) noexcept {
+	sync_from_gpu();
 	const uint32_t ns = strand_count(), substeps = std::max(1u, m_config.substeps);
 	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub;
 	const float damping = std::exp(-std::max(0.0f, m_config.linear_damping) * dt_sub);
@@ -290,16 +334,18 @@ Result<void> HairSim::step_cpu(float dt, math::SimdVec3 gravity, substrate::JobS
 			for (uint32_t st = 0u; st < ns; ++st) step_strand_cpu(st, dt_sub, inv_dt, damping, gravity);
 		}
 	}
+	m_gpu.dirty_verts = m_gpu.dirty_gpu_from_cpu = true;
 	return Result<void>::success();
 }
 
 bool HairSim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 	if (m_gpu.runtime != metal) {
+		sync_from_gpu();
 		release_gpu_buffers();
 		auto p = metal->create_pipeline("boil_hair_step_strand");
 		if (!p.ok()) return false;
 		m_gpu.runtime = metal; m_gpu.pso_step = p.value();
-		m_gpu.dirty_verts = m_gpu.dirty_topology = m_gpu.dirty_spheres = true;
+		m_gpu.dirty_verts = m_gpu.dirty_topology = m_gpu.dirty_spheres = m_gpu.dirty_gpu_from_cpu = true;
 	}
 	const uint64_t vb = static_cast<uint64_t>(vertex_count()) * sizeof(float);
 	const uint64_t ob = static_cast<uint64_t>(m_strand_offsets.size()) * sizeof(uint32_t);
@@ -313,7 +359,7 @@ bool HairSim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 		ensure_shared_buf(metal, m_gpu.lra_rest_len, vb) && ensure_shared_buf(metal, m_gpu.spheres, sb);
 	if (!ok) return false;
 	const std::size_t nb = static_cast<std::size_t>(vb);
-	if (m_gpu.dirty_verts) {
+	if (m_gpu.dirty_verts || m_gpu.dirty_gpu_from_cpu) {
 		std::memcpy(metal->buffer_contents(m_gpu.pos_x), m_pos_x.data(), nb);
 		std::memcpy(metal->buffer_contents(m_gpu.pos_y), m_pos_y.data(), nb);
 		std::memcpy(metal->buffer_contents(m_gpu.pos_z), m_pos_z.data(), nb);
@@ -324,7 +370,7 @@ bool HairSim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 		std::memcpy(metal->buffer_contents(m_gpu.vel_y), m_vel_y.data(), nb);
 		std::memcpy(metal->buffer_contents(m_gpu.vel_z), m_vel_z.data(), nb);
 		std::memcpy(metal->buffer_contents(m_gpu.inv_mass), m_inv_mass.data(), nb);
-		m_gpu.dirty_verts = false;
+		m_gpu.dirty_verts = m_gpu.dirty_gpu_from_cpu = false;
 	}
 	if (m_gpu.dirty_topology) {
 		std::memcpy(metal->buffer_contents(m_gpu.strand_offsets), m_strand_offsets.data(), static_cast<std::size_t>(ob));
@@ -361,21 +407,15 @@ Result<void> HairSim::step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRunti
 		{gravity.x(), gravity.y(), gravity.z(), 0.0f},
 		{m_config.wind_vel.x(), m_config.wind_vel.y(), m_config.wind_vel.z(), m_config.air_density},
 	};
-	core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
-	if (descs.try_reserve(substeps) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	m_gpu.descs.clear();
+	if (m_gpu.descs.try_reserve(substeps) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
 	for (uint32_t s = 0u; s < substeps; ++s) {
-		(void)descs.try_push_back({m_gpu.pso_step, ns, 1u, 1u, kHairGroupSize, 1u, 1u, binds, 15u, &params, sizeof(params), 15u});
+		(void)m_gpu.descs.try_push_back({m_gpu.pso_step, ns, 1u, 1u, kHairGroupSize, 1u, 1u, binds, 15u, &params, sizeof(params), 15u});
 	}
 	double gpu_ms = 0.0;
-	if (const auto dr = metal->dispatch_batch_sync(descs.data(), static_cast<uint32_t>(descs.size()), &gpu_ms); !dr.ok()) return dr;
+	if (const auto dr = metal->dispatch_batch_sync(m_gpu.descs.data(), static_cast<uint32_t>(m_gpu.descs.size()), &gpu_ms); !dr.ok()) return dr;
 	m_last_gpu_ms = gpu_ms;
-	const std::size_t nb = static_cast<std::size_t>(vertex_count()) * sizeof(float);
-	std::memcpy(m_pos_x.data(), metal->buffer_contents(m_gpu.pos_x), nb);
-	std::memcpy(m_pos_y.data(), metal->buffer_contents(m_gpu.pos_y), nb);
-	std::memcpy(m_pos_z.data(), metal->buffer_contents(m_gpu.pos_z), nb);
-	std::memcpy(m_vel_x.data(), metal->buffer_contents(m_gpu.vel_x), nb);
-	std::memcpy(m_vel_y.data(), metal->buffer_contents(m_gpu.vel_y), nb);
-	std::memcpy(m_vel_z.data(), metal->buffer_contents(m_gpu.vel_z), nb);
+	m_gpu.dirty_cpu_from_gpu = true;
 	return Result<void>::success();
 }
 

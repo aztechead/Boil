@@ -113,6 +113,8 @@ public:
 	void set_input(const VehicleInput &input) noexcept { m_input = input; }
 	[[nodiscard]] const VehicleInput &input() const noexcept { return m_input; }
 	[[nodiscard]] const VehicleConfig &config() const noexcept { return m_config; }
+	[[nodiscard]] BodyHandle chassis() const noexcept { return m_config.chassis; }
+	[[nodiscard]] VehicleKind kind() const noexcept { return m_config.kind; }
 	[[nodiscard]] std::span<const WheelConfig> wheel_configs() const noexcept { return m_wheel_configs.span(); }
 	[[nodiscard]] std::span<const WheelState> wheel_states() const noexcept { return m_wheel_states.span(); }
 	[[nodiscard]] std::span<WheelState> wheel_states_mut() noexcept { return m_wheel_states.span(); }

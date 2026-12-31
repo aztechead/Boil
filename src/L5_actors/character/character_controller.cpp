@@ -4,6 +4,8 @@
 #include "L5_actors/character/character_controller.hpp"
 
 #include "L2_geometry/primitives.hpp"
+#include "L3_matter/gravity_field.hpp"
+#include "L3_matter/reference_frame.hpp"
 #include "L4_spatial/query_engine.hpp"
 
 #include <algorithm>
@@ -79,11 +81,37 @@ struct CandidateScratch {
 	return b;
 }
 
-[[nodiscard]] SimdDVec3 compute_body_point_velocity(uint32_t slot, const SpacePos &world_point, const BodyStore &bodies) noexcept {
-	if (slot >= bodies.size() || bodies.motion_types()[slot] == static_cast<uint8_t>(MotionType::Static)) {
+[[nodiscard]] SimdDVec3 compute_body_point_velocity(
+	uint32_t slot,
+	const SpacePos &world_point,
+	const BodyStore &bodies,
+	const matter::ReferenceFrameTree *frames) noexcept {
+	if (slot >= bodies.size()) {
 		return SimdDVec3::zero();
 	}
-	return bodies.linear_velocities()[slot] + SimdDVec3::cross(bodies.angular_velocities()[slot], world_point - bodies.positions()[slot]);
+	const uint8_t mt = bodies.motion_types()[slot];
+	const bool is_static = (mt == static_cast<uint8_t>(MotionType::Static));
+	SimdDVec3 vel = SimdDVec3::zero();
+	if (!is_static) {
+		vel = bodies.linear_velocities()[slot] +
+		      SimdDVec3::cross(bodies.angular_velocities()[slot], world_point - bodies.positions()[slot]);
+	}
+	if (frames != nullptr) {
+		const FrameHandle fh = bodies.frames()[slot];
+		const bool needs_frame_vel = is_static ||
+			(mt == static_cast<uint8_t>(MotionType::Kinematic) &&
+			 bodies.linear_velocities()[slot].length_sq() == 0.0 &&
+			 bodies.angular_velocities()[slot].length_sq() == 0.0);
+		if (fh.is_valid() && needs_frame_vel) {
+			const Result<matter::FrameWorldState> ws = frames->world_state(fh);
+			if (ws.ok()) {
+				const matter::FrameWorldState &s = ws.value();
+				const SimdDVec3 omega_world = s.orientation.rotate(s.omega_local);
+				vel += s.vel + SimdDVec3::cross(omega_world, world_point - s.origin);
+			}
+		}
+	}
+	return vel;
 }
 
 struct SweepContext {
@@ -175,13 +203,18 @@ struct GroundProbeResult {
 	return out;
 }
 
-void set_ground_from_probe(CharacterVirtual &ch, const GroundProbeResult &g, const BodyStore &bodies, bool track_vel) noexcept {
+void set_ground_from_probe(
+	CharacterVirtual &ch,
+	const GroundProbeResult &g,
+	const BodyStore &bodies,
+	const matter::ReferenceFrameTree *frames,
+	bool track_vel) noexcept {
 	ch.ground_state = g.state;
 	ch.support_body = g.body;
 	ch.support_slot = g.slot;
 	ch.ground_point = g.point;
 	ch.ground_normal = g.normal.to_vec3f();
-	ch.ground_velocity = track_vel ? compute_body_point_velocity(g.slot, g.point, bodies) : SimdDVec3::zero();
+	ch.ground_velocity = track_vel ? compute_body_point_velocity(g.slot, g.point, bodies, frames) : SimdDVec3::zero();
 }
 
 void set_air_state(CharacterVirtual &ch, const SimdDVec3 &up) noexcept {
@@ -201,8 +234,11 @@ void record_push_impulse(
 	const SimdDVec3 push_dir = -surf_normal;
 	const double approach_speed = SimdDVec3::dot(move_vel, push_dir);
 	if (approach_speed <= 1.0e-3 || dt <= 0.0) return;
+	const double mass_scale = (std::isfinite(cfg.mass) && cfg.mass > 0.0f)
+		? (static_cast<double>(cfg.mass) / 75.0)
+		: 0.0;
 	const double mag = std::clamp(
-		static_cast<double>(cfg.push_strength) * dt * std::min(approach_speed, 4.0),
+		static_cast<double>(cfg.push_strength) * mass_scale * dt * std::min(approach_speed, 4.0),
 		0.0, static_cast<double>(cfg.max_push_impulse));
 	if (mag <= 1.0e-6) return;
 	out_pushes[io_push_count++] = CharacterPushImpulse{
@@ -304,7 +340,6 @@ void record_push_impulse(
 
 void CharacterSystem::clear() noexcept {
 	m_characters.clear();
-	m_generations.clear();
 	m_push_staging.clear();
 	m_push_counts.clear();
 	m_last_pushes.clear();
@@ -312,7 +347,6 @@ void CharacterSystem::clear() noexcept {
 
 ErrorCode CharacterSystem::reserve(std::size_t capacity) noexcept {
 	if (const ErrorCode e = m_characters.try_reserve(capacity); e != ErrorCode::Ok) return e;
-	if (const ErrorCode e = m_generations.try_reserve(capacity); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = m_push_staging.try_reserve(capacity * kMaxPushesPerCharacter); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = m_push_counts.try_reserve(capacity); e != ErrorCode::Ok) return e;
 	return m_last_pushes.try_reserve(capacity * kMaxPushesPerCharacter);
@@ -321,36 +355,64 @@ ErrorCode CharacterSystem::reserve(std::size_t capacity) noexcept {
 Result<CharacterHandle> CharacterSystem::create(
 	const CharacterConfig &config,
 	const SpacePos &initial_position) noexcept {
-	if (!initial_position.is_finite() || config.radius <= 0.0f || config.half_height < 0.0f) {
+	if (!initial_position.is_finite() || config.radius <= 0.0f || config.half_height < 0.0f ||
+	    !std::isfinite(config.mass) || config.mass < 0.0f) {
 		return ErrorCode::InvalidArgument;
 	}
-	const uint32_t idx = static_cast<uint32_t>(m_characters.size());
 	CharacterVirtual ch{};
 	ch.config = config;
 	ch.config.up = config.up.normalized_or(SimdVec3::unit_y());
 	ch.position = initial_position;
 	ch.ground_normal = ch.config.up;
+	return m_characters.insert(ch);
+}
 
-	if (const ErrorCode e = m_characters.try_push_back(ch); e != ErrorCode::Ok) return e;
-	if (const ErrorCode e = m_generations.try_push_back(1u); e != ErrorCode::Ok) {
-		m_characters.pop_back();
-		return e;
+bool CharacterSystem::destroy(CharacterHandle h) noexcept {
+	return m_characters.erase(h);
+}
+
+Result<void> CharacterSystem::set_horizontal_velocity(CharacterHandle h, SimdDVec3 desired_horiz) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr) {
+		return ErrorCode::InvalidHandle;
 	}
-	return CharacterHandle::make(idx, 1u);
+	if (!desired_horiz.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	const SimdDVec3 up = SimdDVec3::from_vec3f(ch->config.up).normalized_or(SimdDVec3::unit_y());
+	const SimdDVec3 v_vert = up * SimdDVec3::dot(ch->velocity, up);
+	const SimdDVec3 v_horiz = desired_horiz - up * SimdDVec3::dot(desired_horiz, up);
+	ch->velocity = v_horiz + v_vert;
+	return Result<void>::success();
+}
+
+Result<void> CharacterSystem::jump(CharacterHandle h, double jump_speed) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!std::isfinite(jump_speed) || jump_speed < 0.0) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (!ch->is_supported()) {
+		return ErrorCode::InvalidState;
+	}
+	const SimdDVec3 up = SimdDVec3::from_vec3f(ch->config.up).normalized_or(SimdDVec3::unit_y());
+	const SimdDVec3 v_horiz = ch->velocity - up * SimdDVec3::dot(ch->velocity, up);
+	ch->velocity = v_horiz + up * jump_speed;
+	return Result<void>::success();
 }
 
 bool CharacterSystem::is_alive(CharacterHandle handle) const noexcept {
-	return handle.is_valid() &&
-	       handle.index < m_characters.size() &&
-	       m_generations[handle.index] == handle.generation;
+	return m_characters.is_alive(handle);
 }
 
 CharacterVirtual *CharacterSystem::get(CharacterHandle handle) noexcept {
-	return is_alive(handle) ? &m_characters[handle.index] : nullptr;
+	return m_characters.find(handle);
 }
 
 const CharacterVirtual *CharacterSystem::get(CharacterHandle handle) const noexcept {
-	return is_alive(handle) ? &m_characters[handle.index] : nullptr;
+	return m_characters.find(handle);
 }
 
 uint32_t CharacterSystem::update_one(
@@ -361,10 +423,18 @@ uint32_t CharacterSystem::update_one(
 	const geom::ShapeStore &shapes,
 	const SpaceBroadphase &broadphase,
 	CharacterPushImpulse *out_pushes,
-	uint32_t max_pushes) noexcept {
+	uint32_t max_pushes,
+	const matter::GravityField *gravity,
+	const matter::ReferenceFrameTree *frames) noexcept {
 	character.walked_stairs_last_step = false;
 	if (dt <= 0.0) {
 		return 0u;
+	}
+
+	const bool use_gravity = character.config.apply_gravity && (gravity != nullptr);
+	const SimdDVec3 g_accel = use_gravity ? gravity->acceleration_at(character.position) : SimdDVec3::zero();
+	if (use_gravity && gravity->source_count() > 0u && g_accel.length_sq() > 1.0e-12) {
+		character.config.up = (-g_accel).normalized().to_vec3f();
 	}
 
 	const CharacterConfig &cfg = character.config;
@@ -383,12 +453,24 @@ uint32_t CharacterSystem::update_one(
 	const bool was_grounded = (pre_ground.state == GroundState::OnGround);
 	SimdDVec3 active_ground_vel = SimdDVec3::zero();
 	if (pre_ground.state == GroundState::OnGround) {
-		set_ground_from_probe(character, pre_ground, bodies, true);
+		set_ground_from_probe(character, pre_ground, bodies, frames, true);
 		active_ground_vel = character.ground_velocity;
+		if (use_gravity) {
+			const double v_up_pre = SimdDVec3::dot(character.velocity, up);
+			if (v_up_pre < 0.0) {
+				character.velocity -= up * v_up_pre;
+			}
+		}
 	} else if (pre_ground.state == GroundState::OnSteepGround) {
-		set_ground_from_probe(character, pre_ground, bodies, false);
+		set_ground_from_probe(character, pre_ground, bodies, frames, false);
+		if (use_gravity) {
+			character.velocity += g_accel * dt;
+		}
 	} else {
 		active_ground_vel = (character.ground_state == GroundState::OnGround) ? character.ground_velocity : SimdDVec3::zero();
+		if (use_gravity) {
+			character.velocity += g_accel * dt;
+		}
 	}
 
 	const double vel_up = SimdDVec3::dot(character.velocity, up);
@@ -460,7 +542,13 @@ uint32_t CharacterSystem::update_one(
 
 	// 3. Post-move ground probe & stick-to-floor snap.
 	if (stepped_stairs) {
-		set_ground_from_probe(character, stair_ground, bodies, true);
+		set_ground_from_probe(character, stair_ground, bodies, frames, true);
+		if (use_gravity) {
+			const double v_up_post = SimdDVec3::dot(character.velocity, up);
+			if (v_up_post < 0.0) {
+				character.velocity -= up * v_up_post;
+			}
+		}
 		return push_count;
 	}
 	if (leaving_ground) {
@@ -473,12 +561,24 @@ uint32_t CharacterSystem::update_one(
 		if (was_grounded && post_ground.hit_dist > skin + 1.0e-4) {
 			character.position.advance(-up * (post_ground.hit_dist - skin));
 		}
-		set_ground_from_probe(character, post_ground, bodies, true);
+		set_ground_from_probe(character, post_ground, bodies, frames, true);
+		if (use_gravity) {
+			const double v_up_post = SimdDVec3::dot(character.velocity, up);
+			if (v_up_post < 0.0) {
+				character.velocity -= up * v_up_post;
+			}
+		}
 	} else if (post_ground.state == GroundState::OnSteepGround) {
-		set_ground_from_probe(character, post_ground, bodies, false);
+		if (was_grounded && use_gravity) {
+			character.velocity += g_accel * dt;
+		}
+		set_ground_from_probe(character, post_ground, bodies, frames, false);
 	} else {
 		if (was_grounded && !transferred_ground_vel && cfg.inherit_ground_velocity_on_leave) {
 			character.velocity += active_ground_vel;
+		}
+		if (was_grounded && use_gravity) {
+			character.velocity += g_accel * dt;
 		}
 		set_air_state(character, up);
 	}
@@ -490,25 +590,33 @@ void CharacterSystem::update_batch(
 	BodyStore &bodies,
 	const geom::ShapeStore &shapes,
 	const SpaceBroadphase &broadphase,
-	substrate::JobScheduler *scheduler) noexcept {
-	const uint32_t n = static_cast<uint32_t>(m_characters.size());
+	substrate::JobScheduler *scheduler,
+	const matter::GravityField *gravity,
+	const matter::ReferenceFrameTree *frames) noexcept {
+	std::span<CharacterVirtual> chars = m_characters.dense_span();
+	const uint32_t n = static_cast<uint32_t>(chars.size());
 	m_last_pushes.clear();
 	if (n == 0u || dt <= 0.0) {
 		return;
 	}
 
-	if (m_push_staging.size() < static_cast<std::size_t>(n) * kMaxPushesPerCharacter) {
-		(void)m_push_staging.try_resize(static_cast<std::size_t>(n) * kMaxPushesPerCharacter);
+	const std::size_t needed_staging = static_cast<std::size_t>(n) * kMaxPushesPerCharacter;
+	if (m_push_staging.size() < needed_staging) {
+		if (m_push_staging.try_resize(needed_staging) != ErrorCode::Ok) {
+			return;
+		}
 	}
 	if (m_push_counts.size() < n) {
-		(void)m_push_counts.try_resize(n, 0u);
+		if (m_push_counts.try_resize(n, 0u) != ErrorCode::Ok) {
+			return;
+		}
 	}
 
 	auto run_range = [&](uint32_t begin, uint32_t end) noexcept {
 		for (uint32_t i = begin; i < end; ++i) {
 			CharacterPushImpulse *slot_pushes = m_push_staging.data() + static_cast<std::size_t>(i) * kMaxPushesPerCharacter;
 			m_push_counts[i] = update_one(
-				m_characters[i], i, dt, bodies, shapes, broadphase, slot_pushes, kMaxPushesPerCharacter);
+				chars[i], i, dt, bodies, shapes, broadphase, slot_pushes, kMaxPushesPerCharacter, gravity, frames);
 		}
 	};
 

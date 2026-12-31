@@ -127,6 +127,14 @@ public:
 	[[nodiscard]] Result<ConstraintHandle> create(const ConstraintDesc &desc) noexcept;
 	bool destroy(ConstraintHandle handle) noexcept { return m_entries.erase(handle); }
 	[[nodiscard]] bool is_alive(ConstraintHandle handle) const noexcept { return m_entries.is_alive(handle); }
+	[[nodiscard]] bool is_broken(ConstraintHandle h) const noexcept {
+		const ConstraintEntry *e = m_entries.find(h);
+		return e != nullptr && e->reaction.broken;
+	}
+	[[nodiscard]] const ConstraintReaction *reaction(ConstraintHandle h) const noexcept {
+		const ConstraintEntry *e = m_entries.find(h);
+		return (e != nullptr) ? &e->reaction : nullptr;
+	}
 	[[nodiscard]] ConstraintEntry *find(ConstraintHandle handle) noexcept { return m_entries.find(handle); }
 	[[nodiscard]] const ConstraintEntry *find(ConstraintHandle handle) const noexcept { return m_entries.find(handle); }
 	[[nodiscard]] std::span<ConstraintEntry> dense_span() noexcept { return m_entries.dense_span(); }
@@ -150,7 +158,9 @@ public:
 };
 
 namespace detail {
-[[nodiscard]] matter::LocalSolverBody make_ground_body() noexcept;
+[[nodiscard]] matter::LocalSolverBody make_ground_body(
+	const math::SimdVec3 &pos = math::SimdVec3::zero(),
+	const math::SimdQuat &rot = math::SimdQuat::identity()) noexcept;
 void build_basis(const math::SimdVec3 &axis, const math::SimdVec3 &normal_hint, math::SimdVec3 &out_a, math::SimdVec3 &out_n1, math::SimdVec3 &out_n2) noexcept;
 [[nodiscard]] float wrap_angle(float angle) noexcept;
 [[nodiscard]] float signed_angle(const math::SimdVec3 &n_ref, const math::SimdVec3 &n_cur, const math::SimdVec3 &axis) noexcept;

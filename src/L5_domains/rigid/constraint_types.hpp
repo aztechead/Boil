@@ -99,6 +99,8 @@ struct ConstraintDesc {
 	math::SimdVec3 fixed_point_b = math::SimdVec3::zero();
 	math::SimdVec3 path_p0 = math::SimdVec3::zero();
 	math::SimdVec3 path_p1 = math::SimdVec3::unit_x();
+	math::SimdVec3 ground_pos = math::SimdVec3::zero();
+	math::SimdQuat ground_rot = math::SimdQuat::identity();
 
 	float min_limit = 0.0f;
 	float max_limit = 0.0f;

@@ -213,6 +213,15 @@ def main() -> int:
             if src_layer == "L7_api" and dst_layer == "public":
                 continue
 
+            # Explicit L5_actors <-> L5_domains cross-edge prohibition
+            if (src_layer == "L5_actors" and dst_layer == "L5_domains") or (
+                src_layer == "L5_domains" and dst_layer == "L5_actors"
+            ):
+                errors.append(
+                    f"[DAG] {rel}:{idx}: forbidden L5 cross-layer dependency {src_layer} -> {dst_layer} via '{target}'."
+                )
+                continue
+
             # Upward layer violation
             if dst_rank > src_rank:
                 errors.append(

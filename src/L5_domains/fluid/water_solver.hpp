@@ -14,6 +14,7 @@
 #include "L2_geometry/shape_store.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/exchange_buffers.hpp"
+#include "L3_matter/gravity_field.hpp"
 #include "L3_matter/space_coord.hpp"
 
 #include <cstdint>
@@ -108,6 +109,13 @@ public:
 		float dt,
 		const substrate::AdaptiveBudget &budget) noexcept;
 
+	/// Wakes sleeping Dynamic bodies inside the water XZ footprint if submerged with active
+	/// waves (|eta| > 0.005 m or speed^2 > 0.01 (m/s)^2) or upward buoyancy mismatch.
+	uint32_t wake_sleeping_in_waves(
+		matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const matter::GravityField *gravity = nullptr) const noexcept;
+
 	/// Two-way rigid-body coupling: computes exact Archimedes buoyancy at true COB, wave slope
 	/// pressure-gradient push, quadratic hydrodynamic drag, angular damping, and injects displacement
 	/// back into the water grid. Clears out_wrenches before writing (zero double-counting).
@@ -115,10 +123,13 @@ public:
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		float dt,
-		core::AlignedBuffer<matter::FluidWrench> &out_wrenches) noexcept;
+		core::AlignedBuffer<matter::FluidWrench> &out_wrenches,
+		const matter::GravityField *gravity = nullptr) noexcept;
 
 	/// Read-only water surface, depth, velocity, and pressure query at world_p.
-	[[nodiscard]] WaterSample sample_water(const matter::SpacePos &world_p) const noexcept;
+	[[nodiscard]] WaterSample sample_water(
+		const matter::SpacePos &world_p,
+		const matter::GravityField *gravity = nullptr) const noexcept;
 
 	/// Injects a localized 3D velocity impulse (and optional passive scalar dye) into unified-memory vel_a.
 	[[nodiscard]] Result<void> inject_3d_velocity_impulse(
@@ -154,19 +165,16 @@ private:
 		const math::SimdVec3 &vel,
 		float radius,
 		float weight) noexcept;
+	void world_to_3d_coords(
+		float lx, float ly, float lz,
+		float &out_gx, float &out_gy, float &out_gz,
+		float &out_ec_x, float &out_ec_y, float &out_ec_z) const noexcept;
+	[[nodiscard]] math::SimdVec3 combine_water_vel(float vx, float vz, const math::SimdVec3 &v3) const noexcept;
 	void sample_surface_and_grad(
-		float local_x,
-		float local_z,
-		float &out_eta,
-		float &out_deta_dx,
-		float &out_deta_dz,
-		float &out_vx,
-		float &out_vz) const noexcept;
+		float local_x, float local_z, float &out_eta, float &out_deta_dx, float &out_deta_dz,
+		float &out_vx, float &out_vz) const noexcept;
 	[[nodiscard]] math::SimdVec3 sample_3d_vel_pressure(
-		float local_x,
-		float local_y,
-		float local_z,
-		float *out_pressure_scaled) const noexcept;
+		float local_x, float local_y, float local_z, float *out_pressure_scaled) const noexcept;
 
 	WaterVolumeDesc m_desc{};
 	WaterStepStats m_last_stats{};

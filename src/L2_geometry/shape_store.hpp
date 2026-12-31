@@ -132,18 +132,11 @@ public:
 		ShapeRecord rec{};
 		rec.kind = kind;
 		rec.decorator = desc;
+		rec.local_bounds = compute_decorator_bounds(kind, desc, child->local_bounds);
 		rec.inner_radius = child->inner_radius;
 		if (kind == ShapeKind::Scaled) {
-			const math::SimdVec3 a = child->local_bounds.min * desc.scale;
-			const math::SimdVec3 b = child->local_bounds.max * desc.scale;
-			rec.local_bounds.min = math::SimdVec3::min(a, b);
-			rec.local_bounds.max = math::SimdVec3::max(a, b);
 			const math::SimdVec3 abs_s = desc.scale.abs();
 			rec.inner_radius *= std::min(abs_s.x(), std::min(abs_s.y(), abs_s.z()));
-		} else if (kind == ShapeKind::Transformed) {
-			rec.local_bounds = transform_bounds(child->local_bounds, desc.translation, desc.rotation);
-		} else {
-			rec.local_bounds = child->local_bounds;
 		}
 		return m_records.insert(rec);
 	}
@@ -175,6 +168,36 @@ public:
 	}
 
 	void refresh_bounds(ShapeHandle h) noexcept {
+		refresh_bounds_impl(h, 0u);
+	}
+
+	bool remove(ShapeHandle h) noexcept { return m_records.erase(h); }
+	[[nodiscard]] uint32_t count() const noexcept { return m_records.size(); }
+
+private:
+	[[nodiscard]] static LocalBounds compute_decorator_bounds(
+		ShapeKind kind, const DecoratorDesc &desc, const LocalBounds &child_bounds) noexcept {
+		if (!child_bounds.is_valid()) {
+			return LocalBounds::empty();
+		}
+		if (kind == ShapeKind::Scaled) {
+			const math::SimdVec3 a = child_bounds.min * desc.scale;
+			const math::SimdVec3 b = child_bounds.max * desc.scale;
+			return LocalBounds{math::SimdVec3::min(a, b), math::SimdVec3::max(a, b)};
+		}
+		if (kind == ShapeKind::Transformed) {
+			return transform_bounds(child_bounds, desc.translation, desc.rotation);
+		}
+		if (kind == ShapeKind::OffsetCom) {
+			return LocalBounds{child_bounds.min - desc.com_offset, child_bounds.max - desc.com_offset};
+		}
+		return child_bounds;
+	}
+
+	void refresh_bounds_impl(ShapeHandle h, uint32_t depth) noexcept {
+		if (depth > 16u) {
+			return;
+		}
 		ShapeRecord *rec = m_records.find(h);
 		if (rec == nullptr) {
 			return;
@@ -183,13 +206,21 @@ public:
 			rec->local_bounds = m_heightfields[rec->payload_index].bounds();
 		} else if (rec->kind == ShapeKind::SdfVolume && rec->payload_index < m_sdfs.size()) {
 			rec->local_bounds = m_sdfs[rec->payload_index].active_bounds();
+		} else if (rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom) {
+			refresh_bounds_impl(rec->decorator.child, depth + 1u);
+			const ShapeRecord *child = m_records.find(rec->decorator.child);
+			if (child == nullptr) {
+				return;
+			}
+			rec->local_bounds = compute_decorator_bounds(rec->kind, rec->decorator, child->local_bounds);
+			rec->inner_radius = child->inner_radius;
+			if (rec->kind == ShapeKind::Scaled) {
+				const math::SimdVec3 abs_s = rec->decorator.scale.abs();
+				rec->inner_radius *= std::min(abs_s.x(), std::min(abs_s.y(), abs_s.z()));
+			}
 		}
 	}
 
-	bool remove(ShapeHandle h) noexcept { return m_records.erase(h); }
-	[[nodiscard]] uint32_t count() const noexcept { return m_records.size(); }
-
-private:
 	core::SlotMap<ShapeHandle, ShapeRecord> m_records;
 	core::AlignedBuffer<ConvexHull, 16> m_hulls;
 	core::AlignedBuffer<TriangleMesh, 16> m_meshes;

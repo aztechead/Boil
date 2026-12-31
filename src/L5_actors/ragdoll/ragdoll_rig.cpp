@@ -107,8 +107,8 @@ void RagdollRig::build_humanoid_16_specs(core::AlignedBuffer<BoneSpec> &out_spec
 	(void)out_specs.try_reserve(16u);
 	using math::SimdQuat;
 	const SimdQuat id = SimdQuat::identity();
-	const SimdQuat arm_l = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(-90.0f));
-	const SimdQuat arm_r = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(90.0f));
+	const SimdQuat arm_l = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(90.0f));
+	const SimdQuat arm_r = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(-90.0f));
 	const SimdQuat foot = SimdQuat::from_axis_angle(SimdVec3::unit_x(), units::deg_to_rad(90.0f));
 
 	// 0..3: Pelvis -> Spine -> Chest -> Head
@@ -145,7 +145,8 @@ Result<RagdollRig> RagdollRig::create(
 	BodyStore &bodies,
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
-	CollisionMask mask) noexcept {
+	CollisionMask mask,
+	bool self_collide) noexcept {
 	if (const Result<void> v = validate_specs(specs); !v.ok()) {
 		return v.error();
 	}
@@ -153,8 +154,21 @@ Result<RagdollRig> RagdollRig::create(
 		return ErrorCode::InvalidArgument;
 	}
 
+	CollisionLayer eff_layer = layer;
+	CollisionMask eff_mask = mask;
+	if (!self_collide) {
+		if (eff_layer == kDefaultLayer) {
+			eff_layer = kDefaultRagdollLayer;
+		}
+		if (eff_layer < 64u) {
+			eff_mask &= ~(uint64_t{1} << eff_layer);
+		}
+	}
+
 	RagdollRig rig;
 	if (const ErrorCode e = rig.m_bones.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = rig.m_bone_bodies.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = rig.m_bone_shapes.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_specs.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_joints.try_reserve(specs.size() - 1u); e != ErrorCode::Ok) return e;
 
@@ -192,8 +206,8 @@ Result<RagdollRig> RagdollRig::create(
 		bd.position = bone_p;
 		bd.rotation = bone_q;
 		bd.shape = shape_res.value();
-		bd.layer = layer;
-		bd.mask = mask;
+		bd.layer = eff_layer;
+		bd.mask = eff_mask;
 		bd.motion_type = MotionType::Dynamic;
 		bd.mass = s.mass;
 		bd.inertia_diag = compute_capsule_inertia(half_height, s.bone_radius, s.mass);
@@ -211,6 +225,8 @@ Result<RagdollRig> RagdollRig::create(
 		(void)world_pos.try_push_back(bone_p);
 		(void)world_rot.try_push_back(bone_q);
 		(void)rig.m_bones.try_push_back(RagdollBoneState{body_res.value(), shape_res.value(), s.parent_index});
+		(void)rig.m_bone_bodies.try_push_back(body_res.value());
+		(void)rig.m_bone_shapes.try_push_back(shape_res.value());
 		(void)rig.m_specs.try_push_back(s);
 
 		if (i > 0u) {
@@ -243,10 +259,11 @@ Result<RagdollRig> RagdollRig::create_humanoid_16(
 	BodyStore &bodies,
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
-	CollisionMask mask) noexcept {
+	CollisionMask mask,
+	bool self_collide) noexcept {
 	core::AlignedBuffer<BoneSpec> specs;
 	build_humanoid_16_specs(specs);
-	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask);
+	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask, self_collide);
 }
 
 void RagdollRig::drive_to_pose(
@@ -316,6 +333,8 @@ void RagdollRig::destroy_ragdoll(BodyStore &bodies, geom::ShapeStore &shapes) no
 		}
 	}
 	m_bones.clear();
+	m_bone_bodies.clear();
+	m_bone_shapes.clear();
 	m_specs.clear();
 	m_joints.clear();
 }

@@ -14,30 +14,19 @@
 
 namespace boil::spatial {
 namespace np_detail {
-
 uint32_t extract_supporting_face_raw(
-	const geom::ShapeRecord &rec,
-	const geom::ShapeStore &shapes,
-	const math::SimdMat44 &mat,
-	bool is_rigid,
-	const geom::ConvexPrimitive *prim_override,
-	math::SimdVec3 world_dir,
-	math::SimdVec3 *out_verts,
-	uint32_t max_verts,
-	math::SimdVec3 &out_normal) noexcept;
+	const geom::ShapeRecord &rec, const geom::ShapeStore &shapes, const math::SimdMat44 &mat, bool is_rigid,
+	const geom::ConvexPrimitive *prim_override, math::SimdVec3 world_dir, math::SimdVec3 *out_verts,
+	uint32_t max_verts, math::SimdVec3 &out_normal) noexcept;
 
 void collide_convex_vs_nonconvex(
-	uint32_t slot_a, uint32_t slot_b, matter::SpacePos base_origin,
-	MaterialId mat_a, MaterialId mat_b,
-	const geom::ShapeStore &shapes, const matter::MaterialTable &materials,
-	const NarrowphaseConfig &cfg, core::AlignedBuffer<ContactManifold> &out,
-	const geom::ShapeRecord &rec_a, const math::SimdMat44 &tf_a_mat, bool tf_a_is_rigid,
-	const geom::ConvexPrimitive &baked_a, const math::SimdMat44 &baked_tf_a, bool has_baked_a,
-	const geom::LocalBounds &bounds_a, SubShapeId sub_a,
-	const geom::ShapeRecord &rec_b, const math::SimdMat44 &tf_b_mat,
+	uint32_t slot_a, uint32_t slot_b, matter::SpacePos base_origin, MaterialId mat_a, MaterialId mat_b,
+	const geom::ShapeStore &shapes, const matter::MaterialTable &materials, const NarrowphaseConfig &cfg,
+	core::AlignedBuffer<ContactManifold> &out, const geom::ShapeRecord &rec_a, const math::SimdMat44 &tf_a_mat,
+	bool tf_a_is_rigid, const geom::ConvexPrimitive &baked_a, const math::SimdMat44 &baked_tf_a, bool has_baked_a,
+	const geom::LocalBounds &bounds_a, SubShapeId sub_a, const geom::ShapeRecord &rec_b, const math::SimdMat44 &tf_b_mat,
 	const math::SimdMat44 &tf_b_inv_mat, const math::SimdMat44 &tf_b_normal_mat,
 	const geom::CompoundLayout *const *b_layouts, const uint32_t *b_children, uint32_t b_depth) noexcept;
-
 } // namespace np_detail
 
 namespace {
@@ -62,34 +51,37 @@ constexpr uint32_t kMaxLeafItems = 64u;
 constexpr float kEps = 1.0e-6f;
 constexpr float kContactSlopSat = 1.0e-6f;
 
-[[nodiscard]] BOIL_FORCE_INLINE float clampf(float v, float lo, float hi) noexcept {
-	return std::max(lo, std::min(v, hi));
-}
+[[nodiscard]] BOIL_FORCE_INLINE float clampf(float v, float lo, float hi) noexcept { return std::max(lo, std::min(v, hi)); }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_unit_scale(SimdVec3 s) noexcept {
 	return std::abs(s.x() - 1.0f) <= 1.0e-5f && std::abs(s.y() - 1.0f) <= 1.0e-5f && std::abs(s.z() - 1.0f) <= 1.0e-5f;
 }
-[[nodiscard]] BOIL_FORCE_INLINE bool is_convex_kind(ShapeKind k) noexcept {
-	return k >= ShapeKind::Sphere && k <= ShapeKind::ConvexHull;
-}
+[[nodiscard]] BOIL_FORCE_INLINE bool is_convex_kind(ShapeKind k) noexcept { return k >= ShapeKind::Sphere && k <= ShapeKind::ConvexHull; }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_polyhedral_kind(ShapeKind k) noexcept {
-	return k == ShapeKind::Box || k == ShapeKind::Triangle || k == ShapeKind::ConvexHull;
+	return k == ShapeKind::Box || k == ShapeKind::Triangle || k == ShapeKind::ConvexHull ||
+	       k == ShapeKind::Cylinder || k == ShapeKind::TaperedCylinder;
 }
-[[nodiscard]] BOIL_FORCE_INLINE bool is_primitive_kind(ShapeKind k) noexcept {
-	return k >= ShapeKind::Sphere && k <= ShapeKind::Plane;
-}
-[[nodiscard]] BOIL_FORCE_INLINE bool is_simple_fast_kind(ShapeKind k) noexcept {
-	return k == ShapeKind::Sphere || k == ShapeKind::Box || k == ShapeKind::Capsule;
-}
-[[nodiscard]] BOIL_FORCE_INLINE bool is_non_convex_kind(ShapeKind k) noexcept {
-	return k == ShapeKind::TriangleMesh || k == ShapeKind::HeightField || k == ShapeKind::SdfVolume;
-}
-[[nodiscard]] BOIL_FORCE_INLINE bool is_unbounded_kind(ShapeKind k) noexcept {
-	return k == ShapeKind::Plane || k == ShapeKind::SdfVolume;
+[[nodiscard]] BOIL_FORCE_INLINE bool is_primitive_kind(ShapeKind k) noexcept { return k >= ShapeKind::Sphere && k <= ShapeKind::Plane; }
+[[nodiscard]] BOIL_FORCE_INLINE bool is_simple_fast_kind(ShapeKind k) noexcept { return k == ShapeKind::Sphere || k == ShapeKind::Box || k == ShapeKind::Capsule; }
+[[nodiscard]] BOIL_FORCE_INLINE bool is_non_convex_kind(ShapeKind k) noexcept { return k == ShapeKind::TriangleMesh || k == ShapeKind::HeightField || k == ShapeKind::SdfVolume; }
+[[nodiscard]] BOIL_FORCE_INLINE bool is_unbounded_kind(ShapeKind k) noexcept { return k == ShapeKind::Plane || k == ShapeKind::SdfVolume; }
+[[nodiscard]] bool is_unbounded_shape(const ShapeStore &shapes, ShapeHandle h, int depth = 0) noexcept {
+	if (depth >= static_cast<int>(kMaxPathDepth)) return false;
+	const ShapeRecord *rec = shapes.find(h);
+	if (!rec || rec->kind == ShapeKind::Empty) return false;
+	if (is_unbounded_kind(rec->kind)) return true;
+	if (rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom) {
+		return is_unbounded_shape(shapes, rec->decorator.child, depth + 1);
+	}
+	if (rec->kind == ShapeKind::Compound) {
+		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
+		if (!comp) return false;
+		for (uint32_t i = 0u; i < comp->child_count(); ++i) if (is_unbounded_shape(shapes, comp->child(i).shape, depth + 1)) return true;
+	}
+	return false;
 }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_composite_kind(ShapeKind k) noexcept {
 	return k == ShapeKind::Compound || k == ShapeKind::Transformed || k == ShapeKind::OffsetCom || k == ShapeKind::Scaled;
 }
-
 [[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, uint32_t pt_idx) noexcept {
 	uint64_t h = sub_a.bits ^ (sub_b.bits * 0x9E3779B97F4A7C15ull);
 	h ^= static_cast<uint64_t>(pt_idx + 1u) * 0xBF58476D1CE4E5B9ull;
@@ -97,16 +89,12 @@ constexpr float kContactSlopSat = 1.0e-6f;
 	h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
 	return static_cast<uint32_t>(h ^ (h >> 31u));
 }
-
 [[nodiscard]] BOIL_FORCE_INLINE ContactPatch swap_patch(ContactPatch p) noexcept {
 	p.normal = -p.normal;
 	for (uint32_t i = 0u; i < p.count; ++i) std::swap(p.points_a[i], p.points_b[i]);
 	return p;
 }
-
-[[nodiscard]] BOIL_FORCE_INLINE LocalBounds pad_bounds(const LocalBounds &b, float m) noexcept {
-	return {b.min - SimdVec3::splat(m), b.max + SimdVec3::splat(m)};
-}
+[[nodiscard]] BOIL_FORCE_INLINE LocalBounds pad_bounds(const LocalBounds &b, float m) noexcept { return {b.min - SimdVec3::splat(m), b.max + SimdVec3::splat(m)}; }
 
 // Arvo's exact rotated AABB transform (3 basis abs-products instead of 8 corner transforms).
 [[nodiscard]] BOIL_FORCE_INLINE LocalBounds compute_world_bounds(const LocalBounds &lb, const SimdMat44 &m) noexcept {
@@ -389,8 +377,7 @@ void collect_leaves(
 	if (rec->kind == ShapeKind::Compound) {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
 		if (!comp || comp->empty() || path.depth >= kMaxPathDepth || path.depth >= max_depth) return;
-		const LocalBounds qlocal = pad_bounds(compute_world_bounds(filter_world, tf.inv_mat()), slop);
-		comp->query_aabb(qlocal, [&](uint32_t child_idx) noexcept {
+		auto visit_child = [&](uint32_t child_idx) noexcept {
 			if (io_count >= max_out) return false;
 			const geom::CompoundChild &ch = comp->child(child_idx);
 			SubShapePath cp = path;
@@ -400,7 +387,13 @@ void collect_leaves(
 			if (!is_unit_scale(ch.scale)) ctf = ctf.apply_scale(ch.scale);
 			collect_leaves(ch.shape, ctf, cp, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
 			return io_count < max_out;
-		});
+		};
+		if (is_unbounded_shape(shapes, handle, static_cast<int>(path.depth))) {
+			for (uint32_t i = 0u; i < comp->child_count() && visit_child(i); ++i) {}
+		} else {
+			const LocalBounds qlocal = pad_bounds(compute_world_bounds(filter_world, tf.inv_mat()), slop);
+			comp->query_aabb(qlocal, visit_child);
+		}
 		return;
 	}
 	LeafShape leaf{rec, tf, path, compute_world_bounds(rec->local_bounds, tf.mat), {}, SimdMat44::identity(), false};
@@ -436,34 +429,39 @@ struct AffineConvexSupport {
 }
 
 [[nodiscard]] ContactPatch collide_convex_vs_plane(const LeafShape &convex, const ShapeStore &shapes, const LeafShape &plane_lf, float slop) noexcept {
-	if (convex.has_baked_prim && plane_lf.tf.is_rigid) {
-		return geom::collide_convex_plane(convex.baked_prim, convex.baked_tf, plane_lf.record->primitive.data.plane, plane_lf.tf.rigid);
-	}
 	const geom::PlaneDesc &pl = plane_lf.record->primitive.data.plane;
 	const SimdVec3 n_local = pl.normal.normalized_or(SimdVec3::unit_y());
 	const SimdVec3 n_world = plane_lf.tf.transform_normal(n_local, plane_lf.tf.normal_mat());
-	const SimdVec3 p0 = plane_lf.tf.mat.transform_point(-n_local * pl.constant);
-	const SimdVec3 patch_n = -n_world;
-	SimdVec3 ca[kMaxClusterPts], cb[kMaxClusterPts];
-	float cd[kMaxClusterPts];
-	uint32_t cn = 0u;
+	const SimdVec3 p0 = plane_lf.tf.mat.transform_point(-n_local * pl.constant), patch_n = -n_world;
+	SimdVec3 ca[kMaxClusterPts], cb[kMaxClusterPts]; float cd[kMaxClusterPts]; uint32_t cn = 0u;
 	auto add_pt = [&](SimdVec3 pa) noexcept {
-		if (cn >= kMaxClusterPts) return;
 		const float sd = SimdVec3::dot(n_world, pa - p0);
-		if (sd <= slop) { ca[cn] = pa; cb[cn] = pa - n_world * sd; cd[cn++] = std::max(0.0f, -sd); }
+		if (sd > slop) return;
+		const float d = std::max(0.0f, -sd);
+		if (cn < kMaxClusterPts) { ca[cn] = pa; cb[cn] = pa - n_world * sd; cd[cn++] = d; return; }
+		uint32_t mi = 0u; for (uint32_t k = 1u; k < cn; ++k) if (cd[k] < cd[mi]) mi = k;
+		if (d > cd[mi] + 1.0e-4f) { ca[mi] = pa; cb[mi] = pa - n_world * sd; cd[mi] = d; }
 	};
-	if (convex.record->kind == ShapeKind::ConvexHull) {
+	const ShapeKind ck = convex.record->kind;
+	if (ck == ShapeKind::Cylinder || ck == ShapeKind::TaperedCylinder) {
+		SimdVec3 fv[8], fn = SimdVec3::zero();
+		const uint32_t fc = np_detail::extract_supporting_face_raw(*convex.record, shapes,
+			convex.has_baked_prim ? convex.baked_tf : convex.tf.mat, convex.has_baked_prim || convex.tf.is_rigid,
+			convex.has_baked_prim ? &convex.baked_prim : nullptr, patch_n, fv, 8u, fn);
+		for (uint32_t i = 0u; i < fc; ++i) add_pt(fv[i]);
+		if (cn > 0u) { ContactPatch patch; geom::reduce_manifold_to_4(ca, cb, cd, cn, patch_n, patch); return patch; }
+	}
+	if (convex.has_baked_prim && plane_lf.tf.is_rigid) return geom::collide_convex_plane(convex.baked_prim, convex.baked_tf, pl, plane_lf.tf.rigid);
+	const SimdVec3 deepest = AffineConvexSupport{&convex, &shapes}.as_support()(patch_n);
+	if (SimdVec3::dot(n_world, deepest - p0) > slop) return ContactPatch{};
+	add_pt(deepest);
+	if (ck == ShapeKind::ConvexHull) {
 		const ConvexHull *hull = shapes.hull(convex.record->payload_index);
 		if (!hull || !hull->valid()) return ContactPatch{};
 		const float r = convex.tf.is_rigid ? hull->convex_radius() : 0.0f;
-		const auto verts = hull->vertices();
-		const std::size_t stride = std::max<std::size_t>(1u, (verts.size() + kMaxClusterPts - 1u) / kMaxClusterPts);
-		for (std::size_t i = 0u; i < verts.size(); i += stride) add_pt(convex.tf.mat.transform_point(verts[i]) + patch_n * r);
+		for (const SimdVec3 v : hull->vertices()) add_pt(convex.tf.mat.transform_point(v) + patch_n * r);
 	}
-	if (cn == 0u) add_pt(AffineConvexSupport{&convex, &shapes}.as_support()(patch_n));
-	ContactPatch patch;
-	geom::reduce_manifold_to_4(ca, cb, cd, cn, patch_n, patch);
-	return patch;
+	ContactPatch patch; geom::reduce_manifold_to_4(ca, cb, cd, cn, patch_n, patch); return patch;
 }
 
 [[nodiscard]] ContactPatch collide_convex_leaves(const LeafShape &a, const LeafShape &b, const ShapeStore &shapes, float slop) noexcept {
@@ -547,7 +545,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 	if (is_convex_kind(ka) && is_convex_kind(kb)) {
 		const ContactPatch patch = collide_convex_leaves(a, b, *ctx.shapes, ctx.cfg->contact_slop);
 		if (patch.count > 0u) emit_patch(ctx, a.path.encode(), b.path.encode(), patch, ctx.materials->combine(ctx.mat_a, ctx.mat_b));
-	} else if (is_convex_kind(ka) && is_non_convex_kind(kb)) {
+	} else if (is_convex_kind(ka) && ka != ShapeKind::Plane && is_non_convex_kind(kb)) {
 		np_detail::collide_convex_vs_nonconvex(
 			ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.mat_a, ctx.mat_b,
 			*ctx.shapes, *ctx.materials, *ctx.cfg, *ctx.out,
@@ -555,7 +553,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 			a.world_bounds, a.path.encode(),
 			*b.record, b.tf.mat, b.tf.inv_mat(), b.tf.normal_mat(),
 			b.path.layouts, b.path.children, b.path.depth);
-	} else if (is_non_convex_kind(ka) && is_convex_kind(kb)) {
+	} else if (is_non_convex_kind(ka) && is_convex_kind(kb) && kb != ShapeKind::Plane) {
 		const std::size_t start = ctx.out->size();
 		collide_leaf_pair(b, a, ctx.swapped());
 		for (std::size_t i = start; i < ctx.out->size(); ++i) {
@@ -679,6 +677,29 @@ uint32_t extract_supporting_face_raw(
 			return n;
 		}
 	}
+	if ((kind == ShapeKind::Cylinder || kind == ShapeKind::TaperedCylinder) && max_verts >= 4u) {
+		const SimdVec3 axis_w = SimdVec3(mat.c[1]).normalized_or(SimdVec3::unit_y());
+		const float dp = SimdVec3::dot(axis_w, world_dir);
+		if (std::abs(dp) <= 0.94f) return 0u;
+		const float ys = (dp >= 0.0f) ? 1.0f : -1.0f;
+		const bool tap = (kind == ShapeKind::TaperedCylinder);
+		const float hh = tap ? prim.data.tapered_cylinder.half_height : prim.data.cylinder.half_height;
+		const float rad = tap ? ((ys > 0.0f) ? prim.data.tapered_cylinder.top_radius : prim.data.tapered_cylinder.bottom_radius) : prim.data.cylinder.radius;
+		const float min_r = tap ? std::min(prim.data.tapered_cylinder.top_radius, prim.data.tapered_cylinder.bottom_radius) : rad;
+		const float r_eff = is_rigid ? clampf(tap ? prim.data.tapered_cylinder.convex_radius : prim.data.cylinder.convex_radius, 0.0f, std::min(hh, min_r)) : 0.0f;
+		const float core_r = rad - r_eff;
+		if (core_r <= kEps) return 0u;
+		const uint32_t n = std::min<uint32_t>(max_verts, 8u);
+		const float y = ys * (hh - r_eff), d_ang = (2.0f * static_cast<float>(units::kPi)) / static_cast<float>(n);
+		for (uint32_t i = 0u; i < n; ++i) {
+			const float a = static_cast<float>(i) * d_ang;
+			out_verts[i] = mat.transform_point(SimdVec3(std::cos(a) * core_r, y, -ys * std::sin(a) * core_r));
+		}
+		out_normal = poly_normal(out_verts, n, axis_w * ys);
+		if (SimdVec3::dot(out_normal, world_dir) < 0.0f) { out_normal = -out_normal; std::reverse(out_verts, out_verts + n); }
+		if (is_rigid && r_eff > 0.0f) for (uint32_t i = 0u; i < n; ++i) out_verts[i] += out_normal * r_eff;
+		return n;
+	}
 	return 0u;
 }
 
@@ -699,7 +720,7 @@ void Narrowphase::collide_pair(
 	const SimdMat44 root_b = SimdMat44::from_rotation_translation(bodies.rotations()[pair.slot_b].to_quat_f32(), rel_pos.to_vec3f());
 	const LocalBounds bounds_a = compute_world_bounds(rec_a->local_bounds, root_a);
 	const LocalBounds bounds_b = compute_world_bounds(rec_b->local_bounds, root_b);
-	const bool unb_a = is_unbounded_kind(rec_a->kind), unb_b = is_unbounded_kind(rec_b->kind);
+	const bool unb_a = is_unbounded_shape(shapes, sh_a), unb_b = is_unbounded_shape(shapes, sh_b);
 	if (!unb_a && !unb_b && (!bounds_a.is_valid() || !bounds_b.is_valid() || !pad_bounds(bounds_a, m_config.contact_slop).overlaps(bounds_b))) return;
 
 	const PairCtx ctx{pair.slot_a, pair.slot_b, base_origin, bodies.materials()[pair.slot_a], bodies.materials()[pair.slot_b], &shapes, &materials, &m_config, &out_manifolds};

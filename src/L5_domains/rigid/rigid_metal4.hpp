@@ -118,6 +118,7 @@ private:
 	gpu::BufferHandle m_block_sums{};
 	gpu::BufferHandle m_sorted_bodies{};
 	gpu::BufferHandle m_max_radius_bits{};
+	gpu::BufferHandle m_contact_counts{};
 
 	gpu::PipelineHandle m_pso_clear{};
 	gpu::PipelineHandle m_pso_integrate_hash{};
@@ -125,6 +126,7 @@ private:
 	gpu::PipelineHandle m_pso_scan_blocks{};
 	gpu::PipelineHandle m_pso_scan_add{};
 	gpu::PipelineHandle m_pso_scatter{};
+	gpu::PipelineHandle m_pso_count_contacts{};
 	gpu::PipelineHandle m_pso_jacobi{};
 	gpu::PipelineHandle m_pso_unsort{};
 
@@ -140,6 +142,7 @@ private:
 	std::vector<uint32_t> m_cpu_start;
 	std::vector<uint32_t> m_cpu_end;
 	std::vector<uint32_t> m_cpu_sorted;
+	std::vector<uint32_t> m_cpu_contact_count;
 };
 
 } // namespace boil::rigid

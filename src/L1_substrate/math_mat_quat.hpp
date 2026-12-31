@@ -502,6 +502,9 @@ struct alignas(BOIL_SIMD_ALIGN) SimdMat44 {
 		const SimdVec3 r1 = SimdVec3::cross(col2, col0);
 		const SimdVec3 r2 = SimdVec3::cross(col0, col1);
 		const float det = SimdVec3::dot(col0, r0);
+		if (!std::isfinite(det) || std::abs(det) <= 1.0e-12f) {
+			return identity();
+		}
 		const float inv_det = 1.0f / det;
 		SimdVec4 o0 = (r0 * inv_det).to_vec4(0.0f);
 		SimdVec4 o1 = (r1 * inv_det).to_vec4(0.0f);
@@ -534,6 +537,9 @@ struct alignas(BOIL_SIMD_ALIGN) SimdMat44 {
 		const float t0 = vgetq_lane_f32(c2, 0) * vgetq_lane_f32(c3, 1) - vgetq_lane_f32(c3, 0) * vgetq_lane_f32(c2, 1);
 
 		const float det = s0 * t5 - s1 * t4 + s2 * t3 + s3 * t2 - s4 * t1 + s5 * t0;
+		if (!std::isfinite(det) || std::abs(det) <= 1.0e-12f) {
+			return identity();
+		}
 		const float inv_det = 1.0f / det;
 
 		// Transpose so r[row] = (c0[row], c1[row], c2[row], c3[row]), then shuffle to (c1, c0, c3, c2).

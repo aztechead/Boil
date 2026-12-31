@@ -57,7 +57,7 @@ inline void boil_flush_tile_dirty(
 	uint tid,
 	uint simd_lane,
 	constant BoilTerrainParams &params,
-	device uint *tile_dirty,
+	device atomic_uint *tile_dirty,
 	threadgroup atomic_uint &s_dirty_mask)
 {
 	uint dmask = 0u;
@@ -77,10 +77,10 @@ inline void boil_flush_tile_dirty(
 			const uint tx = group_id.x >> 2u;
 			const uint ty = group_id.y >> 2u;
 			if (tx < params.tiles_x && ty < params.tiles_y) {
-				tile_dirty[ty * params.tiles_x + tx] = 1u;
-				if ((m & 2u) != 0u) { tile_dirty[ty * params.tiles_x + (tx - 1u)] = 1u; }
-				if ((m & 4u) != 0u) { tile_dirty[(ty - 1u) * params.tiles_x + tx] = 1u; }
-				if ((m & 8u) != 0u) { tile_dirty[(ty - 1u) * params.tiles_x + (tx - 1u)] = 1u; }
+				atomic_store_explicit(&tile_dirty[ty * params.tiles_x + tx], 1u, memory_order_relaxed);
+				if ((m & 2u) != 0u) { atomic_store_explicit(&tile_dirty[ty * params.tiles_x + (tx - 1u)], 1u, memory_order_relaxed); }
+				if ((m & 4u) != 0u) { atomic_store_explicit(&tile_dirty[(ty - 1u) * params.tiles_x + tx], 1u, memory_order_relaxed); }
+				if ((m & 8u) != 0u) { atomic_store_explicit(&tile_dirty[(ty - 1u) * params.tiles_x + (tx - 1u)], 1u, memory_order_relaxed); }
 			}
 		}
 	}
@@ -119,7 +119,7 @@ kernel void boil_terrain_shockwave_batch(
 	device const float *heights_in [[buffer(0)]],
 	device float *heights_out [[buffer(1)]],
 	device const BoilGpuCraterCmd *craters [[buffer(2)]],
-	device uint *tile_dirty [[buffer(3)]],
+	device atomic_uint *tile_dirty [[buffer(3)]],
 	constant BoilTerrainParams &params [[buffer(4)]],
 	uint2 gid [[thread_position_in_grid]],
 	uint2 lid [[thread_position_in_threadgroup]],
@@ -200,7 +200,7 @@ kernel void boil_terrain_shockwave_batch(
 kernel void boil_terrain_thermal_erosion(
 	device const float *heights_in [[buffer(0)]],
 	device float *heights_out [[buffer(1)]],
-	device uint *tile_dirty [[buffer(2)]],
+	device atomic_uint *tile_dirty [[buffer(2)]],
 	constant BoilTerrainParams &params [[buffer(3)]],
 	uint2 gid [[thread_position_in_grid]],
 	uint2 lid [[thread_position_in_threadgroup]],
@@ -255,7 +255,7 @@ kernel void boil_terrain_thermal_erosion(
 kernel void boil_terrain_thermal_erosion_2iter(
 	device const float *heights_in [[buffer(0)]],
 	device float *heights_out [[buffer(1)]],
-	device uint *tile_dirty [[buffer(2)]],
+	device atomic_uint *tile_dirty [[buffer(2)]],
 	constant BoilTerrainParams &params [[buffer(3)]],
 	uint2 gid [[thread_position_in_grid]],
 	uint2 lid [[thread_position_in_threadgroup]],

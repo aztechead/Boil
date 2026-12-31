@@ -467,9 +467,9 @@ struct HullLocalSupport {
 	case ShapeKind::Scaled: {
 		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
 		if (!has_valid_scale(s)) return false;
-		return is_uniform_scale(s)
-			? overlaps_sphere_shape_d(rec->decorator.child, shapes, center / s, radius / std::abs(s.x()), depth + 1u)
-			: closest_point_shape_d(h, shapes, center, radius, depth + 1u).hit;
+		if (is_uniform_scale(s)) return overlaps_sphere_shape_d(rec->decorator.child, shapes, center / s, radius / std::abs(s.x()), depth + 1u);
+		if (overlaps_sphere_shape_d(rec->decorator.child, shapes, center / s, 0.0, depth + 1u)) return true;
+		return closest_point_shape_d(h, shapes, center, radius, depth + 1u).hit;
 	}
 	case ShapeKind::Transformed: {
 		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
@@ -488,6 +488,7 @@ struct HullLocalSupport {
 			const SimdDVec3 cc = DQuat::from_quat_f32(ch.rot).inv_rotate(center - SimdDVec3::from_vec3f(ch.pos));
 			bool hit = false;
 			if (is_uniform_scale(s)) hit = overlaps_sphere_shape_d(ch.shape, shapes, cc / s, radius / std::abs(s.x()), depth + 1u);
+			else if (overlaps_sphere_shape_d(ch.shape, shapes, cc / s, 0.0, depth + 1u)) hit = true;
 			else {
 				const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
 				const LocalQueryHit cp = closest_point_shape_d(ch.shape, shapes, cc / s, radius / min_s, depth + 1u);

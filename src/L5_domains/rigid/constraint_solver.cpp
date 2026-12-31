@@ -179,6 +179,10 @@ void setup_slider(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 
 void setup_cone(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e) noexcept {
 	e.point.calculate_constraint_properties(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b));
+	if (!e.desc.enable_limits) {
+		e.angular[0].deactivate();
+		return;
+	}
 	const SimdVec3 axis_a = a.rot.rotate(e.desc.local_axis_a).normalized_or(SimdVec3::unit_x());
 	const SimdVec3 axis_b = b.rot.rotate(e.desc.local_axis_b).normalized_or(SimdVec3::unit_x());
 	const float theta = std::acos(std::clamp(SimdVec3::dot(axis_a, axis_b), -1.0f, 1.0f));
@@ -241,6 +245,7 @@ void solve_core_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry
 		}
 		case ConstraintKind::Cone: {
 			PointConstraintPart::solve_position(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b), baumgarte);
+			if (!e.desc.enable_limits) break;
 			const SimdVec3 axis_a = a.rot.rotate(e.desc.local_axis_a).normalized_or(SimdVec3::unit_x());
 			const SimdVec3 axis_b = b.rot.rotate(e.desc.local_axis_b).normalized_or(SimdVec3::unit_x());
 			const float theta = std::acos(std::clamp(SimdVec3::dot(axis_a, axis_b), -1.0f, 1.0f));
@@ -283,7 +288,12 @@ void solve_velocity_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntr
 
 namespace detail {
 
-LocalSolverBody make_ground_body() noexcept { return LocalSolverBody{}; }
+LocalSolverBody make_ground_body(const SimdVec3 &pos, const SimdQuat &rot) noexcept {
+	LocalSolverBody g{};
+	g.pos = pos;
+	g.rot = rot.normalized_or_identity();
+	return g;
+}
 
 void build_basis(const SimdVec3 &axis, const SimdVec3 &normal_hint, SimdVec3 &out_a, SimdVec3 &out_n1, SimdVec3 &out_n2) noexcept {
 	out_a = axis.normalized_or(SimdVec3::unit_x());
@@ -559,9 +569,9 @@ Result<ConstraintHandle> ConstraintBank::create(const ConstraintDesc &desc) noex
 }
 
 void ConstraintSolver::setup_velocity_constraints(std::span<const LocalSolverBody> bodies, std::span<ConstraintEntry> entries, float dt) noexcept {
-	const LocalSolverBody ground = detail::make_ground_body();
 	for (ConstraintEntry &e : entries) {
 		if (!e.desc.enabled || e.reaction.broken || dt <= 0.0f || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) { e.reset_impulses(); continue; }
+		const LocalSolverBody ground = detail::make_ground_body(e.desc.ground_pos, e.desc.ground_rot);
 		const LocalSolverBody &a = (e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a];
 		const LocalSolverBody &b = (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b];
 		if (!a.is_dynamic() && !b.is_dynamic()) { e.reset_impulses(); continue; }
@@ -583,18 +593,18 @@ void ConstraintSolver::setup_velocity_constraints(std::span<const LocalSolverBod
 }
 
 void ConstraintSolver::warm_start(std::span<LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept {
-	LocalSolverBody ground = detail::make_ground_body();
 	for (ConstraintEntry &e : entries) {
 		if (!e.desc.enabled || e.reaction.broken || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) continue;
+		LocalSolverBody ground = detail::make_ground_body(e.desc.ground_pos, e.desc.ground_rot);
 		warm_start_entry((e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a], (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b], e);
 	}
 }
 
 void ConstraintSolver::solve_velocity(std::span<LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept {
-	LocalSolverBody ground = detail::make_ground_body();
 	for (uint32_t iter = 0u; iter < iterations; ++iter) {
 		for (ConstraintEntry &e : entries) {
 			if (!e.desc.enabled || e.reaction.broken || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) continue;
+			LocalSolverBody ground = detail::make_ground_body(e.desc.ground_pos, e.desc.ground_rot);
 			solve_velocity_entry((e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a], (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b], e);
 		}
 	}
@@ -604,10 +614,10 @@ void ConstraintSolver::solve_velocity(std::span<LocalSolverBody> bodies, std::sp
 }
 
 void ConstraintSolver::solve_position(std::span<LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, float baumgarte) noexcept {
-	LocalSolverBody ground = detail::make_ground_body();
 	for (uint32_t iter = 0u; iter < iterations; ++iter) {
 		for (ConstraintEntry &e : entries) {
 			if (!e.desc.enabled || e.reaction.broken || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) continue;
+			LocalSolverBody ground = detail::make_ground_body(e.desc.ground_pos, e.desc.ground_rot);
 			LocalSolverBody &a = (e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a];
 			LocalSolverBody &b = (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b];
 			if (a.is_dynamic() || b.is_dynamic()) solve_core_position(a, b, e, baumgarte);
@@ -623,9 +633,13 @@ uint32_t ConstraintSolver::check_breakage(std::span<ConstraintEntry> entries, fl
 		if (!e.desc.enabled || e.reaction.broken) continue;
 		update_reaction(e);
 		if (e.reaction.linear_impulse * inv_dt > e.desc.break_force || e.reaction.angular_impulse * inv_dt > e.desc.break_torque) {
+			const float peak_lin = e.reaction.linear_impulse;
+			const float peak_ang = e.reaction.angular_impulse;
 			e.reaction.broken = true;
 			e.desc.enabled = false;
 			e.reset_impulses();
+			e.reaction.linear_impulse = peak_lin;
+			e.reaction.angular_impulse = peak_ang;
 			(void)out_broken_handles.try_push_back(e.handle);
 			++broken_count;
 		}

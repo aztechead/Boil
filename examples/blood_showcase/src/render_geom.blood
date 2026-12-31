@@ -1,0 +1,168 @@
+namespace blood_showcase
+
+pub fn tri_solid(mut out: Vec<ui.engine.TriInst>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ink: ui.Color) {
+    out.push(ui.engine.tri_solid(ax, ay, bx, by, cx, cy, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+pub fn tri_grad(mut out: Vec<ui.engine.TriInst>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ca: ui.Color, cb: ui.Color, cc: ui.Color) {
+    out.push(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ca, cb, cc, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+pub fn tri_quad(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    tri_solid(mut out, x0, y0, x1, y0, x1, y1, ink)
+    tri_solid(mut out, x0, y0, x1, y1, x0, y1, ink)
+}
+
+pub fn tri_quad_vgrad(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, top: ui.Color, bot: ui.Color) {
+    tri_grad(mut out, x0, y0, x1, y0, x1, y1, top, top, bot)
+    tri_grad(mut out, x0, y0, x1, y1, x0, y1, top, bot, bot)
+}
+
+pub fn tri_line(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ink: ui.Color) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.001 { return }
+    let nx = (-dy / len) * (w * 0.5)
+    let ny = (dx / len) * (w * 0.5)
+    tri_solid(mut out, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, ink)
+    tri_solid(mut out, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, ink)
+}
+
+pub fn tri_rect_outline(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ink: ui.Color) {
+    tri_line(mut out, x0, y0, x1, y0, w, ink)
+    tri_line(mut out, x1, y0, x1, y1, w, ink)
+    tri_line(mut out, x1, y1, x0, y1, w, ink)
+    tri_line(mut out, x0, y1, x0, y0, w, ink)
+}
+
+pub fn tri_rot_box(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, hw: f32, hh: f32, ang_rad: f32, fill: ui.Color, edge: ui.Color) {
+    let c = std.f32.cos(-ang_rad)
+    let s = std.f32.sin(-ang_rad)
+    let ux = c * hw
+    let uy = s * hw
+    let vx = -s * hh
+    let vy = c * hh
+    let p0x = cx - ux - vx
+    let p0y = cy - uy - vy
+    let p1x = cx + ux - vx
+    let p1y = cy + uy - vy
+    let p2x = cx + ux + vx
+    let p2y = cy + uy + vy
+    let p3x = cx - ux + vx
+    let p3y = cy - uy + vy
+    tri_solid(mut out, p0x, p0y, p1x, p1y, p2x, p2y, fill)
+    tri_solid(mut out, p0x, p0y, p2x, p2y, p3x, p3y, fill)
+    tri_line(mut out, p0x, p0y, p1x, p1y, 1.3, edge)
+    tri_line(mut out, p1x, p1y, p2x, p2y, 1.3, edge)
+    tri_line(mut out, p2x, p2y, p3x, p3y, 1.3, edge)
+    tri_line(mut out, p3x, p3y, p0x, p0y, 1.3, edge)
+}
+
+pub fn tri_disc(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, fill: ui.Color, segs: i64) {
+    let step = TWO_PI_F / segs.to_f32()
+    let i: i64 = 0i64
+    while i < segs {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1i64).to_f32() * step
+        tri_solid(
+            mut out,
+            cx, cy,
+            cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r,
+            cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r,
+            fill,
+        )
+        i = i + 1i64
+    }
+}
+
+pub fn tri_ring(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, w: f32, ink: ui.Color, segs: i64) {
+    let step = TWO_PI_F / segs.to_f32()
+    let i: i64 = 0i64
+    while i < segs {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1i64).to_f32() * step
+        tri_line(
+            mut out,
+            cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r,
+            cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r,
+            w, ink,
+        )
+        i = i + 1i64
+    }
+}
+
+pub fn tri_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, hh: f32, r: f32, ang_rad: f32, fill: ui.Color, rim: ui.Color) {
+    // Local Y axis of capsule rotated by ang_rad around Z (screen Y flipped -> -ang_rad).
+    let sx = std.f32.sin(ang_rad)
+    let cy_v = std.f32.cos(ang_rad)
+    let ax = cx + sx * hh
+    let ay = cy - cy_v * hh
+    let bx = cx - sx * hh
+    let by = cy + cy_v * hh
+    tri_line(mut out, ax, ay, bx, by, r * 2.0, fill)
+    tri_disc(mut out, ax, ay, r, fill, 10i64)
+    tri_disc(mut out, bx, by, r, fill, 10i64)
+    tri_ring(mut out, ax, ay, r, 1.0, rim, 10i64)
+    tri_ring(mut out, bx, by, r, 1.0, rim, 10i64)
+}
+
+pub fn tri_grid(mut out: Vec<ui.engine.TriInst>, w: f32, h: f32, step: f32) {
+    let col = ui.Color.srgb(28u8, 36u8, 52u8, 0.72)
+    let x = step
+    while x < w {
+        tri_line(mut out, x, 0.0, x, h, 1.0, col)
+        x = x + step
+    }
+    let y = step
+    while y < h {
+        tri_line(mut out, 0.0, y, w, y, 1.0, col)
+        y = y + step
+    }
+}
+
+pub fn tri_gear(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, ang: f32, teeth: i64, fill: ui.Color, rim: ui.Color) {
+    tri_disc(mut out, cx, cy, r * 0.90, fill, 20i64)
+    let step = TWO_PI_F / teeth.to_f32()
+    let i: i64 = 0i64
+    while i < teeth {
+        let a = i.to_f32() * step - ang
+        let tx = cx + std.f32.cos(a) * r
+        let ty = cy + std.f32.sin(a) * r
+        tri_rot_box(mut out, tx, ty, r * 0.14, r * 0.10, -a, rim, rim)
+        i = i + 1i64
+    }
+    tri_ring(mut out, cx, cy, r * 0.90, 1.6, rim, 20i64)
+    // Spoke line so spin & counter-rotation are unmistakable!
+    let spx = cx + std.f32.cos(-ang) * (r * 0.78)
+    let spy = cy + std.f32.sin(-ang) * (r * 0.78)
+    tri_line(mut out, cx, cy, spx, spy, 2.8, ui.Color.srgb(255u8, 240u8, 175u8, 1.0))
+    tri_disc(mut out, cx, cy, r * 0.18, ui.Color.srgb(16u8, 22u8, 32u8, 1.0), 10i64)
+}
+
+pub fn tri_sparkline(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, w: f32, h: f32, vals: [f32]) {
+    tri_quad(mut out, x0, y0, x0 + w, y0 + h, ui.Color.srgb(12u8, 16u8, 24u8, 0.88))
+    tri_rect_outline(mut out, x0, y0, x0 + w, y0 + h, 1.2, ui.Color.srgb(68u8, 92u8, 130u8, 0.9))
+    let n = vals.len
+    if n < 2u64 { return }
+    let vmax: f32 = 100.0
+    let i: u64 = 0u64
+    while i < n {
+        if vals[i] > vmax { vmax = vals[i] }
+        i = i + 1u64
+    }
+    let dx = w / (n - 1u64).to_f32()
+    let line_c = ui.Color.srgb(88u8, 236u8, 168u8, 1.0)
+    let fill_c = ui.Color.srgb(36u8, 148u8, 118u8, 0.28)
+    i = 0u64
+    while i + 1u64 < n {
+        let px0 = x0 + i.to_f32() * dx
+        let px1 = x0 + (i + 1u64).to_f32() * dx
+        let py0 = y0 + h - (vals[i] / vmax) * (h - 6.0) - 3.0
+        let py1 = y0 + h - (vals[i + 1u64] / vmax) * (h - 6.0) - 3.0
+        tri_solid(mut out, px0, py0, px1, py1, px1, y0 + h - 1.0, fill_c)
+        tri_solid(mut out, px0, py0, px1, y0 + h - 1.0, px0, y0 + h - 1.0, fill_c)
+        tri_line(mut out, px0, py0, px1, py1, 2.0, line_c)
+        i = i + 1u64
+    }
+}

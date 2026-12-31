@@ -328,12 +328,19 @@ CraterResult DeformableTerrain::apply_impact(
 	const uint64_t initial_rev = hf.revision();
 	result.new_revision = initial_rev;
 
+	constexpr float kMinImpactSpeedMs = 0.75f;
 	if (!is_finite_params(m_params) ||
 	    !event.world_point.is_finite() ||
 	    !std::isfinite(event.kinetic_energy) ||
+	    !std::isfinite(event.normal_impulse) ||
 	    !std::isfinite(event.footprint_radius) ||
 	    event.kinetic_energy < m_params.energy_threshold_j ||
 	    event.kinetic_energy <= 0.0f) {
+		return result;
+	}
+	// Reject micro-settling jitter from heavy resting boulders (v_impact = 2 * KE / J < 0.75 m/s).
+	if (event.normal_impulse > 0.0f &&
+	    (2.0f * event.kinetic_energy) < (kMinImpactSpeedMs * event.normal_impulse)) {
 		return result;
 	}
 

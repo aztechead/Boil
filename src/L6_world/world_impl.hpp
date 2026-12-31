@@ -23,11 +23,14 @@
 #include "L4_spatial/space_broadphase.hpp"
 #include "L4_spatial/spatial_types.hpp"
 #include "L5_actors/character/character_controller.hpp"
+#include "L5_actors/ragdoll/ragdoll_rig.hpp"
+#include "L5_actors/vehicle/vehicle_controller.hpp"
 #include "L5_domains/fluid/air_solver.hpp"
 #include "L5_domains/fluid/water_solver.hpp"
 #include "L5_domains/rigid/constraint_solver.hpp"
 #include "L5_domains/rigid/contact_solver.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
+#include "L5_domains/soft/hair_sim.hpp"
 #include "L5_domains/soft/soft_body.hpp"
 #include "L5_domains/terrain/deformable_terrain.hpp"
 #include "L6_world/persistent_islands.hpp"
@@ -49,6 +52,7 @@ struct TerrainEntry {
 	ShapeHandle shape = ShapeHandle::invalid();
 	ShapeHandle sdf_shape = ShapeHandle::invalid();
 	BodyHandle body = BodyHandle::invalid();
+	BodyHandle sdf_body = BodyHandle::invalid();
 	uint32_t hf_payload = kInvalidIndex;
 	uint32_t sdf_payload = kInvalidIndex;
 	matter::SpacePos origin = matter::SpacePos::origin();
@@ -62,11 +66,28 @@ struct JointMeta {
 	ConstraintHandle handle = ConstraintHandle::invalid();
 	BodyHandle body_a = BodyHandle::invalid();
 	BodyHandle body_b = BodyHandle::invalid();
+	matter::SpacePos world_anchor = matter::SpacePos::origin();
+	bool has_world_anchor = false;
+	matter::SpacePos fixed_point_a = matter::SpacePos::origin();
+	matter::SpacePos fixed_point_b = matter::SpacePos::origin();
+	bool has_fixed_points = false;
 };
 
 struct AeroSurfaceMeta {
 	uint32_t index = kInvalidIndex;
 	BodyHandle body = BodyHandle::invalid();
+};
+
+struct FrameBodyAttach {
+	BodyHandle body = BodyHandle::invalid();
+	FrameHandle frame = FrameHandle::invalid();
+	matter::SpacePos local_pos = matter::SpacePos::origin();
+	math::DQuat local_rot = math::DQuat::identity();
+};
+
+struct RagdollEntry {
+	actors::RagdollRig rig{};
+	core::AlignedBuffer<ConstraintHandle> joints;
 };
 
 struct IslandScratch {
@@ -121,9 +142,14 @@ struct WorldCore {
 	core::SlotMap<FluidHandle, fluid::WaterSolver> waters;
 	fluid::AirSolver air;
 	bool has_atmosphere = false;
+	bool user_wrenches_snapshotted = false;
 	core::AlignedBuffer<AeroSurfaceMeta> aero_meta;
 	core::SlotMap<SoftBodyHandle, soft::SoftBodySim> soft_bodies;
+	core::SlotMap<HairHandle, soft::HairSim> hairs;
 	actors::CharacterSystem characters;
+	core::SlotMap<VehicleHandle, actors::VehicleController> vehicles;
+	core::SlotMap<RagdollHandle, RagdollEntry> ragdolls;
+	core::AlignedBuffer<FrameBodyAttach> frame_attachments;
 
 	IslandBuilder islands;
 	IslandBuildConfig island_config{};
@@ -143,10 +169,16 @@ struct WorldCore {
 	core::AlignedBuffer<uint32_t> scratch_ccd_slots;
 	core::AlignedBuffer<uint32_t> scratch_ccd_candidates;
 	core::AlignedBuffer<spatial::CcdHit> scratch_ccd_hits;
+	core::AlignedBuffer<math::SimdDVec3> scratch_ccd_swept_vels;
 	core::AlignedBuffer<matter::ImpactEvent> scratch_ccd_impacts;
 	core::AlignedBuffer<matter::FluidWrench, 16> scratch_wrenches;
 	core::AlignedBuffer<matter::DirtyTerrainRegion> scratch_dirty_terrain;
 	core::AlignedBuffer<ConstraintHandle> scratch_broken_joints;
+	core::AlignedBuffer<math::SimdDVec3> scratch_user_forces;
+	core::AlignedBuffer<math::SimdDVec3> scratch_user_torques;
+	core::AlignedBuffer<math::SimdDVec3> scratch_verlet_grav;
+	core::AlignedBuffer<uint8_t> scratch_free_body_flags;
+	core::AlignedBuffer<uint8_t> scratch_ground_joint_flags;
 	std::vector<matter::ImpactEvent> scratch_impacts;
 	std::vector<IslandScratch> scratch_island_work;
 
@@ -211,21 +243,38 @@ struct WorldCore {
 [[nodiscard]] Result<WorldCore *> create_world_core(const WorldDesc &desc) noexcept;
 void destroy_world_core(WorldCore *core) noexcept;
 
+[[nodiscard]] bool is_body_shape_unbounded(const WorldCore &core, uint32_t slot) noexcept;
+void wake_dynamic_in_bounds(WorldCore &core, const spatial::SpaceBounds &bounds, double pad = 0.05) noexcept;
 void rebind_terrain_entry(WorldCore &core, TerrainHandle handle, TerrainEntry &entry) noexcept;
 [[nodiscard]] spatial::SpaceBounds compute_body_space_bounds(const WorldCore &core, uint32_t slot) noexcept;
 void sync_single_body_bounds(WorldCore &core, uint32_t slot) noexcept;
+void sync_active_body_bounds(WorldCore &core) noexcept;
 void sync_all_body_bounds(WorldCore &core) noexcept;
 
 [[nodiscard]] Result<FrameHandle> core_create_frame(WorldCore &core, const FrameDesc &desc) noexcept;
+Result<void> core_destroy_frame(WorldCore &core, FrameHandle frame) noexcept;
+[[nodiscard]] Result<FrameWorldStateReport> core_get_frame_world_state(const WorldCore &core, FrameHandle frame) noexcept;
+Result<void> core_set_frame_kinematics(
+	WorldCore &core, FrameHandle frame, Vec3d vel, Vec3d acc, Vec3d omega, Vec3d alpha) noexcept;
 [[nodiscard]] Result<uint32_t> core_add_gravity_source(WorldCore &core, const GravitySourceDesc &src) noexcept;
 [[nodiscard]] Result<MaterialId> core_register_material(WorldCore &core, const MaterialDesc &desc) noexcept;
 
+[[nodiscard]] Result<ShapeHandle> core_create_tapered_capsule(
+	WorldCore &core, float half_height, float top_radius, float bottom_radius) noexcept;
+[[nodiscard]] Result<ShapeHandle> core_create_tapered_cylinder(
+	WorldCore &core, float half_height, float top_radius, float bottom_radius, float convex_radius) noexcept;
 [[nodiscard]] Result<ShapeHandle> core_create_convex_hull(
 	WorldCore &core, std::span<const Vec3f> points, float convex_radius) noexcept;
 [[nodiscard]] Result<ShapeHandle> core_create_triangle_mesh(
 	WorldCore &core, std::span<const Vec3f> vertices, std::span<const uint32_t> indices, MaterialId material) noexcept;
 [[nodiscard]] Result<ShapeHandle> core_create_compound(
 	WorldCore &core, std::span<const CompoundChildDesc> children) noexcept;
+[[nodiscard]] Result<ShapeHandle> core_create_scaled_shape(WorldCore &core, ShapeHandle child, Vec3f scale) noexcept;
+[[nodiscard]] Result<ShapeHandle> core_create_transformed_shape(
+	WorldCore &core, ShapeHandle child, Vec3f local_pos, Quatf local_rot) noexcept;
+[[nodiscard]] Result<ShapeHandle> core_create_offset_com_shape(
+	WorldCore &core, ShapeHandle child, Vec3f com_offset) noexcept;
+bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept;
 
 [[nodiscard]] Result<BodyHandle> core_create_body(WorldCore &core, const BodyDesc &desc) noexcept;
 [[nodiscard]] Result<void> core_create_bodies_batch(
@@ -233,9 +282,13 @@ void sync_all_body_bounds(WorldCore &core) noexcept;
 bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept;
 [[nodiscard]] Result<void> core_set_body_pose(
 	WorldCore &core, BodyHandle body, const WorldPose &pose, bool activate) noexcept;
+[[nodiscard]] Result<void> core_set_body_velocity(
+	WorldCore &core, BodyHandle body, Vec3d linear, Vec3d angular, bool activate) noexcept;
 
 [[nodiscard]] Result<ConstraintHandle> core_create_joint(WorldCore &core, const JointDesc &desc) noexcept;
 bool core_destroy_joint(WorldCore &core, ConstraintHandle joint) noexcept;
+[[nodiscard]] bool core_is_joint_broken(const WorldCore &core, ConstraintHandle joint) noexcept;
+[[nodiscard]] Result<JointReactionReport> core_get_joint_reaction(const WorldCore &core, ConstraintHandle joint) noexcept;
 
 [[nodiscard]] Result<TerrainHandle> core_create_terrain(WorldCore &core, const TerrainDesc &desc) noexcept;
 [[nodiscard]] Result<CraterReport> core_apply_terrain_crater(
@@ -244,14 +297,53 @@ bool core_destroy_joint(WorldCore &core, ConstraintHandle joint) noexcept;
 	WorldCore &core, TerrainHandle terrain, const WorldPos &start, const WorldPos &end, float radius) noexcept;
 [[nodiscard]] Result<float> core_sample_terrain_height(
 	const WorldCore &core, TerrainHandle terrain, double world_x, double world_z) noexcept;
+[[nodiscard]] Result<double> core_sample_terrain_height_pos(
+	const WorldCore &core, TerrainHandle terrain, const WorldPos &world_pos) noexcept;
 
 [[nodiscard]] Result<FluidHandle> core_create_water_volume(WorldCore &core, const WaterDesc &desc) noexcept;
 [[nodiscard]] Result<void> core_set_atmosphere(WorldCore &core, const AtmosphereDesc &desc) noexcept;
+[[nodiscard]] Result<void> core_set_ambient_wind(WorldCore &core, Vec3f ambient_wind) noexcept;
 [[nodiscard]] Result<void> core_add_aero_surface(WorldCore &core, const AeroSurfaceDesc &surface) noexcept;
 
 [[nodiscard]] Result<SoftBodyHandle> core_create_cloth_grid(
-	WorldCore &core, const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass, bool pin_top_corners) noexcept;
+	WorldCore &core, const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass,
+	bool pin_top_corners, bool horizontal_xz = false) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_floor(WorldCore &core, SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
+[[nodiscard]] Result<void> core_pin_soft_body_vertex(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance) noexcept;
+[[nodiscard]] Result<uint32_t> core_get_soft_body_vertices(
+	const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_local_pos) noexcept;
+[[nodiscard]] Result<void> core_apply_soft_body_impulse(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, Vec3f impulse) noexcept;
+bool core_destroy_soft_body(WorldCore &core, SoftBodyHandle sb) noexcept;
+
+[[nodiscard]] Result<HairHandle> core_create_hair(WorldCore &core, const HairDesc &desc) noexcept;
+[[nodiscard]] Result<void> core_set_hair_head_collider(
+	WorldCore &core, HairHandle hair, Vec3f local_center, float radius) noexcept;
+[[nodiscard]] Result<uint32_t> core_get_hair_vertices(
+	const WorldCore &core, HairHandle hair, std::span<Vec3f> out_local_pos) noexcept;
+bool core_destroy_hair(WorldCore &core, HairHandle hair) noexcept;
+
 [[nodiscard]] Result<CharacterHandle> core_create_character(WorldCore &core, const CharacterDesc &desc) noexcept;
+[[nodiscard]] Result<void> core_set_character_horizontal_velocity(
+	WorldCore &core, CharacterHandle ch, Vec3d velocity) noexcept;
+[[nodiscard]] Result<void> core_jump_character(WorldCore &core, CharacterHandle ch, double jump_speed) noexcept;
+[[nodiscard]] Result<CharacterStateReport> core_get_character_state(const WorldCore &core, CharacterHandle ch) noexcept;
+bool core_destroy_character(WorldCore &core, CharacterHandle ch) noexcept;
+
+[[nodiscard]] Result<VehicleHandle> core_create_vehicle(
+	WorldCore &core, const VehicleDesc &desc, std::span<const WheelDesc> wheels) noexcept;
+[[nodiscard]] Result<void> core_set_vehicle_input(
+	WorldCore &core, VehicleHandle vehicle, const VehicleInputDesc &input) noexcept;
+[[nodiscard]] Result<uint32_t> core_get_vehicle_wheels(
+	const WorldCore &core, VehicleHandle vehicle, std::span<WheelStateReport> out_states) noexcept;
+bool core_destroy_vehicle(WorldCore &core, VehicleHandle vehicle) noexcept;
+
+[[nodiscard]] Result<RagdollHandle> core_create_ragdoll_humanoid_16(
+	WorldCore &core, const RagdollDesc &desc) noexcept;
+[[nodiscard]] Result<uint32_t> core_get_ragdoll_bones(
+	const WorldCore &core, RagdollHandle ragdoll, std::span<BodyHandle> out_bodies) noexcept;
+bool core_destroy_ragdoll(WorldCore &core, RagdollHandle ragdoll) noexcept;
 
 [[nodiscard]] RayHitReport core_ray_cast(
 	const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter) noexcept;

@@ -17,6 +17,7 @@ using bp_detail::MapSlot;
 using bp_detail::Sector;
 using bp_detail::SectorMap;
 using bp_detail::TlasNode;
+using bp_detail::is_unbounded_bounds;
 using bp_detail::is_valid_finite_bounds;
 using bp_detail::kDynamicSahBloatThreshold;
 using bp_detail::layer_bit;
@@ -45,15 +46,20 @@ using bp_detail::to_padded_local_bounds;
 	return h ^ splitmix64(static_cast<uint64_t>(sz) + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u));
 }
 
-void recompute_summary(std::span<const ItemEntry> items, SpaceBounds &out_bounds, CollisionMask &out_mask) noexcept {
+void recompute_summary(
+	std::span<const ItemEntry> items, SpaceBounds &out_bounds, CollisionMask &out_mask,
+	bool *out_has_unbounded = nullptr) noexcept {
 	SpaceBounds exact = SpaceBounds::empty();
 	CollisionMask mask_or = 0ull;
+	bool has_unb = false;
 	for (const ItemEntry &e : items) {
-		exact.expand_to_include(e.bounds);
+		if (e.is_unbounded != 0u) has_unb = true;
+		else exact.expand_to_include(e.bounds);
 		mask_or |= layer_bit(e.layer);
 	}
 	out_bounds = exact;
 	out_mask = mask_or;
+	if (out_has_unbounded != nullptr) *out_has_unbounded = has_unb;
 }
 
 [[nodiscard]] inline int64_t sector_coord(const Sector &s, uint32_t axis) noexcept {
@@ -143,6 +149,7 @@ void SpaceBroadphase::TreeLayer::clear() noexcept {
 	overflow.clear();
 	overflow_bounds = SpaceBounds::empty();
 	overflow_layer_bits_or = 0ull;
+	overflow_has_unbounded = false;
 	tlas_needs_rebuild = tlas_needs_refit = overflow_dirty = false;
 }
 
@@ -240,7 +247,7 @@ void SpaceBroadphase::TreeLayer::build_tlas() noexcept {
 bool SpaceBroadphase::TreeLayer::flush() noexcept {
 	bool did_rebuild = false;
 	if (overflow_dirty) {
-		recompute_summary(overflow.span(), overflow_bounds, overflow_layer_bits_or);
+		recompute_summary(overflow.span(), overflow_bounds, overflow_layer_bits_or, &overflow_has_unbounded);
 		overflow_dirty = false;
 		did_rebuild = true;
 	}
@@ -391,19 +398,20 @@ void SpaceBroadphase::remove_body(uint32_t slot) noexcept {
 
 void SpaceBroadphase::update_body(
 	uint32_t slot, const SpaceBounds &bounds, bool is_static,
-	CollisionLayer layer, CollisionMask mask, bool is_kinematic) noexcept {
-	update_body_impl(slot, bounds, is_static, layer, mask, is_kinematic, 0u);
+	CollisionLayer layer, CollisionMask mask, bool is_kinematic, bool is_unbounded) noexcept {
+	update_body_impl(slot, bounds, is_static, layer, mask, is_kinematic, 0u, is_unbounded);
 }
 
 void SpaceBroadphase::update_body_impl(
 	uint32_t slot, const SpaceBounds &bounds, bool is_static, CollisionLayer layer,
-	CollisionMask mask, bool is_kinematic, uint32_t gen) noexcept {
-	if (!is_valid_finite_bounds(bounds)) {
+	CollisionMask mask, bool is_kinematic, uint32_t gen, bool is_unbounded) noexcept {
+	const bool unbounded = is_unbounded || is_unbounded_bounds(bounds);
+	if (!unbounded && !is_valid_finite_bounds(bounds)) {
 		remove_body(slot);
 		return;
 	}
 	if (m_static == nullptr || m_dynamic == nullptr) return;
-	SpaceBounds cb = bounds;
+	SpaceBounds cb = (unbounded && !bounds.center.is_finite()) ? SpaceBounds::empty() : bounds;
 	cb.center.canonicalize();
 	const bool kin = !is_static && is_kinematic;
 	if (slot >= m_records.size() &&
@@ -412,19 +420,21 @@ void SpaceBroadphase::update_body_impl(
 	}
 
 	auto write_entry = [&](ItemEntry &e) noexcept {
-		e.bounds = cb; e.layer = layer; e.mask = mask; e.handle_generation = gen; e.is_kinematic = static_cast<uint8_t>(kin);
+		e.bounds = cb; e.layer = layer; e.mask = mask; e.handle_generation = gen;
+		e.is_kinematic = static_cast<uint8_t>(kin); e.is_unbounded = static_cast<uint8_t>(unbounded);
 	};
 	auto write_record = [&](BodyRecord &r, const SectorKey &k, uint32_t li, bool ovf) noexcept {
 		r.bounds = cb; r.sector_key = k; r.mask = mask; r.local_index = li; r.handle_generation = gen;
 		r.layer = layer; r.in_use = 1u; r.is_static = static_cast<uint8_t>(is_static);
 		r.is_kinematic = static_cast<uint8_t>(kin); r.in_overflow = static_cast<uint8_t>(ovf);
+		r.is_unbounded = static_cast<uint8_t>(unbounded);
 	};
 
 	BodyRecord &rec = m_records[slot];
 	TreeLayer *dst = is_static ? m_static : m_dynamic;
 	if (rec.in_use != 0u && rec.is_static == static_cast<uint8_t>(is_static) &&
-	    rec.is_kinematic == static_cast<uint8_t>(kin) && rec.layer == layer && rec.mask == mask &&
-	    same_bounds(rec.bounds, cb)) {
+	    rec.is_kinematic == static_cast<uint8_t>(kin) && rec.is_unbounded == static_cast<uint8_t>(unbounded) &&
+	    rec.layer == layer && rec.mask == mask && same_bounds(rec.bounds, cb)) {
 		if (gen != 0u && rec.handle_generation != gen) {
 			rec.handle_generation = gen;
 			if (rec.in_overflow != 0u) {
@@ -437,7 +447,7 @@ void SpaceBroadphase::update_body_impl(
 		return;
 	}
 
-	const bool want_ovf = is_overflow_bounds(cb);
+	const bool want_ovf = unbounded || is_overflow_bounds(cb);
 	const SectorKey key{cb.center.cx, cb.center.cy, cb.center.cz};
 	if (rec.in_use != 0u && rec.is_static == static_cast<uint8_t>(is_static)) {
 		if (rec.in_overflow != 0u && want_ovf) {
@@ -467,7 +477,7 @@ void SpaceBroadphase::update_body_impl(
 	}
 
 	if (rec.in_use != 0u) remove_body(slot);
-	ItemEntry entry{cb, mask, slot, gen, layer, static_cast<uint8_t>(kin)};
+	ItemEntry entry{cb, mask, slot, gen, layer, static_cast<uint8_t>(kin), static_cast<uint8_t>(unbounded)};
 	uint32_t local_idx = kInvalidIndex;
 	if (want_ovf) {
 		local_idx = static_cast<uint32_t>(dst->overflow.size());
@@ -508,7 +518,7 @@ void SpaceBroadphase::sync_from_body_store(const matter::BodyStore &bodies, std:
 		const uint32_t slot = static_cast<uint32_t>(i);
 		update_body_impl(slot, bounds[i], mts[i] == static_cast<uint8_t>(matter::MotionType::Static),
 			layers[i], masks[i], mts[i] == static_cast<uint8_t>(matter::MotionType::Kinematic),
-			bodies.handle_at_slot(slot).generation);
+			bodies.handle_at_slot(slot).generation, false);
 	}
 	for (std::size_t i = count; i < m_records.size(); ++i) {
 		if (m_records[i].in_use != 0u) remove_body(static_cast<uint32_t>(i));

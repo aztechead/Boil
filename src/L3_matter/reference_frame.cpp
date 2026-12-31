@@ -239,6 +239,43 @@ Result<void> ReferenceFrameTree::set_local_kinematics(
 	return Result<void>::success();
 }
 
+Result<void> ReferenceFrameTree::set_frame_kinematics(
+	FrameHandle frame,
+	const math::SimdDVec3 &vel,
+	const math::SimdDVec3 &acc,
+	const math::SimdDVec3 &omega,
+	const math::SimdDVec3 &alpha) noexcept {
+	FrameNode *node = m_frames.find(frame);
+	if (node == nullptr) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!vel.is_finite() || !acc.is_finite() || !omega.is_finite() || !alpha.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	node->local_velocity = vel;
+	node->local_accel = acc;
+	node->local_angular_vel = omega;
+	node->local_angular_accel = alpha;
+	return Result<void>::success();
+}
+
+Result<void> ReferenceFrameTree::set_frame_local_pose(
+	FrameHandle frame,
+	const SpacePos &origin,
+	const math::DQuat &orientation) noexcept {
+	FrameNode *node = m_frames.find(frame);
+	if (node == nullptr) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!origin.is_finite() || !orientation.is_finite() || orientation.length_sq() <= kMinQuatLengthSq) {
+		return ErrorCode::InvalidArgument;
+	}
+	node->local_origin = origin;
+	node->local_origin.canonicalize();
+	node->local_orientation = orientation.normalized();
+	return Result<void>::success();
+}
+
 Result<void> ReferenceFrameTree::advance_frames(double dt) noexcept {
 	if (!std::isfinite(dt)) {
 		return ErrorCode::InvalidArgument;

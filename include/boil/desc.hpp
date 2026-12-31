@@ -61,6 +61,15 @@ struct FrameDesc {
 	Vec3d local_angular_acceleration{};
 };
 
+struct FrameWorldStateReport {
+	WorldPos origin{};
+	Vec3d velocity{};
+	Vec3d acceleration{};
+	Quatd orientation = Quatd::identity();
+	Vec3d angular_velocity_local{};
+	Vec3d angular_acceleration_local{};
+};
+
 struct GravitySourceDesc {
 	WorldPos center{};
 	double mu_gm = 0.0;
@@ -171,6 +180,33 @@ struct JointDesc {
 	float break_torque = 1.0e30f;
 	uint8_t dof_locked_mask = 0x3Fu;
 	bool has_limits = false;
+	// World-space anchor for ground-anchored joints (body_a or body_b invalid)
+	WorldPos world_anchor{};
+	bool has_world_anchor = false;
+	// World-space pulley sheaves (Pulley joint)
+	WorldPos fixed_point_a{};
+	WorldPos fixed_point_b{};
+	bool has_fixed_points = false;
+	// Path joint local segment / arc endpoints
+	Vec3f path_p0{};
+	Vec3f path_p1{};
+	bool path_is_arc = false;
+	// Optional per-axis SixDof limits (when dof_limited_mask != 0)
+	uint8_t dof_limited_mask = 0u;
+	float dof_min[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+	float dof_max[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+	// Optional secondary motor (SwingTwist swing / SixDof angular)
+	JointMotorMode secondary_motor_mode = JointMotorMode::Off;
+	float secondary_motor_target = 0.0f;
+	float secondary_motor_kp = 0.0f;
+	float secondary_motor_kd = 0.0f;
+	float secondary_motor_max_effort = 1.0e20f;
+};
+
+struct JointReactionReport {
+	float linear_impulse = 0.0f;
+	float angular_impulse = 0.0f;
+	bool broken = false;
 };
 
 struct CompoundChildDesc {
@@ -253,6 +289,90 @@ struct CharacterDesc {
 	float push_strength = 100.0f;
 	CollisionLayer layer = kDefaultLayer;
 	CollisionMask collision_mask = kAllLayersMask;
+	Vec3f up = Vec3f{0.0f, 1.0f, 0.0f};
+	bool apply_gravity = true;
+};
+
+enum class CharacterGroundState : uint8_t {
+	OnGround = 0,
+	OnSteepGround = 1,
+	NotSupported = 2,
+	InAir = 3,
+};
+
+struct CharacterStateReport {
+	WorldPos position{};
+	Vec3d velocity{};
+	Vec3f ground_normal = Vec3f{0.0f, 1.0f, 0.0f};
+	CharacterGroundState ground_state = CharacterGroundState::InAir;
+	BodyHandle support_body = BodyHandle::invalid();
+	bool walked_stairs = false;
+};
+
+enum class VehicleKind : uint8_t {
+	Wheeled = 0,
+	Tracked = 1,
+	Motorcycle = 2,
+};
+
+struct WheelDesc {
+	Vec3f local_attach{};
+	Vec3f suspension_dir = Vec3f{0.0f, -1.0f, 0.0f};
+	float min_len = 0.15f;
+	float max_len = 0.55f;
+	float spring_k = 35000.0f;
+	float damper_c = 4500.0f;
+	float bump_stop_k = 120000.0f;
+	float wheel_radius = 0.35f;
+	float wheel_inertia = 1.2f;
+	float max_steer_rad = 0.55f;
+	float max_brake_torque = 2500.0f;
+	float grip_long = 1.2f;
+	float grip_lat = 1.2f;
+	bool is_driven = true;
+	bool is_steerable = false;
+};
+
+struct VehicleDesc {
+	VehicleKind kind = VehicleKind::Wheeled;
+	BodyHandle chassis = BodyHandle::invalid();
+	float max_drive_torque = 1800.0f;
+	CollisionMask suspension_mask = kAllLayersMask;
+};
+
+struct VehicleInputDesc {
+	float throttle = 0.0f;
+	float brake = 0.0f;
+	float steer = 0.0f;
+	float handbrake = 0.0f;
+};
+
+struct WheelStateReport {
+	bool grounded = false;
+	float suspension_len = 0.0f;
+	float steer_angle_rad = 0.0f;
+	float spin_angle_rad = 0.0f;
+	float suspension_force = 0.0f;
+	float force_long = 0.0f;
+	float force_lat = 0.0f;
+};
+
+struct HairDesc {
+	WorldPos origin{};
+	uint32_t strand_count = 16u;
+	uint32_t verts_per_strand = 10u;
+	float segment_length = 0.08f;
+	float mass_per_vertex = 0.01f;
+	float bend_stiffness = 0.25f;
+	float damping = 0.04f;
+	float spacing = 0.05f;
+};
+
+struct RagdollDesc {
+	WorldPose root_pose{};
+	CollisionLayer layer = kDefaultLayer;
+	CollisionMask collision_mask = kAllLayersMask;
+	bool self_collide = false;
 };
 
 struct QueryFilterDesc {

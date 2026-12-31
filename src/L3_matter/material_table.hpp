@@ -9,6 +9,7 @@
 #include <boil/platform.hpp>
 #include <boil/result.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -140,9 +141,11 @@ public:
 		}
 		const PhysicsMaterial &ma = get(a);
 		const PhysicsMaterial &mb = get(b);
+		const float mu_s = std::sqrt(ma.friction_static * mb.friction_static);
+		const float mu_k = std::min(std::sqrt(ma.friction_kinetic * mb.friction_kinetic), mu_s);
 		return CombinedMaterial{
-			std::sqrt(ma.friction_static * mb.friction_static),
-			std::sqrt(ma.friction_kinetic * mb.friction_kinetic),
+			mu_s,
+			mu_k,
 			(ma.restitution >= mb.restitution) ? ma.restitution : mb.restitution,
 		};
 	}

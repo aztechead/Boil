@@ -18,7 +18,7 @@ struct alignas(16) GpuVec4f { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
 struct alignas(16) GpuSphere { float cx = 0.0f, cy = 0.0f, cz = 0.0f, radius = 0.0f; };
 struct alignas(16) GpuEdge { uint32_t v0 = 0u, v1 = 0u; float rest_len = 0.0f, compliance = 0.0f; uint32_t flags = 0u, _p0 = 0u, _p1 = 0u, _p2 = 0u; };
 struct alignas(16) GpuBend { uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u; float rest_angle = 0.0f, compliance = 0.0f, _p0 = 0u, _p1 = 0u; };
-struct alignas(16) GpuPredictParams { uint32_t vert_count = 0u; float dt = 0.0f, damping = 1.0f; uint32_t _p0 = 0u; GpuVec4f accel{}, wind_vel{}; };
+struct alignas(16) GpuPredictParams { uint32_t vert_count = 0u; float dt = 0.0f, damping = 1.0f, drag_coeff = 0.0f; GpuVec4f accel{}, wind_vel{}; };
 struct alignas(16) GpuFinalizeParams { uint32_t vert_count = 0u; float inv_dt = 0.0f, floor_y = 0.0f; uint32_t has_floor = 0u; float restitution = 0.0f, friction = 0.0f; uint32_t sphere_count = 0u, _p0 = 0u; };
 
 static_assert(sizeof(GpuSphere) == 16 && sizeof(GpuEdge) == 32 && sizeof(GpuBend) == 32);
@@ -87,7 +87,7 @@ bool SoftBodySim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 		m_gpu.pso_edge = p1.value();
 		m_gpu.pso_bend = pb.ok() ? pb.value() : gpu::PipelineHandle{};
 		m_gpu.pso_finalize = p2.value();
-		m_gpu.dirty_verts = m_gpu.dirty_edges = m_gpu.dirty_bends = m_gpu.dirty_spheres = true;
+		m_gpu.dirty_verts = m_gpu.dirty_edges = m_gpu.dirty_bends = m_gpu.dirty_spheres = m_gpu.dirty_tris = true;
 	}
 	if (!m_bends_colored.empty() && !m_gpu.pso_bend.is_valid()) {
 		auto pb = metal->create_pipeline("boil_xpbd_bend_batch");
@@ -149,6 +149,23 @@ bool SoftBodySim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 		else for (uint32_t i = 0u; i < static_cast<uint32_t>(ns); ++i) dst[i] = {m_spheres[i].center.x(), m_spheres[i].center.y(), m_spheres[i].center.z(), m_spheres[i].radius};
 		m_gpu.dirty_spheres = false;
 	}
+	if (m_gpu.dirty_tris) {
+		const uint32_t nv = vertex_count();
+		if (!m_tris.empty() && nv > 0u) {
+			sync_from_gpu();
+			float total_area = 0.0f;
+			for (const TriangleFace &tri : m_tris.span()) {
+				const math::SimdVec3 p0(m_pos_x[tri.v0], m_pos_y[tri.v0], m_pos_z[tri.v0]);
+				const math::SimdVec3 e1 = math::SimdVec3(m_pos_x[tri.v1], m_pos_y[tri.v1], m_pos_z[tri.v1]) - p0;
+				const math::SimdVec3 e2 = math::SimdVec3(m_pos_x[tri.v2], m_pos_y[tri.v2], m_pos_z[tri.v2]) - p0;
+				total_area += 0.5f * math::SimdVec3::cross(e1, e2).length();
+			}
+			m_gpu.avg_vert_area = total_area / static_cast<float>(nv);
+		} else {
+			m_gpu.avg_vert_area = 0.02f;
+		}
+		m_gpu.dirty_tris = false;
+	}
 	return true;
 }
 
@@ -179,7 +196,8 @@ Result<void> SoftBodySim::step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalR
 		{9u, m_gpu.inv_mass, 0u}, {10u, m_gpu.spheres, 0u},
 	};
 
-	const GpuPredictParams pred_p{nv, dt_sub, damping, 0u, {gravity.x(), gravity.y(), gravity.z(), 0.0f},
+	const float eff_drag = std::max(0.0f, m_config.drag_coeff) * m_gpu.avg_vert_area;
+	const GpuPredictParams pred_p{nv, dt_sub, damping, eff_drag, {gravity.x(), gravity.y(), gravity.z(), 0.0f},
 	                              {m_config.wind_vel.x(), m_config.wind_vel.y(), m_config.wind_vel.z(), m_config.air_density}};
 	const GpuFinalizeParams fin_p{nv, inv_dt, m_config.floor_y, m_config.has_floor ? 1u : 0u,
 	                              m_config.floor_restitution, m_config.floor_friction, static_cast<uint32_t>(m_spheres.size()), 0u};

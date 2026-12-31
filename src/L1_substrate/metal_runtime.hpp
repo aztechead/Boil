@@ -63,6 +63,7 @@ struct DispatchDesc {
 	const void *push_bytes = nullptr;
 	uint32_t push_size = 0u;
 	uint32_t push_index = 0u;
+	bool barrier_before = true;
 };
 
 /// Hermetic C++20 facade over native Apple Silicon Metal 4 / Metal 3.2 compute.
@@ -112,6 +113,16 @@ public:
 
 	/// Returns the allocated byte length of a shared buffer, or 0 if invalid.
 	[[nodiscard]] uint64_t buffer_size(BufferHandle handle) const noexcept;
+
+	/// Begins a deferred GPU batch scope so multiple disjoint L5 domains encode into a single
+	/// Metal 4 command buffer / encoder (concurrent execution across independent domains, 1 wait).
+	void begin_deferred_batch() noexcept;
+
+	/// Submits and waits for all dispatches accumulated since begin_deferred_batch().
+	/// Returns total GPU execution time in milliseconds (via out_gpu_ms if non-null).
+	[[nodiscard]] Result<void> flush_deferred_batch(double *out_gpu_ms = nullptr) noexcept;
+
+	[[nodiscard]] bool is_deferred_batch_active() const noexcept;
 
 	/// Encodes all dispatches into a single command buffer / compute encoder with explicit
 	/// memory barriers between consecutive dispatches, commits, and waits for completion.

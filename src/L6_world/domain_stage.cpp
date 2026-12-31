@@ -1,0 +1,177 @@
+// Boil Physics Engine — Layer 6 Terrain Impact Routing & Multi-Domain Step Stage
+// SPDX-License-Identifier: MIT
+
+#include "L6_world/domain_stage.hpp"
+
+#include <algorithm>
+#include <cstddef>
+
+namespace boil::world {
+
+namespace {
+
+struct PendingTerrainImpact {
+	std::size_t terrain_index = 0u;
+	uint32_t terrain_slot = kInvalidIndex;
+	matter::ImpactEvent event{};
+};
+
+} // namespace
+
+void route_terrain_impacts(
+	WorldCore &core,
+	std::span<const matter::ImpactEvent> impacts) noexcept {
+	if (impacts.empty() || core.terrains.empty()) {
+		return;
+	}
+
+	const std::size_t terrain_count = core.terrains.size();
+	auto terrains = core.terrains.dense_span();
+
+	// Deduplicate per (impactor_slot, terrain_slot), keeping the highest kinetic_energy event
+	// so curved crater seams do not double-carve in the same substep.
+	core::AlignedBuffer<PendingTerrainImpact> deduped;
+	for (const matter::ImpactEvent &ev : impacts) {
+		std::size_t matched_ti = terrain_count;
+		uint32_t matched_slot = kInvalidIndex;
+		for (std::size_t ti = 0u; ti < terrain_count; ++ti) {
+			const TerrainEntry &entry = terrains[ti];
+			if (!entry.deformable) {
+				continue;
+			}
+			const uint32_t t_slot = core.bodies.slot_of(entry.body);
+			if (t_slot != kInvalidIndex && ev.terrain_slot == t_slot) {
+				matched_ti = ti;
+				matched_slot = t_slot;
+				break;
+			}
+		}
+		if (matched_ti == terrain_count) {
+			continue;
+		}
+		bool merged = false;
+		if (ev.impactor_slot != kInvalidIndex) {
+			for (PendingTerrainImpact &p : deduped.span()) {
+				if (p.terrain_slot == matched_slot && p.event.impactor_slot == ev.impactor_slot) {
+					if (ev.kinetic_energy > p.event.kinetic_energy) {
+						p.event = ev;
+					}
+					merged = true;
+					break;
+				}
+			}
+		}
+		if (!merged) {
+			(void)deduped.try_push_back(PendingTerrainImpact{matched_ti, matched_slot, ev});
+		}
+	}
+
+	if (deduped.empty()) {
+		return;
+	}
+
+	bool any_deformed = false;
+	for (const PendingTerrainImpact &pending : deduped.span()) {
+		TerrainEntry &entry = terrains[pending.terrain_index];
+		const TerrainHandle th = core.terrains.handle_at(pending.terrain_index);
+		rebind_terrain_entry(core, th, entry);
+
+		matter::ImpactEvent routed = pending.event;
+		if (routed.terrain_material == kInvalidIndex || !core.materials.is_valid(routed.terrain_material)) {
+			routed.terrain_material = entry.material;
+		}
+		const terrain::CraterResult res = entry.terrain.apply_impact(routed, &core.scratch_dirty_terrain);
+		if (res.deformed) {
+			core.shapes.refresh_bounds(entry.shape);
+			sync_single_body_bounds(core, pending.terrain_slot);
+			core.manifold_cache.invalidate_slot(pending.terrain_slot);
+
+			const double rx = static_cast<double>(res.radius) + 0.5;
+			const double ry = static_cast<double>(std::max(res.depth, 1.0f)) + 1.0;
+			const spatial::SpaceBounds crater_bounds{
+				routed.world_point,
+				math::SimdDVec3(rx, ry, rx)};
+			wake_dynamic_in_bounds(core, crater_bounds, 0.25);
+			any_deformed = true;
+		}
+	}
+	if (any_deformed) {
+		core.broadphase.optimize();
+	}
+}
+
+void step_domains_and_actors(
+	WorldCore &core,
+	double dt_sub,
+	const substrate::AdaptiveBudget &budget) noexcept {
+	const float dt_sub_f = static_cast<float>(dt_sub);
+
+	if (core.characters.count() > 0u) {
+		core.characters.update_batch(
+			dt_sub, core.bodies, core.shapes, core.broadphase,
+			&core.scheduler, &core.gravity, &core.frames);
+	}
+
+	const bool defer_gpu = (core.metal != nullptr && budget.allow_gpu_offload);
+	const bool gpu_fluid_active = defer_gpu && (budget.fluid_grid_max_dim > 0u) &&
+		(!core.waters.empty() || core.has_atmosphere);
+	const bool gpu_warm = core.gpu_render_active || gpu_fluid_active;
+	const uint32_t soft_thr = (gpu_warm && budget.power_mode != substrate::PowerMode::BatterySaver &&
+		budget.thermal_level != substrate::ThermalLevel::Serious)
+		? std::min(budget.soft_gpu_threshold, 2048u)
+		: budget.soft_gpu_threshold;
+	if (defer_gpu) {
+		core.metal->begin_deferred_batch();
+	}
+
+	{
+		core::ScopedTimer timer(core.telemetry, core::StepPhase::Soft);
+		for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+			if (core.has_atmosphere) {
+				const fluid::AirSample air = core.air.sample_air(sb.origin());
+				sb.set_wind(air.wind_velocity, air.density);
+			}
+			sb.refresh_pin_slots(core.bodies);
+			sb.recenter_origin_if_far();
+			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(sb.origin()).to_vec3f();
+			soft::SoftStepParams sp{dt_sub_f, g_f32};
+			gpu::MetalRuntime *sb_gpu = (defer_gpu && sb.vertex_count() >= soft_thr) ? core.metal : nullptr;
+			(void)sb.step(sp, &core.scheduler, sb_gpu, &core.bodies);
+			if (sb.last_used_gpu()) {
+				core.telemetry.add_gpu_dispatch();
+			}
+		}
+		for (soft::HairSim &hair : core.hairs.dense_span()) {
+			if (core.has_atmosphere) {
+				const fluid::AirSample air = core.air.sample_air(hair.origin());
+				hair.set_wind(air.wind_velocity, air.density);
+			}
+			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(hair.origin()).to_vec3f();
+			soft::HairStepParams hp{dt_sub_f, g_f32};
+			gpu::MetalRuntime *hair_gpu = (defer_gpu && hair.vertex_count() >= soft_thr) ? core.metal : nullptr;
+			(void)hair.step(hp, &core.scheduler, hair_gpu);
+			if (hair.last_used_gpu()) {
+				core.telemetry.add_gpu_dispatch();
+			}
+		}
+	}
+
+	{
+		core::ScopedTimer timer(core.telemetry, core::StepPhase::Fluid);
+		for (fluid::WaterSolver &ws : core.waters.dense_span()) {
+			(void)ws.step(dt_sub_f, budget);
+			core.telemetry.add_gpu_dispatch(ws.last_stats().gpu_dispatches);
+		}
+		if (core.has_atmosphere) {
+			(void)core.air.step(dt_sub, budget);
+			if (core.air.using_gpu_path()) {
+				core.telemetry.add_gpu_dispatch();
+			}
+		}
+		if (defer_gpu) {
+			(void)core.metal->flush_deferred_batch();
+		}
+	}
+}
+
+} // namespace boil::world

@@ -75,15 +75,19 @@ public:
 		const geom::ShapeStore &shapes,
 		double max_t = 1.0) noexcept;
 
-	/// Advances a fast body safely to just before TOI (time-stealing) and reflects/clamps normal velocity
-	/// with `restitution` in [0, 1]. Returns true if position or velocity was modified.
+	/// Advances a fast body safely to just before TOI (time-stealing) and applies a two-body normal
+	/// impulse with `restitution` in [0, 1]. When `swept_vel_override` is non-null, positional advancement
+	/// uses `*swept_vel_override` while impulse evaluation uses live velocities (preventing double impulses
+	/// on mutual dynamic-dynamic LinearCast hits and preventing unswept teleportation).
 	static bool resolve_ccd_time_steal(
 		uint32_t slot,
 		const CcdHit &hit,
 		matter::BodyStore &bodies,
 		double dt,
 		float linear_slop_fraction = 0.25f,
-		float restitution = 0.0f) noexcept;
+		float restitution = 0.0f,
+		const math::SimdDVec3 *swept_vel_override = nullptr,
+		const math::SimdDVec3 *other_swept_vel = nullptr) noexcept;
 };
 
 } // namespace boil::spatial

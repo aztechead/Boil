@@ -8,342 +8,100 @@ pub enum Msg {
     StepOnce
     Reset
     SceneAction
+    CarveExtraTunnel
     CycleProfile
+    ToggleMetalGpu
+    ToggleAutoCruise
+    SetPyramidRows { rows: u32 }
+    SetCannonSpeed { speed: f32 }
+    SetWindSpeed { speed: f32 }
+    SetStressTarget { count: u32 }
+    ToggleLeft
+    ToggleRight
+    ToggleUp
+    ToggleDown
 }
 
-fn c_bg_app() -> ui.Color { ui.Color.srgb(12u8, 15u8, 22u8, 1.0) }
-fn c_bg_panel() -> ui.Color { ui.Color.srgb(18u8, 23u8, 33u8, 1.0) }
-fn c_bg_viewport() -> ui.Color { ui.Color.srgb(10u8, 13u8, 20u8, 1.0) }
-fn c_border() -> ui.Color { ui.Color.srgb(42u8, 52u8, 72u8, 1.0) }
-fn c_accent() -> ui.Color { ui.Color.srgb(72u8, 186u8, 255u8, 1.0) }
-fn c_accent_bg() -> ui.Color { ui.Color.srgb(24u8, 62u8, 96u8, 1.0) }
+fn c_bg_app() -> ui.Color { ui.Color.srgb(11u8, 14u8, 21u8, 1.0) }
+fn c_bg_panel() -> ui.Color { ui.Color.srgb(18u8, 23u8, 34u8, 1.0) }
+fn c_bg_viewport() -> ui.Color { ui.Color.srgb(9u8, 12u8, 19u8, 1.0) }
+fn c_border() -> ui.Color { ui.Color.srgb(42u8, 54u8, 76u8, 1.0) }
+fn c_accent() -> ui.Color { ui.Color.srgb(72u8, 192u8, 255u8, 1.0) }
+fn c_accent_bg() -> ui.Color { ui.Color.srgb(24u8, 66u8, 102u8, 1.0) }
 fn c_action_bg() -> ui.Color { ui.Color.srgb(198u8, 78u8, 42u8, 1.0) }
-fn c_text() -> ui.Color { ui.Color.srgb(232u8, 238u8, 248u8, 1.0) }
-fn c_muted() -> ui.Color { ui.Color.srgb(142u8, 156u8, 182u8, 1.0) }
-fn c_grid() -> ui.Color { ui.Color.srgb(30u8, 38u8, 54u8, 0.7) }
-
-fn stroke_w(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
-    ui.canvas.StrokeStyle { width: w, ink }
-}
-
-fn draw_quad(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
-    let a = ui.canvas.Pt.new(x0, y0)
-    let b = ui.canvas.Pt.new(x1, y0)
-    let d = ui.canvas.Pt.new(x1, y1)
-    let e = ui.canvas.Pt.new(x0, y1)
-    c.tri_solid(a, b, d, ink, 0u32)
-    c.tri_solid(a, d, e, ink, 0u32)
-}
-
-fn draw_rot_box(mut c: ui.canvas.Ctx, cx: f32, cy: f32, hw: f32, hh: f32, ang: f32, fill: ui.Color, edge: ui.Color) {
-    let p0 = ui.canvas.Pt.rotate(ui.canvas.Pt.new(cx - hw, cy - hh), ui.canvas.Pt.new(cx, cy), -ang)
-    let p1 = ui.canvas.Pt.rotate(ui.canvas.Pt.new(cx + hw, cy - hh), ui.canvas.Pt.new(cx, cy), -ang)
-    let p2 = ui.canvas.Pt.rotate(ui.canvas.Pt.new(cx + hw, cy + hh), ui.canvas.Pt.new(cx, cy), -ang)
-    let p3 = ui.canvas.Pt.rotate(ui.canvas.Pt.new(cx - hw, cy + hh), ui.canvas.Pt.new(cx, cy), -ang)
-    c.tri_solid(p0, p1, p2, fill, 0u32)
-    c.tri_solid(p0, p2, p3, fill, 0u32)
-    let st = stroke_w(edge, 1.2)
-    c.line(p0, p1, st)
-    c.line(p1, p2, st)
-    c.line(p2, p3, st)
-    c.line(p3, p0, st)
-}
-
-fn draw_circle_outline(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color, w: f32) {
-    c.arc(ui.canvas.Pt.new(cx, cy), r, 0.0, 6.2831853, stroke_w(ink, w))
-}
-
-fn draw_filled_disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, fill: ui.Color, rim: ui.Color, segs: i64) {
-    let center = ui.canvas.Pt.new(cx, cy)
-    let step: f32 = 6.2831853 / segs.to_f32()
-    let i: i64 = 0i64
-    while i < segs {
-        let a0 = i.to_f32() * step
-        let a1 = (i + 1i64).to_f32() * step
-        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r)
-        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r)
-        c.tri_solid(center, p0, p1, fill, 0u32)
-        i = i + 1i64
-    }
-    draw_circle_outline(mut c, cx, cy, r, rim, 1.6)
-}
-
-fn draw_grid(mut c: ui.canvas.Ctx, w: f32, h: f32, step_px: f32) {
-    let st = stroke_w(c_grid(), 1.0)
-    let x = step_px
-    while x < w {
-        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), st)
-        x = x + step_px
-    }
-    let y = step_px
-    while y < h {
-        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), st)
-        y = y + step_px
-    }
-}
-
-fn paint_pyramid(s: ShowcaseState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let scale: f32 = 34.0
-    let origin_x: f32 = w * 0.52
-    let ground_y: f32 = h - 74.0
-
-    // Ground plane
-    draw_quad(mut c, 0.0, ground_y, w, h, ui.Color.srgb(26u8, 34u8, 48u8, 1.0))
-    c.line(ui.canvas.Pt.new(0.0, ground_y), ui.canvas.Pt.new(w, ground_y), stroke_w(ui.Color.srgb(88u8, 130u8, 180u8, 1.0), 2.0))
-
-    // Cannon barrel indicator on the left
-    let cannon_x = origin_x - 12.0 * scale
-    let cannon_y = ground_y - 2.3 * scale
-    c.line(ui.canvas.Pt.new(cannon_x - 24.0, cannon_y), ui.canvas.Pt.new(cannon_x + 10.0, cannon_y), stroke_w(ui.Color.srgb(255u8, 128u8, 68u8, 0.75), 6.0))
-    draw_circle_outline(mut c, cannon_x, cannon_y, 8.0, ui.Color.srgb(255u8, 186u8, 96u8, 0.8), 1.5)
-
-    // Pyramid boxes and cannonball (21 boxes = 42 tris + 84 lines, well inside canvas limits)
-    let i: u64 = 0u64
-    while i < s.bodies.len() {
-        let b = s.bodies[i]
-        let sx = origin_x + b.x.to_f32() * scale
-        let sy = ground_y - b.y.to_f32() * scale
-        match b.kind {
-            .BoxPyramid => {
-                let row_tint = (b.init_y.to_i64() * 20i64).to_u8()
-                let fill = ui.Color.srgb(48u8 + row_tint / 2u8, 126u8 + row_tint / 3u8, 214u8, 0.92)
-                let edge = ui.Color.srgb(168u8, 216u8, 255u8, 0.95)
-                draw_rot_box(mut c, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z, fill, edge)
-            }
-            .Cannonball => {
-                let fill = ui.Color.srgb(255u8, 108u8, 46u8, 1.0)
-                let rim = ui.Color.srgb(255u8, 224u8, 148u8, 1.0)
-                draw_filled_disc(mut c, sx, sy, b.half_w * scale, fill, rim, 10i64)
-                // Speed streak for LinearCast visualization
-                c.line(ui.canvas.Pt.new(sx - 56.0, sy), ui.canvas.Pt.new(sx - 10.0, sy), stroke_w(ui.Color.srgb(255u8, 160u8, 60u8, 0.65), 2.5))
-            }
-            _ => {}
-        }
-        i = i + 1u64
-    }
-}
-
-fn paint_crater(s: ShowcaseState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let margin_x: f32 = 42.0
-    let span_x: f32 = w - margin_x * 2.0
-    let base_y: f32 = h * 0.66
-    let scale_x: f32 = span_x / 31.0
-    let scale_y: f32 = 48.0
-
-    // Reference original flat surface dashed line
-    let ref_st = ui.canvas.StrokeStyle {
-        width: 1.0,
-        ink: ui.Color.srgb(96u8, 114u8, 142u8, 0.7),
-        dash_period: 8.0,
-        dash_duty: 0.5,
-    }
-    c.line(ui.canvas.Pt.new(margin_x, base_y), ui.canvas.Pt.new(margin_x + span_x, base_y), ref_st)
-
-    // Real-time raycasted heightfield cross-section
-    let fill = ui.Color.srgb(94u8, 68u8, 46u8, 0.9)
-    let rim_st = stroke_w(ui.Color.srgb(232u8, 168u8, 92u8, 1.0), 2.5)
-    let n = s.terrain_profile.len()
-    let i: u64 = 0u64
-    while i + 1u64 < n {
-        let x0 = margin_x + i.to_f32() * scale_x
-        let x1 = margin_x + (i + 1u64).to_f32() * scale_x
-        let y0 = base_y - s.terrain_profile[i] * scale_y
-        let y1 = base_y - s.terrain_profile[i + 1u64] * scale_y
-        let p0 = ui.canvas.Pt.new(x0, y0)
-        let p1 = ui.canvas.Pt.new(x1, y1)
-        let b0 = ui.canvas.Pt.new(x0, h - 22.0)
-        let b1 = ui.canvas.Pt.new(x1, h - 22.0)
-        c.tri_solid(p0, p1, b1, fill, 0u32)
-        c.tri_solid(p0, b1, b0, fill, 0u32)
-        c.line(p0, p1, rim_st)
-        i = i + 1u64
-    }
-
-    // Impact crosshair
-    let ix = margin_x + s.last_impact_x.to_f32() * scale_x
-    c.line(ui.canvas.Pt.new(ix, 26.0), ui.canvas.Pt.new(ix, base_y - 4.0), stroke_w(ui.Color.srgb(255u8, 96u8, 72u8, 0.55), 1.5))
-
-    // Falling boulders (projected at 22 px/m vertically so 11.5m drops remain visible)
-    let bi: u64 = 0u64
-    while bi < s.bodies.len() {
-        let b = s.bodies[bi]
-        let sx = margin_x + b.x.to_f32() * scale_x
-        let sy = base_y - b.y.to_f32() * 22.0
-        draw_filled_disc(mut c, sx, sy, b.half_w * 18.0, ui.Color.srgb(154u8, 160u8, 174u8, 1.0), ui.Color.srgb(220u8, 228u8, 240u8, 1.0), 8i64)
-        bi = bi + 1u64
-    }
-}
-
-fn paint_buoyancy(s: ShowcaseState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    let origin_x: f32 = w * 0.5
-    let water_y: f32 = h * 0.50
-    let scale: f32 = 38.0
-    let tank_left = origin_x - 8.0 * scale
-    let tank_right = origin_x + 8.0 * scale
-    let floor_y = water_y + 4.0 * scale
-
-    // Water volume fill
-    draw_quad(mut c, tank_left, water_y, tank_right, floor_y, ui.Color.srgb(18u8, 86u8, 148u8, 0.52))
-    // Tank walls and floor
-    let wall_st = stroke_w(ui.Color.srgb(112u8, 148u8, 192u8, 0.9), 2.5)
-    c.line(ui.canvas.Pt.new(tank_left, water_y - 120.0), ui.canvas.Pt.new(tank_left, floor_y), wall_st)
-    c.line(ui.canvas.Pt.new(tank_right, water_y - 120.0), ui.canvas.Pt.new(tank_right, floor_y), wall_st)
-    c.line(ui.canvas.Pt.new(tank_left, floor_y), ui.canvas.Pt.new(tank_right, floor_y), wall_st)
-
-    // Animated water surface wave indicator
-    let phase = s.frame.to_f32() * 0.08
-    let wave_st = stroke_w(ui.Color.srgb(112u8, 224u8, 255u8, 0.95), 2.4)
-    let segs: i64 = 16i64
-    let i: i64 = 0i64
-    while i < segs {
-        let t0 = i.to_f32() / segs.to_f32()
-        let t1 = (i + 1i64).to_f32() / segs.to_f32()
-        let x0 = tank_left + t0 * (tank_right - tank_left)
-        let x1 = tank_left + t1 * (tank_right - tank_left)
-        let y0 = water_y + std.f32.sin(phase + t0 * 9.0) * 3.0
-        let y1 = water_y + std.f32.sin(phase + t1 * 9.0) * 3.0
-        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), wave_st)
-        i = i + 1i64
-    }
-
-    // Floating wood crates and sinking steel blocks
-    let bi: u64 = 0u64
-    while bi < s.bodies.len() {
-        let b = s.bodies[bi]
-        let sx = origin_x + b.x.to_f32() * scale
-        let sy = water_y - b.y.to_f32() * scale
-        match b.kind {
-            .BoxWood => {
-                draw_rot_box(mut c, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
-                    ui.Color.srgb(206u8, 146u8, 74u8, 0.95),
-                    ui.Color.srgb(252u8, 212u8, 142u8, 1.0))
-            }
-            .BoxSteel => {
-                draw_rot_box(mut c, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
-                    ui.Color.srgb(96u8, 112u8, 134u8, 0.95),
-                    ui.Color.srgb(196u8, 210u8, 232u8, 1.0))
-            }
-            _ => {}
-        }
-        bi = bi + 1u64
-    }
-}
-
-fn paint_space(s: ShowcaseState, mut c: ui.canvas.Ctx, w: f32, h: f32) {
-    // Upper panel: Planetary Atmosphere curve (200 km -> 0 m)
-    let gx0: f32 = 52.0
-    let gx1: f32 = w - 42.0
-    let gy0: f32 = 36.0
-    let gy1: f32 = h * 0.56
-    let gw = gx1 - gx0
-    let gh = gy1 - gy0
-
-    let axis_st = stroke_w(ui.Color.srgb(96u8, 120u8, 160u8, 0.9), 1.6)
-    c.line(ui.canvas.Pt.new(gx0, gy0), ui.canvas.Pt.new(gx0, gy1), axis_st)
-    c.line(ui.canvas.Pt.new(gx0, gy1), ui.canvas.Pt.new(gx1, gy1), axis_st)
-
-    // Atmosphere exponential density profile curve (0..200 km)
-    let curve_st = stroke_w(ui.Color.srgb(76u8, 198u8, 255u8, 0.95), 2.5)
-    let segs: i64 = 24i64
-    let i: i64 = 0i64
-    while i < segs {
-        let a0 = (i.to_f64() / segs.to_f64()) * 200000.0
-        let a1 = ((i + 1i64).to_f64() / segs.to_f64()) * 200000.0
-        let d0 = if a0 >= 120000.0 { 0.0 } else { 1.225 * std.f64.exp(-a0 / 8500.0) }
-        let d1 = if a1 >= 120000.0 { 0.0 } else { 1.225 * std.f64.exp(-a1 / 8500.0) }
-        let x0 = gx0 + (a0 / 200000.0).to_f32() * gw
-        let x1 = gx0 + (a1 / 200000.0).to_f32() * gw
-        let y0 = gy1 - (d0 / 1.3).to_f32() * gh
-        let y1 = gy1 - (d1 / 1.3).to_f32() * gh
-        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), curve_st)
-        i = i + 1i64
-    }
-
-    // Active descending probe dot on the true Boil air sample
-    let px = gx0 + (s.probe_alt_m / 200000.0).to_f32() * gw
-    let py = gy1 - (s.air_probe.density.to_f64() / 1.3).to_f32() * gh
-    draw_filled_disc(mut c, px, py, 8.0, ui.Color.srgb(255u8, 196u8, 72u8, 1.0), ui.Color.srgb(255u8, 244u8, 200u8, 1.0), 10i64)
-
-    // Lower panel: 10^15 m Interstellar Raycast beam (log scale: 0 .. 10^15 m)
-    let beam_y: f32 = h * 0.78
-    let beam_x0: f32 = 64.0
-    let beam_x1: f32 = w - 64.0
-
-    // Scale tick marks (10^0, 10^5, 10^10, 10^15 m)
-    let tick_st = stroke_w(ui.Color.srgb(112u8, 132u8, 166u8, 0.8), 1.5)
-    let t: i64 = 0i64
-    while t <= 3i64 {
-        let tx = beam_x0 + (t.to_f32() / 3.0) * (beam_x1 - beam_x0)
-        c.line(ui.canvas.Pt.new(tx, beam_y - 10.0), ui.canvas.Pt.new(tx, beam_y + 10.0), tick_st)
-        t = t + 1i64
-    }
-
-    // Origin emitter
-    draw_filled_disc(mut c, beam_x0, beam_y, 9.0, ui.Color.srgb(72u8, 186u8, 255u8, 1.0), ui.Color.srgb(212u8, 244u8, 255u8, 1.0), 10i64)
-
-    // Laser beam locked onto the 10^15 m target sphere
-    let beam_col = if s.last_ray.hit {
-        let alpha = 0.65 + (s.ray_pulse.to_f32() / 45.0) * 0.35
-        ui.Color.srgb(96u8, 255u8, 168u8, alpha)
-    } else {
-        ui.Color.srgb(255u8, 86u8, 86u8, 0.9)
-    }
-    let beam_w: f32 = 2.5 + (s.ray_pulse.to_f32() / 45.0) * 3.0
-    c.line(ui.canvas.Pt.new(beam_x0 + 10.0, beam_y), ui.canvas.Pt.new(beam_x1 - 18.0, beam_y), stroke_w(beam_col, beam_w))
-
-    // Target sphere at 10^15 m
-    draw_filled_disc(mut c, beam_x1, beam_y, 18.0, ui.Color.srgb(196u8, 92u8, 255u8, 0.85), ui.Color.srgb(242u8, 210u8, 255u8, 1.0), 12i64)
-    draw_circle_outline(mut c, beam_x1, beam_y, 26.0, ui.Color.srgb(96u8, 255u8, 168u8, 0.7), 1.5)
-}
+fn c_gpu_on_bg() -> ui.Color { ui.Color.srgb(28u8, 108u8, 78u8, 1.0) }
+fn c_text() -> ui.Color { ui.Color.srgb(234u8, 240u8, 250u8, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.srgb(144u8, 158u8, 186u8, 1.0) }
 
 fn scene_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let st = v.style(ui.Style {
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
         radius: 6.0,
         border_w: 1.0,
         bg: Option.Some(if active { c_accent_bg() } else { c_bg_app() }),
         border: Option.Some(if active { c_accent() } else { c_border() }),
-        color: Option.Some(if active { ui.Color.srgb(240u8, 248u8, 255u8, 1.0) } else { c_muted() }),
-        font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.5 },
+        color: Option.Some(if active { ui.Color.srgb(242u8, 248u8, 255u8, 1.0) } else { c_muted() }),
+        font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.0 },
     })
     v.button_box(key, label, .Fill, .Hug, st, move msg)
 }
 
-fn control_btn(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+fn ctrl_btn(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.Color, move msg: Msg) {
     let st = v.style(ui.Style {
-        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
         radius: 6.0,
         border_w: 1.0,
-        bg: Option.Some(if primary { c_action_bg() } else { c_bg_app() }),
-        border: Option.Some(if primary { ui.Color.srgb(255u8, 148u8, 92u8, 1.0) } else { c_border() }),
+        bg: Option.Some(bg),
+        border: Option.Some(border),
         color: Option.Some(c_text()),
-        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.5 },
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5 },
     })
     v.button_box(key, label, .Fill, .Hug, st, move msg)
+}
+
+fn register_keys(mut v: ui.View<Msg>) {
+    let nom = ui.Mods {}
+    v.key(.Space, nom, Msg.SceneAction)
+    v.key(.Char { ch: 112u32 }, nom, Msg.TogglePlay) // p
+    v.key(.Char { ch: 114u32 }, nom, Msg.Reset)      // r
+    v.key(.Char { ch: 103u32 }, nom, Msg.ToggleMetalGpu) // g
+    v.key(.Char { ch: 116u32 }, nom, Msg.CarveExtraTunnel) // t
+    v.key(.Left, nom, Msg.ToggleLeft)
+    v.key(.Right, nom, Msg.ToggleRight)
+    v.key(.Up, nom, Msg.ToggleUp)
+    v.key(.Down, nom, Msg.ToggleDown)
+    v.key(.Char { ch: 97u32 }, nom, Msg.ToggleLeft)  // a
+    v.key(.Char { ch: 100u32 }, nom, Msg.ToggleRight) // d
+    v.key(.Char { ch: 119u32 }, nom, Msg.ToggleUp)   // w
+    v.key(.Char { ch: 115u32 }, nom, Msg.ToggleDown) // s
+    v.key(.Char { ch: 49u32 }, nom, Msg.SelectScene { kind: .Pyramid })
+    v.key(.Char { ch: 50u32 }, nom, Msg.SelectScene { kind: .Joints })
+    v.key(.Char { ch: 51u32 }, nom, Msg.SelectScene { kind: .Ragdoll })
+    v.key(.Char { ch: 52u32 }, nom, Msg.SelectScene { kind: .Vehicle })
+    v.key(.Char { ch: 53u32 }, nom, Msg.SelectScene { kind: .Characters })
+    v.key(.Char { ch: 54u32 }, nom, Msg.SelectScene { kind: .TerrainTunnel })
+    v.key(.Char { ch: 55u32 }, nom, Msg.SelectScene { kind: .Buoyancy })
+    v.key(.Char { ch: 56u32 }, nom, Msg.SelectScene { kind: .AeroGlider })
+    v.key(.Char { ch: 57u32 }, nom, Msg.SelectScene { kind: .SoftHair })
+    v.key(.Char { ch: 48u32 }, nom, Msg.SelectScene { kind: .SpaceOrbit })
+    v.key(.Char { ch: 45u32 }, nom, Msg.SelectScene { kind: .StressBench })
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
-    let title_st = v.style(ui.Style {
-        color: Option.Some(c_text()),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: 15.0 },
-    })
-    let sub_st = v.style(ui.Style {
-        color: Option.Some(c_muted()),
-        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0 },
-    })
-    let mono_st = v.style(ui.Style {
-        color: Option.Some(ui.Color.srgb(152u8, 218u8, 255u8, 1.0)),
-        font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 11.5 },
-    })
+    register_keys(mut v)
+
+    let title_st = v.style(ui.Style { color: Option.Some(c_text()), font: ui.Font { face: ui.FACE_BOLD, size_pt: 15.0 } })
+    let sub_st = v.style(ui.Style { color: Option.Some(c_muted()), font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5 } })
+    let mono_st = v.style(ui.Style { color: Option.Some(ui.Color.srgb(152u8, 220u8, 255u8, 1.0)), font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 11.0 } })
     let root_st = v.style(ui.Style { bg: Option.Some(c_bg_app()) })
     let panel_st = v.style(ui.Style {
-        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0 },
+        pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 },
         bg: Option.Some(c_bg_panel()),
         border_w: 1.0,
         border: Option.Some(c_border()),
         radius: 8.0,
     })
-    let viewport_st = v.style(ui.Style {
+    let vp_st = v.style(ui.Style {
         bg: Option.Some(c_bg_viewport()),
         border_w: 1.0,
         border: Option.Some(c_border()),
@@ -351,113 +109,193 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
         clip_children: true,
     })
     let bar_st = v.style(ui.Style {
-        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 },
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 },
         bg: Option.Some(c_bg_panel()),
         border_w: 1.0,
         border: Option.Some(c_border()),
         radius: 8.0,
     })
 
-    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0 } }) { mut v =>
-        // Top header bar
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        // Top Header Bar
         v.row("header", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-            v.row("header_left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.row("h_left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
                 v.text("brand", "BOIL × BLOOD 0.0.28", title_st)
-                v.text("scene_title", SceneKind.title(s.scene), sub_st)
+                v.text("stitle", SceneKind.title(s.scene), sub_st)
             }
-            let status_txt = if s.running { "LIVE 60 Hz  |  ABI v${s.abi_version}" } else { "PAUSED  |  ABI v${s.abi_version}" }
-            v.text("status_badge", status_txt, mono_st)
+            let gpu_tag = if s.enable_metal_gpu { "METAL 4 ON" } else { "CPU" }
+            let run_tag = if s.running { "LIVE 60Hz" } else { "PAUSED" }
+            v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main content: left sidebar + live canvas viewport
+        // Main Body: Scrollable Sidebar (11 scenes + controls) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            v.col("sidebar", ui.Box { style: panel_st, w: .Fixed { pt: 214.0 }, h: .Fill, gap: 7.0 }) { mut v =>
-                v.text("lbl_scenes", "SCENES", sub_st)
-                scene_btn(mut v, "sc_pyr", SceneKind.short_label(.Pyramid), s.scene == .Pyramid, Msg.SelectScene { kind: .Pyramid })
-                scene_btn(mut v, "sc_cra", SceneKind.short_label(.Crater), s.scene == .Crater, Msg.SelectScene { kind: .Crater })
-                scene_btn(mut v, "sc_buo", SceneKind.short_label(.Buoyancy), s.scene == .Buoyancy, Msg.SelectScene { kind: .Buoyancy })
-                scene_btn(mut v, "sc_spc", SceneKind.short_label(.Space), s.scene == .Space, Msg.SelectScene { kind: .Space })
+            v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 256.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+                v.text("lbl_sc", "SCENES (Keys 1-9, 0, -)", sub_st)
+                let idx: u32 = 0u32
+                while idx < 11u32 {
+                    let k = scene_at(idx)
+                    scene_btn(mut v, "sc_${idx}", SceneKind.short_label(k), s.scene == k, Msg.SelectScene { kind: k })
+                    idx = idx + 1u32
+                }
 
-                v.text("lbl_ctrl", "CONTROLS", sub_st)
-                control_btn(mut v, "btn_act", SceneKind.action_label(s.scene), true, Msg.SceneAction)
-                let play_lbl = if s.running { "Pause" } else { "Play" }
-                control_btn(mut v, "btn_play", play_lbl, false, Msg.TogglePlay)
-                control_btn(mut v, "btn_step", "Step +1", false, Msg.StepOnce)
-                control_btn(mut v, "btn_reset", "Reset Scene", false, Msg.Reset)
-                let prof_lbl = "Profile: ${power_profile_name(s.profile)}"
-                control_btn(mut v, "btn_prof", prof_lbl, false, Msg.CycleProfile)
+                v.text("lbl_act", "CONTROLS", sub_st)
+                ctrl_btn(mut v, "btn_act", SceneKind.action_label(s.scene), c_action_bg(), ui.Color.srgb(255u8, 152u8, 96u8, 1.0), Msg.SceneAction)
+                if s.scene == .TerrainTunnel {
+                    ctrl_btn(mut v, "btn_tun", "Carve Branch Tunnel [T]", c_bg_app(), c_accent(), Msg.CarveExtraTunnel)
+                }
+                v.row("play_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    ctrl_btn(mut v, "btn_play", if s.running { "Pause [P]" } else { "Play [P]" }, c_bg_app(), c_border(), Msg.TogglePlay)
+                    ctrl_btn(mut v, "btn_step", "Step +1", c_bg_app(), c_border(), Msg.StepOnce)
+                }
+                ctrl_btn(mut v, "btn_reset", "Reset Scene [R]", c_bg_app(), c_border(), Msg.Reset)
+                ctrl_btn(mut v, "btn_prof", "Profile: ${power_profile_name(s.profile)}", c_bg_app(), c_border(), Msg.CycleProfile)
+                let gpu_lbl = if s.enable_metal_gpu { "Metal 4 GPU: ON [G]" } else { "Metal 4 GPU: OFF [G]" }
+                ctrl_btn(mut v, "btn_gpu", gpu_lbl, if s.enable_metal_gpu { c_gpu_on_bg() } else { c_bg_app() }, if s.enable_metal_gpu { ui.Color.srgb(96u8, 255u8, 178u8, 1.0) } else { c_border() }, Msg.ToggleMetalGpu)
 
-                v.text("lbl_info", "SCENE READOUT", sub_st)
+                // Scene-specific sliders & selectors
                 match s.scene {
                     .Pyramid => {
-                        v.text("ro_1", "Boxes: 21 (6 layers)", mono_st)
-                        v.text("ro_2", "Cannon: ${if s.cannon_fired { "FIRED 120 m/s" } else { "Ready" }}", mono_st)
-                        v.text("ro_3", "Max disp: ${fmt_fixed(s.max_pyramid_disp, 2)} m", mono_st)
+                        v.text("lbl_pyr_s", "Cannon Speed: ${fmt_fixed(s.cannon_speed.to_f64(), 0)} m/s", mono_st)
+                        ui.kit.slider(mut v, "sl_cspd", "Cannon Speed", s.cannon_speed, ui.kit.SliderSpec { min: 20.0, max: 140.0, step: 5.0, width: 224.0 }, .Dark, { val => Msg.SetCannonSpeed { speed: val } })
+                        v.row("row_sel", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            scene_btn(mut v, "r6", "6 Rows (21)", s.pyramid_rows == 6u32, Msg.SetPyramidRows { rows: 6u32 })
+                            scene_btn(mut v, "r8", "8 Rows (36)", s.pyramid_rows == 8u32, Msg.SetPyramidRows { rows: 8u32 })
+                        }
                     }
-                    .Crater => {
-                        v.text("ro_1", "Grid: 32×32 deformable", mono_st)
-                        v.text("ro_2", "Rev: ${s.last_crater.new_revision}  Hits: ${s.crater_count}", mono_st)
-                        v.text("ro_3", "Depth: ${fmt_fixed(s.last_crater.depth.to_f64(), 2)} m", mono_st)
+                    .Vehicle => {
+                        ctrl_btn(mut v, "btn_cruise", if s.auto_cruise { "Auto-Cruise: ON" } else { "Auto-Cruise: OFF" }, if s.auto_cruise { c_accent_bg() } else { c_bg_app() }, c_border(), Msg.ToggleAutoCruise)
+                    }
+                    .AeroGlider => {
+                        v.text("lbl_wind", "Wind Speed: ${fmt_fixed(s.wind_speed.to_f64(), 1)} m/s", mono_st)
+                        ui.kit.slider(mut v, "sl_wind", "Wind Speed", s.wind_speed, ui.kit.SliderSpec { min: 0.0, max: 28.0, step: 1.0, width: 224.0 }, .Dark, { val => Msg.SetWindSpeed { speed: val } })
+                    }
+                    .SoftHair => {
+                        v.text("lbl_swind", "Air Wind: ${fmt_fixed(s.wind_speed.to_f64(), 1)} m/s", mono_st)
+                        ui.kit.slider(mut v, "sl_swind", "Air Wind", s.wind_speed, ui.kit.SliderSpec { min: 0.0, max: 28.0, step: 1.0, width: 224.0 }, .Dark, { val => Msg.SetWindSpeed { speed: val } })
+                    }
+                    .StressBench => {
+                        v.text("lbl_st_cnt", "Batch Body Count:", sub_st)
+                        v.row("st_sel", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            scene_btn(mut v, "st100", "100", s.stress_target == 100u32, Msg.SetStressTarget { count: 100u32 })
+                            scene_btn(mut v, "st1k", "1k", s.stress_target == 1000u32, Msg.SetStressTarget { count: 1000u32 })
+                            scene_btn(mut v, "st5k", "5k", s.stress_target == 5000u32, Msg.SetStressTarget { count: 5000u32 })
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Live Scene Readout
+                v.text("lbl_ro", "SCENE READOUT", sub_st)
+                match s.scene {
+                    .Pyramid => {
+                        let box_n = (s.pyramid_rows * (s.pyramid_rows + 1u32)) / 2u32
+                        v.text("ro1", "Boxes: ${box_n} (${s.pyramid_rows} rows)", mono_st)
+                        v.text("ro2", if s.cannon_fired { "Cannon: FIRED ${fmt_fixed(s.last_cannon_speed.to_f64(), 0)} m/s" } else { "Cannon: Ready (${fmt_fixed(s.cannon_speed.to_f64(), 0)} m/s)" }, mono_st)
+                        v.text("ro3", "Max disp: ${fmt_fixed(s.max_pyramid_disp, 2)} m", mono_st)
+                    }
+                    .Joints => {
+                        v.text("ro1", "Windmill: ${fmt_fixed(s.windmill_angle.to_f64(), 2)} rad", mono_st)
+                        v.text("ro2", "Gear A/B: ${fmt_fixed(s.gear_a_delta.to_f64(), 1)} / ${fmt_fixed(s.gear_b_delta.to_f64(), 1)}", mono_st)
+                        v.text("ro3", "Bridge snapped: ${s.bridge_broken}", mono_st)
+                    }
+                    .Ragdoll => {
+                        v.text("ro1", "Ragdolls: ${s.ragdoll_count} (${s.ragdoll_poses.len()} bones)", mono_st)
+                        v.text("ro2", "16-bone capsule chains", mono_st)
+                    }
+                    .Vehicle => {
+                        v.text("ro1", "Pos X: ${fmt_fixed(s.vehicle_x, 2)} m", mono_st)
+                        let w0 = if s.vehicle_wheels.len() > 0u64 { s.vehicle_wheels[0] } else { BoilWheelState {} }
+                        v.text("ro2", "FL grd=${w0.grounded} len=${fmt_fixed(w0.suspension_len.to_f64(), 2)}", mono_st)
+                        v.text("ro3", "Spin: ${fmt_fixed(w0.spin_angle_rad.to_f64(), 1)} rad", mono_st)
+                    }
+                    .Characters => {
+                        v.text("ro1", "Stairs Y: ${fmt_fixed(s.ch_stairs_state.position.local_y, 2)} m", mono_st)
+                        v.text("ro2", "Ramp: ${ground_state_name(s.ch_ramp_state.ground_state)} (steep=${s.ch_ramp_saw_steep})", mono_st)
+                        v.text("ro3", "Crate dX: ${fmt_fixed(s.ch_crate_x - s.ch_crate_init_x, 2)} m", mono_st)
+                    }
+                    .TerrainTunnel => {
+                        v.text("ro1", "Real Rev: ${s.terrain_rev_init} -> ${s.terrain_rev_cur}", mono_st)
+                        v.text("ro2", "SDF Vol: ${fmt_fixed(s.tunnel_excavated_vol, 2)} m3", mono_st)
+                        v.text("ro3", "Ball X/Y: ${fmt_fixed(s.tunnel_ball_x, 1)}, ${fmt_fixed(s.tunnel_ball_y, 1)}", mono_st)
                     }
                     .Buoyancy => {
-                        v.text("ro_1", "Wood: ${fmt_fixed(s.average_y_of(.BoxWood), 2)} m (450)", mono_st)
-                        v.text("ro_2", "Steel: ${fmt_fixed(s.average_y_of(.BoxSteel), 2)} m (1800)", mono_st)
-                        v.text("ro_3", "Water sub: ${s.water_probe.submerged}", mono_st)
+                        v.text("ro1", "Wood Y: ${fmt_fixed(s.average_y_of(.BoatWood), 2)} m", mono_st)
+                        v.text("ro2", "Steel Y: ${fmt_fixed(s.average_y_of(.SteelBlock), 2)} m", mono_st)
+                        v.text("ro3", "Peak wave: ${fmt_fixed(s.water_peak_eta.to_f64(), 3)} m", mono_st)
+                        v.text("ro4", "Boat disp: ${fmt_fixed(s.boat_target_disp, 3)} m", mono_st)
                     }
-                    .Space => {
-                        v.text("ro_1", "Alt: ${fmt_fixed(s.probe_alt_m / 1000.0, 1)} km", mono_st)
-                        v.text("ro_2", "rho: ${fmt_fixed(s.air_probe.density.to_f64(), 3)} kg/m³", mono_st)
-                        v.text("ro_3", "10^15m hit: ${s.last_ray.hit}", mono_st)
+                    .AeroGlider => {
+                        v.text("ro1", "Glider Y: ${fmt_fixed(s.glider_y, 2)} m", mono_st)
+                        v.text("ro2", "Rock Y: ${fmt_fixed(s.rock_y, 2)} m", mono_st)
+                        v.text("ro3", "Lift adv: ${fmt_fixed(s.glider_y - s.rock_y, 2)} m", mono_st)
+                    }
+                    .SoftHair => {
+                        v.text("ro1", "Wind: ${if s.wind_enabled { "ON" } else { "VACUUM" }}", mono_st)
+                        v.text("ro2", "Cloth dZ: ${fmt_fixed(s.cloth_mean_x.to_f64(), 3)} m", mono_st)
+                        v.text("ro3", "Hair tip dX: ${fmt_fixed(s.hair_tip_dx.to_f64(), 3)} m", mono_st)
+                    }
+                    .SpaceOrbit => {
+                        v.text("ro1", "Orbit r: [${fmt_fixed(s.orbit_min_r, 1)}, ${fmt_fixed(s.orbit_max_r, 1)}]", mono_st)
+                        v.text("ro2", "Alt: ${fmt_fixed(s.probe_alt_m / 1000.0, 1)}km rho=${fmt_fixed(s.air_probe.density.to_f64(), 3)}", mono_st)
+                        v.text("ro3", "Ship cell_x: ${s.last_ray.point.cell_x}", mono_st)
+                        v.text("ro4", "Ray hit: ${s.last_ray.hit} ovlp=${s.ship_overlap_cnt}", mono_st)
+                    }
+                    .StressBench => {
+                        v.text("ro1", "Spawned: ${s.stress_bodies_spawned} batch", mono_st)
+                        v.text("ro2", "Peak: ${fmt_fixed(s.stress_peak_us.to_f64(), 1)} us/step", mono_st)
+                        v.text("ro3", "Finite poses: ${s.stress_finite_ok}", mono_st)
                     }
                 }
             }
 
-            // Right viewport: grid canvas + live scene canvas stacked cleanly
-            v.col("viewport", ui.Box { style: viewport_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                let cw: f32 = 708.0
-                let ch: f32 = 492.0
-                v.stack("vp_stack", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch } }) { mut v =>
-                    v.canvas("grid_layer", ui.Size { w: cw, h: ch }) { mut c, _t =>
-                        draw_grid(mut c, cw, ch, 40.0)
-                    }
-                    v.canvas("scene_layer", ui.Size { w: cw, h: ch }) { mut c, _t =>
-                        match s.scene {
-                            .Pyramid => paint_pyramid(s, mut c, cw, ch),
-                            .Crater => paint_crater(s, mut c, cw, ch),
-                            .Buoyancy => paint_buoyancy(s, mut c, cw, ch),
-                            .Space => paint_space(s, mut c, cw, ch),
-                        }
-                    }
-                }
+            // Right Live Viewport rendered 100% via uncapped ui.View.tris (ZERO dropped tris!)
+            v.col("viewport", ui.Box { style: vp_st, w: .Fill, h: .Fill }) { mut v =>
+                let cw: f32 = 988.0
+                let ch: f32 = 668.0
+                let tris: Vec<ui.engine.TriInst> = Vec.new()
+                build_scene_tris(s, cw, ch, mut tris)
+                v.tris(tris.view_of())
             }
         }
 
-        // Bottom live telemetry bar
-        v.row("telemetry", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
-            let t_txt = "step: ${fmt_fixed(s.telemetry.step_time_us, 1)} us   active: ${s.telemetry.active_bodies}   contacts: ${s.telemetry.contacts}   frame: ${s.frame}"
-            v.text("tel_left", t_txt, mono_st)
-            let th_txt = "thermal: ${thermal_state_name(s.telemetry.thermal_state)}   profile: ${power_profile_name(s.profile)}   ABI v${s.abi_version}"
-            v.text("tel_right", th_txt, mono_st)
+        // Bottom Full Telemetry Breakdown Bar
+        v.row("telemetry", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            let t = s.telemetry
+            let left_t = "step:${fmt_fixed(t.step_time_us, 1)}us  bp:${fmt_fixed(t.broadphase_us, 1)}  np:${fmt_fixed(t.narrowphase_us, 1)}  slv:${fmt_fixed(t.solver_us, 1)}  soft:${fmt_fixed(t.soft_us, 1)}  fl:${fmt_fixed(t.fluid_us, 1)}  ter:${fmt_fixed(t.terrain_us, 1)}"
+            v.text("tel_l", left_t, mono_st)
+            let right_t = "act:${t.active_bodies} cnt:${t.contacts} isl:${t.active_islands} gpu:${t.gpu_dispatches} th:${thermal_state_name(t.thermal_state)} f:${s.frame}"
+            v.text("tel_r", right_t, mono_st)
         }
     }
 }
 
 fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { BoilC } {
     match move msg {
-        .Tick => {
-            if s.running {
-                s.step_frame()
-            }
-        }
+        .Tick => { if s.running { s.step_frame() } }
         .SelectScene { kind } => s.load_scene(kind),
         .TogglePlay => s.running = !s.running,
         .StepOnce => s.step_frame(),
-        .Reset => {
-            let cur = s.scene
-            s.load_scene(cur)
-        }
+        .Reset => { let cur = s.scene; s.load_scene(cur) }
         .SceneAction => s.trigger_action(),
+        .CarveExtraTunnel => s.carve_extra_tunnel(),
         .CycleProfile => s.cycle_power_profile(),
+        .ToggleMetalGpu => s.toggle_metal_gpu(),
+        .ToggleAutoCruise => s.auto_cruise = !s.auto_cruise,
+        .SetPyramidRows { rows } => { s.pyramid_rows = rows; if s.scene == .Pyramid { s.load_scene(.Pyramid) } }
+        .SetCannonSpeed { speed } => s.cannon_speed = speed,
+        .SetWindSpeed { speed } => {
+            s.wind_speed = speed
+            if s.scene == .AeroGlider { let _ = s.world.set_wind(vec3f(-speed, 0.0, 0.0)) }
+            if s.scene == .SoftHair && s.wind_enabled { let _ = s.world.set_wind(vec3f(speed, 0.0, speed)) }
+        }
+        .SetStressTarget { count } => { s.stress_target = count; if s.scene == .StressBench { s.load_scene(.StressBench) } }
+        .ToggleLeft => { s.input_left = !s.input_left; s.input_right = false }
+        .ToggleRight => { s.input_right = !s.input_right; s.input_left = false }
+        .ToggleUp => {
+            if s.scene == .Characters { s.jump_characters() } else { s.input_up = !s.input_up; s.input_down = false }
+        }
+        .ToggleDown => { s.input_down = !s.input_down; s.input_up = false }
     }
 }
 
@@ -467,14 +305,10 @@ pub fn main() -> u8 {
         let headless = false
         let i: u64 = 0u64
         while i < args.len() {
-            if args[i] == "--headless" {
-                headless = true
-            }
+            if args[i] == "--headless" { headless = true }
             i = i + 1u64
         }
-        if headless {
-            return run_headless_showcase()
-        }
+        if headless { return run_headless_showcase() }
 
         let s = create_state(.Pyramid)
         defer s.destroy()
@@ -483,7 +317,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28", 960.0, 640.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (11 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

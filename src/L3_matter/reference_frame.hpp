@@ -78,6 +78,20 @@ public:
 		math::SimdDVec3 local_angular_vel,
 		math::SimdDVec3 local_angular_accel) noexcept;
 
+	/// Updates linear and angular velocities and accelerations of an existing frame (preserving pose and parent).
+	[[nodiscard]] Result<void> set_frame_kinematics(
+		FrameHandle frame,
+		const math::SimdDVec3 &vel,
+		const math::SimdDVec3 &acc,
+		const math::SimdDVec3 &omega,
+		const math::SimdDVec3 &alpha) noexcept;
+
+	/// Updates local origin and orientation of an existing frame (preserving velocities, accelerations, and parent).
+	[[nodiscard]] Result<void> set_frame_local_pose(
+		FrameHandle frame,
+		const SpacePos &origin,
+		const math::DQuat &orientation) noexcept;
+
 	/// Advances all frames over `dt` (seconds) using exact quadratic translation and FP64 midpoint rotation.
 	[[nodiscard]] Result<void> advance_frames(double dt) noexcept;
 

@@ -1,0 +1,359 @@
+namespace blood_showcase
+
+pub fn ShowcaseState.setup_terrain_tunnel(mut s: ShowcaseState) needs { BoilC } {
+    // Primary world: real heightfield terrain where heavy falling boulders deform via route_terrain_impacts!
+    let td = BoilTerrainDesc {
+        origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        width: 32u32,
+        height: 32u32,
+        cell_scale: vec3f(1.0, 1.0, 1.0),
+        initial_heights: 0u64,
+        material_id: 0u32,
+        deformable: true,
+        attach_sdf_layer: false,
+        sdf_voxel_size: 0.25,
+        crater_energy_threshold_j: 50.0,
+    }
+    s.terrain = s.world.create_terrain_ex(td)
+    s.terrain_rev_init = s.world.terrain_revision(s.terrain)
+    s.terrain_rev_cur = s.terrain_rev_init
+    s.boulder_drops = 0u32
+    s.last_impact_x = 16.0
+
+    // Drop initial heavy boulders so craters carve purely through real physics impacts!
+    s.drop_heavy_boulder()
+    s.last_impact_x = 11.0
+    let b2 = s.world.create_sphere(0.85, BoilWorldPos.local(11.0, 11.5, 16.0), vec3d(0.0, -7.0, 0.0), 220.0, .Dynamic, .LinearCast)
+    s.bodies.push(SceneBody { handle: b2, kind: .Boulder, half_w: 0.85, half_h: 0.85, x: 11.0, y: 11.5, z: 16.0, angle_z: 0.0, init_x: 11.0, init_y: 11.5 })
+    s.boulder_drops = 2u32
+
+    // Sibling SDF tunnel world: volumetric SDF bore carved via boil_terrain_carve_tunnel + bouncing sphere!
+    match World.create_ex(s.profile, vec3d(0.0, 0.0, 0.0), false, 128u32) {
+        .Some(aw) => s.aux_world = aw,
+        .None => s.aux_world = World.empty(),
+    }
+    s.tunnel_excavated_vol = 0.0
+    s.tunnel_extra_carved = false
+    if s.aux_world.is_valid() {
+        let sfd = BoilTerrainDesc {
+            origin: BoilWorldPos.local(-16.0, 0.0, -16.0),
+            width: 33u32,
+            height: 33u32,
+            cell_scale: vec3f(1.0, 1.0, 1.0),
+            initial_heights: 0u64,
+            material_id: 0u32,
+            deformable: true,
+            attach_sdf_layer: true,
+            sdf_voxel_size: 0.25,
+            crater_energy_threshold_j: 50.0,
+        }
+        s.sdf_terrain = s.aux_world.create_terrain_ex(sfd)
+        s.tunnel_excavated_vol = s.aux_world.carve_tunnel(
+            s.sdf_terrain,
+            BoilWorldPos.local(-6.0, 4.0, 0.0),
+            BoilWorldPos.local(6.0, 4.0, 0.0),
+            1.6,
+        )
+        let bmat = BoilMaterialDesc {
+            friction_static: 0.0,
+            friction_kinetic: 0.0,
+            restitution: 0.9,
+            density: 1000.0,
+            hardness: 100000.0,
+            compaction: 0.2,
+            angle_of_repose_rad: 0.55,
+            drag_coeff: 0.47,
+        }
+        let mid = s.aux_world.register_material(bmat)
+        let sh = BoilHandle.invalid()
+        if BoilC.shape_create_sphere(s.aux_world.handle, 0.4, mut sh) == .Ok {
+            s.tunnel_ball = s.aux_world.create_body_from_shape(
+                sh, BoilWorldPos.local(0.0, 4.0, 0.0), BoilQuatd {}, vec3d(3.2, 4.4, 0.0),
+                2.0, .Dynamic, .Discrete, 0.0, 0.0, mid,
+            )
+        }
+    }
+    s.sample_terrain_heights()
+}
+
+pub fn ShowcaseState.drop_heavy_boulder(mut s: ShowcaseState) needs { BoilC } {
+    if s.bodies.len() > 14u64 { return }
+    let x = match (s.boulder_drops % 3u32) {
+        0u32 => 16.0,
+        1u32 => 21.0,
+        _ => 12.5,
+    }
+    s.last_impact_x = x
+    let bh = s.world.create_sphere(
+        0.9,
+        BoilWorldPos.local(x, 12.5, 16.0),
+        vec3d(0.0, -8.5, 0.0),
+        280.0,
+        .Dynamic,
+        .LinearCast,
+    )
+    s.bodies.push(SceneBody { handle: bh, kind: .Boulder, half_w: 0.9, half_h: 0.9, x, y: 12.5, z: 16.0, angle_z: 0.0, init_x: x, init_y: 12.5 })
+    s.boulder_drops = s.boulder_drops + 1u32
+}
+
+pub fn ShowcaseState.carve_extra_tunnel(mut s: ShowcaseState) needs { BoilC } {
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.sdf_terrain) {
+        let extra = s.aux_world.carve_tunnel(
+            s.sdf_terrain,
+            BoilWorldPos.local(0.0, 4.0, 0.0),
+            BoilWorldPos.local(3.5, 6.2, 0.0),
+            1.35,
+        )
+        s.tunnel_excavated_vol = s.tunnel_excavated_vol + extra
+        s.tunnel_extra_carved = true
+    }
+}
+
+pub fn ShowcaseState.sample_terrain_heights(mut s: ShowcaseState) needs { BoilC } {
+    s.terrain_profile.clear()
+    if !BoilHandle.is_valid(s.terrain) { return }
+    let i: i64 = 0i64
+    while i < 32i64 {
+        let rx = i.to_f64() + 0.5
+        let h = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(rx, 0.0, 16.0))
+        s.terrain_profile.push(h.to_f32())
+        i = i + 1i64
+    }
+    s.terrain_rev_cur = s.world.terrain_revision(s.terrain)
+}
+
+pub fn ShowcaseState.setup_buoyancy(mut s: ShowcaseState) needs { BoilC } {
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 4.0)
+    // 64x16x24 shallow+3D tank spanning x in [-16, +16] m, surface_y = 0 m
+    s.water = s.world.create_water(
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        0.5,
+        64u32,
+        16u32,
+        24u32,
+        0.0,
+        1000.0,
+        s.enable_metal_gpu,
+    )
+
+    // Floating wood boat (left-mid)
+    let boat = s.world.create_box(vec3f(0.95, 0.42, 0.65), BoilWorldPos.local(-2.5, 0.9, 0.0), 420.0, .Dynamic, 0.6, 0.6)
+    s.bodies.push(SceneBody { handle: boat, kind: .BoatWood, half_w: 0.95, half_h: 0.42, x: -2.5, y: 0.9, z: 0.0, angle_z: 0.0, init_x: -2.5, init_y: 0.9 })
+
+    // Unmoored distant boat (right-mid) that gets pushed by real bow wave!
+    let target = s.world.create_box(vec3f(0.85, 0.40, 0.65), BoilWorldPos.local(2.2, 0.4, 0.0), 260.0, .Dynamic, 0.35, 0.45)
+    s.boat_target_init_x = 2.2
+    s.boat_target_disp = 0.0
+    s.bodies.push(SceneBody { handle: target, kind: .BoatTarget, half_w: 0.85, half_h: 0.40, x: 2.2, y: 0.4, z: 0.0, angle_z: 0.0, init_x: 2.2, init_y: 0.4 })
+
+    // Sinking steel crate (density > 1000 kg/m^3 -> sinks to tank floor)
+    let steel = s.world.create_box(vec3f(0.5, 0.5, 0.5), BoilWorldPos.local(9.2, 1.2, 0.0), 2100.0, .Dynamic, 0.35, 0.35)
+    s.bodies.push(SceneBody { handle: steel, kind: .SteelBlock, half_w: 0.5, half_h: 0.5, x: 9.2, y: 1.2, z: 0.0, angle_z: 0.0, init_x: 9.2, init_y: 1.2 })
+
+    // Motorboat ready on the left
+    s.motorboat_handle = BoilHandle.invalid()
+    s.motorboat_launched = false
+    s.water_peak_eta = 0.0
+    s.launch_motorboat()
+    s.sample_water_surface()
+}
+
+pub fn ShowcaseState.launch_motorboat(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.motorboat_handle) {
+        let _ = s.world.destroy_body(s.motorboat_handle)
+        let kept: Vec<SceneBody> = Vec.new()
+        let i: u64 = 0u64
+        while i < s.bodies.len() {
+            if s.bodies[i].kind != .Motorboat { kept.push(s.bodies[i]) }
+            i = i + 1u64
+        }
+        s.bodies = move kept
+    }
+    let mb = s.world.create_box(vec3f(1.1, 0.45, 0.8), BoilWorldPos.local(-7.5, 0.15, 0.0), 650.0, .Dynamic, 0.12, 0.4)
+    let _ = s.world.set_velocity(mb, vec3d(13.0, -1.6, 0.0), vec3d(0.0, 0.0, 0.0))
+    s.motorboat_handle = mb
+    s.motorboat_launched = true
+    s.bodies.push(SceneBody { handle: mb, kind: .Motorboat, half_w: 1.1, half_h: 0.45, x: -7.5, y: 0.15, z: 0.0, angle_z: 0.0, init_x: -7.5, init_y: 0.15 })
+}
+
+pub fn ShowcaseState.sample_water_surface(mut s: ShowcaseState) needs { BoilC } {
+    s.water_surface.clear()
+    if !BoilHandle.is_valid(s.water) { return }
+    let peak: f32 = s.water_peak_eta
+    let i: i64 = 0i64
+    while i < 64i64 {
+        let wx = -15.5 + i.to_f64() * (31.0 / 63.0)
+        let sample = s.world.sample_water(s.water, BoilWorldPos.local(wx, -0.5, 0.0))
+        s.water_surface.push(sample.surface_y)
+        let ae = std.f32.abs(sample.surface_y)
+        if ae > peak { peak = ae }
+        i = i + 1i64
+    }
+    s.water_peak_eta = peak
+    s.water_probe = s.world.sample_water(s.water, BoilWorldPos.local(0.0, -1.0, 0.0))
+}
+
+pub fn ShowcaseState.setup_aero_glider(mut s: ShowcaseState) needs { BoilC } {
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(-s.wind_speed, 0.0, 0.0),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+    s.relaunch_glider()
+}
+
+pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.glider_handle) { let _ = s.world.destroy_body(s.glider_handle) }
+    if BoilHandle.is_valid(s.rock_handle) { let _ = s.world.destroy_body(s.rock_handle) }
+    s.bodies.clear()
+    s.glider_trail.clear()
+    s.rock_trail.clear()
+
+    // Re-set atmosphere to clear any previous aero surface binding cleanly.
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(-s.wind_speed, 0.0, 0.0),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+
+    let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.14) // ~8 deg nose-up AoA
+    let gl = s.world.create_box_rot(vec3f(0.85, 0.10, 0.65), BoilWorldPos.local(-14.0, 10.0, 0.0), pitch, 2.0, .Dynamic, 0.0, 0.05, 0u32)
+    let _ = s.world.set_velocity(gl, vec3d(20.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+    let _ = s.world.add_aero_surface(gl, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), 2.2, 6.2831853, 0.30, 0.02, 7.0)
+    s.glider_handle = gl
+    s.bodies.push(SceneBody { handle: gl, kind: .Glider, half_w: 0.85, half_h: 0.10, x: -14.0, y: 10.0, z: 0.0, angle_z: 0.14, init_x: -14.0, init_y: 10.0 })
+
+    let rk = s.world.create_sphere(0.32, BoilWorldPos.local(-14.0, 10.0, 2.0), vec3d(20.0, 0.0, 0.0), 2.0, .Dynamic, .Discrete)
+    s.rock_handle = rk
+    s.bodies.push(SceneBody { handle: rk, kind: .RockControl, half_w: 0.32, half_h: 0.32, x: -14.0, y: 10.0, z: 2.0, angle_z: 0.0, init_x: -14.0, init_y: 10.0 })
+
+    s.glider_x = -14.0
+    s.glider_y = 10.0
+    s.rock_x = -14.0
+    s.rock_y = 10.0
+    s.glider_vx = 20.0
+    s.glider_vy = 0.0
+}
+
+pub fn ShowcaseState.setup_soft_hair(mut s: ShowcaseState) needs { BoilC } {
+    s.wind_enabled = true
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(if s.wind_speed > 14.0 { s.wind_speed } else { 14.0 }, 0.0, if s.wind_speed > 14.0 { s.wind_speed } else { 14.0 }),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+
+    s.cloth_nx = 7u32
+    s.cloth_nz = 7u32
+    // Left: Vertical banner cloth billowing strongly along +X wind
+    s.cloth_vertical = s.world.create_cloth(BoilWorldPos.local(-4.5, 4.2, 0.0), s.cloth_nx, s.cloth_nz, 0.36, 1.4, true, false)
+    let _ = s.world.soft_set_floor(s.cloth_vertical, true, -3.5)
+
+    // Center: Horizontal canopy cloth pinned to a dynamic hanging payload!
+    s.cloth_canopy = s.world.create_cloth(BoilWorldPos.local(0.0, 3.8, 0.0), s.cloth_nx, s.cloth_nz, 0.36, 1.6, true, true)
+    let payload = s.world.create_box(vec3f(0.28, 0.28, 0.28), BoilWorldPos.local(0.0, 2.2, 0.0), 0.45, .Dynamic, 0.2, 0.2)
+    s.cloth_payload = payload
+    let center_v = (s.cloth_nz / 2u32) * s.cloth_nx + (s.cloth_nx / 2u32)
+    let _ = s.world.soft_pin_vertex(s.cloth_canopy, center_v, payload, vec3f(0.0, 0.28, 0.0), 0.0005)
+    s.bodies.push(SceneBody { handle: payload, kind: .ClothPayload, half_w: 0.28, half_h: 0.28, x: 0.0, y: 2.2, z: 0.0, angle_z: 0.0, init_x: 0.0, init_y: 2.2 })
+
+    // Right: Strand hair with spherical head collider billowing downwind
+    s.hair_strands = 12u32
+    s.hair_v_per_strand = 10u32
+    s.hair_handle = s.world.create_hair(BoilWorldPos.local(4.4, 3.5, 0.0), s.hair_strands, s.hair_v_per_strand, 0.16, 0.01)
+    let _ = s.world.hair_set_head_collider(s.hair_handle, vec3f(0.0, -0.45, 0.0), 0.40)
+
+    // Pre-allocate vertex readback buffers
+    s.cloth_v_verts.clear()
+    s.cloth_h_verts.clear()
+    s.hair_verts.clear()
+    let nv = s.cloth_nx * s.cloth_nz
+    let vi: u32 = 0u32
+    while vi < nv {
+        s.cloth_v_verts.push(BoilVec3f {})
+        s.cloth_h_verts.push(BoilVec3f {})
+        vi = vi + 1u32
+    }
+    let nh = s.hair_strands * s.hair_v_per_strand
+    let hi: u32 = 0u32
+    while hi < nh {
+        s.hair_verts.push(BoilVec3f {})
+        hi = hi + 1u32
+    }
+    s.sync_soft_hair()
+}
+
+pub fn ShowcaseState.toggle_soft_wind(mut s: ShowcaseState) needs { BoilC } {
+    s.wind_enabled = !s.wind_enabled
+    let dens: f64 = if s.wind_enabled { 1.225 } else { 0.0 }
+    let w_val: f32 = if s.wind_enabled { if s.wind_speed > 14.0 { s.wind_speed } else { 14.0 } } else { 0.0 }
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: dens,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(w_val, 0.0, w_val),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+}
+
+pub fn ShowcaseState.sync_soft_hair(mut s: ShowcaseState) needs { BoilC } {
+    let cv_cnt = s.world.soft_get_vertices(s.cloth_vertical, mut s.cloth_v_verts.view_of_mut())
+    let _ = s.world.soft_get_vertices(s.cloth_canopy, mut s.cloth_h_verts.view_of_mut())
+    let _ = s.world.hair_get_vertices(s.hair_handle, mut s.hair_verts.view_of_mut())
+    let sum_z: f32 = 0.0
+    let i: u32 = 0u32
+    while i < cv_cnt {
+        sum_z = sum_z + s.cloth_v_verts[i.to_u64()].z
+        i = i + 1u32
+    }
+    s.cloth_mean_x = if cv_cnt > 0u32 { sum_z / cv_cnt.to_f32() } else { 0.0 }
+
+    let root_sum: f32 = 0.0
+    let tip_sum: f32 = 0.0
+    let st: u32 = 0u32
+    while st < s.hair_strands {
+        let base = st * s.hair_v_per_strand
+        root_sum = root_sum + s.hair_verts[base.to_u64()].x
+        tip_sum = tip_sum + s.hair_verts[(base + s.hair_v_per_strand - 1u32).to_u64()].x
+        st = st + 1u32
+    }
+    s.hair_tip_dx = if s.hair_strands > 0u32 { (tip_sum - root_sum) / s.hair_strands.to_f32() } else { 0.0 }
+}

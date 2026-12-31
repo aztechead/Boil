@@ -40,6 +40,7 @@ struct PinConstraint {
 	uint32_t vertex = 0u, body_slot = kInvalidIndex;
 	math::SimdVec3 local_anchor = math::SimdVec3::zero();
 	float compliance = 0.0f;
+	BodyHandle body_handle = BodyHandle::invalid();
 };
 
 struct TriangleFace { uint32_t v0 = 0u, v1 = 0u, v2 = 0u; };
@@ -72,6 +73,7 @@ struct ClothGridDesc {
 	float vertex_mass = 0.05f;
 	float stretch_compliance = 0.0f, bend_compliance = 1e-4f;
 	bool pin_top_corners = true, add_shear_edges = true, add_dihedral_bends = true;
+	bool horizontal_xz = false;
 };
 
 /// Compact SoA XPBD soft-body & cloth solver (40 B/vertex core SoA state; 52 B with face forces).
@@ -90,10 +92,13 @@ public:
 	void clear() noexcept;
 	void set_config(const SoftBodyConfig &cfg) noexcept { m_config = cfg; }
 	[[nodiscard]] const SoftBodyConfig &config() const noexcept { return m_config; }
+	void set_wind(math::SimdVec3 wind_vel, float air_density) noexcept;
+	void set_floor(bool enabled, float floor_y) noexcept;
 	void set_origin(const matter::SpacePos &origin) noexcept { m_origin = origin; }
 	[[nodiscard]] const matter::SpacePos &origin() const noexcept { return m_origin; }
 	void set_origin_velocity(math::SimdDVec3 vel) noexcept { m_origin_vel = vel; }
 	[[nodiscard]] math::SimdDVec3 origin_velocity() const noexcept { return m_origin_vel; }
+	void recenter_origin_if_far(float threshold = 256.0f) noexcept;
 
 	[[nodiscard]] Result<void> reserve_vertices(std::size_t count) noexcept;
 	[[nodiscard]] Result<uint32_t> add_vertex(
@@ -108,6 +113,7 @@ public:
 	[[nodiscard]] Result<void> add_volume_auto_rest(
 		uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3, float compliance = 0.0f) noexcept;
 	[[nodiscard]] Result<void> add_pin(const PinConstraint &pin) noexcept;
+	void refresh_pin_slots(const matter::BodyStore &bodies) noexcept;
 	[[nodiscard]] Result<void> add_triangle(uint32_t v0, uint32_t v1, uint32_t v2) noexcept;
 	[[nodiscard]] Result<void> add_sphere_collider(math::SimdVec3 center, float radius) noexcept;
 	void clear_sphere_colliders() noexcept;
@@ -169,7 +175,8 @@ private:
 		gpu::BufferHandle edges{}, edge_lambda{}, bends{}, bend_lambda{}, spheres{};
 		core::AlignedBuffer<GpuConstraintParams, 16> edge_params, bend_params;
 		core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
-		bool dirty_verts = true, dirty_edges = true, dirty_bends = true, dirty_spheres = true;
+		float avg_vert_area = 0.02f;
+		bool dirty_verts = true, dirty_edges = true, dirty_bends = true, dirty_spheres = true, dirty_tris = true;
 	};
 
 	[[nodiscard]] Result<void> step_cpu(

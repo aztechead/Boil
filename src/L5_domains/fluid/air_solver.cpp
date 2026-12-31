@@ -102,80 +102,52 @@ constexpr float kMinFlowSpeed = 1.0e-4f;
 }
 
 inline void estimate_shape_drag_geometry(const geom::ShapeStore &shapes, ShapeHandle handle, math::SimdVec3 dir_local, float &out_area, float &out_rad, uint32_t depth) noexcept {
-	out_area = 0.0f;
-	out_rad = 0.0f;
+	out_area = out_rad = 0.0f;
 	if (!handle.is_valid() || depth > 8u) return;
 	const geom::ShapeRecord *rec = shapes.find(handle);
 	if (rec == nullptr) return;
-
 	switch (rec->kind) {
-	case geom::ShapeKind::Empty:
-	case geom::ShapeKind::Plane:
-		return;
+	case geom::ShapeKind::Empty: case geom::ShapeKind::Plane: return;
 	case geom::ShapeKind::Sphere: {
 		const float r = std::max(rec->primitive.data.sphere.radius, 0.0f);
-		out_area = units::kPiF * r * r;
-		out_rad = r;
-		return;
+		out_area = units::kPiF * r * r; out_rad = r; return;
 	}
 	case geom::ShapeKind::Box: {
 		const math::SimdVec3 he = rec->primitive.data.box.half_extents + math::SimdVec3::splat(std::max(rec->primitive.data.box.convex_radius, 0.0f));
-		out_area = projected_box_area(he, dir_local);
-		out_rad = std::max(he.x(), std::max(he.y(), he.z()));
-		return;
+		out_area = projected_box_area(he, dir_local); out_rad = std::max(he.x(), std::max(he.y(), he.z())); return;
 	}
 	case geom::ShapeKind::Capsule: {
-		const auto &cap = rec->primitive.data.capsule;
-		const float r = std::max(cap.radius, 0.0f);
-		out_area = projected_axial_area(r, std::max(cap.half_height * 2.0f, 0.0f), std::abs(dir_local.y()), true);
-		out_rad = cap.half_height + r;
-		return;
+		const auto &cap = rec->primitive.data.capsule; const float r = std::max(cap.radius, 0.0f);
+		out_area = projected_axial_area(r, std::max(cap.half_height * 2.0f, 0.0f), std::abs(dir_local.y()), true); out_rad = cap.half_height + r; return;
 	}
 	case geom::ShapeKind::TaperedCapsule: {
-		const auto &tc = rec->primitive.data.tapered_capsule;
-		const float r = 0.5f * std::max(tc.top_radius + tc.bottom_radius, 0.0f);
-		out_area = projected_axial_area(r, std::max(tc.half_height * 2.0f, 0.0f), std::abs(dir_local.y()), true);
-		out_rad = tc.half_height + r;
-		return;
+		const auto &tc = rec->primitive.data.tapered_capsule; const float r = 0.5f * std::max(tc.top_radius + tc.bottom_radius, 0.0f);
+		out_area = projected_axial_area(r, std::max(tc.half_height * 2.0f, 0.0f), std::abs(dir_local.y()), true); out_rad = tc.half_height + r; return;
 	}
 	case geom::ShapeKind::Cylinder: {
-		const auto &cyl = rec->primitive.data.cylinder;
-		const float cr = std::max(cyl.convex_radius, 0.0f);
-		const float r = std::max(cyl.radius + cr, 0.0f);
-		const float hh = std::max(cyl.half_height + cr, 0.0f);
-		out_area = projected_axial_area(r, 2.0f * hh, std::abs(dir_local.y()), false);
-		out_rad = std::max(r, hh);
-		return;
+		const auto &cyl = rec->primitive.data.cylinder; const float cr = std::max(cyl.convex_radius, 0.0f);
+		const float r = std::max(cyl.radius + cr, 0.0f), hh = std::max(cyl.half_height + cr, 0.0f);
+		out_area = projected_axial_area(r, 2.0f * hh, std::abs(dir_local.y()), false); out_rad = std::max(r, hh); return;
 	}
 	case geom::ShapeKind::TaperedCylinder: {
-		const auto &tc = rec->primitive.data.tapered_cylinder;
-		const float cr = std::max(tc.convex_radius, 0.0f);
-		const float r = 0.5f * std::max(tc.top_radius + tc.bottom_radius, 0.0f) + cr;
-		const float hh = std::max(tc.half_height + cr, 0.0f);
-		out_area = projected_axial_area(r, 2.0f * hh, std::abs(dir_local.y()), false);
-		out_rad = std::max(r, hh);
-		return;
+		const auto &tc = rec->primitive.data.tapered_cylinder; const float cr = std::max(tc.convex_radius, 0.0f);
+		const float r = 0.5f * std::max(tc.top_radius + tc.bottom_radius, 0.0f) + cr, hh = std::max(tc.half_height + cr, 0.0f);
+		out_area = projected_axial_area(r, 2.0f * hh, std::abs(dir_local.y()), false); out_rad = std::max(r, hh); return;
 	}
 	case geom::ShapeKind::Scaled: {
 		const math::SimdVec3 s = rec->decorator.scale.abs();
 		estimate_shape_drag_geometry(shapes, rec->decorator.child, (dir_local * s).normalized_or(dir_local), out_area, out_rad, depth + 1u);
 		const float s_avg = (s.x() + s.y() + s.z()) * (1.0f / 3.0f);
-		out_area *= s_avg * s_avg;
-		out_rad *= std::max(s.x(), std::max(s.y(), s.z()));
-		return;
+		out_area *= s_avg * s_avg; out_rad *= std::max(s.x(), std::max(s.y(), s.z())); return;
 	}
 	case geom::ShapeKind::Transformed:
-		estimate_shape_drag_geometry(shapes, rec->decorator.child, rec->decorator.rotation.inv_rotate(dir_local), out_area, out_rad, depth + 1u);
-		return;
+		estimate_shape_drag_geometry(shapes, rec->decorator.child, rec->decorator.rotation.inv_rotate(dir_local), out_area, out_rad, depth + 1u); return;
 	case geom::ShapeKind::OffsetCom:
-		estimate_shape_drag_geometry(shapes, rec->decorator.child, dir_local, out_area, out_rad, depth + 1u);
-		return;
+		estimate_shape_drag_geometry(shapes, rec->decorator.child, dir_local, out_area, out_rad, depth + 1u); return;
 	default:
 		if (!rec->local_bounds.is_valid()) return;
 		const math::SimdVec3 he = rec->local_bounds.half_extents();
-		out_area = projected_box_area(he, dir_local);
-		out_rad = std::max(he.x(), std::max(he.y(), he.z()));
-		return;
+		out_area = projected_box_area(he, dir_local); out_rad = std::max(he.x(), std::max(he.y(), he.z())); return;
 	}
 }
 
@@ -268,6 +240,7 @@ void AirSolver::shutdown() noexcept {
 	m_last_step_used_gpu = false;
 	m_cpu_vel[0].release();
 	m_cpu_vel[1].release();
+	m_aero_surfaces.clear();
 	m_active_buf = 0u;
 	m_desc.grid_nx = m_desc.grid_ny = m_desc.grid_nz = 0u;
 }
@@ -278,6 +251,10 @@ void AirSolver::set_atmosphere(const AtmosphereDesc &desc) noexcept {
 	m_desc.grid_nx = nx;
 	m_desc.grid_ny = ny;
 	m_desc.grid_nz = nz;
+}
+
+void AirSolver::set_ambient_wind(math::SimdVec3 wind) noexcept {
+	if (wind.is_finite()) m_desc.ambient_wind = wind;
 }
 
 Result<uint32_t> AirSolver::add_aero_surface(const AeroSurface &surface) noexcept {
@@ -291,11 +268,16 @@ Result<uint32_t> AirSolver::add_aero_surface(const AeroSurface &surface) noexcep
 
 Result<void> AirSolver::set_aero_surface(uint32_t index, const AeroSurface &surface) noexcept {
 	if (index >= m_aero_surfaces.size()) return ErrorCode::OutOfCapacity;
-	if (surface.body_slot == kInvalidIndex || !std::isfinite(surface.area) || surface.area < 0.0f) {
-		return ErrorCode::InvalidArgument;
-	}
+	if (!std::isfinite(surface.area) || surface.area < 0.0f) return ErrorCode::InvalidArgument;
 	m_aero_surfaces[index] = surface;
+	if (surface.body_slot == kInvalidIndex) m_aero_surfaces[index].area = 0.0f;
 	return Result<void>::success();
+}
+
+void AirSolver::deactivate_aero_surface(uint32_t index) noexcept {
+	if (index >= m_aero_surfaces.size()) return;
+	m_aero_surfaces[index].body_slot = kInvalidIndex;
+	m_aero_surfaces[index].area = 0.0f;
 }
 
 void AirSolver::evaluate_surface_coefficients(const AeroSurface &surface, float alpha_rad, float &out_cl, float &out_cd) noexcept {
@@ -350,12 +332,16 @@ AirWakeCell *AirSolver::scratch_wake_cells_mut() noexcept {
 math::SimdVec3 AirSolver::sample_gust(const matter::SpacePos &world_pos) const noexcept {
 	if (m_desc.gust_strength <= 0.0f || m_desc.gust_frequency <= 0.0f) return math::SimdVec3::zero();
 	const float t = static_cast<float>(m_time_sec) * m_desc.gust_frequency * units::kTwoPiF;
-	const float lx = static_cast<float>(world_pos.lx) * 0.08f;
-	const float ly = static_cast<float>(world_pos.ly) * 0.08f;
-	const float lz = static_cast<float>(world_pos.lz) * 0.08f;
-	const float gx = std::sin(t + ly * 1.13f + lz * 0.71f) * 0.7f + std::cos(t * 1.73f + lz * 1.37f) * 0.3f;
-	const float gy = std::sin(t * 0.87f + lz * 0.97f + lx * 0.61f) * 0.45f;
-	const float gz = std::cos(t * 1.19f + lx * 1.07f - ly * 0.53f) * 0.7f + std::sin(t * 1.91f + ly * 1.29f) * 0.3f;
+	auto phase = [&](int64_t cx, double lx, double k) noexcept -> float {
+		constexpr double kTwoPi = 6.28318530717958647692;
+		const double f = 0.08 * k;
+		return static_cast<float>(std::fmod(static_cast<double>(cx) * (matter::kSpaceCellSize * f), kTwoPi) + std::fmod(lx * f, kTwoPi));
+	};
+	const float gx = std::sin(t + phase(world_pos.cy, world_pos.ly, 1.13) + phase(world_pos.cz, world_pos.lz, 0.71)) * 0.7f +
+	                 std::cos(t * 1.73f + phase(world_pos.cz, world_pos.lz, 1.37)) * 0.3f;
+	const float gy = std::sin(t * 0.87f + phase(world_pos.cz, world_pos.lz, 0.97) + phase(world_pos.cx, world_pos.lx, 0.61)) * 0.45f;
+	const float gz = std::cos(t * 1.19f + phase(world_pos.cx, world_pos.lx, 1.07) - phase(world_pos.cy, world_pos.ly, 0.53)) * 0.7f +
+	                 std::sin(t * 1.91f + phase(world_pos.cy, world_pos.ly, 1.29)) * 0.3f;
 	return math::SimdVec3(gx, gy, gz) * m_desc.gust_strength;
 }
 
@@ -376,9 +362,13 @@ math::SimdVec3 AirSolver::sample_wake_trilinear(const matter::SpacePos &world_po
 
 AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcept {
 	AirSample out{};
-	out.altitude = m_desc.spherical
-		? ((world_pos - m_desc.planet_center).length() - m_desc.planet_radius)
-		: (static_cast<double>(world_pos.cy) * matter::kSpaceCellSize + world_pos.ly - m_desc.sea_level_y);
+	if (m_desc.spherical) {
+		out.altitude = (world_pos - m_desc.planet_center).length() - m_desc.planet_radius;
+	} else {
+		const int64_t sea_cell = static_cast<int64_t>(std::floor((m_desc.sea_level_y + matter::kSpaceHalfCell) * matter::kSpaceInvCellSize));
+		const double sea_local = m_desc.sea_level_y - static_cast<double>(sea_cell) * matter::kSpaceCellSize;
+		out.altitude = static_cast<double>(world_pos.cy - sea_cell) * matter::kSpaceCellSize + (world_pos.ly - sea_local);
+	}
 
 	if (!std::isfinite(out.altitude) || out.altitude >= m_desc.vacuum_cutoff_altitude ||
 	    m_desc.sea_level_density <= 0.0 || m_desc.scale_height <= 0.0) {
@@ -553,6 +543,35 @@ Result<void> AirSolver::step(double dt, const substrate::AdaptiveBudget &budget,
 	return Result<void>::success();
 }
 
+uint32_t AirSolver::wake_bodies_in_wind(matter::BodyStore &bodies, const geom::ShapeStore &shapes, float force_threshold_n) const noexcept {
+	if (m_desc.ambient_wind.length_sq() <= 1.0f || !std::isfinite(force_threshold_n)) return 0u;
+	const auto positions = bodies.positions(); const auto rotations = bodies.rotations();
+	const auto inv_masses = bodies.inv_masses(); const auto motion_types = bodies.motion_types();
+	const auto active_flags = bodies.active_flags(); const auto body_shapes = bodies.shapes();
+	const uint8_t dynamic_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const float thresh = std::max(force_threshold_n, 0.0f);
+	const uint32_t n = static_cast<uint32_t>(bodies.size());
+	uint32_t woken = 0u;
+	if (m_default_drag_cd > 0.0f) {
+		for (uint32_t slot = 0u; slot < n; ++slot) {
+			if (active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
+			const AirSample air = sample_air(positions[slot]);
+			const float wind_sq = air.wind_velocity.length_sq();
+			if (air.density <= 0.0f || wind_sq <= 1.0e-4f) continue;
+			float area = 0.0f, char_rad = 0.0f;
+			estimate_shape_drag_geometry(shapes, body_shapes[slot], rotations[slot].inv_rotate(math::SimdDVec3(air.wind_velocity / std::sqrt(wind_sq))).to_vec3f(), area, char_rad, 0u);
+			if (0.5f * air.density * wind_sq * area * m_default_drag_cd > thresh && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+		}
+	}
+	for (const AeroSurface &surf : m_aero_surfaces) {
+		const uint32_t slot = surf.body_slot;
+		if (slot >= n || surf.area <= 0.0f || active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
+		const AirSample air = sample_air(positions[slot]);
+		if (air.density > 0.0f && 0.5f * air.density * air.wind_velocity.length_sq() * surf.area * std::max(surf.cd0, 0.2f) > thresh && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+	}
+	return woken;
+}
+
 Result<void> AirSolver::compute_body_wrenches(
 	const matter::BodyStore &bodies,
 	const geom::ShapeStore &shapes,
@@ -668,9 +687,24 @@ Result<void> AirSolver::compute_body_wrenches(
 		}
 		double f_lift_mag = q_dyn_d * static_cast<double>(cl) * static_cast<double>(surf.area);
 		if (!std::isfinite(f_lift_mag)) f_lift_mag = 0.0;
+		f_lift_mag = std::clamp(f_lift_mag, -max_drag_d, max_drag_d);
 		const math::SimdDVec3 lift_dir_d((normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero()));
-		const math::SimdDVec3 f_d = flow_dir_d * f_drag_mag + lift_dir_d * f_lift_mag;
-		const math::SimdDVec3 tau_d = math::SimdDVec3::cross(r_cp_d, f_d);
+		math::SimdDVec3 f_d = flow_dir_d * f_drag_mag + lift_dir_d * f_lift_mag;
+		// Enforce passive work-energy bound so explicit lift integration never amplifies relative speed.
+		const math::SimdDVec3 v_after_d = v_rel_d - f_d * (safe_dt / mass);
+		const double v_after_sq = v_after_d.length_sq();
+		if (v_after_sq > speed_sq_d) {
+			f_d = (v_rel_d - v_after_d * (speed_d / std::sqrt(v_after_sq))) * (mass / safe_dt);
+		}
+		math::SimdDVec3 tau_d = math::SimdDVec3::cross(r_cp_d, f_d);
+		const double max_ii = static_cast<double>(std::max({inv_inertias[slot].x(), inv_inertias[slot].y(), inv_inertias[slot].z()}));
+		if (max_ii > 0.0) {
+			const double i_ref = std::max(1.0 / max_ii, mass * r_cp_d.length_sq());
+			const double max_t = 0.85 * i_ref * 2.0 / safe_dt;
+			const double t_len = tau_d.length();
+			if (!std::isfinite(t_len)) tau_d = math::SimdDVec3::zero();
+			else if (t_len > max_t) tau_d *= (max_t / t_len);
+		}
 
 		if (w_idx == kInvalidIndex) {
 			w_idx = static_cast<uint32_t>(out_wrenches.size());
@@ -681,6 +715,34 @@ Result<void> AirSolver::compute_body_wrenches(
 			out_wrenches[w_idx].force += f_d;
 			out_wrenches[w_idx].torque += tau_d;
 			out_wrenches[w_idx].dynamic_pressure = std::max(out_wrenches[w_idx].dynamic_pressure, q_dyn);
+		}
+		// Body-level passive linear-speed & angular-speed bounds prevent spin/multi-surface energy blow-up.
+		const math::SimdVec3 air_com_w = sample_air(positions[slot]).wind_velocity;
+		const math::SimdDVec3 v_com_d = math::SimdDVec3(air_com_w) - lin_vels[slot];
+		const double vc_sq = v_com_d.length_sq();
+		if (vc_sq > static_cast<double>(kMinFlowSpeed) * static_cast<double>(kMinFlowSpeed) &&
+		    (air.wind_velocity - air_com_w).length_sq() <= static_cast<float>(0.0625 * vc_sq)) {
+			const math::SimdDVec3 v_tot_after = v_com_d - out_wrenches[w_idx].force * (safe_dt / mass);
+			if (const double vt_sq = v_tot_after.length_sq(); vt_sq > vc_sq) {
+				out_wrenches[w_idx].force = (v_com_d - v_tot_after * (std::sqrt(vc_sq) / std::sqrt(vt_sq))) * (mass / safe_dt);
+			}
+		}
+		if (max_ii > 0.0) {
+			const math::SimdDVec3 w_loc = rot.inv_rotate(ang_vels[slot]);
+			const double w_sq = w_loc.length_sq();
+			if (w_sq > 4.0) {
+				const math::SimdDVec3 ii_d(inv_inertias[slot]);
+				const math::SimdDVec3 t_loc = rot.inv_rotate(out_wrenches[w_idx].torque);
+				const math::SimdDVec3 w_after = w_loc + (t_loc * ii_d) * safe_dt;
+				if (const double wa_sq = w_after.length_sq(); wa_sq > w_sq) {
+					const math::SimdDVec3 dw = w_after * (std::sqrt(w_sq) / std::sqrt(wa_sq)) - w_loc;
+					const math::SimdDVec3 tc(
+						(ii_d.x() > 0.0) ? (dw.x() / (ii_d.x() * safe_dt)) : 0.0,
+						(ii_d.y() > 0.0) ? (dw.y() / (ii_d.y() * safe_dt)) : 0.0,
+						(ii_d.z() > 0.0) ? (dw.z() / (ii_d.z() * safe_dt)) : 0.0);
+					out_wrenches[w_idx].torque = rot.rotate(tc);
+				}
+			}
 		}
 	}
 	return Result<void>::success();

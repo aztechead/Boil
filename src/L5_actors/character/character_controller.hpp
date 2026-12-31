@@ -9,6 +9,7 @@
 #include <boil/types.hpp>
 #include <boil/units.hpp>
 
+#include "L0_core/slot_map.hpp"
 #include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/math_mat_quat.hpp"
@@ -21,6 +22,11 @@
 
 #include <cstdint>
 #include <span>
+
+namespace boil::matter {
+class GravityField;
+class ReferenceFrameTree;
+} // namespace boil::matter
 
 namespace boil::actors {
 
@@ -46,8 +52,10 @@ struct CharacterConfig {
 	float skin_width = 0.01f;
 	float push_strength = 400.0f;      // Force scale (N) applied when pushing dynamic bodies
 	float max_push_impulse = 50.0f;    // Safety clamp per contact impulse (N*s)
+	float mass = 75.0f;                // Character mass (kg) used to scale dynamic push impulses
 	uint32_t max_slide_iterations = 4u;
 	bool inherit_ground_velocity_on_leave = true;
+	bool apply_gravity = false;        // Integrate GravityField when unsupported (L6 defaults CharacterDesc to true)
 	spatial::QueryFilter query_filter{};
 	math::SimdVec3 up = math::SimdVec3::unit_y();
 };
@@ -93,14 +101,20 @@ public:
 	[[nodiscard]] Result<CharacterHandle> create(
 		const CharacterConfig &config,
 		const matter::SpacePos &initial_position) noexcept;
+	bool destroy(CharacterHandle h) noexcept;
+
+	/// Sets the velocity component orthogonal to `config.up`, preserving the current vertical component.
+	[[nodiscard]] Result<void> set_horizontal_velocity(CharacterHandle h, math::SimdDVec3 desired_horiz) noexcept;
+	/// Sets the vertical velocity component along `config.up` to `jump_speed` when the character is supported.
+	[[nodiscard]] Result<void> jump(CharacterHandle h, double jump_speed) noexcept;
 
 	[[nodiscard]] bool is_alive(CharacterHandle handle) const noexcept;
 	[[nodiscard]] CharacterVirtual *get(CharacterHandle handle) noexcept;
 	[[nodiscard]] const CharacterVirtual *get(CharacterHandle handle) const noexcept;
 
 	[[nodiscard]] uint32_t count() const noexcept { return static_cast<uint32_t>(m_characters.size()); }
-	[[nodiscard]] std::span<CharacterVirtual> characters() noexcept { return m_characters.span(); }
-	[[nodiscard]] std::span<const CharacterVirtual> characters() const noexcept { return m_characters.span(); }
+	[[nodiscard]] std::span<CharacterVirtual> characters() noexcept { return m_characters.dense_span(); }
+	[[nodiscard]] std::span<const CharacterVirtual> characters() const noexcept { return m_characters.dense_span(); }
 
 	/// Updates a single character read-only against BodyStore/ShapeStore/SpaceBroadphase.
 	/// Dynamic body push impulses are appended to `out_pushes` (up to `max_pushes`) for thread-safe reduction.
@@ -112,7 +126,9 @@ public:
 		const geom::ShapeStore &shapes,
 		const spatial::SpaceBroadphase &broadphase,
 		CharacterPushImpulse *out_pushes,
-		uint32_t max_pushes) noexcept;
+		uint32_t max_pushes,
+		const matter::GravityField *gravity = nullptr,
+		const matter::ReferenceFrameTree *frames = nullptr) noexcept;
 
 	/// Updates all characters in parallel via `scheduler->parallel_for` (or inline when scheduler is null
 	/// or count < kParallelThreshold), then deterministically applies staged push impulses in index order.
@@ -121,15 +137,16 @@ public:
 		matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		const spatial::SpaceBroadphase &broadphase,
-		substrate::JobScheduler *scheduler = nullptr) noexcept;
+		substrate::JobScheduler *scheduler = nullptr,
+		const matter::GravityField *gravity = nullptr,
+		const matter::ReferenceFrameTree *frames = nullptr) noexcept;
 
 	[[nodiscard]] std::span<const CharacterPushImpulse> last_step_pushes() const noexcept {
 		return m_last_pushes.span();
 	}
 
 private:
-	core::AlignedBuffer<CharacterVirtual> m_characters;
-	core::AlignedBuffer<uint32_t> m_generations;
+	core::SlotMap<CharacterHandle, CharacterVirtual> m_characters;
 	core::AlignedBuffer<CharacterPushImpulse> m_push_staging;
 	core::AlignedBuffer<uint32_t> m_push_counts;
 	core::AlignedBuffer<CharacterPushImpulse> m_last_pushes;

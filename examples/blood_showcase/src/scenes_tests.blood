@@ -1,91 +1,203 @@
 namespace blood_showcase
 
-test "boil_c_abi_roundtrip" {
+test "boil_c_abi_v2_version_and_roundtrip" {
     provide { BoilC } {
+        assert World.abi_version() == 2u32
         assert World.abi_version() == BOIL_C_ABI_VERSION
         let w_opt = World.create(.Balanced, vec3d(0.0, -9.80665, 0.0))
         assert w_opt.is_some()
-        let w = match w_opt {
-            .Some(world) => world,
-            .None => World.empty(),
-        }
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
         defer w.destroy()
 
         let floor = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
         assert BoilHandle.is_valid(floor)
-
         let ball = w.create_sphere(0.5, BoilWorldPos.local(0.0, 5.0, 0.0), vec3d(0.0, 0.0, 0.0), 2.0, .Dynamic, .LinearCast)
         assert BoilHandle.is_valid(ball)
         assert w.body_count() == 2u32
-
         assert w.apply_impulse(ball, vec3d(4.0, 0.0, 0.0)) == .Ok
         let i: u64 = 0u64
-        while i < 30u64 {
-            assert w.step(1.0 / 60.0, 1u32) == .Ok
-            i = i + 1u64
-        }
+        while i < 30u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; i = i + 1u64 }
         let pose = w.pose(ball)
         assert pose.position.local_y < 5.0
         assert pose.position.local_x > 0.2
-
-        let telem = w.telemetry()
-        assert telem.step_time_us >= 0.0
-        assert telem.thermal_state <= 3u8
     }
 }
 
-test "showcase_pyramid_cannonball" {
+test "scene01_pyramid_demolition" {
     provide { BoilC } {
         let s = create_state(.Pyramid)
         defer s.destroy()
         assert s.bodies.len() == 21u64
         let f: u64 = 0u64
-        while f < 60u64 {
-            if f == 12u64 { s.fire_cannonball() }
+        while f < 65u64 {
+            if f == 10u64 { s.fire_cannonball() }
             s.step_frame()
             f = f + 1u64
         }
         assert s.cannon_fired
-        assert s.max_pyramid_disp > 0.05
+        assert s.max_pyramid_disp > 2.0
     }
 }
 
-test "showcase_crater_deforms_terrain" {
+test "scene02_joints_contraptions" {
     provide { BoilC } {
-        let s = create_state(.Crater)
+        let s = create_state(.Joints)
         defer s.destroy()
-        s.drop_asteroid()
-        assert s.last_crater.deformed
-        assert s.last_crater.new_revision > 0u64
-        assert s.last_crater.depth > 0.0
-        assert s.terrain_profile.len() == 32u64
+        let f: u64 = 0u64
+        while f < 75u64 {
+            if f == 12u64 { s.drop_bridge_anvil() }
+            s.step_frame()
+            f = f + 1u64
+        }
+        assert std.f32.abs(s.windmill_angle) > 0.2
+        assert (s.gear_a_delta * s.gear_b_delta) < 0.0
+        assert s.bridge_broken
     }
 }
 
-test "showcase_buoyancy_wood_vs_steel" {
+test "scene03_ragdoll_16_bones_stairs" {
+    provide { BoilC } {
+        let s = create_state(.Ragdoll)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ragdoll_poses.len() == 32u64
+        let rx = s.ragdoll_poses[0].x
+        let ry = s.ragdoll_poses[0].y
+        assert ry < 5.0
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let dx = s.ragdoll_poses[i].x - rx
+            let dy = s.ragdoll_poses[i].y - ry
+            assert std.f32.is_finite(dx) && std.f32.is_finite(dy)
+            assert (dx * dx + dy * dy) < 9.0
+            i = i + 1u64
+        }
+    }
+}
+
+test "scene04_vehicle_bumpy_terrain" {
+    provide { BoilC } {
+        let s = create_state(.Vehicle)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert s.vehicle_x > 1.0
+        let grounded: u32 = 0u32
+        let max_spin: f32 = 0.0
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if s.vehicle_wheels[i].grounded { grounded = grounded + 1u32 }
+            let sp = std.f32.abs(s.vehicle_wheels[i].spin_angle_rad)
+            assert std.f32.is_finite(sp)
+            if sp > max_spin { max_spin = sp }
+            i = i + 1u64
+        }
+        assert grounded >= 2u32
+        assert max_spin > 1.0
+    }
+}
+
+test "scene05_parallel_characters" {
+    provide { BoilC } {
+        let s = create_state(.Characters)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 100u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_stairs_state.position.local_y > s.ch_stairs_init_y + 0.35
+        assert s.ch_ramp_saw_steep || s.ch_ramp_state.ground_state == GROUND_ON_STEEP || s.ch_ramp_state.position.local_y < 2.2
+        assert s.ch_crate_x > s.ch_crate_init_x + 0.2
+    }
+}
+
+test "scene06_real_impact_terrain_and_sdf_tunnel" {
+    provide { BoilC } {
+        let s = create_state(.TerrainTunnel)
+        defer s.destroy()
+        assert s.tunnel_excavated_vol > 0.0
+        let f: u64 = 0u64
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert s.terrain_rev_cur > s.terrain_rev_init
+    }
+}
+
+test "scene07_buoyancy_and_bow_waves" {
     provide { BoilC } {
         let s = create_state(.Buoyancy)
         defer s.destroy()
         let f: u64 = 0u64
-        while f < 60u64 {
-            s.step_frame()
-            f = f + 1u64
-        }
-        assert s.water_probe.submerged
-        assert s.average_y_of(.BoxWood) > s.average_y_of(.BoxSteel)
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert s.water_surface.len() == 64u64
+        assert s.average_y_of(.BoatWood) > s.average_y_of(.SteelBlock)
+        assert s.water_peak_eta > 0.02
+        assert s.boat_target_disp > 0.001
     }
 }
 
-test "showcase_space_atmosphere_and_interstellar_ray" {
+test "scene08_aero_glider_vs_rock" {
     provide { BoilC } {
-        let s = create_state(.Space)
+        let s = create_state(.AeroGlider)
         defer s.destroy()
-        assert s.air_sea.density > 1.2
-        assert s.air_sea.density < 1.25
-        assert s.air_scale_h.density > 0.4
-        assert s.air_scale_h.density < 0.5
+        let f: u64 = 0u64
+        while f < 75u64 { s.step_frame(); f = f + 1u64 }
+        assert s.glider_y > s.rock_y + 1.0
+    }
+}
+
+test "scene09_soft_cloth_and_hair_wind" {
+    provide { BoilC } {
+        let s = create_state(.SoftHair)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.cloth_mean_x > 0.05
+        assert s.hair_tip_dx > 0.05
+        let wind_cloth = s.cloth_mean_x
+        s.load_scene(.SoftHair)
+        s.toggle_soft_wind()
+        assert !s.wind_enabled
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.cloth_mean_x < wind_cloth
+    }
+}
+
+test "scene10_space_orbit_and_1e15m_ray" {
+    provide { BoilC } {
+        let s = create_state(.SpaceOrbit)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.orbit_min_r > 4.0 && s.orbit_max_r < 12.0
+        assert s.air_sea.density > 1.2 && s.air_sea.density < 1.25
+        assert s.air_scale_h.density > 0.4 && s.air_scale_h.density < 0.5
         assert s.air_orbit.density < 0.0001
-        assert s.last_ray.hit
-        assert s.last_ray.point.cell_x == CELL_1E15
+        assert s.last_ray.hit && s.last_ray.point.cell_x == CELL_1E15
+    }
+}
+
+test "scene11_stress_batch_1000" {
+    provide { BoilC } {
+        let s = create_state(.StressBench)
+        defer s.destroy()
+        assert s.stress_bodies_spawned == 1000u32
+        let f: u64 = 0u64
+        while f < 35u64 { s.step_frame(); f = f + 1u64 }
+        assert s.stress_finite_ok
+        assert s.telemetry.step_time_us > 0.0
+        assert s.telemetry.active_bodies > 0u32
+    }
+}
+
+test "metal_gpu_world_init_and_step" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Performance, vec3d(0.0, -9.80665, 0.0), true, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let b = w.create_sphere(0.5, BoilWorldPos.local(0.0, 3.0, 0.0), vec3d(0.0, 0.0, 0.0), 1.0, .Dynamic, .Discrete)
+        assert BoilHandle.is_valid(b)
+        assert w.step(1.0 / 60.0, 1u32) == .Ok
     }
 }

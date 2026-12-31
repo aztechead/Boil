@@ -1,0 +1,349 @@
+namespace blood_showcase
+
+pub const EARTH_RADIUS_M: f64 = 6371000.0
+pub const CELL_1E15: i64 = 244140625000i64
+pub const PI_F: f32 = 3.14159265
+pub const TWO_PI_F: f32 = 6.2831853
+
+@derive(Copy, Eq, Show)
+pub enum SceneKind {
+    Pyramid
+    Joints
+    Ragdoll
+    Vehicle
+    Characters
+    TerrainTunnel
+    Buoyancy
+    AeroGlider
+    SoftHair
+    SpaceOrbit
+    StressBench
+}
+
+pub fn SceneKind.title(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "1. Pyramid & LinearCast Cannonball Demolition",
+        .Joints => "2. Joints & Contraptions (Point / Hinge / Slider / Gear / Breakable)",
+        .Ragdoll => "3. 16-Bone Humanoid Ragdolls & Staircase",
+        .Vehicle => "4. Wheeled Vehicle Suspension over Bumpy Terrain",
+        .Characters => "5. Parallel Character Controllers (Stairs / 65° Ramp / Push)",
+        .TerrainTunnel => "6. Real-Impact Deformable Terrain & Volumetric SDF Tunnel",
+        .Buoyancy => "7. 2-Way Water Buoyancy & Real Shallow-Water Bow Waves",
+        .AeroGlider => "8. 3D Aerodynamics Glider vs Bare Rock & Wind Tunnel",
+        .SoftHair => "9. XPBD Soft Cloth Canopy, Pinned Payload & Strand Hair",
+        .SpaceOrbit => "10. Keplerian Orbit, Atmosphere & 10^15 m Relativistic Ship",
+        .StressBench => "11. Live Stress, Thermal & Power Benchmark (Batch Spawn)",
+    }
+}
+
+pub fn SceneKind.short_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "01. Pyramid CCD",
+        .Joints => "02. Joints Lab",
+        .Ragdoll => "03. Ragdoll 16",
+        .Vehicle => "04. Vehicle 4WD",
+        .Characters => "05. Characters",
+        .TerrainTunnel => "06. Terrain + SDF",
+        .Buoyancy => "07. Water Waves",
+        .AeroGlider => "08. Aero Glider",
+        .SoftHair => "09. Cloth & Hair",
+        .SpaceOrbit => "10. Space 10^15m",
+        .StressBench => "11. Stress Bench",
+    }
+}
+
+pub fn SceneKind.action_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "Fire Cannonball [Space]",
+        .Joints => "Drop Bridge Anvil [Space]",
+        .Ragdoll => "Spawn Ragdoll [Space]",
+        .Vehicle => "Handbrake [Space]",
+        .Characters => "Jump All [Space]",
+        .TerrainTunnel => "Drop Heavy Boulder [Space]",
+        .Buoyancy => "Launch Motorboat [Space]",
+        .AeroGlider => "Relaunch / Gust [Space]",
+        .SoftHair => "Toggle Wind/Vacuum [Space]",
+        .SpaceOrbit => "Fire Laser Pulse [Space]",
+        .StressBench => "Burst +Impulse [Space]",
+    }
+}
+
+pub fn scene_at(idx: u32) -> SceneKind {
+    match idx {
+        0u32 => .Pyramid,
+        1u32 => .Joints,
+        2u32 => .Ragdoll,
+        3u32 => .Vehicle,
+        4u32 => .Characters,
+        5u32 => .TerrainTunnel,
+        6u32 => .Buoyancy,
+        7u32 => .AeroGlider,
+        8u32 => .SoftHair,
+        9u32 => .SpaceOrbit,
+        _ => .StressBench,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BodyVisualKind {
+    BoxPyramid
+    Cannonball
+    PendulumBob
+    WindmillArm
+    SpringBob
+    GearWheel
+    BridgeSpan
+    Anvil
+    Chassis
+    Crate
+    Boulder
+    TunnelBall
+    BoatWood
+    BoatTarget
+    Motorboat
+    SteelBlock
+    Glider
+    RockControl
+    ClothPayload
+    ShipPod
+    TargetSphere
+    StressSphere
+    StressBox
+    StressCyl
+}
+
+@derive(Copy)
+pub struct SceneBody {
+    pub handle: BoilHandle
+    pub kind: BodyVisualKind
+    pub half_w: f32
+    pub half_h: f32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub angle_z: f32
+    pub init_x: f64
+    pub init_y: f64
+}
+
+@derive(Copy)
+pub struct BonePose {
+    pub x: f32
+    pub y: f32
+    pub angle_z: f32
+    pub half_h: f32
+    pub radius: f32
+    pub idx: u32
+}
+
+@derive(Copy)
+pub struct OrbitPt {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct ShowcaseState {
+    pub world: World
+    pub aux_world: World
+    pub scene: SceneKind
+    pub profile: BoilPowerProfile
+    pub enable_metal_gpu: bool
+    pub running: bool
+    pub frame: u64
+    pub abi_version: u32
+    pub telemetry: BoilTelemetry
+    pub bodies: Vec<SceneBody>
+    pub step_history: Vec<f32>
+
+    // Live interactive controls
+    pub input_left: bool
+    pub input_right: bool
+    pub input_up: bool
+    pub input_down: bool
+    pub auto_cruise: bool
+    pub pyramid_rows: u32
+    pub cannon_speed: f32
+    pub wind_speed: f32
+    pub stress_target: u32
+
+    // 1. Pyramid
+    pub cannonball: BoilHandle
+    pub cannon_fired: bool
+    pub last_cannon_speed: f32
+    pub max_pyramid_disp: f64
+
+    // 2. Joints
+    pub j_pendulum: BoilHandle
+    pub j_windmill: BoilHandle
+    pub j_spring: BoilHandle
+    pub j_gear_a: BoilHandle
+    pub j_gear_b: BoilHandle
+    pub j_bridge_l: BoilHandle
+    pub j_bridge_r: BoilHandle
+    pub bridge_anvil_dropped: bool
+    pub bridge_broken: bool
+    pub windmill_angle: f32
+    pub gear_a_angle: f32
+    pub gear_b_angle: f32
+    pub gear_a_delta: f32
+    pub gear_b_delta: f32
+    pub windmill_omega: f32
+    pub gear_a_init: f32
+    pub gear_b_init: f32
+
+    // 3. Ragdoll
+    pub ragdoll_handles: Vec<BoilHandle>
+    pub ragdoll_bone_handles: Vec<BoilHandle>
+    pub ragdoll_poses: Vec<BonePose>
+    pub ragdoll_count: u32
+
+    // 4. Vehicle
+    pub vehicle: BoilHandle
+    pub vehicle_terrain: BoilHandle
+    pub vehicle_chassis: BoilHandle
+    pub vehicle_wheels: Vec<BoilWheelState>
+    pub vehicle_profile: Vec<f32>
+    pub vehicle_handbrake: bool
+    pub vehicle_x: f64
+    pub vehicle_y: f64
+    pub vehicle_angle: f32
+
+    // 5. Characters
+    pub ch_stairs: BoilHandle
+    pub ch_ramp: BoilHandle
+    pub ch_pusher: BoilHandle
+    pub ch_stairs_state: BoilCharacterState
+    pub ch_ramp_state: BoilCharacterState
+    pub ch_pusher_state: BoilCharacterState
+    pub ch_crate: BoilHandle
+    pub ch_stairs_init_y: f64
+    pub ch_crate_init_x: f64
+    pub ch_crate_x: f64
+    pub ch_ramp_saw_steep: bool
+
+    // 6. Deformable Terrain & SDF Tunnel
+    pub terrain: BoilHandle
+    pub sdf_terrain: BoilHandle
+    pub tunnel_ball: BoilHandle
+    pub terrain_profile: Vec<f32>
+    pub terrain_rev_init: u64
+    pub terrain_rev_cur: u64
+    pub tunnel_excavated_vol: f64
+    pub tunnel_extra_carved: bool
+    pub tunnel_ball_x: f64
+    pub tunnel_ball_y: f64
+    pub tunnel_ball_z: f64
+    pub last_impact_x: f64
+    pub boulder_drops: u32
+
+    // 7. Water Buoyancy & Real Bow Waves
+    pub water: BoilHandle
+    pub water_probe: BoilWaterSample
+    pub water_surface: Vec<f32>
+    pub water_peak_eta: f32
+    pub boat_target_init_x: f64
+    pub boat_target_disp: f64
+    pub motorboat_handle: BoilHandle
+    pub motorboat_launched: bool
+    pub wave_drop_count: u32
+
+    // 8. Aero Glider
+    pub glider_handle: BoilHandle
+    pub rock_handle: BoilHandle
+    pub glider_y: f64
+    pub glider_x: f64
+    pub rock_y: f64
+    pub rock_x: f64
+    pub glider_trail: Vec<OrbitPt>
+    pub rock_trail: Vec<OrbitPt>
+    pub glider_vx: f64
+    pub glider_vy: f64
+
+    // 9. Soft Cloth & Hair
+    pub cloth_vertical: BoilHandle
+    pub cloth_canopy: BoilHandle
+    pub cloth_payload: BoilHandle
+    pub hair_handle: BoilHandle
+    pub cloth_v_verts: Vec<BoilVec3f>
+    pub cloth_h_verts: Vec<BoilVec3f>
+    pub hair_verts: Vec<BoilVec3f>
+    pub cloth_nx: u32
+    pub cloth_nz: u32
+    pub hair_strands: u32
+    pub hair_v_per_strand: u32
+    pub wind_enabled: bool
+    pub cloth_mean_x: f32
+    pub hair_tip_dx: f32
+
+    // 10. Space, Orbit & 10^15 m Ship
+    pub orbit_sat: BoilHandle
+    pub orbit_trail: Vec<OrbitPt>
+    pub orbit_min_r: f64
+    pub orbit_max_r: f64
+    pub orbit_grav_y: f64
+    pub probe_alt_m: f64
+    pub air_probe: BoilAirSample
+    pub air_sea: BoilAirSample
+    pub air_scale_h: BoilAirSample
+    pub air_orbit: BoilAirSample
+    pub ship_pod_a: BoilHandle
+    pub ship_pod_b: BoilHandle
+    pub ship_speed_x: f64
+    pub ship_overlap_cnt: u32
+    pub last_ray: BoilRayHit
+    pub ray_pulse: u32
+
+    // 11. Stress Benchmark
+    pub stress_bodies_spawned: u32
+    pub stress_finite_ok: bool
+    pub stress_peak_us: f32
+}
+
+pub fn fmt_fixed(v: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(v) { return "NaN" }
+    let neg = v < 0.0
+    let a = std.f64.abs(v)
+    let scale: f64 = 1.0
+    let d: u32 = 0u32
+    while d < decimals {
+        scale = scale * 10.0f64
+        d = d + 1u32
+    }
+    let scaled = (a * scale + 0.5).to_i64()
+    let whole = scaled / scale.to_i64()
+    let frac = scaled - whole * scale.to_i64()
+    let sign = if neg { "-" } else { "" }
+    if decimals == 0u32 { return "${sign}${whole}" }
+    let frac_s = "${frac}"
+    while frac_s.len() < decimals.to_u64() { frac_s = "0${frac_s}" }
+    "${sign}${whole}.${frac_s}"
+}
+
+pub fn quat_z_angle(q: BoilQuatd) -> f32 {
+    let siny = 2.0 * (q.w * q.z + q.x * q.y)
+    let cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    std.f64.atan2(siny, cosy).to_f32()
+}
+
+pub fn unwrap_delta(cur: f32, prev: f32) -> f32 {
+    let d = cur - prev
+    while d > PI_F { d = d - TWO_PI_F }
+    while d < -PI_F { d = d + TWO_PI_F }
+    d
+}
+
+pub fn world_pos_x(p: BoilWorldPos) -> f64 { p.cell_x.to_f64() * BOIL_CELL_SIZE_M + p.local_x }
+pub fn world_pos_y(p: BoilWorldPos) -> f64 { p.cell_y.to_f64() * BOIL_CELL_SIZE_M + p.local_y }
+pub fn world_pos_z(p: BoilWorldPos) -> f64 { p.cell_z.to_f64() * BOIL_CELL_SIZE_M + p.local_z }
+
+pub fn is_finite_pose(p: BoilWorldPose) -> bool {
+    std.f64.is_finite(p.position.local_x) &&
+    std.f64.is_finite(p.position.local_y) &&
+    std.f64.is_finite(p.position.local_z) &&
+    std.f64.is_finite(p.rotation.w)
+}
+
+pub fn print_str(msg: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(msg)
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () }
+}

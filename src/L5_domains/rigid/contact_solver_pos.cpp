@@ -4,6 +4,7 @@
 #include "L5_domains/rigid/contact_solver.hpp"
 
 #include "L1_substrate/math_mat_quat.hpp"
+#include "L3_matter/body_store.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -44,6 +45,18 @@ inline constexpr uint64_t kTeamRemainingMask = uint64_t{0x7FFF'FFFFu};
 
 BOIL_FORCE_INLINE void cpu_yield() noexcept {
 	asm volatile("yield" ::: "memory");
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 mask_lin_dof(
+	const math::SimdVec3 &v, uint8_t dof) noexcept
+{
+	if ((dof & matter::kDofTranslationMask) == matter::kDofTranslationMask) {
+		return v;
+	}
+	return math::SimdVec3(
+		(dof & matter::kDofTx) != 0u ? v.x() : 0.0f,
+		(dof & matter::kDofTy) != 0u ? v.y() : 0.0f,
+		(dof & matter::kDofTz) != 0u ? v.z() : 0.0f);
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 apply_inv_inertia(
@@ -217,8 +230,14 @@ void ContactSolver::solve_constraint_position(
 	matter::LocalSolverBody &bb = bodies[cold.local_b];
 	const bool a_dyn = cold.a_dynamic != 0u;
 	const bool b_dyn = cold.b_dynamic != 0u;
-	const float inv_mass_sum = (a_dyn ? ba.inv_mass : 0.0f) + (b_dyn ? bb.inv_mass : 0.0f);
 	const math::SimdVec3 normal = math::SimdVec3::load3(cold.normal);
+	const math::SimdVec3 n_a = a_dyn ? mask_lin_dof(normal, ba.dof_mask) : math::SimdVec3::zero();
+	const math::SimdVec3 n_b = b_dyn ? mask_lin_dof(normal, bb.dof_mask) : math::SimdVec3::zero();
+	const bool a_all_lin = a_dyn && ((ba.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const bool b_all_lin = b_dyn && ((bb.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const float inv_mass_sum =
+		(a_dyn ? (a_all_lin ? ba.inv_mass : (ba.inv_mass * n_a.length_sq())) : 0.0f) +
+		(b_dyn ? (b_all_lin ? bb.inv_mass : (bb.inv_mass * n_b.length_sq())) : 0.0f);
 
 	for (uint32_t i = 0u; i < cold.point_count; ++i) {
 		const math::SimdVec3 ra = ba.rot.rotate(math::SimdVec3::load3(cold.r_a_local[i]));
@@ -246,14 +265,14 @@ void ContactSolver::solve_constraint_position(
 
 		const float lambda_p = std::min(excess * gain, max_corr) / k_n;
 		if (a_dyn) {
-			ba.pos -= normal * (ba.inv_mass * lambda_p);
+			ba.pos -= n_a * (ba.inv_mass * lambda_p);
 			const math::SimdVec3 dtheta_a = -inv_a_rn * lambda_p;
 			if (dtheta_a.length_sq() > 1e-12f) {
 				ba.rot = integrate_small_angle_quat(ba.rot, dtheta_a);
 			}
 		}
 		if (b_dyn) {
-			bb.pos += normal * (bb.inv_mass * lambda_p);
+			bb.pos += n_b * (bb.inv_mass * lambda_p);
 			const math::SimdVec3 dtheta_b = inv_b_rn * lambda_p;
 			if (dtheta_b.length_sq() > 1e-12f) {
 				bb.rot = integrate_small_angle_quat(bb.rot, dtheta_b);

@@ -39,7 +39,12 @@ public:
 	[[nodiscard]] Result<FrameHandle> create_frame(const FrameDesc &desc) noexcept;
 	Result<void> reparent_frame(FrameHandle child, FrameHandle new_parent) noexcept;
 	Result<void> destroy_frame(FrameHandle frame) noexcept;
+	[[nodiscard]] Result<FrameWorldStateReport> get_frame_world_state(FrameHandle frame) const noexcept;
+	Result<void> set_frame_kinematics(
+		FrameHandle frame, Vec3d velocity, Vec3d acceleration, Vec3d angular_velocity, Vec3d angular_acceleration) noexcept;
 	[[nodiscard]] Result<uint32_t> add_gravity_source(const GravitySourceDesc &src) noexcept;
+	Result<void> set_gravity_source_active(uint32_t id, bool active) noexcept;
+	Result<void> set_gravity_source_center(uint32_t id, const WorldPos &center) noexcept;
 	void clear_gravity_sources() noexcept;
 	[[nodiscard]] Vec3d sample_gravity(const WorldPos &pos) const noexcept;
 
@@ -50,12 +55,18 @@ public:
 	[[nodiscard]] Result<ShapeHandle> create_sphere_shape(float radius) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_box_shape(Vec3f half_extents, float convex_radius = 0.02f) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_capsule_shape(float half_height, float radius) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_tapered_capsule_shape(float half_height, float top_radius, float bottom_radius) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_cylinder_shape(float half_height, float radius, float convex_radius = 0.02f) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_tapered_cylinder_shape(
+		float half_height, float top_radius, float bottom_radius, float convex_radius = 0.02f) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_plane_shape(Vec3f normal, float constant) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_convex_hull_shape(std::span<const Vec3f> points, float convex_radius = 0.02f) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_triangle_mesh_shape(
 		std::span<const Vec3f> vertices, std::span<const uint32_t> indices, MaterialId material = kDefaultMaterialId) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_compound_shape(std::span<const CompoundChildDesc> children) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_scaled_shape(ShapeHandle child, Vec3f scale) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_transformed_shape(ShapeHandle child, Vec3f local_pos, Quatf local_rot) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_offset_com_shape(ShapeHandle child, Vec3f com_offset) noexcept;
 	bool destroy_shape(ShapeHandle shape) noexcept;
 
 	// ---- Rigid Bodies (Single & SoA Batch) ----
@@ -82,6 +93,8 @@ public:
 	[[nodiscard]] Result<ConstraintHandle> create_joint(const JointDesc &desc) noexcept;
 	bool destroy_joint(ConstraintHandle joint) noexcept;
 	[[nodiscard]] uint32_t joint_count() const noexcept;
+	[[nodiscard]] bool is_joint_broken(ConstraintHandle joint) const noexcept;
+	[[nodiscard]] Result<JointReactionReport> get_joint_reaction(ConstraintHandle joint) const noexcept;
 
 	// ---- Deformable Terrain (HeightField + Optional Volumetric SDF) ----
 
@@ -91,6 +104,7 @@ public:
 	[[nodiscard]] Result<double> carve_terrain_tunnel(
 		TerrainHandle terrain, const WorldPos &start, const WorldPos &end, float radius) noexcept;
 	[[nodiscard]] Result<float> sample_terrain_height(TerrainHandle terrain, double world_x, double world_z) const noexcept;
+	[[nodiscard]] Result<double> sample_terrain_height(TerrainHandle terrain, const WorldPos &world_pos) const noexcept;
 	[[nodiscard]] uint64_t terrain_revision(TerrainHandle terrain) const noexcept;
 
 	// ---- 2-Way Air & Water Fluid Media ----
@@ -98,17 +112,44 @@ public:
 	[[nodiscard]] Result<FluidHandle> create_water_volume(const WaterDesc &desc) noexcept;
 	[[nodiscard]] Result<WaterSampleReport> sample_water(FluidHandle water, const WorldPos &pos) const noexcept;
 	Result<void> set_atmosphere(const AtmosphereDesc &desc) noexcept;
+	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] AirSampleReport sample_air(const WorldPos &pos) const noexcept;
 
-	// ---- Soft Matter & Parallel Characters ----
+	// ---- Soft Matter, Strand Hair & Actors (Characters, Vehicles, Ragdolls) ----
 
 	[[nodiscard]] Result<SoftBodyHandle> create_cloth_grid(
-		const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass, bool pin_top_corners = true) noexcept;
+		const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass,
+		bool pin_top_corners = true, bool horizontal_xz = false) noexcept;
 	[[nodiscard]] Result<uint32_t> soft_body_vertex_count(SoftBodyHandle sb) const noexcept;
+	Result<void> set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
+	Result<void> pin_soft_body_vertex(
+		SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance = 0.0f) noexcept;
+	[[nodiscard]] Result<uint32_t> get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept;
+	Result<void> apply_soft_body_impulse(SoftBodyHandle sb, uint32_t vertex, Vec3f impulse) noexcept;
+	bool destroy_soft_body(SoftBodyHandle sb) noexcept;
+
+	[[nodiscard]] Result<HairHandle> create_hair(const HairDesc &desc) noexcept;
+	Result<void> set_hair_head_collider(HairHandle hair, Vec3f local_center, float radius) noexcept;
+	[[nodiscard]] Result<uint32_t> get_hair_vertices(HairHandle hair, std::span<Vec3f> out_local_pos) const noexcept;
+	bool destroy_hair(HairHandle hair) noexcept;
+
 	[[nodiscard]] Result<CharacterHandle> create_character(const CharacterDesc &desc) noexcept;
 	Result<void> set_character_desired_velocity(CharacterHandle ch, Vec3d velocity) noexcept;
+	Result<void> set_character_horizontal_velocity(CharacterHandle ch, Vec3d velocity) noexcept;
+	Result<void> jump_character(CharacterHandle ch, double jump_speed) noexcept;
 	[[nodiscard]] Result<WorldPos> get_character_position(CharacterHandle ch) const noexcept;
+	[[nodiscard]] Result<CharacterStateReport> get_character_state(CharacterHandle ch) const noexcept;
+	bool destroy_character(CharacterHandle ch) noexcept;
+
+	[[nodiscard]] Result<VehicleHandle> create_vehicle(const VehicleDesc &desc, std::span<const WheelDesc> wheels) noexcept;
+	Result<void> set_vehicle_input(VehicleHandle vehicle, const VehicleInputDesc &input) noexcept;
+	[[nodiscard]] Result<uint32_t> get_vehicle_wheels(VehicleHandle vehicle, std::span<WheelStateReport> out_states) const noexcept;
+	bool destroy_vehicle(VehicleHandle vehicle) noexcept;
+
+	[[nodiscard]] Result<RagdollHandle> create_ragdoll_humanoid_16(const RagdollDesc &desc) noexcept;
+	[[nodiscard]] Result<uint32_t> get_ragdoll_bones(RagdollHandle ragdoll, std::span<BodyHandle> out_bodies) const noexcept;
+	bool destroy_ragdoll(RagdollHandle ragdoll) noexcept;
 
 	// ---- Lock-Free Interstellar Spatial Queries ----
 

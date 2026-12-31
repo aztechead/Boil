@@ -6,6 +6,7 @@
 #include "L6_world/step_pipeline.hpp"
 #include "L6_world/world_impl.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <new>
 
@@ -88,11 +89,28 @@ Result<void> World::reparent_frame(FrameHandle child, FrameHandle new_parent) no
 }
 
 Result<void> World::destroy_frame(FrameHandle frame) noexcept {
-	return m_impl->core->frames.destroy_frame(frame, false);
+	return world::core_destroy_frame(*m_impl->core, frame);
+}
+
+Result<FrameWorldStateReport> World::get_frame_world_state(FrameHandle frame) const noexcept {
+	return world::core_get_frame_world_state(*m_impl->core, frame);
+}
+
+Result<void> World::set_frame_kinematics(
+	FrameHandle frame, Vec3d velocity, Vec3d acceleration, Vec3d angular_velocity, Vec3d angular_acceleration) noexcept {
+	return world::core_set_frame_kinematics(*m_impl->core, frame, velocity, acceleration, angular_velocity, angular_acceleration);
 }
 
 Result<uint32_t> World::add_gravity_source(const GravitySourceDesc &src) noexcept {
 	return world::core_add_gravity_source(*m_impl->core, src);
+}
+
+Result<void> World::set_gravity_source_active(uint32_t id, bool active) noexcept {
+	return m_impl->core->gravity.set_source_active(id, active);
+}
+
+Result<void> World::set_gravity_source_center(uint32_t id, const WorldPos &center) noexcept {
+	return m_impl->core->gravity.set_source_center(id, world::to_space_pos(center));
 }
 
 void World::clear_gravity_sources() noexcept {
@@ -133,6 +151,11 @@ Result<ShapeHandle> World::create_capsule_shape(float half_height, float radius)
 	return m_impl->core->shapes.add_primitive(geom::ConvexPrimitive::make_capsule(half_height, radius));
 }
 
+Result<ShapeHandle> World::create_tapered_capsule_shape(
+	float half_height, float top_radius, float bottom_radius) noexcept {
+	return world::core_create_tapered_capsule(*m_impl->core, half_height, top_radius, bottom_radius);
+}
+
 Result<ShapeHandle> World::create_cylinder_shape(float half_height, float radius, float convex_radius) noexcept {
 	if (!std::isfinite(half_height) || !std::isfinite(radius) || !std::isfinite(convex_radius) ||
 	    half_height <= 0.0f || radius <= 0.0f || convex_radius < 0.0f) {
@@ -140,6 +163,11 @@ Result<ShapeHandle> World::create_cylinder_shape(float half_height, float radius
 	}
 	return m_impl->core->shapes.add_primitive(
 		geom::ConvexPrimitive::make_cylinder(half_height, radius, convex_radius));
+}
+
+Result<ShapeHandle> World::create_tapered_cylinder_shape(
+	float half_height, float top_radius, float bottom_radius, float convex_radius) noexcept {
+	return world::core_create_tapered_cylinder(*m_impl->core, half_height, top_radius, bottom_radius, convex_radius);
 }
 
 Result<ShapeHandle> World::create_plane_shape(Vec3f normal, float constant) noexcept {
@@ -167,8 +195,20 @@ Result<ShapeHandle> World::create_compound_shape(std::span<const CompoundChildDe
 	return world::core_create_compound(*m_impl->core, children);
 }
 
+Result<ShapeHandle> World::create_scaled_shape(ShapeHandle child, Vec3f scale) noexcept {
+	return world::core_create_scaled_shape(*m_impl->core, child, scale);
+}
+
+Result<ShapeHandle> World::create_transformed_shape(ShapeHandle child, Vec3f local_pos, Quatf local_rot) noexcept {
+	return world::core_create_transformed_shape(*m_impl->core, child, local_pos, local_rot);
+}
+
+Result<ShapeHandle> World::create_offset_com_shape(ShapeHandle child, Vec3f com_offset) noexcept {
+	return world::core_create_offset_com_shape(*m_impl->core, child, com_offset);
+}
+
 bool World::destroy_shape(ShapeHandle shape) noexcept {
-	return m_impl->core->shapes.remove(shape);
+	return world::core_destroy_shape(*m_impl->core, shape);
 }
 
 // ---- Rigid Bodies (Single & SoA Batch) ----
@@ -229,21 +269,7 @@ Result<void> World::set_body_pose(BodyHandle body, const WorldPose &pose, bool a
 }
 
 Result<void> World::set_body_velocity(BodyHandle body, Vec3d linear, Vec3d angular, bool activate) noexcept {
-	const uint32_t slot = m_impl->core->bodies.slot_of(body);
-	if (slot == kInvalidIndex) {
-		return ErrorCode::InvalidHandle;
-	}
-	const math::SimdDVec3 v = world::to_dvec3(linear);
-	const math::SimdDVec3 w = world::to_dvec3(angular);
-	if (!v.is_finite() || !w.is_finite()) {
-		return ErrorCode::InvalidArgument;
-	}
-	m_impl->core->bodies.linear_velocities()[slot] = v;
-	m_impl->core->bodies.angular_velocities()[slot] = w;
-	if (activate) {
-		(void)m_impl->core->bodies.activate(body);
-	}
-	return Result<void>::success();
+	return world::core_set_body_velocity(*m_impl->core, body, linear, angular, activate);
 }
 
 Result<void> World::apply_force(BodyHandle body, Vec3d force) noexcept {
@@ -298,6 +324,14 @@ uint32_t World::joint_count() const noexcept {
 	return static_cast<uint32_t>(m_impl->core->constraints.size());
 }
 
+bool World::is_joint_broken(ConstraintHandle joint) const noexcept {
+	return world::core_is_joint_broken(*m_impl->core, joint);
+}
+
+Result<JointReactionReport> World::get_joint_reaction(ConstraintHandle joint) const noexcept {
+	return world::core_get_joint_reaction(*m_impl->core, joint);
+}
+
 // ---- Deformable Terrain (HeightField + Optional Volumetric SDF) ----
 
 Result<TerrainHandle> World::create_terrain(const TerrainDesc &desc) noexcept {
@@ -316,6 +350,10 @@ Result<double> World::carve_terrain_tunnel(
 
 Result<float> World::sample_terrain_height(TerrainHandle terrain, double world_x, double world_z) const noexcept {
 	return world::core_sample_terrain_height(*m_impl->core, terrain, world_x, world_z);
+}
+
+Result<double> World::sample_terrain_height(TerrainHandle terrain, const WorldPos &world_pos) const noexcept {
+	return world::core_sample_terrain_height_pos(*m_impl->core, terrain, world_pos);
 }
 
 uint64_t World::terrain_revision(TerrainHandle terrain) const noexcept {
@@ -338,13 +376,17 @@ Result<WaterSampleReport> World::sample_water(FluidHandle water, const WorldPos 
 	if (ws == nullptr) {
 		return ErrorCode::InvalidHandle;
 	}
-	const fluid::WaterSample s = ws->sample_water(world::to_space_pos(pos));
+	const fluid::WaterSample s = ws->sample_water(world::to_space_pos(pos), &m_impl->core->gravity);
 	const float depth = s.submerged ? std::max(0.0f, s.depth) : 0.0f;
 	return WaterSampleReport{s.surface_y, depth, world::to_vec3f(s.velocity), s.pressure, s.submerged};
 }
 
 Result<void> World::set_atmosphere(const AtmosphereDesc &desc) noexcept {
 	return world::core_set_atmosphere(*m_impl->core, desc);
+}
+
+Result<void> World::set_ambient_wind(Vec3f ambient_wind) noexcept {
+	return world::core_set_ambient_wind(*m_impl->core, ambient_wind);
 }
 
 Result<void> World::add_aero_surface(const AeroSurfaceDesc &surface) noexcept {
@@ -359,11 +401,13 @@ AirSampleReport World::sample_air(const WorldPos &pos) const noexcept {
 	return AirSampleReport{s.altitude, s.density, s.pressure, s.speed_of_sound, world::to_vec3f(s.wind_velocity)};
 }
 
-// ---- Soft Matter & Parallel Characters ----
+// ---- Soft Matter, Strand Hair & Actors (Characters, Vehicles, Ragdolls) ----
 
 Result<SoftBodyHandle> World::create_cloth_grid(
-	const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass, bool pin_top_corners) noexcept {
-	return world::core_create_cloth_grid(*m_impl->core, origin, nx, nz, spacing, total_mass, pin_top_corners);
+	const WorldPos &origin, uint32_t nx, uint32_t nz, float spacing, float total_mass,
+	bool pin_top_corners, bool horizontal_xz) noexcept {
+	return world::core_create_cloth_grid(
+		*m_impl->core, origin, nx, nz, spacing, total_mass, pin_top_corners, horizontal_xz);
 }
 
 Result<uint32_t> World::soft_body_vertex_count(SoftBodyHandle sb) const noexcept {
@@ -372,6 +416,43 @@ Result<uint32_t> World::soft_body_vertex_count(SoftBodyHandle sb) const noexcept
 		return ErrorCode::InvalidHandle;
 	}
 	return sim->vertex_count();
+}
+
+Result<void> World::set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept {
+	return world::core_set_soft_body_floor(*m_impl->core, sb, enabled, floor_y);
+}
+
+Result<void> World::pin_soft_body_vertex(
+	SoftBodyHandle sb, uint32_t vertex, BodyHandle body, Vec3f local_anchor, float compliance) noexcept {
+	return world::core_pin_soft_body_vertex(*m_impl->core, sb, vertex, body, local_anchor, compliance);
+}
+
+Result<uint32_t> World::get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept {
+	return world::core_get_soft_body_vertices(*m_impl->core, sb, out_local_pos);
+}
+
+Result<void> World::apply_soft_body_impulse(SoftBodyHandle sb, uint32_t vertex, Vec3f impulse) noexcept {
+	return world::core_apply_soft_body_impulse(*m_impl->core, sb, vertex, impulse);
+}
+
+bool World::destroy_soft_body(SoftBodyHandle sb) noexcept {
+	return world::core_destroy_soft_body(*m_impl->core, sb);
+}
+
+Result<HairHandle> World::create_hair(const HairDesc &desc) noexcept {
+	return world::core_create_hair(*m_impl->core, desc);
+}
+
+Result<void> World::set_hair_head_collider(HairHandle hair, Vec3f local_center, float radius) noexcept {
+	return world::core_set_hair_head_collider(*m_impl->core, hair, local_center, radius);
+}
+
+Result<uint32_t> World::get_hair_vertices(HairHandle hair, std::span<Vec3f> out_local_pos) const noexcept {
+	return world::core_get_hair_vertices(*m_impl->core, hair, out_local_pos);
+}
+
+bool World::destroy_hair(HairHandle hair) noexcept {
+	return world::core_destroy_hair(*m_impl->core, hair);
 }
 
 Result<CharacterHandle> World::create_character(const CharacterDesc &desc) noexcept {
@@ -391,12 +472,56 @@ Result<void> World::set_character_desired_velocity(CharacterHandle ch, Vec3d vel
 	return Result<void>::success();
 }
 
+Result<void> World::set_character_horizontal_velocity(CharacterHandle ch, Vec3d velocity) noexcept {
+	return world::core_set_character_horizontal_velocity(*m_impl->core, ch, velocity);
+}
+
+Result<void> World::jump_character(CharacterHandle ch, double jump_speed) noexcept {
+	return world::core_jump_character(*m_impl->core, ch, jump_speed);
+}
+
 Result<WorldPos> World::get_character_position(CharacterHandle ch) const noexcept {
 	const actors::CharacterVirtual *cv = m_impl->core->characters.get(ch);
 	if (cv == nullptr) {
 		return ErrorCode::InvalidHandle;
 	}
 	return world::to_world_pos(cv->position);
+}
+
+Result<CharacterStateReport> World::get_character_state(CharacterHandle ch) const noexcept {
+	return world::core_get_character_state(*m_impl->core, ch);
+}
+
+bool World::destroy_character(CharacterHandle ch) noexcept {
+	return world::core_destroy_character(*m_impl->core, ch);
+}
+
+Result<VehicleHandle> World::create_vehicle(const VehicleDesc &desc, std::span<const WheelDesc> wheels) noexcept {
+	return world::core_create_vehicle(*m_impl->core, desc, wheels);
+}
+
+Result<void> World::set_vehicle_input(VehicleHandle vehicle, const VehicleInputDesc &input) noexcept {
+	return world::core_set_vehicle_input(*m_impl->core, vehicle, input);
+}
+
+Result<uint32_t> World::get_vehicle_wheels(VehicleHandle vehicle, std::span<WheelStateReport> out_states) const noexcept {
+	return world::core_get_vehicle_wheels(*m_impl->core, vehicle, out_states);
+}
+
+bool World::destroy_vehicle(VehicleHandle vehicle) noexcept {
+	return world::core_destroy_vehicle(*m_impl->core, vehicle);
+}
+
+Result<RagdollHandle> World::create_ragdoll_humanoid_16(const RagdollDesc &desc) noexcept {
+	return world::core_create_ragdoll_humanoid_16(*m_impl->core, desc);
+}
+
+Result<uint32_t> World::get_ragdoll_bones(RagdollHandle ragdoll, std::span<BodyHandle> out_bodies) const noexcept {
+	return world::core_get_ragdoll_bones(*m_impl->core, ragdoll, out_bodies);
+}
+
+bool World::destroy_ragdoll(RagdollHandle ragdoll) noexcept {
+	return world::core_destroy_ragdoll(*m_impl->core, ragdoll);
 }
 
 // ---- Lock-Free Interstellar Spatial Queries ----

@@ -1,0 +1,292 @@
+namespace blood_showcase
+
+fn ragdoll_bone_half_h(idx: u32) -> f32 {
+    match idx {
+        0u32 => 0.07, 1u32 => 0.09, 2u32 => 0.11, 3u32 => 0.05,
+        4u32 => 0.12, 5u32 => 0.11, 6u32 => 0.05,
+        7u32 => 0.12, 8u32 => 0.11, 9u32 => 0.05,
+        10u32 => 0.17, 11u32 => 0.17, 12u32 => 0.08,
+        13u32 => 0.17, 14u32 => 0.17, _ => 0.08,
+    }
+}
+
+fn ragdoll_bone_radius(idx: u32) -> f32 {
+    match idx {
+        0u32 => 0.13, 1u32 => 0.12, 2u32 => 0.14, 3u32 => 0.10,
+        4u32 => 0.055, 5u32 => 0.045, 6u32 => 0.040,
+        7u32 => 0.055, 8u32 => 0.045, 9u32 => 0.040,
+        10u32 => 0.075, 11u32 => 0.060, 12u32 => 0.050,
+        13u32 => 0.075, 14u32 => 0.060, _ => 0.050,
+    }
+}
+
+pub fn ShowcaseState.spawn_ragdoll_at(mut s: ShowcaseState, x: f64, y: f64, z: f64, tilt: f64) needs { BoilC } {
+    if s.ragdoll_count >= 5u32 { return }
+    let pose = BoilWorldPose {
+        position: BoilWorldPos.local(x, y, z),
+        rotation: quat_from_axis_angle_d(0.0, 0.0, 1.0, tilt),
+    }
+    let rh = s.world.create_ragdoll_16(pose)
+    if !BoilHandle.is_valid(rh) { return }
+    s.ragdoll_handles.push(rh)
+    let buf: Vec<BoilHandle> = Vec.new()
+    let k: u32 = 0u32
+    while k < 16u32 {
+        buf.push(BoilHandle.invalid())
+        k = k + 1u32
+    }
+    let cnt = s.world.ragdoll_get_bones(rh, mut buf.view_of_mut())
+    let bi: u32 = 0u32
+    while bi < cnt {
+        let bh = buf[bi.to_u64()]
+        s.ragdoll_bone_handles.push(bh)
+        // Push gently right down the staircase so ragdolls tumble visibly.
+        let _ = s.world.apply_impulse(bh, vec3d(4.5, 0.0, 0.0))
+        bi = bi + 1u32
+    }
+    s.ragdoll_count = s.ragdoll_count + 1u32
+}
+
+pub fn ShowcaseState.setup_ragdoll(mut s: ShowcaseState) needs { BoilC } {
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+    // Static staircase descending left-to-right (6 steps)
+    let st: i64 = 0i64
+    while st < 6i64 {
+        let step_h = (6i64 - st).to_f64() * 0.55
+        let sx = -6.0 + st.to_f64() * 1.6
+        let _ = s.world.create_box(
+            vec3f(0.85, (step_h * 0.5).to_f32(), 2.8),
+            BoilWorldPos.local(sx, step_h * 0.5, 0.0),
+            0.0,
+            .Static,
+            0.0,
+            0.0,
+        )
+        st = st + 1i64
+    }
+    s.spawn_ragdoll_at(-5.2, 5.2, 0.0, -0.35)
+    s.spawn_ragdoll_at(-2.8, 6.2, 0.4, -0.55)
+    s.sync_ragdoll()
+}
+
+pub fn ShowcaseState.sync_ragdoll(mut s: ShowcaseState) needs { BoilC } {
+    s.ragdoll_poses.clear()
+    let i: u64 = 0u64
+    while i < s.ragdoll_bone_handles.len() {
+        let bh = s.ragdoll_bone_handles[i]
+        let p = s.world.pose(bh)
+        let b_idx = (i % 16u64).to_u32()
+        s.ragdoll_poses.push(BonePose {
+            x: world_pos_x(p.position).to_f32(),
+            y: world_pos_y(p.position).to_f32(),
+            angle_z: quat_z_angle(p.rotation),
+            half_h: ragdoll_bone_half_h(b_idx),
+            radius: ragdoll_bone_radius(b_idx),
+            idx: b_idx,
+        })
+        i = i + 1u64
+    }
+}
+
+pub fn ShowcaseState.setup_vehicle(mut s: ShowcaseState) needs { BoilC } {
+    // Bumpy heightfield terrain: 64x16 cells spanning x in [-12, 51], z in [-4, 3.5]
+    let w: u32 = 64u32
+    let h: u32 = 16u32
+    let heights: Vec<f32> = Vec.new()
+    let gz: u32 = 0u32
+    while gz < h {
+        let gx: u32 = 0u32
+        while gx < w {
+            let wx = -12.0 + gx.to_f32()
+            let ramp = if wx < 2.0 { 0.0 } else if wx > 8.0 { 1.0 } else { (wx - 2.0) / 6.0 }
+            let bump = ramp * (0.28 * std.f32.sin(wx * 0.55) + 0.14 * std.f32.sin(wx * 1.15))
+            heights.push(bump)
+            gx = gx + 1u32
+        }
+        gz = gz + 1u32
+    }
+    s.vehicle_terrain = s.world.create_terrain(
+        BoilWorldPos.local(-12.0, 0.0, -4.0),
+        w,
+        h,
+        vec3f(1.0, 1.0, 0.5),
+        Option.Some(heights.view_of()),
+        false,
+    )
+
+    // Orient chassis rotated +90 deg around Y so local +Z (VehicleController forward) points along world +X!
+    let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+    let chassis = s.world.create_box_rot(
+        vec3f(0.9, 0.30, 2.0),
+        BoilWorldPos.local(0.0, 0.90, 0.0),
+        rot_y90,
+        1200.0,
+        .Dynamic,
+        0.04,
+        0.10,
+        0u32,
+    )
+    s.vehicle_chassis = chassis
+    s.bodies.push(SceneBody { handle: chassis, kind: .Chassis, half_w: 2.0, half_h: 0.30, x: 0.0, y: 0.90, z: 0.0, angle_z: 0.0, init_x: 0.0, init_y: 0.90 })
+
+    let wheels: Vec<BoilWheelDesc> = Vec.new()
+    let wx = [-0.85f32, 0.85f32, -0.85f32, 0.85f32]
+    let wz = [1.4f32, 1.4f32, -1.4f32, -1.4f32]
+    let wi: u64 = 0u64
+    while wi < 4u64 {
+        let wd = BoilC.wheel_desc_default()
+        wd.local_attach = vec3f(wx[wi], -0.10, wz[wi])
+        wd.min_len = 0.12
+        wd.max_len = 0.60
+        wd.spring_k = 34000.0
+        wd.damper_c = 4200.0
+        wd.wheel_radius = 0.38
+        wd.is_driven = true
+        wd.is_steerable = wi < 2u64
+        wheels.push(wd)
+        wi = wi + 1u64
+    }
+    s.vehicle = s.world.create_vehicle(VEHICLE_WHEELED, chassis, wheels.view_of(), 2600.0)
+    s.vehicle_wheels.clear()
+    let k: u32 = 0u32
+    while k < 4u32 {
+        s.vehicle_wheels.push(BoilWheelState {})
+        k = k + 1u32
+    }
+
+    s.vehicle_profile.clear()
+    let px: i64 = 0i64
+    while px < 64i64 {
+        let sx = -12.0 + px.to_f64()
+        s.vehicle_profile.push(s.world.terrain_sample_height(s.vehicle_terrain, BoilWorldPos.local(sx, 0.0, 0.0)).to_f32())
+        px = px + 1i64
+    }
+    s.vehicle_handbrake = false
+    s.sync_vehicle()
+}
+
+pub fn ShowcaseState.update_vehicle_input(mut s: ShowcaseState) needs { BoilC } {
+    if !BoilHandle.is_valid(s.vehicle) { return }
+    let throttle: f32 = if s.input_up { 1.0 } else if s.auto_cruise && s.vehicle_x < 42.0 { 0.85 } else { 0.0 }
+    let brake: f32 = if s.input_down { 1.0 } else { 0.0 }
+    let steer: f32 = if s.input_left { 0.6 } else if s.input_right { -0.6 } else { 0.0 }
+    let hb: f32 = if s.vehicle_handbrake { 1.0 } else { 0.0 }
+    let _ = s.world.vehicle_set_input(s.vehicle, BoilVehicleInput { throttle, brake, steer, handbrake: hb })
+}
+
+pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.vehicle_chassis) {
+        let p = s.world.pose(s.vehicle_chassis)
+        s.vehicle_x = world_pos_x(p.position)
+        s.vehicle_y = world_pos_y(p.position)
+        // Chassis is rotated +90 deg around Y, so pitch around world Z is -local X roll/pitch component.
+        let sinp = 2.0 * (p.rotation.w * p.rotation.z + p.rotation.x * p.rotation.y)
+        let cosp = 1.0 - 2.0 * (p.rotation.y * p.rotation.y + p.rotation.z * p.rotation.z)
+        let sin_r = 2.0 * (p.rotation.w * p.rotation.x - p.rotation.y * p.rotation.z)
+        let _ = sinp
+        let _ = cosp
+        s.vehicle_angle = -std.f64.asin(std.f64.clamp(sin_r, -1.0, 1.0)).to_f32()
+        // Loop gently past x = 44 in interactive mode so vehicle stays in frame.
+        if s.vehicle_x > 44.0 {
+            let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+            let _ = s.world.set_pose(s.vehicle_chassis, BoilWorldPose { position: BoilWorldPos.local(0.0, 0.95, 0.0), rotation: rot_y90 }, true)
+            let _ = s.world.set_velocity(s.vehicle_chassis, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+        }
+    }
+    if BoilHandle.is_valid(s.vehicle) && s.vehicle_wheels.len() == 4u64 {
+        let _ = s.world.vehicle_get_wheels(s.vehicle, mut s.vehicle_wheels.view_of_mut())
+    }
+}
+
+pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+
+    // Lane A (z = -6): Stair climber walking along +X up 4 steps (0.25m rise < 0.35m max_step_height)
+    let st: i64 = 0i64
+    while st < 4i64 {
+        let sh = (st + 1i64).to_f64() * 0.25
+        let _ = s.world.create_box(
+            vec3f(0.55, (sh * 0.5).to_f32(), 1.4),
+            BoilWorldPos.local(1.5 + st.to_f64() * 1.1, sh * 0.5, -6.0),
+            0.0,
+            .Static,
+            0.0,
+            0.0,
+        )
+        st = st + 1i64
+    }
+
+    // Lane B (z = 0): Steep 65 deg ramp along +X (> 50 deg max_slope_rad)
+    let ramp_rot = quat_from_axis_angle_d(0.0, 0.0, 1.0, 1.134464) // +65 deg around Z
+    let _ = s.world.create_box_rot(
+        vec3f(2.6, 0.2, 1.4),
+        BoilWorldPos.local(2.2, 1.9, 0.0),
+        ramp_rot,
+        0.0,
+        .Static,
+        0.0,
+        0.0,
+        0u32,
+    )
+
+    // Lane C (z = +6): Dynamic crate pushed along +X
+    s.ch_crate = s.world.create_box(
+        vec3f(0.5, 0.5, 0.5),
+        BoilWorldPos.local(1.6, 0.5, 6.0),
+        5.0,
+        .Dynamic,
+        0.2,
+        0.2,
+    )
+    s.ch_crate_init_x = 1.6
+    s.ch_crate_x = 1.6
+    s.bodies.push(SceneBody { handle: s.ch_crate, kind: .Crate, half_w: 0.5, half_h: 0.5, x: 1.6, y: 0.5, z: 6.0, angle_z: 0.0, init_x: 1.6, init_y: 0.5 })
+
+    let cd = BoilC.character_desc_default()
+    cd.apply_gravity = true
+    cd.max_step_height = 0.35
+    cd.max_slope_rad = 0.8726646
+    cd.push_strength = 120.0
+
+    cd.position = BoilWorldPos.local(-1.5, 1.0, -6.0)
+    s.ch_stairs = s.world.create_character(cd)
+    cd.position = BoilWorldPos.local(1.6, 2.6, 0.0)
+    s.ch_ramp = s.world.create_character(cd)
+    cd.position = BoilWorldPos.local(-1.5, 1.0, 6.0)
+    s.ch_pusher = s.world.create_character(cd)
+
+    let vx: f64 = 3.2
+    let _ = s.world.character_set_velocity(s.ch_stairs, vec3d(vx, 0.0, 0.0), true)
+    let _ = s.world.character_set_velocity(s.ch_ramp, vec3d(vx, 0.0, 0.0), true)
+    let _ = s.world.character_set_velocity(s.ch_pusher, vec3d(vx, 0.0, 0.0), true)
+
+    s.ch_stairs_init_y = 0.95
+    s.ch_ramp_saw_steep = false
+    s.sync_characters()
+}
+
+pub fn ShowcaseState.update_character_input(mut s: ShowcaseState) needs { BoilC } {
+    let dir: f64 = if s.input_left { -3.5 } else if s.input_right { 3.5 } else { 3.2 }
+    if BoilHandle.is_valid(s.ch_stairs) { let _ = s.world.character_set_velocity(s.ch_stairs, vec3d(dir, 0.0, 0.0), true) }
+    if BoilHandle.is_valid(s.ch_ramp) { let _ = s.world.character_set_velocity(s.ch_ramp, vec3d(dir, 0.0, 0.0), true) }
+    if BoilHandle.is_valid(s.ch_pusher) { let _ = s.world.character_set_velocity(s.ch_pusher, vec3d(dir, 0.0, 0.0), true) }
+}
+
+pub fn ShowcaseState.jump_characters(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.ch_stairs) { let _ = s.world.character_jump(s.ch_stairs, 6.0) }
+    if BoilHandle.is_valid(s.ch_ramp) { let _ = s.world.character_jump(s.ch_ramp, 6.0) }
+    if BoilHandle.is_valid(s.ch_pusher) { let _ = s.world.character_jump(s.ch_pusher, 6.0) }
+}
+
+pub fn ShowcaseState.sync_characters(mut s: ShowcaseState) needs { BoilC } {
+    s.ch_stairs_state = s.world.character_state(s.ch_stairs)
+    s.ch_ramp_state = s.world.character_state(s.ch_ramp)
+    s.ch_pusher_state = s.world.character_state(s.ch_pusher)
+    if s.ch_ramp_state.ground_state == GROUND_ON_STEEP {
+        s.ch_ramp_saw_steep = true
+    }
+    if BoilHandle.is_valid(s.ch_crate) {
+        let p = s.world.pose(s.ch_crate)
+        s.ch_crate_x = world_pos_x(p.position)
+    }
+}

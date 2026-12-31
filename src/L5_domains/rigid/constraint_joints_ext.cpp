@@ -44,12 +44,30 @@ bool evaluate_swing_cone(
 		out_world_axis = q_ref_world.rotate(s_axis); out_error = s_angle; return true;
 	}
 	if (hy <= kLenEps) {
-		if (std::abs(sy) <= kLenEps) return false;
-		out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f)); out_error = std::abs(sy); return true;
+		if (std::abs(sy) > kLenEps) {
+			out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sy);
+			return true;
+		}
+		if (std::abs(sz) > hz) {
+			out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sz) - hz;
+			return true;
+		}
+		return false;
 	}
 	if (hz <= kLenEps) {
-		if (std::abs(sz) <= kLenEps) return false;
-		out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f)); out_error = std::abs(sz); return true;
+		if (std::abs(sz) > kLenEps) {
+			out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sz);
+			return true;
+		}
+		if (std::abs(sy) > hy) {
+			out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sy) - hy;
+			return true;
+		}
+		return false;
 	}
 	const float e_sq = (sy / hy) * (sy / hy) + (sz / hz) * (sz / hz);
 	if (e_sq < 1.0f) return false;
@@ -83,9 +101,21 @@ void setup_swing_twist(const LocalSolverBody &a, const LocalSolverBody &b, Const
 	e.angular[0].deactivate(); e.angular[1].deactivate();
 	if (e.desc.enable_limits) {
 		const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
-		if (hy <= kLenEps) { e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda; }
-		if (hz <= kLenEps) { e.angular[1].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[1].min_lambda = -kInfLambda; e.angular[1].max_lambda = kInfLambda; }
-		if (hy > kLenEps && hz > kLenEps) {
+		SimdVec3 s_axis;
+		float s_angle = 0.0f;
+		q_swing.to_axis_angle(s_axis, s_angle);
+		const SimdVec3 s_vec = s_axis * s_angle;
+		const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
+		if (hy <= kLenEps && hz <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			e.angular[1].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[1].min_lambda = -kInfLambda; e.angular[1].max_lambda = kInfLambda;
+		} else if (hy <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			detail::setup_limit_angle(e.angular[1], a, b, q_ref.rotate(ref_z), sz, -hz, hz);
+		} else if (hz <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			detail::setup_limit_angle(e.angular[1], a, b, q_ref.rotate(ref_y), sy, -hy, hy);
+		} else {
 			SimdVec3 swing_axis;
 			float swing_err = 0.0f;
 			if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err)) {
@@ -292,9 +322,22 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 			build_basis(e.desc.local_axis_a, e.desc.local_normal_a, ref_x, ref_y, ref_z);
 			SimdQuat q_ref = (a.rot * e.desc.ref_rel_rot).normalized(), q_swing, q_twist;
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
-			float swing_err = 0.0f;
-			if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, e.desc.min_limit, e.desc.max_limit, swing_axis, swing_err))
-				AngleConstraintPart::solve_position(a, b, swing_axis, swing_err, baumgarte);
+			const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
+			if (hy <= kLenEps || hz <= kLenEps) {
+				SimdVec3 s_axis;
+				float s_angle = 0.0f;
+				q_swing.to_axis_angle(s_axis, s_angle);
+				const SimdVec3 s_vec = s_axis * s_angle;
+				const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
+				const float eff_hy = (hy <= kLenEps) ? 0.0f : hy;
+				const float eff_hz = (hz <= kLenEps) ? 0.0f : hz;
+				solve_limit_angle_pos(a, b, q_ref.rotate(ref_y), sy, -eff_hy, eff_hy, baumgarte, false);
+				solve_limit_angle_pos(a, b, q_ref.rotate(ref_z), sz, -eff_hz, eff_hz, baumgarte, false);
+			} else {
+				float swing_err = 0.0f;
+				if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err))
+					AngleConstraintPart::solve_position(a, b, swing_axis, swing_err, baumgarte);
+			}
 			q_ref = (a.rot * e.desc.ref_rel_rot).normalized();
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 			const float twist_ang = 2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), ref_x), q_twist.w());

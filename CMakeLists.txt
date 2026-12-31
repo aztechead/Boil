@@ -136,12 +136,16 @@ set(BOIL_L6_SOURCES
 	src/L6_world/persistent_islands.cpp
 	src/L6_world/relative_frame_projector.cpp
 	src/L6_world/world_impl.cpp
+	src/L6_world/actor_world_ops.cpp
+	src/L6_world/frame_integration_stage.cpp
+	src/L6_world/domain_stage.cpp
 	src/L6_world/ccd_stage.cpp
 	src/L6_world/step_pipeline.cpp
 )
 set(BOIL_L7_SOURCES
 	src/L7_api/world_facade.cpp
 	src/L7_api/boil_c_api.cpp
+	src/L7_api/boil_c_api_ext.cpp
 )
 
 set_source_files_properties(
@@ -231,6 +235,8 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L5_air.cpp
 		tests/test_L6_world_e2e.cpp
 		tests/test_L7_c_api.cpp
+		tests/test_collision_matrix_proofs.cpp
+		tests/test_first_principles_e2e.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

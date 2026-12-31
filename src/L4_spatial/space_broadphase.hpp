@@ -29,7 +29,7 @@ inline constexpr float kBvhLocalMinPad = 0.02f;
 inline constexpr float kBvhLocalRelPad = 1.0e-5f;
 inline constexpr float kDynamicSahBloatThreshold = 1.5f;
 inline constexpr double kMaxLocalQueryRange = 1.0e5;
-inline constexpr double kMaxRayShiftDistance = 1.0e9;
+inline constexpr double kUnboundedHalfExtent = 1.0e15;
 inline constexpr uint32_t kParallelGrainSize = 64u;
 inline constexpr uint32_t kTlasMaxStack = 128u;
 
@@ -39,6 +39,13 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 
 [[nodiscard]] inline bool is_valid_finite_bounds(const SpaceBounds &b) noexcept {
 	return b.is_valid() && b.center.is_finite() && b.half_extents.is_finite();
+}
+
+[[nodiscard]] inline bool is_unbounded_bounds(const SpaceBounds &b) noexcept {
+	if (!b.is_valid() || !b.center.is_finite()) return false;
+	const math::SimdDVec3 &h = b.half_extents;
+	if (std::isnan(h.x()) || std::isnan(h.y()) || std::isnan(h.z())) return false;
+	return h.x() >= kUnboundedHalfExtent || h.y() >= kUnboundedHalfExtent || h.z() >= kUnboundedHalfExtent;
 }
 
 [[nodiscard]] inline double max_abs3(const math::SimdDVec3 &v) noexcept {
@@ -97,6 +104,7 @@ struct ItemEntry {
 	uint32_t handle_generation = 0u;
 	CollisionLayer layer = 0u;
 	uint8_t is_kinematic = 0u;
+	uint8_t is_unbounded = 0u;
 };
 
 struct Sector {
@@ -167,14 +175,16 @@ public:
 	void reserve(std::size_t body_capacity) noexcept;
 
 	/// Inserts or incrementally updates a body slot in the static or dynamic tree layer.
-	/// Passing invalid bounds removes the slot. Unchanged state is a no-op so static trees stay clean.
+	/// Passing invalid bounds removes the slot unless `is_unbounded` is true (or half-extents >= 1e15).
+	/// Unchanged state is a no-op so static trees stay clean.
 	void update_body(
 		uint32_t slot,
 		const SpaceBounds &bounds,
 		bool is_static,
 		CollisionLayer layer,
 		CollisionMask mask,
-		bool is_kinematic = false) noexcept;
+		bool is_kinematic = false,
+		bool is_unbounded = false) noexcept;
 
 	/// Removes a body slot if present.
 	void remove_body(uint32_t slot) noexcept;
@@ -297,6 +307,7 @@ private:
 		uint8_t is_static = 0u;
 		uint8_t is_kinematic = 0u;
 		uint8_t in_overflow = 0u;
+		uint8_t is_unbounded = 0u;
 	};
 
 	struct TreeLayer {
@@ -308,6 +319,7 @@ private:
 		geom::Bvh4BuildScratch build_scratch;
 		SpaceBounds overflow_bounds = SpaceBounds::empty();
 		CollisionMask overflow_layer_bits_or = 0ull;
+		bool overflow_has_unbounded = false;
 		bool tlas_needs_rebuild = false, tlas_needs_refit = false, overflow_dirty = false;
 
 		explicit TreeLayer(bool static_layer) noexcept : is_static(static_layer) {}
@@ -332,7 +344,8 @@ private:
 		CollisionLayer layer,
 		CollisionMask mask,
 		bool is_kinematic,
-		uint32_t handle_generation) noexcept;
+		uint32_t handle_generation,
+		bool is_unbounded) noexcept;
 
 	void collect_pairs_for_slot(
 		uint32_t slot_a,
