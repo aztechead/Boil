@@ -80,8 +80,15 @@ endfunction()
 # Boil library sources (explicit lists per architectural layer — no globbing)
 set(BOIL_L0_SOURCES
 	src/L0_core/platform.cpp
+	src/L0_core/arena.cpp
+	src/L0_core/telemetry.cpp
 )
-set(BOIL_L1_SOURCES "")
+set(BOIL_L1_SOURCES
+	src/L1_substrate/sme2_kernels.cpp
+	src/L1_substrate/thermal_governor.mm
+	src/L1_substrate/job_scheduler.cpp
+	src/L1_substrate/metal_runtime.mm
+)
 set(BOIL_L2_SOURCES "")
 set(BOIL_L3_SOURCES "")
 set(BOIL_L4_SOURCES "")
@@ -89,6 +96,17 @@ set(BOIL_L5_DOMAINS_SOURCES "")
 set(BOIL_L5_ACTORS_SOURCES "")
 set(BOIL_L6_SOURCES "")
 set(BOIL_L7_SOURCES "")
+
+set_source_files_properties(
+	src/L1_substrate/thermal_governor.mm
+	src/L1_substrate/metal_runtime.mm
+	PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+)
+
+boil_compile_metallib(boil_shaders
+	"${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+	"${CMAKE_CURRENT_SOURCE_DIR}/shaders/boil_smoke.metal"
+)
 
 add_library(boil STATIC
 	${BOIL_L0_SOURCES}
@@ -108,6 +126,7 @@ target_include_directories(boil
 		$<INSTALL_INTERFACE:include>
 	PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
 )
 
 target_compile_options(boil PRIVATE
@@ -136,10 +155,20 @@ if(BOIL_BUILD_TESTS)
 	enable_testing()
 	add_executable(boil_tests
 		tests/test_main.cpp
+		tests/test_L0_core.cpp
+		tests/test_L1_math.cpp
+		tests/test_L1_scheduler.cpp
+		tests/test_L1_metal.cpp
+	)
+	add_dependencies(boil_tests boil_shaders)
+	target_compile_definitions(boil_tests PRIVATE
+		BOIL_TEST_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+		BOIL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 	)
 	target_link_libraries(boil_tests PRIVATE boil)
 	target_include_directories(boil_tests PRIVATE
 		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
 		${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
 	)
 	target_compile_options(boil_tests PRIVATE
