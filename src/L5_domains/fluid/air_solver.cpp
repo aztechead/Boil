@@ -552,15 +552,19 @@ Result<void> AirSolver::step(double dt, const substrate::AdaptiveBudget &budget,
 	return Result<void>::success();
 }
 
-uint32_t AirSolver::wake_bodies_in_wind(matter::BodyStore &bodies, const geom::ShapeStore &shapes, float force_threshold_n) const noexcept {
-	if (m_desc.ambient_wind.length_sq() <= 1.0f || !std::isfinite(force_threshold_n)) return 0u;
+uint32_t AirSolver::wake_bodies_in_wind(
+	matter::BodyStore &bodies, const geom::ShapeStore &shapes, float force_threshold_n, float min_accel_mps2) const noexcept
+{
+	if (!std::isfinite(force_threshold_n) || !std::isfinite(min_accel_mps2)) return 0u;
+	if (m_desc.ambient_wind.length_sq() <= 1.0f && m_desc.gust_strength <= 1e-4f && !has_wake_grid()) return 0u;
 	const auto positions = bodies.positions(); const auto rotations = bodies.rotations();
 	const auto inv_masses = bodies.inv_masses(); const auto motion_types = bodies.motion_types();
 	const auto active_flags = bodies.active_flags(); const auto body_shapes = bodies.shapes();
 	const uint8_t dynamic_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
-	const float thresh = std::max(force_threshold_n, 0.0f);
+	const float thresh = std::max(force_threshold_n, 0.0f), min_a = std::max(min_accel_mps2, 0.0f);
 	const uint32_t n = static_cast<uint32_t>(bodies.size());
-	uint32_t woken = 0u;
+	core::AlignedBuffer<float, 64> slot_force;
+	if (slot_force.try_resize(n, 0.0f) != ErrorCode::Ok) return 0u;
 	if (m_default_drag_cd > 0.0f) {
 		for (uint32_t slot = 0u; slot < n; ++slot) {
 			if (active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
@@ -569,16 +573,23 @@ uint32_t AirSolver::wake_bodies_in_wind(matter::BodyStore &bodies, const geom::S
 			if (air.density <= 0.0f || wind_sq <= 1.0e-4f) continue;
 			float area = 0.0f, char_rad = 0.0f;
 			estimate_shape_drag_geometry(shapes, body_shapes[slot], rotations[slot].inv_rotate(math::SimdDVec3(air.wind_velocity / std::sqrt(wind_sq))).to_vec3f(), area, char_rad, 0u);
-			const float f_drag = 0.5f * air.density * wind_sq * area * m_default_drag_cd;
-			if (f_drag > thresh && f_drag * inv_masses[slot] > 1.5f && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+			slot_force[slot] += 0.5f * air.density * wind_sq * area * m_default_drag_cd;
 		}
 	}
 	for (const AeroSurface &surf : m_aero_surfaces) {
 		const uint32_t slot = surf.body_slot;
 		if (slot >= n || surf.area <= 0.0f || active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
 		const AirSample air = sample_air(positions[slot]);
-		const float f_aero = 0.5f * air.density * air.wind_velocity.length_sq() * surf.area * std::max(surf.cd0, 0.2f);
-		if (air.density > 0.0f && f_aero > thresh && f_aero * inv_masses[slot] > 1.5f && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+		if (air.density <= 0.0f) continue;
+		const float wind_sq = air.wind_velocity.length_sq();
+		if (wind_sq <= 1.0e-4f) continue;
+		const float eff_c = std::max({surf.cd0, 0.2f, std::abs(surf.cl_slope) * 0.25f});
+		slot_force[slot] += 0.5f * air.density * wind_sq * surf.area * eff_c;
+	}
+	uint32_t woken = 0u;
+	for (uint32_t slot = 0u; slot < n; ++slot) {
+		const float f = slot_force[slot];
+		if (f > thresh && f * inv_masses[slot] >= min_a && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
 	}
 	return woken;
 }

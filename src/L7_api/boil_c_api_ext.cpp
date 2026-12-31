@@ -557,6 +557,15 @@ BoilStatus boil_soft_set_velocity(BoilWorld *world, BoilHandle sb, BoilVec3f vel
 		from_c_handle<boil::SoftBodyTag>(sb), from_c_vec3f(velocity)));
 }
 
+BoilStatus boil_soft_get_origin(const BoilWorld *world, BoilHandle sb, BoilWorldPos *out_origin) {
+	if (out_origin) *out_origin = BoilWorldPos{};
+	if (!valid_world(world) || !out_origin) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_soft_body_origin(from_c_handle<boil::SoftBodyTag>(sb));
+	if (!res.ok()) return to_status(res.error());
+	*out_origin = to_c_pos(res.value());
+	return BOIL_OK;
+}
+
 BoilStatus boil_soft_get_vertices(
 	const BoilWorld *world, BoilHandle sb, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;

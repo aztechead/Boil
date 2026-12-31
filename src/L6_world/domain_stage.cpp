@@ -143,7 +143,7 @@ void step_domains_and_actors(
 			}
 		}
 		const std::size_t soft_count = core.soft_bodies.size();
-		if (soft_count >= 2u) {
+		if (soft_count > 0u) {
 			auto softs = core.soft_bodies.dense_span();
 			const soft::SoftCollisionConfig sc_cfg{};
 			struct SoftOrderEntry {
@@ -154,13 +154,9 @@ void step_domains_and_actors(
 			core::AlignedBuffer<SoftOrderEntry> entries;
 			if (entries.try_reserve(soft_count) == ErrorCode::Ok) {
 				for (std::size_t i = 0u; i < soft_count; ++i) {
-					if (softs[i].vertex_count() == 0u) {
-						continue;
-					}
+					if (softs[i].vertex_count() == 0u) continue;
 					spatial::SpaceBounds b = softs[i].aggregate_bounds();
-					if (!b.is_valid()) {
-						continue;
-					}
+					if (!b.is_valid()) continue;
 					b.pad(std::max(static_cast<double>(sc_cfg.contact_thickness), 1.5));
 					(void)entries.try_push_back(SoftOrderEntry{
 						core.soft_bodies.handle_at(i).index,
@@ -173,18 +169,18 @@ void step_domains_and_actors(
 				const std::size_t n = entries.size();
 				for (std::size_t i = 0u; i < n; ++i) {
 					for (std::size_t j = i + 1u; j < n; ++j) {
-						if (!entries[i].padded_bounds.overlaps(entries[j].padded_bounds)) {
-							continue;
-						}
+						if (!entries[i].padded_bounds.overlaps(entries[j].padded_bounds)) continue;
 						(void)soft::resolve_soft_body_pair_collisions(
 							softs[entries[i].dense], softs[entries[j].dense], sc_cfg, dt_sub_f);
 					}
 				}
+				for (const SoftOrderEntry &e : entries.span()) {
+					soft::SoftBodySim &sb = softs[e.dense];
+					(void)soft::resolve_soft_body_rigid_collisions(
+						sb, core.bodies, core.shapes, core.broadphase, {}, dt_sub_f);
+					sb.enforce_floor_cpu();
+				}
 			}
-		}
-		for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
-			(void)soft::resolve_soft_body_rigid_collisions(
-				sb, core.bodies, core.shapes, core.broadphase, {}, dt_sub_f);
 		}
 		for (soft::HairSim &hair : core.hairs.dense_span()) {
 			if (core.has_atmosphere) {

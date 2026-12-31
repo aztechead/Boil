@@ -911,6 +911,20 @@ fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tr
     tri_sparkline(mut out, w - 248.0, 18.0, 228.0, 74.0, s.step_history.view_of())
 }
 
+fn sample_live_divers_seabed(s: ShowcaseState, wx: f32) -> f32 {
+    let tn = s.divers_terrain_profile.len()
+    if tn < 2u64 { return divers_headland_height(wx) }
+    let fidx = (wx - DIVERS_TERRAIN_OX.to_f32()) / DIVERS_CELL_XZ
+    if fidx <= 0.0 { return s.divers_terrain_profile[0u64] }
+    let max_i = (tn - 1u64).to_f32()
+    if fidx >= max_i { return s.divers_terrain_profile[tn - 1u64] }
+    let i0 = fidx.to_u64()
+    let t = fidx - i0.to_f32()
+    let h0 = s.divers_terrain_profile[i0]
+    let h1 = s.divers_terrain_profile[i0 + 1u64]
+    h0 + (h1 - h0) * t
+}
+
 fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     // World mapping: X in [-140, +144] m (284 m exact terrain+ocean span), Y in [-20, +235] m
     let sx_scale = w / 284.0
@@ -1008,8 +1022,8 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
         let eta1 = s.divers_water_surface[wi + 1u64]
         let y0 = sea_y - eta0 * sy_scale
         let y1 = sea_y - eta1 * sy_scale
-        let sb0 = sea_y - divers_headland_height(wx0) * sy_scale
-        let sb1 = sea_y - divers_headland_height(wx1) * sy_scale
+        let sb0 = sea_y - sample_live_divers_seabed(s, wx0) * sy_scale
+        let sb1 = sea_y - sample_live_divers_seabed(s, wx1) * sy_scale
         let bot0 = if sb0 > y0 { (if sb0 < h { sb0 } else { h }) } else { y0 }
         let bot1 = if sb1 > y1 { (if sb1 < h { sb1 } else { h }) } else { y1 }
         tri_grad(mut out, x0, y0, x1, y1, x1, bot1, w_top, w_top, w_bot)
@@ -1075,8 +1089,8 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
         let x1 = ox + wx1 * sx_scale
         let y0_raw = sea_y - s.divers_water_surface[ci_w] * sy_scale
         let y1_raw = sea_y - s.divers_water_surface[ci_w + 1u64] * sy_scale
-        let sb0 = sea_y - divers_headland_height(wx0) * sy_scale
-        let sb1 = sea_y - divers_headland_height(wx1) * sy_scale
+        let sb0 = sea_y - sample_live_divers_seabed(s, wx0) * sy_scale
+        let sb1 = sea_y - sample_live_divers_seabed(s, wx1) * sy_scale
         let y0 = if y0_raw > sb0 { sb0 } else { y0_raw }
         let y1 = if y1_raw > sb1 { sb1 } else { y1_raw }
         tri_line(mut out, x0, y0, x1, y1, 2.2, ui.Color.srgb(184u8, 246u8, 255u8, 0.95))
@@ -1369,12 +1383,15 @@ fn draw_chute_lander_craft(s: ShowcaseState, ox: f32, oy: f32, scale: f32, mut o
     tri_line(mut out, sp_bl_x, sp_bl_y, sp_l_x, sp_l_y, 2.0, ui.Color.srgb(198u8, 178u8, 118u8, 0.90))
     tri_line(mut out, sp_br_x, sp_br_y, sp_r_x, sp_r_y, 2.0, ui.Color.srgb(198u8, 178u8, 118u8, 0.90))
     tri_line(mut out, sp_l_x, sp_l_y, sp_r_x, sp_r_y, 2.6, ui.Color.srgb(232u8, 204u8, 126u8, 0.92))
-    let (f0x, f0y, _f0z) = chute_craft_pt(s, -1.35, 1.48, -0.95, ox, oy, scale)
-    let (f1x, f1y, _f1z) = chute_craft_pt(s, -1.35, 1.48, 0.75, ox, oy, scale)
-    let (f2x, f2y, _f2z) = chute_craft_pt(s, 1.35, 1.48, -0.90, ox, oy, scale)
-    let (f3x, f3y, _f3z) = chute_craft_pt(s, 1.35, 1.48, 0.80, ox, oy, scale)
-    tri_line(mut out, f0x, f0y, f1x, f1y, 1.8, ui.Color.srgb(212u8, 192u8, 134u8, 0.82))
-    tri_line(mut out, f2x, f2y, f3x, f3y, 1.8, ui.Color.srgb(212u8, 192u8, 134u8, 0.82))
+    let (f0x, f0y, _f0z) = chute_craft_pt(s, -1.50, 1.50, 0.50, ox, oy, scale)
+    let (f1x, f1y, _f1z) = chute_craft_pt(s, 0.00, 1.50, -1.20, ox, oy, scale)
+    let (f2x, f2y, _f2z) = chute_craft_pt(s, 1.50, 1.50, 0.50, ox, oy, scale)
+    tri_line(mut out, dx, dy, f0x, f0y, 2.2, ui.Color.srgb(232u8, 204u8, 126u8, 0.92))
+    tri_line(mut out, dx, dy, f1x, f1y, 2.2, ui.Color.srgb(232u8, 204u8, 126u8, 0.92))
+    tri_line(mut out, dx, dy, f2x, f2y, 2.2, ui.Color.srgb(232u8, 204u8, 126u8, 0.92))
+    tri_line(mut out, f0x, f0y, f1x, f1y, 1.6, ui.Color.srgb(212u8, 192u8, 134u8, 0.80))
+    tri_line(mut out, f2x, f2y, f1x, f1y, 1.6, ui.Color.srgb(212u8, 192u8, 134u8, 0.80))
+    tri_line(mut out, f0x, f0y, f2x, f2y, 1.6, ui.Color.srgb(212u8, 192u8, 134u8, 0.80))
 }
 
 fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {

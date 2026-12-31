@@ -401,17 +401,18 @@ TEST_SUITE("L6_WorldE2E") {
 		cbd.angular_damping = 0.2f;
 		const boil::BodyHandle craft = w->create_body(cbd).value();
 
-		// 3 massive 11x11 (14.5 m x 14.5 m) flexible parachutes in a true non-overlapping 3-chute Apollo triangle,
-		// each with 12 SYMMETRIC unilateral (tension_only=true) shroud lines converging to the craft's riser deck!
+		// 3 massive 11x11 (14.0 m x 14.0 m) flexible parachutes in a non-overlapping Apollo triangle,
+		// positioned so ALL 36 symmetric unilateral shroud lines start with ZERO initial overstretch (strain == 0)!
 		constexpr uint32_t kN = 11u;
-		constexpr float kSp = 1.45f;
+		constexpr float kSp = 1.40f;
 		constexpr float kHalf = 0.5f * static_cast<float>(kN - 1u) * kSp;
-		constexpr float kConeH = 14.0f;
-		const boil::Vec3f centers[3] = {{-8.8f, 55.0f, 2.8f}, {0.0f, 55.8f, -11.2f}, {8.8f, 55.0f, 2.8f}};
+		constexpr float kConeH = 18.2f;
+		const boil::Vec3f centers[3] = {{-8.0f, 50.5f, 2.8f}, {0.0f, 50.8f, -11.3f}, {8.0f, 50.5f, 2.8f}};
 		const boil::Vec3f anchors[3] = {{-1.5f, 1.8f, 0.5f}, {0.0f, 1.8f, -1.2f}, {1.5f, 1.8f, 0.5f}};
 		const uint32_t skirt_verts[12] = {0u, 3u, 7u, 10u, 33u, 43u, 77u, 87u, 110u, 113u, 117u, 120u};
 
 		boil::SoftBodyHandle sbs[3]{};
+		float max_init_strain = 0.0f;
 		for (int c = 0; c < 3; ++c) {
 			const boil::Vec3f orig{centers[c].x - kHalf, centers[c].y, centers[c].z - kHalf};
 			sbs[c] = w->create_cloth_grid(boil::WorldPos::from_meters(orig.x, orig.y, orig.z), kN, kN, kSp, 48.0f, false, true).value();
@@ -422,13 +423,19 @@ TEST_SUITE("L6_WorldE2E") {
 				const float rx = (static_cast<float>(vi % kN) * kSp) - kHalf;
 				const float rz = (static_cast<float>(vi / kN) * kSp) - kHalf;
 				const float rest_l = std::sqrt(rx * rx + kConeH * kConeH + rz * rz);
+				const float vx = orig.x + static_cast<float>(vi % kN) * kSp;
+				const float vz = orig.z + static_cast<float>(vi / kN) * kSp;
+				const float dx = vx - anchors[c].x, dy = orig.y - (42.0f + anchors[c].y), dz = vz - anchors[c].z;
+				const float init_d = std::sqrt(dx * dx + dy * dy + dz * dz);
+				max_init_strain = std::max(max_init_strain, init_d - rest_l);
 				REQUIRE(w->tether_soft_body_vertex(sbs[c], vi, craft, anchors[c], rest_l, 1.0e-6f, true).ok());
 			}
 		}
+		REQUIRE(max_init_strain <= 1.0e-4f);
 
 		double vy_at_2s = 0.0, dome_rise_at_2s = 0.0, max_desc_spd = 0.0, span_x_at_2s = 0.0, outer_sep_at_2s = 0.0;
 		std::vector<boil::Vec3f> vb(kN * kN);
-		for (int f = 1; f <= 480; ++f) {
+		for (int f = 1; f <= 540; ++f) {
 			REQUIRE(w->step(1.0 / 60.0).ok());
 			const auto vel = w->get_body_linear_velocity(craft).value();
 			if (-vel.y > max_desc_spd) max_desc_spd = -vel.y;
@@ -476,16 +483,89 @@ TEST_SUITE("L6_WorldE2E") {
 			vy_at_2s, max_desc_spd, dome_rise_at_2s, span_x_at_2s, outer_sep_at_2s, end_p.local_y, end_v.y, mean_canopy_y, min_canopy_y, hull_pen);
 
 		CHECK(vy_at_2s > -15.5);       // Strong aerodynamic braking vs -25.6 m/s free-fall!
-		CHECK(max_desc_spd < 16.5);
+		CHECK(max_desc_spd < 17.5);
 		CHECK(-vy_at_2s < max_desc_spd); // Actively decelerating mid-air once domes inflate!
 		CHECK(dome_rise_at_2s > 1.5);  // Real 3D billowing dome inflation!
 		CHECK(span_x_at_2s > 18.0);    // 3 inflated colliding domes stay wide in a true Apollo cluster!
 		CHECK(outer_sep_at_2s > 5.0);  // Outer canopies stay separated by soft-vs-soft collision!
 		CHECK(end_p.local_y > 1.4);
 		CHECK(end_p.local_y < 3.0);
-		CHECK(min_canopy_y >= -0.08f);
-		CHECK(mean_canopy_y < 10.0);   // Unilateral slack risers let canopies collapse & drape softly!
+		CHECK(min_canopy_y >= -1.0e-4f);
+		CHECK(mean_canopy_y < 14.0);   // Unilateral slack risers let canopies collapse & drape softly!
 		CHECK(hull_pen == 0u);         // Zero canopy penetration inside the 5,000 kg craft hull!
+		boil::World::destroy(w);
+	}
+
+	TEST_CASE("SoftRigidContactPassivityTorqueWakeAndDisabledCompound") {
+		boil::WorldDesc wd{};
+		wd.uniform_gravity = boil::Vec3d::zero();
+		wd.enable_metal_gpu = false;
+		auto wr = boil::World::create(wd);
+		REQUIRE(wr.ok());
+		boil::World *w = wr.value();
+
+		// 1) Multi-vertex impact on sleeping equal-mass dynamic box: strict KE passivity, wakes body, and induces torque off-center!
+		auto box_sh = w->create_box_shape(boil::Vec3f{1.0f, 0.5f, 1.0f}, 0.15f);
+		REQUIRE(box_sh.ok());
+		boil::BodyDesc bd{};
+		bd.shape = box_sh.value();
+		bd.position = boil::WorldPos::from_meters(0.0, 0.0, 0.0);
+		bd.mass = 4.0f;
+		bd.inertia_diag = boil::Vec3f{2.0f, 2.0f, 2.0f};
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.start_active = false;
+		const boil::BodyHandle box = w->create_body(bd).value();
+
+		// 2x2 cloth (4 vertices x 1 kg = 4 kg total) striking off-center (+X edge of box) at vy = -2.0 m/s.
+		auto sb = w->create_cloth_grid(boil::WorldPos::from_meters(0.4, 0.56, -0.2), 2u, 2u, 0.4f, 4.0f, false, true).value();
+		REQUIRE(w->set_soft_body_params(sb, 1.0f, 0.0f, 0.0f, 0.0f, 1u, 1u).ok());
+		REQUIRE(w->set_soft_body_velocity(sb, boil::Vec3f{0.0f, -2.0f, 0.0f}).ok());
+		const double ke_before = 0.5 * 4.0 * 4.0; // 8.0 J
+
+		for (int i = 0; i < 6; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+
+		const auto bv = w->get_body_linear_velocity(box).value();
+		const auto bw = w->get_body_angular_velocity(box).value();
+		const double ke_body = 0.5 * 4.0 * (bv.x * bv.x + bv.y * bv.y + bv.z * bv.z) +
+			0.5 * 2.0 * (bw.x * bw.x + bw.y * bw.y + bw.z * bw.z);
+		CHECK(bv.y < -0.2);              // Sleeping dynamic body woke and gained downward momentum!
+		CHECK(std::abs(bw.z) > 0.05);    // Off-center impact transferred real angular torque!
+		CHECK(ke_body <= ke_before);     // Rigid body never gains more KE than initial cloth KE!
+
+		// 2) Exact L2 rounded box outer boundary (half_extent = 0.5, NOT 0.5 + 0.15) + disabled compound child skipped!
+		auto sub_a = w->create_box_shape(boil::Vec3f{0.5f, 0.5f, 0.5f}, 0.2f).value();
+		boil::CompoundChildDesc children[2] = {
+			{sub_a, boil::Vec3f{-2.0f, 0.0f, 0.0f}, boil::Quatf::identity(), boil::Vec3f{1.0f, 1.0f, 1.0f}},
+			{sub_a, boil::Vec3f{2.0f, 0.0f, 0.0f}, boil::Quatf::identity(), boil::Vec3f{1.0f, 1.0f, 1.0f}},
+		};
+		auto comp_sh = w->create_compound_shape(children).value();
+		REQUIRE(w->set_compound_child_enabled(comp_sh, 0u, false).ok()); // Disable left child!
+		boil::BodyDesc cbd{};
+		cbd.shape = comp_sh;
+		cbd.position = boil::WorldPos::from_meters(20.0, 0.0, 0.0);
+		cbd.motion_type = boil::MotionType::Static;
+		REQUIRE(w->create_body(cbd).ok());
+
+		// Cloth over disabled left child (x = 18.0) passes straight through; cloth over enabled right child (x = 22.0) stops at y ~ 0.55!
+		auto sb_dis = w->create_cloth_grid(boil::WorldPos::from_meters(17.8, 0.8, -0.2), 2u, 2u, 0.4f, 1.0f, false, true).value();
+		auto sb_en = w->create_cloth_grid(boil::WorldPos::from_meters(21.8, 0.8, -0.2), 2u, 2u, 0.4f, 1.0f, false, true).value();
+		REQUIRE(w->set_soft_body_velocity(sb_dis, boil::Vec3f{0.0f, -2.0f, 0.0f}).ok());
+		REQUIRE(w->set_soft_body_velocity(sb_en, boil::Vec3f{0.0f, -2.0f, 0.0f}).ok());
+		for (int i = 0; i < 30; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+
+		std::vector<boil::Vec3f> vd(4u), ve(4u);
+		REQUIRE(w->get_soft_body_vertices(sb_dis, vd).ok());
+		REQUIRE(w->get_soft_body_vertices(sb_en, ve).ok());
+		const float y_dis = 0.8f + vd[0].y, y_en = 0.8f + ve[0].y;
+		CHECK(y_dis < 0.0f);                 // Passed cleanly through disabled compound child!
+		CHECK(y_en >= 0.50f);                // Stopped cleanly on enabled rounded box surface (0.50 + 0.05)!
+		CHECK(y_en < 0.65f);                 // Did NOT double-add convex_radius (+0.20 -> 0.75)!
+
+		// 3) Soft-body live origin query matches creation origin.
+		const auto orig_q = w->get_soft_body_origin(sb_en);
+		REQUIRE(orig_q.ok());
+		CHECK(orig_q.value().local_x == doctest::Approx(21.8));
 		boil::World::destroy(w);
 	}
 

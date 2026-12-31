@@ -453,10 +453,15 @@ TEST_SUITE("L5_AirAerodynamics") {
 		light.mass = 0.5f;
 		const auto h_light = bodies.create(light).value();
 
-		// 4.5 m/s breeze (~3.2 N): 0.12 m/s^2 on 26 kg rock stays asleep, 6.4 m/s^2 on 0.5 kg debris wakes!
-		const uint32_t woken = solver.wake_bodies_in_wind(bodies, shapes);
-		CHECK(woken == 1u);
+		// Under Earth-gravity min_accel (1.18 m/s^2): 4.5 m/s breeze (~3.2 N) leaves 26 kg rock asleep, wakes 0.5 kg debris!
+		const uint32_t woken_grav = solver.wake_bodies_in_wind(bodies, shapes, 1.0f, 1.18f);
+		CHECK(woken_grav == 1u);
 		CHECK(bodies.active_flags()[bodies.slot_of(h_heavy)] == 0u);
 		CHECK(bodies.active_flags()[bodies.slot_of(h_light)] == 1u);
+
+		// Under zero-g default (min_accel = 0.0f): exact force_threshold_n contract wakes the unanchored 26 kg body too!
+		const uint32_t woken_zerog = solver.wake_bodies_in_wind(bodies, shapes, 1.0f, 0.0f);
+		CHECK(woken_zerog == 1u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_heavy)] == 1u);
 	}
 }

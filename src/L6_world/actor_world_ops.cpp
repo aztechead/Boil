@@ -187,12 +187,12 @@ Result<void> core_set_soft_body_params(
 	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
 	if (!std::isfinite(bend_compliance) || bend_compliance < 0.0f || !std::isfinite(stretch_compliance) || stretch_compliance < 0.0f ||
-	    !std::isfinite(drag_coeff) || drag_coeff < 0.0f || !std::isfinite(linear_damping) || linear_damping < 0.0f)
-		return ErrorCode::InvalidArgument;
+	    !std::isfinite(drag_coeff) || drag_coeff < 0.0f || !std::isfinite(linear_damping) || linear_damping < 0.0f ||
+	    substeps > 16u || iterations > 32u) return ErrorCode::InvalidArgument;
 	soft::SoftBodyConfig cfg = sim->config();
 	cfg.drag_coeff = drag_coeff; cfg.linear_damping = linear_damping;
-	if (substeps > 0u) cfg.substeps = std::min(substeps, 16u);
-	if (iterations > 0u) cfg.iterations = std::min(iterations, 32u);
+	if (substeps > 0u) cfg.substeps = substeps;
+	if (iterations > 0u) cfg.iterations = iterations;
 	sim->set_config(cfg);
 	sim->set_material_compliances(stretch_compliance, bend_compliance);
 	return Result<void>::success();
@@ -204,6 +204,11 @@ Result<void> core_set_soft_body_velocity(WorldCore &core, SoftBodyHandle sb, Vec
 	if (!is_finite3f(velocity)) return ErrorCode::InvalidArgument;
 	sim->set_all_dynamic_velocity(to_vec3(velocity));
 	return Result<void>::success();
+}
+
+Result<WorldPos> core_get_soft_body_origin(const WorldCore &core, SoftBodyHandle sb) noexcept {
+	const soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	return (sim != nullptr) ? Result<WorldPos>(to_world_pos(sim->origin())) : Result<WorldPos>(ErrorCode::InvalidHandle);
 }
 
 Result<uint32_t> core_get_soft_body_vertices(const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_local_pos) noexcept {

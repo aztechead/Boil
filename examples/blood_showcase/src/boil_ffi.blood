@@ -637,6 +637,7 @@ pub extern service BoilC {
         iterations: u32,
     ) -> BoilStatus = "boil_soft_set_params"
     fn soft_set_velocity(world: BoilWorld, move sb: BoilHandle, move velocity: BoilVec3f) -> BoilStatus = "boil_soft_set_velocity"
+    fn soft_get_origin(world: BoilWorld, move sb: BoilHandle, mut out_origin: BoilWorldPos) -> BoilStatus = "boil_soft_get_origin"
     fn soft_get_vertices(
         world: BoilWorld,
         move sb: BoilHandle,
@@ -1163,6 +1164,15 @@ pub fn World.soft_set_params(
 
 pub fn World.soft_set_velocity(w: World, sb: BoilHandle, velocity: BoilVec3f) -> BoilStatus needs { BoilC } {
     BoilC.soft_set_velocity(w.handle, move sb, move velocity)
+}
+
+pub fn World.soft_get_origin(w: World, sb: BoilHandle) -> Option<BoilWorldPos> needs { BoilC } {
+    let out = BoilWorldPos {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(sb) && BoilC.soft_get_origin(w.handle, move sb, mut out) == .Ok {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
 }
 
 pub fn World.soft_get_vertices(w: World, sb: BoilHandle, mut out_pos: [BoilVec3f]) -> u32 needs { BoilC } {

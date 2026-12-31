@@ -397,26 +397,32 @@ void WaterSolver::step_shallow_water(float dt) noexcept {
 	if (!m_initialized || !std::isfinite(dt) || dt <= 0.0f || m_sw_nx < 2u || m_sw_nz < 2u) return;
 	const float h0 = m_desc.rest_depth, dx = m_sw_dx, inv_dx = 1.0f / dx, c_wave = std::max(std::sqrt(m_desc.gravity * h0), 1.0e-3f);
 	const float dt_cfl = 0.45f * dx / c_wave, ratio = dt / dt_cfl;
-	const uint32_t substeps = (std::isfinite(ratio) && ratio >= 1.0f) ? static_cast<uint32_t>(std::min(std::ceil(ratio), 16.0f)) : 1u;
-	const float sub_dt = dt / static_cast<float>(substeps), g_k = m_desc.gravity * sub_dt * inv_dx, h_k = h0 * sub_dt * inv_dx;
-	const float eff_visc = std::max(0.12f, m_desc.viscosity), v_max = 0.45f * c_wave;
-	const float v_damp = std::exp(-eff_visc * sub_dt), e_damp = std::exp(-eff_visc * 0.35f * sub_dt), eta_max = 0.85f * h0;
+	const uint32_t substeps = (std::isfinite(ratio) && ratio >= 1.0f) ? static_cast<uint32_t>(std::min(std::ceil(ratio), 64.0f)) : 1u;
+	const float sub_dt = std::min(dt / static_cast<float>(substeps), dt_cfl), g_k = m_desc.gravity * sub_dt * inv_dx, h_k = h0 * sub_dt * inv_dx;
+	const float visc = std::max(0.0f, m_desc.viscosity), v_max = 0.45f * c_wave;
+	const float v_damp = std::exp(-visc * sub_dt), eta_max = 0.85f * h0;
 	const uint32_t nx = m_sw_nx, nz = m_sw_nz, vxs = nx + 1u;
 	float *eta = m_eta.data(), *vx = m_vx.data(), *vz = m_vz.data();
-	auto sponge = [&](uint32_t x, uint32_t z) noexcept -> float { const uint32_t bd = std::min({x, nx - 1u - x, z, nz - 1u - z}); return (bd < 3u) ? (0.92f + 0.025f * static_cast<float>(bd)) : 1.0f; };
+	auto sp_face = [&](uint32_t bd) noexcept -> float { return (bd < 3u) ? std::exp(-(6.0f - 2.0f * static_cast<float>(bd)) * sub_dt) : 1.0f; };
 	for (uint32_t s = 0u; s < substeps; ++s) {
 		for (uint32_t z = 0u; z < nz; ++z) {
 			const uint32_t re = z * nx, rv = z * vxs; vx[rv] = vx[rv + nx] = 0.0f;
-			for (uint32_t x = 1u; x < nx; ++x) vx[rv + x] = std::clamp((vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp * sponge(x, z), -v_max, v_max);
+			for (uint32_t x = 1u; x < nx; ++x) vx[rv + x] = std::clamp((vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp * sp_face(std::min({x, nx - x, z, nz - 1u - z})), -v_max, v_max);
 		}
 		for (uint32_t x = 0u; x < nx; ++x) vz[x] = vz[nz * nx + x] = 0.0f;
 		for (uint32_t z = 1u; z < nz; ++z)
-			for (uint32_t x = 0u; x < nx; ++x) { const uint32_t i = z * nx + x; vz[i] = std::clamp((vz[i] - g_k * (eta[i] - eta[i - nx])) * v_damp * sponge(x, z), -v_max, v_max); }
+			for (uint32_t x = 0u; x < nx; ++x) { const uint32_t i = z * nx + x; vz[i] = std::clamp((vz[i] - g_k * (eta[i] - eta[i - nx])) * v_damp * sp_face(std::min({x, nx - 1u - x, z, nz - z})), -v_max, v_max); }
+		double clip_res = 0.0; uint32_t unsat = 0u;
 		for (uint32_t z = 0u; z < nz; ++z)
 			for (uint32_t x = 0u; x < nx; ++x) {
 				const uint32_t i = z * nx + x, rv = z * vxs + x;
-				eta[i] = std::clamp((eta[i] - h_k * ((vx[rv + 1u] - vx[rv]) + (vz[i + nx] - vz[i]))) * e_damp * sponge(x, z), -eta_max, eta_max);
+				const float raw = eta[i] - h_k * ((vx[rv + 1u] - vx[rv]) + (vz[i + nx] - vz[i])), cl = std::clamp(raw, -eta_max, eta_max);
+				eta[i] = cl; clip_res += static_cast<double>(raw - cl); if (std::abs(cl) < eta_max * 0.99f) ++unsat;
 			}
+		if (std::abs(clip_res) > 1e-9 && unsat > 0u) {
+			const float corr = static_cast<float>(clip_res / static_cast<double>(unsat));
+			for (uint32_t i = 0u; i < nx * nz; ++i) if (std::abs(eta[i]) < eta_max * 0.99f) eta[i] = std::clamp(eta[i] + corr, -eta_max, eta_max);
+		}
 	}
 }
 
@@ -460,23 +466,16 @@ void WaterSolver::inject_body_displacement(const matter::SpacePos &world_p, cons
 		}
 	}
 }
-
 Result<void> WaterSolver::step_3d_gpu(float dt, const substrate::AdaptiveBudget &budget) noexcept {
 	m_last_stats = {};
-	if (!m_initialized || !m_gpu_ready || !m_desc.enable_3d_gpu ||
-	    !budget.allow_gpu_offload || budget.fluid_grid_max_dim == 0u) return Result<void>::success();
-	if (!std::isfinite(dt) || dt <= 0.0f) return Result<void>::success();
-	const uint32_t cap = budget.fluid_grid_max_dim;
-	const uint32_t ex = std::min(m_desc.dim_x, cap), ey = std::min(m_desc.dim_y, cap), ez = std::min(m_desc.dim_z, cap);
+	if (!m_initialized || !m_gpu_ready || !m_desc.enable_3d_gpu || !budget.allow_gpu_offload || budget.fluid_grid_max_dim == 0u || !std::isfinite(dt) || dt <= 0.0f) return Result<void>::success();
+	const uint32_t cap = budget.fluid_grid_max_dim, ex = std::min(m_desc.dim_x, cap), ey = std::min(m_desc.dim_y, cap), ez = std::min(m_desc.dim_z, cap);
 	if (ex != m_active_3d_x || ey != m_active_3d_y || ez != m_active_3d_z) {
 		if (m_active_3d_x > 0u && m_active_3d_y > 0u && m_active_3d_z > 0u) resample_3d_buffers(m_active_3d_x, m_active_3d_y, m_active_3d_z, ex, ey, ez);
 		m_active_3d_x = ex; m_active_3d_y = ey; m_active_3d_z = ez;
 	}
-	const uint32_t jacobi_iters = std::max(1u, m_desc.jacobi_iterations);
-	const uint32_t total = 3u + jacobi_iters;
-	if (!m_dispatch_scratch.resize(total) || !m_binding_scratch.resize(static_cast<std::size_t>(total) * 3u)) {
-		return ErrorCode::OutOfMemory;
-	}
+	const uint32_t jacobi_iters = std::max(1u, m_desc.jacobi_iterations), total = 3u + jacobi_iters;
+	if (!m_dispatch_scratch.resize(total) || !m_binding_scratch.resize(static_cast<std::size_t>(total) * 3u)) return ErrorCode::OutOfMemory;
 	const float eff_cell = m_desc.cell_size * (static_cast<float>(m_desc.dim_x) / static_cast<float>(ex));
 	const WaterGpuParams params{ex, ey, ez, 0u, 1.0f / eff_cell, dt, std::exp(-std::max(0.0f, m_desc.viscosity) * dt),
 		m_desc.buoyancy_accel, m_desc.gravity, m_desc.surface_y, eff_cell, 0.0f};
@@ -682,10 +681,12 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 		const SimdVec3 v_water = (frac > 0.0f) ? combine_water_vel(wxc, wzc, sample_3d_vel_pressure(cob_geom.x(), cob_geom.y(), cob_geom.z(), nullptr)) : SimdVec3::zero();
 		const SimdVec3 v_rel_cm = bv - v_water;
 		if (frac > 0.0f && v_rel_cm.length_sq() > 1.0e-4f) {
-			const float area_scale = std::clamp((sub.radius_eff * sub.radius_eff) / std::max(m_sw_dx * m_sw_dx, 1.0e-4f), 0.015f, 1.0f);
+			const float area_scale = std::clamp((sub.radius_eff * sub.radius_eff) / std::max(m_sw_dx * m_sw_dx, 1.0e-4f), 0.0f, 1.0f);
 			const float hull_r = std::max(sub.radius_eff, 0.5f * m_sw_dx), inj = std::clamp(dt * 3.0f * (0.25f + 0.75f * frac) * area_scale, 0.0f, 0.35f);
-			inject_body_displacement(pos_col[slot], v_rel_cm, hull_r, inj);
-			if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && v_rel_cm.length_sq() > 1.0e-2f) inject_3d_world_nudge(lpd, v_rel_cm, hull_r, inj * 0.5f);
+			if (inj > 1.0e-5f) {
+				inject_body_displacement(m_desc.origin.translated(SimdDVec3::from_vec3f(cob_geom)), v_rel_cm, hull_r, inj);
+				if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && v_rel_cm.length_sq() > 1.0e-2f) inject_3d_world_nudge(SimdDVec3::from_vec3f(cob_geom), v_rel_cm, hull_r, inj * 0.5f);
+			}
 		}
 		if (mt != dyn_tag) continue;
 		const SimdVec3 v_rel = (bv + SimdVec3::cross(bw, r_cb)) - v_water; const float v_len = v_rel.length();

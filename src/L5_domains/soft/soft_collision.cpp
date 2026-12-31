@@ -259,114 +259,219 @@ SoftCollisionStats resolve_soft_body_pair_collisions(
 
 namespace {
 
-[[nodiscard]] bool eval_shape_sdf(
-	const geom::ShapeStore &shapes, ShapeHandle h, math::SimdVec3 p, math::SimdVec3 scale,
-	uint32_t depth, float &out_sd, math::SimdVec3 &out_n) noexcept
+inline constexpr uint32_t kMaxShapeDepth = 16u;
+
+[[nodiscard]] inline math::SimdVec3 mask_lin_dof_f32(math::SimdVec3 v, uint8_t m) noexcept {
+	return math::SimdVec3(
+		(m & matter::kDofTx) ? v.x() : 0.0f,
+		(m & matter::kDofTy) ? v.y() : 0.0f,
+		(m & matter::kDofTz) ? v.z() : 0.0f);
+}
+
+[[nodiscard]] inline math::SimdVec3 apply_world_inv_inertia_f32(
+	const math::SimdQuat &q, math::SimdVec3 inv_i, math::SimdVec3 wv, uint8_t m) noexcept
 {
-	if (depth >= 4u) return false;
+	const math::SimdVec3 masked(
+		(m & matter::kDofRx) ? wv.x() : 0.0f,
+		(m & matter::kDofRy) ? wv.y() : 0.0f,
+		(m & matter::kDofRz) ? wv.z() : 0.0f);
+	if (masked.length_sq() <= 0.0f) return math::SimdVec3::zero();
+	const math::SimdVec3 loc = q.inv_rotate(masked);
+	const math::SimdVec3 w = q.rotate(math::SimdVec3(loc.x() * inv_i.x(), loc.y() * inv_i.y(), loc.z() * inv_i.z()));
+	return math::SimdVec3(
+		(m & matter::kDofRx) ? w.x() : 0.0f,
+		(m & matter::kDofRy) ? w.y() : 0.0f,
+		(m & matter::kDofRz) ? w.z() : 0.0f);
+}
+
+// Exact closest point on triangle (a, b, c) for exterior ConvexHull queries (Ericson, Real-Time Collision Detection).
+[[nodiscard]] inline math::SimdVec3 closest_point_on_triangle(
+	math::SimdVec3 p, math::SimdVec3 a, math::SimdVec3 b, math::SimdVec3 c) noexcept
+{
+	const math::SimdVec3 ab = b - a, ac = c - a, ap = p - a;
+	const float d1 = math::SimdVec3::dot(ab, ap), d2 = math::SimdVec3::dot(ac, ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) return a;
+	const math::SimdVec3 bp = p - b;
+	const float d3 = math::SimdVec3::dot(ab, bp), d4 = math::SimdVec3::dot(ac, bp);
+	if (d3 >= 0.0f && d4 <= d3) return b;
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * (d1 / (d1 - d3));
+	const math::SimdVec3 cp = p - c;
+	const float d5 = math::SimdVec3::dot(ab, cp), d6 = math::SimdVec3::dot(ac, cp);
+	if (d6 >= 0.0f && d5 <= d6) return c;
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * (d2 / (d2 - d6));
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	const float denom = 1.0f / (va + vb + vc);
+	return a + ab * (vb * denom) + ac * (vc * denom);
+}
+
+[[nodiscard]] bool closest_point_convex_hull(const geom::ConvexHull &hull, math::SimdVec3 p, geom::ClosestPointResult &out) noexcept {
+	if (!hull.valid()) return false;
+	const float cr = hull.convex_radius();
+	float max_d = -1.0e30f;
+	math::SimdVec3 best_fn = math::SimdVec3::unit_y();
+	for (const auto &f : hull.faces()) {
+		const float d = math::SimdVec3::dot(f.normal, p) + f.d;
+		if (d > max_d) { max_d = d; best_fn = f.normal; }
+	}
+	if (max_d <= 0.0f) {
+		out.normal = best_fn;
+		out.signed_distance = max_d - cr;
+		out.point = p - best_fn * out.signed_distance;
+		return true;
+	}
+	const auto verts = hull.vertices();
+	const auto fverts = hull.face_vertices();
+	float best_d2 = 1.0e30f;
+	math::SimdVec3 best_q = p;
+	for (const auto &f : hull.faces()) {
+		if (f.vertex_count < 3u) continue;
+		const math::SimdVec3 v0 = verts[fverts[f.first_index]];
+		for (uint32_t k = 1u; k + 1u < f.vertex_count; ++k) {
+			const math::SimdVec3 q = closest_point_on_triangle(p, v0, verts[fverts[f.first_index + k]], verts[fverts[f.first_index + k + 1u]]);
+			const float d2 = (p - q).length_sq();
+			if (d2 < best_d2) { best_d2 = d2; best_q = q; }
+		}
+	}
+	const float dist = std::sqrt(best_d2);
+	const math::SimdVec3 n = (dist > kMinNormalLen) ? ((p - best_q) / dist) : best_fn;
+	out.normal = n;
+	out.signed_distance = dist - cr;
+	out.point = best_q + n * cr;
+	return true;
+}
+
+struct Affine3 {
+	math::SimdVec3 c0 = math::SimdVec3::unit_x();
+	math::SimdVec3 c1 = math::SimdVec3::unit_y();
+	math::SimdVec3 c2 = math::SimdVec3::unit_z();
+	math::SimdVec3 t = math::SimdVec3::zero();
+
+	[[nodiscard]] math::SimdVec3 apply_point(math::SimdVec3 v) const noexcept {
+		return c0 * v.x() + c1 * v.y() + c2 * v.z() + t;
+	}
+	[[nodiscard]] math::SimdVec3 apply_dir(math::SimdVec3 v) const noexcept {
+		return c0 * v.x() + c1 * v.y() + c2 * v.z();
+	}
+	[[nodiscard]] Affine3 compose(const Affine3 &child) const noexcept {
+		return Affine3{apply_dir(child.c0), apply_dir(child.c1), apply_dir(child.c2), apply_point(child.t)};
+	}
+	[[nodiscard]] bool invert(Affine3 &out_inv, float &out_min_scale) const noexcept {
+		const math::SimdVec3 r0 = math::SimdVec3::cross(c1, c2);
+		const math::SimdVec3 r1 = math::SimdVec3::cross(c2, c0);
+		const math::SimdVec3 r2 = math::SimdVec3::cross(c0, c1);
+		const float det = math::SimdVec3::dot(c0, r0);
+		if (!std::isfinite(det) || std::abs(det) < 1e-12f) return false;
+		const float inv_det = 1.0f / det;
+		const math::SimdVec3 i0 = r0 * inv_det, i1 = r1 * inv_det, i2 = r2 * inv_det;
+		out_inv.c0 = math::SimdVec3(i0.x(), i1.x(), i2.x());
+		out_inv.c1 = math::SimdVec3(i0.y(), i1.y(), i2.y());
+		out_inv.c2 = math::SimdVec3(i0.z(), i1.z(), i2.z());
+		out_inv.t = -(out_inv.c0 * t.x() + out_inv.c1 * t.y() + out_inv.c2 * t.z());
+		const float inv_norm = std::max({out_inv.c0.length(), out_inv.c1.length(), out_inv.c2.length()});
+		out_min_scale = (inv_norm > 1e-8f) ? (1.0f / inv_norm) : 1.0f;
+		return true;
+	}
+	[[nodiscard]] math::SimdVec3 transform_normal_from_inv(const Affine3 &inv, math::SimdVec3 n_loc) const noexcept {
+		// Inverse-transpose M^-T * n_loc = rows of M^-1 dotted with n_loc.
+		const float det = math::SimdVec3::dot(c0, math::SimdVec3::cross(c1, c2));
+		const float sign = (det < 0.0f) ? -1.0f : 1.0f;
+		const math::SimdVec3 nw(
+			math::SimdVec3::dot(inv.c0, n_loc) * sign,
+			math::SimdVec3::dot(inv.c1, n_loc) * sign,
+			math::SimdVec3::dot(inv.c2, n_loc) * sign);
+		return nw.normalized_or(math::SimdVec3::unit_y());
+	}
+};
+
+[[nodiscard]] inline Affine3 affine_from_trs(math::SimdVec3 pos, math::SimdQuat rot, math::SimdVec3 scale) noexcept {
+	const math::SimdMat44 r = math::SimdMat44::from_quat(rot);
+	return Affine3{math::SimdVec3(r.c[0]) * scale.x(), math::SimdVec3(r.c[1]) * scale.y(), math::SimdVec3(r.c[2]) * scale.z(), pos};
+}
+
+[[nodiscard]] bool eval_shape_sdf_world(
+	const geom::ShapeStore &shapes, ShapeHandle h, math::SimdVec3 p_world, const Affine3 &to_world,
+	float query_pad, uint32_t depth, float &out_sd, math::SimdVec3 &out_n) noexcept
+{
+	if (depth >= kMaxShapeDepth) return false;
 	const geom::ShapeRecord *rec = shapes.find(h);
 	if (rec == nullptr) return false;
-	const float sx = std::abs(scale.x()), sy = std::abs(scale.y()), sz = std::abs(scale.z()), sr = std::max(sx, sz);
+
 	switch (rec->kind) {
-	case geom::ShapeKind::Sphere: {
-		const float r = rec->primitive.data.sphere.radius * std::max(sr, sy);
-		const float len = p.length();
-		out_sd = len - r;
-		out_n = (len > kMinNormalLen) ? (p / len) : math::SimdVec3::unit_y();
-		return true;
-	}
-	case geom::ShapeKind::Box: {
-		const auto &b = rec->primitive.data.box;
-		const math::SimdVec3 he = (b.half_extents + math::SimdVec3::splat(b.convex_radius)) * math::SimdVec3(sx, sy, sz);
-		const math::SimdVec3 q = p.abs() - he;
-		if (q.x() <= 0.0f && q.y() <= 0.0f && q.z() <= 0.0f) {
-			if (q.x() >= q.y() && q.x() >= q.z()) { out_sd = q.x(); out_n = math::SimdVec3(p.x() >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f); }
-			else if (q.y() >= q.z()) { out_sd = q.y(); out_n = math::SimdVec3(0.0f, p.y() >= 0.0f ? 1.0f : -1.0f, 0.0f); }
-			else { out_sd = q.z(); out_n = math::SimdVec3(0.0f, 0.0f, p.z() >= 0.0f ? 1.0f : -1.0f); }
-		} else {
-			const math::SimdVec3 o(std::max(q.x(), 0.0f), std::max(q.y(), 0.0f), std::max(q.z(), 0.0f));
-			const float len = o.length();
-			out_sd = len;
-			const math::SimdVec3 sg(p.x() >= 0.0f ? o.x() : -o.x(), p.y() >= 0.0f ? o.y() : -o.y(), p.z() >= 0.0f ? o.z() : -o.z());
-			out_n = (len > kMinNormalLen) ? (sg / len) : math::SimdVec3::unit_y();
-		}
-		return true;
-	}
+	case geom::ShapeKind::Sphere:
+	case geom::ShapeKind::Box:
 	case geom::ShapeKind::Capsule:
-	case geom::ShapeKind::TaperedCapsule: {
-		const float hh = (rec->kind == geom::ShapeKind::Capsule ? rec->primitive.data.capsule.half_height : rec->primitive.data.tapered_capsule.half_height) * sy;
-		const float rt = (rec->kind == geom::ShapeKind::Capsule ? rec->primitive.data.capsule.radius : rec->primitive.data.tapered_capsule.top_radius) * sr;
-		const float rb = (rec->kind == geom::ShapeKind::Capsule ? rec->primitive.data.capsule.radius : rec->primitive.data.tapered_capsule.bottom_radius) * sr;
-		const float yc = std::clamp(p.y(), -hh, hh);
-		const float t = (hh > 1e-6f) ? std::clamp((p.y() + hh) / (2.0f * hh), 0.0f, 1.0f) : 0.5f;
-		const math::SimdVec3 d = p - math::SimdVec3(0.0f, yc, 0.0f);
-		const float len = d.length();
-		out_sd = len - (rb + (rt - rb) * t);
-		out_n = (len > kMinNormalLen) ? (d / len) : math::SimdVec3::unit_y();
-		return true;
-	}
+	case geom::ShapeKind::TaperedCapsule:
 	case geom::ShapeKind::Cylinder:
-	case geom::ShapeKind::TaperedCylinder: {
-		const float cr = (rec->kind == geom::ShapeKind::Cylinder ? rec->primitive.data.cylinder.convex_radius : rec->primitive.data.tapered_cylinder.convex_radius) * std::max(sr, sy);
-		const float hh = (rec->kind == geom::ShapeKind::Cylinder ? rec->primitive.data.cylinder.half_height : rec->primitive.data.tapered_cylinder.half_height) * sy + cr;
-		const float rt = (rec->kind == geom::ShapeKind::Cylinder ? rec->primitive.data.cylinder.radius : rec->primitive.data.tapered_cylinder.top_radius) * sr + cr;
-		const float rb = (rec->kind == geom::ShapeKind::Cylinder ? rec->primitive.data.cylinder.radius : rec->primitive.data.tapered_cylinder.bottom_radius) * sr + cr;
-		const float rr = std::hypot(p.x(), p.z());
-		const math::SimdVec3 ur = (rr > kMinNormalLen) ? math::SimdVec3(p.x() / rr, 0.0f, p.z() / rr) : math::SimdVec3::unit_x();
-		const float t = (hh > 1e-6f) ? std::clamp((p.y() + hh) / (2.0f * hh), 0.0f, 1.0f) : 0.5f;
-		const float r_at_y = rb + (rt - rb) * t, dy = std::max(2.0f * hh, 1e-5f), dr = rt - rb, inv_sl = 1.0f / std::hypot(dy, dr);
-		const math::SimdVec3 n_side = math::SimdVec3(ur.x() * dy * inv_sl, -dr * inv_sl, ur.z() * dy * inv_sl);
-		const float d_side = (rr - r_at_y) * (dy * inv_sl), d_cap = std::abs(p.y()) - hh;
-		const math::SimdVec3 n_cap(0.0f, p.y() >= 0.0f ? 1.0f : -1.0f, 0.0f);
-		if (d_side <= 0.0f && d_cap <= 0.0f) {
-			if (d_cap > d_side) { out_sd = d_cap; out_n = n_cap; } else { out_sd = d_side; out_n = n_side; }
-		} else if (d_side > 0.0f && d_cap > 0.0f) {
-			out_sd = std::hypot(d_side, d_cap);
-			out_n = (n_side * d_side + n_cap * d_cap).normalized_or(n_cap);
-		} else if (d_side > 0.0f) { out_sd = d_side; out_n = n_side; }
-		else { out_sd = d_cap; out_n = n_cap; }
-		return true;
-	}
+	case geom::ShapeKind::TaperedCylinder:
 	case geom::ShapeKind::ConvexHull: {
-		const geom::ConvexHull *hull = shapes.hull(rec->payload_index);
-		if (hull == nullptr || !hull->valid()) return false;
-		const math::SimdVec3 ps(p.x() / std::max(sx, 1e-5f), p.y() / std::max(sy, 1e-5f), p.z() / std::max(sz, 1e-5f));
-		float max_d = -1.0e30f;
-		math::SimdVec3 best_n = math::SimdVec3::unit_y();
-		for (const auto &f : hull->faces()) {
-			const float d = math::SimdVec3::dot(f.normal, ps) + f.d - hull->convex_radius();
-			if (d > max_d) { max_d = d; best_n = f.normal; }
+		Affine3 inv{};
+		float min_s = 1.0f;
+		if (!to_world.invert(inv, min_s)) return false;
+		const math::SimdVec3 p_loc = inv.apply_point(p_world);
+		geom::ClosestPointResult cp{};
+		if (rec->kind == geom::ShapeKind::ConvexHull) {
+			const geom::ConvexHull *hull = shapes.hull(rec->payload_index);
+			if (hull == nullptr || !closest_point_convex_hull(*hull, p_loc, cp)) return false;
+		} else {
+			cp = geom::closest_point(rec->primitive, p_loc);
 		}
-		out_sd = max_d * std::min({sx, sy, sz});
-		out_n = best_n;
+		const math::SimdVec3 q_w = to_world.apply_point(cp.point);
+		const math::SimdVec3 diff = p_world - q_w;
+		const float dist_w = diff.length();
+		if (cp.signed_distance > 0.0f) {
+			out_sd = dist_w;
+			out_n = (dist_w > kMinNormalLen) ? (diff / dist_w) : to_world.transform_normal_from_inv(inv, cp.normal);
+		} else {
+			out_sd = -dist_w;
+			out_n = to_world.transform_normal_from_inv(inv, cp.normal);
+		}
 		return true;
 	}
 	case geom::ShapeKind::Compound: {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
-		if (comp == nullptr) return false;
+		if (comp == nullptr || comp->active_child_count() == 0u) return false;
+		Affine3 inv{};
+		float min_s = 1.0f;
+		if (!to_world.invert(inv, min_s)) return false;
+		const math::SimdVec3 p_loc = inv.apply_point(p_world);
+		const float loc_pad = query_pad / std::max(min_s, 1e-4f);
+		const geom::LocalBounds qbox{p_loc - math::SimdVec3::splat(loc_pad), p_loc + math::SimdVec3::splat(loc_pad)};
+		core::AlignedBuffer<uint32_t, 64> hit_children;
+		comp->query_aabb(qbox, [&](uint32_t cidx) noexcept { (void)hit_children.try_push_back(cidx); });
+		if (hit_children.empty()) return false;
+		std::sort(hit_children.begin(), hit_children.end());
 		bool any = false;
 		float best_sd = 1.0e30f;
 		math::SimdVec3 best_n = math::SimdVec3::unit_y();
-		for (const auto &ch : comp->children()) {
-			const math::SimdVec3 cp = ch.rot.inv_rotate(p - ch.pos * scale);
-			float sd = 0.0f; math::SimdVec3 cn = math::SimdVec3::unit_y();
-			if (eval_shape_sdf(shapes, ch.shape, cp, scale * ch.scale, depth + 1u, sd, cn) && sd < best_sd) {
-				best_sd = sd; best_n = ch.rot.rotate(cn); any = true;
+		const auto children = comp->children();
+		for (const uint32_t cidx : hit_children.span()) {
+			const auto &ch = children[cidx];
+			const Affine3 child_to_w = to_world.compose(affine_from_trs(ch.pos, ch.rot, ch.scale));
+			float sd = 0.0f;
+			math::SimdVec3 cn = math::SimdVec3::unit_y();
+			if (eval_shape_sdf_world(shapes, ch.shape, p_world, child_to_w, query_pad, depth + 1u, sd, cn) && sd < best_sd) {
+				best_sd = sd; best_n = cn; any = true;
 			}
 		}
 		if (any) { out_sd = best_sd; out_n = best_n; }
 		return any;
 	}
 	case geom::ShapeKind::Scaled:
-		return eval_shape_sdf(shapes, rec->decorator.child, p, scale * rec->decorator.scale, depth + 1u, out_sd, out_n);
-	case geom::ShapeKind::Transformed: {
-		const math::SimdVec3 tp = rec->decorator.rotation.inv_rotate(p - rec->decorator.translation * scale);
-		if (!eval_shape_sdf(shapes, rec->decorator.child, tp, scale, depth + 1u, out_sd, out_n)) return false;
-		out_n = rec->decorator.rotation.rotate(out_n);
-		return true;
-	}
+		return eval_shape_sdf_world(shapes, rec->decorator.child, p_world,
+			to_world.compose(affine_from_trs(math::SimdVec3::zero(), math::SimdQuat::identity(), rec->decorator.scale)),
+			query_pad, depth + 1u, out_sd, out_n);
+	case geom::ShapeKind::Transformed:
+		return eval_shape_sdf_world(shapes, rec->decorator.child, p_world,
+			to_world.compose(affine_from_trs(rec->decorator.translation, rec->decorator.rotation, math::SimdVec3::splat(1.0f))),
+			query_pad, depth + 1u, out_sd, out_n);
 	case geom::ShapeKind::OffsetCom:
-		return eval_shape_sdf(shapes, rec->decorator.child, p + rec->decorator.com_offset * scale, scale, depth + 1u, out_sd, out_n);
+		return eval_shape_sdf_world(shapes, rec->decorator.child, p_world,
+			to_world.compose(affine_from_trs(-rec->decorator.com_offset, math::SimdQuat::identity(), math::SimdVec3::splat(1.0f))),
+			query_pad, depth + 1u, out_sd, out_n);
 	default:
 		return false;
 	}
@@ -374,7 +479,7 @@ namespace {
 
 [[nodiscard]] bool is_welded_to_body(std::span<const PinConstraint> pins, uint32_t v, uint32_t slot) noexcept {
 	for (const PinConstraint &pin : pins)
-		if (pin.vertex == v && pin.body_slot == slot && pin.rest_length <= 0.0f && !pin.tension_only) return true;
+		if (pin.vertex == v && pin.body_slot == slot && pin.rest_length <= 0.0f) return true;
 	return false;
 }
 
@@ -407,86 +512,108 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 	if (candidates.empty()) return stats;
 	std::sort(candidates.begin(), candidates.end());
 
-	auto px = soft.pos_x_mut(), py = soft.pos_y_mut(), pz = soft.pos_z_mut();
-	auto vx = soft.vel_x_mut(), vy = soft.vel_y_mut(), vz = soft.vel_z_mut();
-	const auto inv_m_v = soft.inv_masses();
-	const auto pins = soft.pins();
-	const auto pos_col = bodies.positions();
-	const auto rot_col = bodies.rotations();
-	const auto vel_col = bodies.linear_velocities();
-	const auto ang_col = bodies.angular_velocities();
-	const auto invm_col = bodies.inv_masses();
-	const auto mt_col = bodies.motion_types();
+	// Filter to eligible shapes before touching soft vertex buffers (avoids unnecessary GPU readback!).
+	core::AlignedBuffer<uint32_t, 64> valid_slots;
 	const auto sh_col = bodies.shapes();
-	const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
-	bool modified_soft = false;
-
 	for (const uint32_t slot : candidates.span()) {
 		if (slot >= bodies.size()) continue;
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
 		    rec->kind == geom::ShapeKind::HeightField || rec->kind == geom::ShapeKind::TriangleMesh ||
 		    rec->kind == geom::ShapeKind::SdfVolume || !rec->local_bounds.is_valid()) continue;
+		(void)valid_slots.try_push_back(slot);
+	}
+	if (valid_slots.empty()) return stats;
 
+	auto px = soft.pos_x_mut(), py = soft.pos_y_mut(), pz = soft.pos_z_mut();
+	auto vx = soft.vel_x_mut(), vy = soft.vel_y_mut(), vz = soft.vel_z_mut();
+	const auto inv_m_v = soft.inv_masses();
+	const auto pins = soft.pins();
+	const auto pos_col = bodies.positions();
+	const auto rot_col = bodies.rotations();
+	const auto invm_col = bodies.inv_masses();
+	const auto invi_col = bodies.inv_inertia_diags();
+	const auto dof_col = bodies.dof_masks();
+	const auto mt_col = bodies.motion_types();
+	const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	bool modified_soft = false;
+
+	for (const uint32_t slot : valid_slots.span()) {
+		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		const math::SimdDVec3 rel_d = pos_col[slot] - soft.origin();
 		if (!rel_d.is_finite()) continue;
 		const math::SimdVec3 rel_b = rel_d.to_vec3f();
 		const math::SimdQuat q_b = rot_col[slot].to_quat_f32();
-		const math::SimdVec3 vb = vel_col[slot].to_vec3f();
-		const math::SimdVec3 wb_ang = ang_col[slot].to_vec3f();
+		const Affine3 body_to_soft = affine_from_trs(rel_b, q_b, math::SimdVec3::splat(1.0f));
 		const bool is_dyn = (mt_col[slot] == kDyn) && (invm_col[slot] > 0.0f);
 		const float wb_lin = is_dyn ? invm_col[slot] : 0.0f;
+		const math::SimdVec3 inv_i = is_dyn ? invi_col[slot] : math::SimdVec3::zero();
+		const uint8_t dof = dof_col[slot];
+		const BodyHandle bh = bodies.handle_at_slot(slot);
 
 		const float bound_r = rec->local_bounds.half_extents().length() + rec->local_bounds.center().length() + thickness + 0.05f;
 		const float r_sq_max = bound_r * bound_r;
-		math::SimdDVec3 total_imp = math::SimdDVec3::zero();
-		bool body_hit = false;
+		math::SimdVec3 vb = bodies.linear_velocities()[slot].to_vec3f();
+		math::SimdVec3 wb_ang = bodies.angular_velocities()[slot].to_vec3f();
 
 		for (uint32_t i = 0u; i < nv; ++i) {
 			const float wv = inv_m_v[i];
-			if (wv <= 0.0f || is_welded_to_body(pins, i, slot)) continue;
+			if (wv <= 0.0f) continue;
 			math::SimdVec3 p_v(px[i], py[i], pz[i]);
 			const math::SimdVec3 d_rel = p_v - rel_b;
 			if (d_rel.length_sq() > r_sq_max) continue;
+			if (is_welded_to_body(pins, i, slot)) continue;
 
-			const math::SimdVec3 p_loc = q_b.inv_rotate(d_rel);
 			float sd = 0.0f;
-			math::SimdVec3 n_loc = math::SimdVec3::unit_y();
-			if (!eval_shape_sdf(shapes, sh_col[slot], p_loc, math::SimdVec3::splat(1.0f), 0u, sd, n_loc) || sd >= thickness) continue;
+			math::SimdVec3 n_w = math::SimdVec3::unit_y();
+			if (!eval_shape_sdf_world(shapes, sh_col[slot], p_v, body_to_soft, thickness + 0.05f, 0u, sd, n_w) || sd >= thickness) continue;
 
 			const float pen = thickness - sd;
-			const math::SimdVec3 n_w = q_b.rotate(n_loc).normalized_or(math::SimdVec3::unit_y());
-			const float w_sum = wv + wb_lin;
-			if (w_sum <= 0.0f) continue;
-			const float inv_ws = 1.0f / w_sum;
+			const math::SimdVec3 r_arm = p_v - rel_b;
+			const math::SimdVec3 rxn = math::SimdVec3::cross(r_arm, n_w);
+			const float wb_eff_n = is_dyn
+				? (wb_lin * mask_lin_dof_f32(n_w, dof).length_sq() + math::SimdVec3::dot(rxn, apply_world_inv_inertia_f32(q_b, inv_i, rxn, dof)))
+				: 0.0f;
+			const float k_n = wv + wb_eff_n;
+			if (k_n <= 1e-12f) continue;
 
-			p_v += n_w * (stiffness * pen * (wv * inv_ws));
+			p_v += n_w * (stiffness * pen * (wv / k_n));
 			px[i] = p_v.x(); py[i] = p_v.y(); pz[i] = p_v.z();
 			modified_soft = true;
 
-			const math::SimdVec3 r_arm = p_v - rel_b;
-			const math::SimdVec3 v_pt = vb + math::SimdVec3::cross(wb_ang, r_arm);
+			const math::SimdVec3 r_arm_c = p_v - rel_b;
+			const math::SimdVec3 v_pt = vb + math::SimdVec3::cross(wb_ang, r_arm_c);
 			math::SimdVec3 vv(vx[i], vy[i], vz[i]);
 			const math::SimdVec3 v_rel = vv - v_pt;
 			const float vn = math::SimdVec3::dot(v_rel, n_w);
 			if (vn < 0.0f) {
+				const float j_n = -vn / k_n;
+				math::SimdVec3 imp = n_w * j_n;
 				const math::SimdVec3 v_t = v_rel - n_w * vn;
-				const math::SimdVec3 imp = n_w * (-vn * inv_ws) - v_t * (friction * inv_ws);
+				const float vt_len = v_t.length();
+				if (friction > 0.0f && vt_len > kMinNormalLen) {
+					const math::SimdVec3 t_hat = v_t / vt_len;
+					const math::SimdVec3 rxt = math::SimdVec3::cross(r_arm_c, t_hat);
+					const float wb_eff_t = is_dyn
+						? (wb_lin * mask_lin_dof_f32(t_hat, dof).length_sq() + math::SimdVec3::dot(rxt, apply_world_inv_inertia_f32(q_b, inv_i, rxt, dof)))
+						: 0.0f;
+					const float k_t = wv + wb_eff_t;
+					if (k_t > 1e-12f) {
+						const float j_t = std::min(vt_len / k_t, friction * j_n);
+						imp -= t_hat * j_t;
+					}
+				}
 				vv += imp * wv;
 				vx[i] = vv.x(); vy[i] = vv.y(); vz[i] = vv.z();
-				if (is_dyn) { total_imp -= math::SimdDVec3::from_vec3f(imp); body_hit = true; }
-			} else if (friction > 0.0f) {
-				const math::SimdVec3 v_t = v_rel - n_w * vn;
-				const math::SimdVec3 imp_f = -v_t * (friction * 0.5f * inv_ws);
-				vv += imp_f * wv;
-				vx[i] = vv.x(); vy[i] = vv.y(); vz[i] = vv.z();
+				if (is_dyn) {
+					(void)bodies.apply_impulse_at_offset(bh, -math::SimdDVec3::from_vec3f(imp), math::SimdDVec3::from_vec3f(r_arm_c), true);
+					vb = bodies.linear_velocities()[slot].to_vec3f();
+					wb_ang = bodies.angular_velocities()[slot].to_vec3f();
+				}
 			}
 
 			++stats.contact_pairs;
 			stats.max_penetration = std::max(stats.max_penetration, pen);
-		}
-		if (body_hit && total_imp.length_sq() > 1e-18) {
-			(void)bodies.apply_impulse(bodies.handle_at_slot(slot), total_imp, false);
 		}
 	}
 

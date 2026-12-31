@@ -71,6 +71,7 @@ pub fn ShowcaseState.setup_divers_stress(mut s: ShowcaseState) needs { BoilC } {
     s.divers_step_sum_ms = 0.0
     s.divers_peak_step_ms = 0.0
     s.divers_water_peak_eta = 0.0
+    s.divers_water_max_eta = 0.0
     s.divers_crafts.clear()
     s.divers_markers.clear()
     s.divers_base_profile.clear()
@@ -588,11 +589,16 @@ pub fn ShowcaseState.sample_divers_water(mut s: ShowcaseState) needs { BoilC } {
         let smp = s.world.sample_water(s.water, BoilWorldPos.local(wx, -0.5, 0.0))
         let ey = smp.surface_y
         s.divers_water_surface.push(ey)
-        let ae = std.f32.abs(ey)
-        if ae > live_peak { live_peak = ae }
+        if !std.f32.is_finite(ey) {
+            s.stress_finite_ok = false
+        } else {
+            let ae = std.f32.abs(ey)
+            if ae > live_peak { live_peak = ae }
+        }
         i = i + 1i64
     }
     s.divers_water_peak_eta = live_peak
+    if live_peak > s.divers_water_max_eta { s.divers_water_max_eta = live_peak }
 }
 
 pub fn ShowcaseState.sync_divers_visuals(mut s: ShowcaseState) needs { BoilC } {

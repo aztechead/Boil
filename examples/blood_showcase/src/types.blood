@@ -393,6 +393,7 @@ pub struct ShowcaseState {
     pub divers_terrain_profile: Vec<f32>
     pub divers_water_surface: Vec<f32>
     pub divers_water_peak_eta: f32
+    pub divers_water_max_eta: f32
     pub divers_crafts: Vec<DiverCraft>
     pub divers_markers: Vec<CraterMarker>
     pub divers_rng: u64
@@ -421,7 +422,7 @@ pub struct ShowcaseState {
     pub divers_sh_dsph: BoilHandle
     pub divers_sh_dfloat: BoilHandle
 
-    // 13. Parachute Cluster (3 massive 9x9 XPBD canopies + 5,000 kg multi-part lander)
+    // 13. Parachute Cluster (3 massive 11x11=363 vert XPBD canopies + 5,000 kg multi-part lander)
     pub chute_craft: BoilHandle
     pub chute_craft_parts: Vec<BoilHandle>
     pub chute_craft_joints: Vec<BoilHandle>

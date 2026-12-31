@@ -105,36 +105,20 @@ void SoftBodySim::set_wind(math::SimdVec3 wind_vel, float air_density) noexcept 
 	if (wind_vel.is_finite()) m_config.wind_vel = wind_vel;
 	if (std::isfinite(air_density)) m_config.air_density = std::max(0.0f, air_density);
 }
-
-void SoftBodySim::set_floor(bool enabled, float floor_y) noexcept {
-	m_config.has_floor = enabled;
-	if (std::isfinite(floor_y)) m_config.floor_y = floor_y;
-}
-
+void SoftBodySim::set_floor(bool enabled, float floor_y) noexcept { m_config.has_floor = enabled; if (std::isfinite(floor_y)) m_config.floor_y = floor_y; }
 void SoftBodySim::recenter_origin_if_far(float threshold) noexcept {
 	const uint32_t nv = vertex_count();
 	if (nv == 0u || m_gpu_dirty_cpu || !std::isfinite(threshold) || threshold < 0.0f) return;
 	for (uint32_t i = 0u; i < nv; ++i) if (m_inv_mass[i] <= 0.0f) return;
 	double sx = 0.0, sy = 0.0, sz = 0.0;
-	for (uint32_t i = 0u; i < nv; ++i) {
-		sx += static_cast<double>(m_pos_x[i]); sy += static_cast<double>(m_pos_y[i]); sz += static_cast<double>(m_pos_z[i]);
-	}
-	const double inv_n = 1.0 / static_cast<double>(nv), cx = sx * inv_n, cy = sy * inv_n, cz = sz * inv_n;
-	if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) return;
-	const double t = static_cast<double>(threshold);
-	if (cx * cx + cy * cy + cz * cz <= t * t) return;
+	for (uint32_t i = 0u; i < nv; ++i) { sx += static_cast<double>(m_pos_x[i]); sy += static_cast<double>(m_pos_y[i]); sz += static_cast<double>(m_pos_z[i]); }
+	const double inv_n = 1.0 / static_cast<double>(nv), cx = sx * inv_n, cy = sy * inv_n, cz = sz * inv_n, t = static_cast<double>(threshold);
+	if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || cx * cx + cy * cy + cz * cz <= t * t) return;
 	const float ox = static_cast<float>(cx), oy = static_cast<float>(cy), oz = static_cast<float>(cz);
 	m_origin = m_origin.translated(math::SimdDVec3(ox, oy, oz));
 	if (m_config.has_floor) m_config.floor_y -= oy;
-	if (!m_spheres.empty()) {
-		const math::SimdVec3 shift(ox, oy, oz);
-		for (SphereCollider &s : m_spheres.span()) s.center -= shift;
-		m_gpu.dirty_spheres = true;
-	}
-	for (uint32_t i = 0u; i < nv; ++i) {
-		m_pos_x[i] -= ox; m_pos_y[i] -= oy; m_pos_z[i] -= oz;
-		m_prev_x[i] -= ox; m_prev_y[i] -= oy; m_prev_z[i] -= oz;
-	}
+	if (!m_spheres.empty()) { const math::SimdVec3 shift(ox, oy, oz); for (SphereCollider &s : m_spheres.span()) s.center -= shift; m_gpu.dirty_spheres = true; }
+	for (uint32_t i = 0u; i < nv; ++i) { m_pos_x[i] -= ox; m_pos_y[i] -= oy; m_pos_z[i] -= oz; m_prev_x[i] -= ox; m_prev_y[i] -= oy; m_prev_z[i] -= oz; }
 	m_gpu.dirty_verts = true;
 }
 
@@ -325,16 +309,19 @@ void SoftBodySim::set_all_dynamic_velocity(math::SimdVec3 vel) noexcept {
 	m_gpu.dirty_verts = true;
 }
 void SoftBodySim::set_material_compliances(float stretch_c, float bend_c) noexcept {
-	if (std::isfinite(stretch_c) && stretch_c >= 0.0f) {
-		for (EdgeConstraint &e : m_edges_raw.span()) e.compliance = stretch_c;
-		for (EdgeConstraint &e : m_edges_colored.span()) e.compliance = stretch_c;
-		m_gpu.dirty_edges = true;
+	if (std::isfinite(stretch_c) && stretch_c >= 0.0f) { for (auto &e : m_edges_raw.span()) e.compliance = stretch_c; for (auto &e : m_edges_colored.span()) e.compliance = stretch_c; m_gpu.dirty_edges = true; }
+	if (std::isfinite(bend_c) && bend_c >= 0.0f) { for (auto &b : m_bends.span()) b.compliance = bend_c; for (auto &b : m_bends_colored.span()) b.compliance = bend_c; m_gpu.dirty_bends = true; }
+}
+void SoftBodySim::enforce_floor_cpu() noexcept {
+	if (!m_config.has_floor || vertex_count() == 0u || m_gpu_dirty_cpu) return;
+	const float fy = m_config.floor_y, keep = std::max(0.0f, 1.0f - m_config.floor_friction);
+	bool touched = false;
+	for (uint32_t i = 0u; i < vertex_count(); ++i) {
+		if (m_inv_mass[i] <= 0.0f || m_pos_y[i] >= fy) continue;
+		m_pos_y[i] = fy; touched = true;
+		if (m_vel_y[i] < 0.0f) { m_vel_y[i] = -m_config.floor_restitution * m_vel_y[i]; m_vel_x[i] *= keep; m_vel_z[i] *= keep; }
 	}
-	if (std::isfinite(bend_c) && bend_c >= 0.0f) {
-		for (BendConstraint &b : m_bends.span()) b.compliance = bend_c;
-		for (BendConstraint &b : m_bends_colored.span()) b.compliance = bend_c;
-		m_gpu.dirty_bends = true;
-	}
+	if (touched) m_gpu.dirty_verts = true;
 }
 
 Result<void> SoftBodySim::build_edge_colors() noexcept {
@@ -724,15 +711,14 @@ Result<void> SoftBodySim::step_cpu(
 				const math::SimdDVec3 pv(m_pos_x[pin.vertex], m_pos_y[pin.vertex], m_pos_z[pin.vertex]);
 				const math::SimdDVec3 c_vec = pv - (sb.pos_rel + pl.r_world);
 				const double d = c_vec.length();
-				if (d <= 1e-12) continue;
-				const bool is_tether = (pin.rest_length > 0.0f) || pin.tension_only;
+				const bool is_tether = (pin.rest_length > 0.0f);
+				if (!is_tether && d <= 1e-12) continue;
 				const double c_err = d - static_cast<double>(pin.rest_length);
 				if (is_tether && pin.tension_only && c_err <= 0.0 && pl.lambda_s >= 0.0) continue;
-				const math::SimdDVec3 n = c_vec / d, rxn = math::SimdDVec3::cross(pl.r_world, n);
+				const math::SimdDVec3 n = (d > 1e-12) ? (c_vec / d) : math::SimdDVec3::unit_y(), rxn = math::SimdDVec3::cross(pl.r_world, n);
 				const double wb_lin = sb.dynamic ? static_cast<double>(sb.inv_m) * mask_lin_dof(n, sb.dof).length_sq() : 0.0;
 				const double wb_ang = sb.dynamic ? math::SimdDVec3::dot(rxn, apply_body_inv_inertia(sb.q, sb.inv_i, rxn, sb.dof)) : 0.0;
-				const double alpha = static_cast<double>(pin.compliance) * static_cast<double>(inv_dt_sq);
-				const double denom = static_cast<double>(wv) + wb_lin + wb_ang + alpha;
+				const double alpha = static_cast<double>(pin.compliance) * static_cast<double>(inv_dt_sq), denom = static_cast<double>(wv) + wb_lin + wb_ang + alpha;
 				if (denom <= 1e-16) continue;
 				math::SimdDVec3 jd = math::SimdDVec3::zero();
 				if (is_tether) {

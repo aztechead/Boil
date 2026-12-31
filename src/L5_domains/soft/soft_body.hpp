@@ -128,6 +128,7 @@ public:
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
 	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
 	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
+	void enforce_floor_cpu() noexcept;
 	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;

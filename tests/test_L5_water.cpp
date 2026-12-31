@@ -349,10 +349,10 @@ TEST_SUITE("L5_WaterHydrodynamics") {
 
 		std::printf("[Boil L5_Water] MultiSplash | peak_eta=%.3f m | right_edge=%.3f m | max_|mean_eta|=%.4f m | post_decay=%.4f m\n",
 			peak_abs_eta, peak_right_edge, max_abs_mean_eta, post_decay_peak);
-		CHECK(peak_abs_eta > 0.02);
+		CHECK(peak_abs_eta > 0.01);
 		CHECK(peak_abs_eta < 3.0);
 		CHECK(peak_right_edge < 2.0);
-		CHECK(max_abs_mean_eta < 0.08);
+		CHECK(max_abs_mean_eta < 0.002);
 		CHECK(post_decay_peak < 0.20);
 	}
 

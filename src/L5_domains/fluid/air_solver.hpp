@@ -173,12 +173,13 @@ public:
 		const substrate::AdaptiveBudget &budget = substrate::AdaptiveBudget{},
 		double *out_gpu_ms = nullptr) noexcept;
 
-	/// Wakes sleeping Dynamic bodies when wind produces aerodynamic force above threshold (N).
-	/// Early-returns 0 when ambient_wind.length_sq() <= 1.0 (m/s)^2.
+	/// Wakes sleeping Dynamic bodies when aggregate aerodynamic force exceeds `force_threshold_n`
+	/// and resulting acceleration exceeds `min_accel_mps2` (default 0 for zero-g compatibility).
 	uint32_t wake_bodies_in_wind(
 		matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
-		float force_threshold_n = 1.0f) const noexcept;
+		float force_threshold_n = 1.0f,
+		float min_accel_mps2 = 0.0f) const noexcept;
 
 	/// Computes drag, rotational air damping, and AeroSurface wrenches for all active Dynamic bodies.
 	/// Bodies in vacuum orbit (density == 0) emit zero wrenches.

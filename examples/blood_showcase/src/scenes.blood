@@ -180,6 +180,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         divers_terrain_profile: Vec.new(),
         divers_water_surface: Vec.new(),
         divers_water_peak_eta: 0.0,
+        divers_water_max_eta: 0.0,
         divers_crafts: Vec.new(),
         divers_markers: Vec.new(),
         divers_rng: 1592647845u64,
@@ -1057,23 +1058,23 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     }
     let d_avg_ms = if s.divers_ticks > 0u64 { s.divers_step_sum_ms / s.divers_ticks.to_f64() } else { 0.0 }
     let d_ticks_s = if d_avg_ms > 0.0001 { 1000.0 / d_avg_ms } else { 0.0 }
-    let ok12 = d_finite && d_contained && s.divers_water_peak_eta < 3.5 &&
+    let ok12 = d_finite && d_contained && s.divers_water_max_eta < 3.5 && s.divers_water_peak_eta < 3.5 &&
         s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0 &&
         s.divers_crashes >= 2u32 && s.divers_craters >= 1u32 && s.divers_debris_count >= 80u32 &&
         s.divers_terrain_rev_cur > s.divers_terrain_rev_init
     if !ok12 { all_ok = false }
-    print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)} contained=${d_contained})\n")
+    print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)} max_eta=${fmt_fixed(s.divers_water_max_eta.to_f64(), 3)} contained=${d_contained})\n")
 
-    // 13. Parachute Cluster (3 massive 11x11=363 vert flexible canopies + 36 unilateral shroud lines + 5,000 kg craft, 480 frames = 8.0 s)
+    // 13. Parachute Cluster (3 massive 11x11=363 vert flexible canopies + 36 zero-initial-strain unilateral shrouds + 5,000 kg craft, 540 frames = 9.0 s)
     s.load_scene(.ParachuteCluster)
-    let ch_finite = true
+    let ch_finite = s.chute_finite_ok
     let ch_min_y: f32 = 9999.0
     let ch_init_mean = s.chute_canopy_mean_y
     let ch_vy_2s: f64 = -999.0
     let ch_dome_2s: f32 = 0.0
     let ch_span_2s: f32 = 0.0
     f = 0u64
-    while f < 480u64 {
+    while f < 540u64 {
         s.step_frame()
         if !s.chute_finite_ok || !s.stress_finite_ok { ch_finite = false }
         if s.chute_canopy_min_y < ch_min_y { ch_min_y = s.chute_canopy_min_y }
@@ -1089,7 +1090,7 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     }
     let ch_drop = ch_init_mean - s.chute_canopy_mean_y
     let ok13 = ch_finite && ch_vy_2s > -16.0 && ch_dome_2s > 1.5 && ch_span_2s > 16.0 &&
-        s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5 && ch_min_y >= -0.15 && ch_drop > 30.0
+        s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5 && ch_min_y >= -0.01 && ch_drop > 30.0
     if !ok13 { all_ok = false }
     print_str("13. Chutes   | vy@2s=${fmt_fixed(ch_vy_2s, 2)} dome=${fmt_fixed(ch_dome_2s.to_f64(), 2)}m span2s=${fmt_fixed(ch_span_2s.to_f64(), 1)}m craft_y=${fmt_fixed(s.chute_craft_y, 2)}m min_y=${fmt_fixed(ch_min_y.to_f64(), 3)} mean=${fmt_fixed(s.chute_canopy_mean_y.to_f64(), 2)}m phase=${chute_phase_name(s.chute_phase)} fin=${ch_finite} | ok=${ok13}\n")
 

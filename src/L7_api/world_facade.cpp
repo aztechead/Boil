@@ -498,6 +498,10 @@ Result<void> World::set_soft_body_velocity(SoftBodyHandle sb, Vec3f velocity) no
 	return world::core_set_soft_body_velocity(*m_impl->core, sb, velocity);
 }
 
+Result<WorldPos> World::get_soft_body_origin(SoftBodyHandle sb) const noexcept {
+	return world::core_get_soft_body_origin(*m_impl->core, sb);
+}
+
 Result<uint32_t> World::get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept {
 	return world::core_get_soft_body_vertices(*m_impl->core, sb, out_local_pos);
 }

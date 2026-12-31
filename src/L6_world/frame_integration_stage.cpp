@@ -300,8 +300,10 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			}
 			apply_fluid_wrenches(core.bodies, core.scratch_wrenches.span());
 		}
+		const float g_mag = static_cast<float>(core.gravity.acceleration_at(matter::SpacePos::origin()).length());
+		const float wind_min_a = (g_mag > 1.0e-3f) ? (0.12f * g_mag) : 0.0f;
 		if (core.waters.empty()) {
-			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes);
+			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 1.0f, wind_min_a);
 		} else {
 			// Snapshot sleeping bodies so wind never wakes bodies that are fully submerged underwater.
 			const bool track_sleep = (core.scratch_free_body_flags.try_resize(body_count, 0u) == ErrorCode::Ok);
@@ -313,7 +315,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 					core.scratch_free_body_flags[s] = (act_before[s] == 0u && mt_before[s] == kDyn) ? 1u : 0u;
 				}
 			}
-			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes);
+			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 1.0f, wind_min_a);
 			if (track_sleep) {
 				const auto act_after = core.bodies.active_flags();
 				const auto pos_col = core.bodies.positions();
