@@ -18,17 +18,25 @@ namespace boil::rigid {
 namespace {
 
 inline constexpr uint32_t kEmptyCell = 0xFFFFFFFFu;
+inline constexpr uint32_t kMinAutoHashTableSize = 4096u;
 
 struct alignas(16) BoilRigidBatchParams {
 	uint32_t body_count = 0u, table_size = 0u, block_count = 0u, _pad0 = 0u;
 	float dt = 0.0f, gravity = -9.80665f, floor_y = 0.0f, cell_size = 0.75f;
 	float bound_xz = 24.0f, restitution = 0.15f, friction = 0.4f, max_corr = 0.25f;
-	float relax = 0.85f, damping = 0.05f, _pad1 = 0.0f, _pad2 = 0.0f;
+	float relax = 0.85f, damping = 0.05f, inv_cell_size = 1.0f / 0.75f, _pad2 = 0.0f;
 };
 static_assert(sizeof(BoilRigidBatchParams) == 64u && alignof(BoilRigidBatchParams) == 16u);
 
 [[nodiscard]] bool is_valid_table_size(uint32_t n) noexcept {
 	return n >= MetalRigidBatchSolver::kGroupSize && n <= MetalRigidBatchSolver::kMaxHashTableSize && std::has_single_bit(n);
+}
+
+[[nodiscard]] uint32_t resolve_table_size(uint32_t requested, uint32_t max_bodies) noexcept {
+	if (requested != 0u) { return requested; }
+	const uint64_t doubled = std::max<uint64_t>(1u, max_bodies) * 2ull;
+	const uint64_t clamped = std::min<uint64_t>(doubled, MetalRigidBatchSolver::kMaxHashTableSize);
+	return static_cast<uint32_t>(std::clamp<uint64_t>(std::bit_ceil(clamped), kMinAutoHashTableSize, MetalRigidBatchSolver::kMaxHashTableSize));
 }
 
 [[nodiscard]] uint32_t round_up_group(uint32_t n) noexcept {
@@ -88,7 +96,7 @@ void sanitize_cpu(BoilVec4f &p, BoilVec4f &v, float floor_y) noexcept {
 		count, cfg.hash_table_size, block_count, 0u,
 		dt / static_cast<float>(substeps), gravity, floor_y, cfg.cell_size,
 		cfg.bound_xz, cfg.restitution, cfg.friction, cfg.max_corr,
-		cfg.relax, cfg.damping, 0.0f, 0.0f,
+		cfg.relax, cfg.damping, 1.0f / std::max(cfg.cell_size, 1e-4f), 0.0f,
 	};
 }
 
@@ -99,14 +107,16 @@ MetalRigidBatchSolver::~MetalRigidBatchSolver() noexcept { release(); }
 MetalRigidBatchSolver::MetalRigidBatchSolver(MetalRigidBatchSolver &&other) noexcept
 	: m_runtime(other.m_runtime), m_config(other.m_config), m_initialized(other.m_initialized),
 	  m_using_gpu(other.m_using_gpu), m_front_index(other.m_front_index), m_block_count(other.m_block_count),
-	  m_pos_radius{other.m_pos_radius[0], other.m_pos_radius[1]},
-	  m_vel_invmass{other.m_vel_invmass[0], other.m_vel_invmass[1]},
-	  m_grid_cell(other.m_grid_cell), m_cell_slot(other.m_cell_slot), m_cell_count(other.m_cell_count),
-	  m_cell_start(other.m_cell_start), m_cell_end(other.m_cell_end), m_block_sums(other.m_block_sums),
-	  m_sorted_bodies(other.m_sorted_bodies), m_pso_clear(other.m_pso_clear),
-	  m_pso_integrate_hash(other.m_pso_integrate_hash), m_pso_scan_local(other.m_pso_scan_local),
-	  m_pso_scan_blocks(other.m_pso_scan_blocks), m_pso_scan_add(other.m_pso_scan_add),
-	  m_pso_scatter(other.m_pso_scatter), m_pso_jacobi(other.m_pso_jacobi),
+	  m_pos_radius(other.m_pos_radius), m_vel_invmass(other.m_vel_invmass),
+	  m_pos_sorted{other.m_pos_sorted[0], other.m_pos_sorted[1]},
+	  m_vel_sorted{other.m_vel_sorted[0], other.m_vel_sorted[1]},
+	  m_grid_cell(other.m_grid_cell), m_cell_slot(other.m_cell_slot), m_cell_key(other.m_cell_key),
+	  m_cell_count(other.m_cell_count), m_cell_range(other.m_cell_range), m_block_sums(other.m_block_sums),
+	  m_sorted_bodies(other.m_sorted_bodies), m_max_radius_bits(other.m_max_radius_bits),
+	  m_pso_clear(other.m_pso_clear), m_pso_integrate_hash(other.m_pso_integrate_hash),
+	  m_pso_scan_local(other.m_pso_scan_local), m_pso_scan_blocks(other.m_pso_scan_blocks),
+	  m_pso_scan_add(other.m_pso_scan_add), m_pso_scatter(other.m_pso_scatter),
+	  m_pso_jacobi(other.m_pso_jacobi), m_pso_unsort(other.m_pso_unsort),
 	  m_dispatch_scratch(std::move(other.m_dispatch_scratch)),
 	  m_binding_scratch(std::move(other.m_binding_scratch)),
 	  m_cpu_pos{std::move(other.m_cpu_pos[0]), std::move(other.m_cpu_pos[1])},
@@ -118,10 +128,11 @@ MetalRigidBatchSolver::MetalRigidBatchSolver(MetalRigidBatchSolver &&other) noex
 	other.m_runtime = nullptr;
 	other.m_initialized = false;
 	other.m_using_gpu = false;
-	other.m_pos_radius[0] = other.m_pos_radius[1] = {};
-	other.m_vel_invmass[0] = other.m_vel_invmass[1] = {};
-	other.m_grid_cell = other.m_cell_slot = other.m_cell_count = {};
-	other.m_cell_start = other.m_cell_end = other.m_block_sums = other.m_sorted_bodies = {};
+	other.m_pos_radius = other.m_vel_invmass = {};
+	other.m_pos_sorted[0] = other.m_pos_sorted[1] = {};
+	other.m_vel_sorted[0] = other.m_vel_sorted[1] = {};
+	other.m_grid_cell = other.m_cell_slot = other.m_cell_key = other.m_cell_count = {};
+	other.m_cell_range = other.m_block_sums = other.m_sorted_bodies = other.m_max_radius_bits = {};
 }
 
 MetalRigidBatchSolver &MetalRigidBatchSolver::operator=(MetalRigidBatchSolver &&other) noexcept {
@@ -135,9 +146,10 @@ MetalRigidBatchSolver &MetalRigidBatchSolver::operator=(MetalRigidBatchSolver &&
 void MetalRigidBatchSolver::release() noexcept {
 	if (m_runtime != nullptr) {
 		gpu::BufferHandle *handles[] = {
-			&m_pos_radius[0], &m_pos_radius[1], &m_vel_invmass[0], &m_vel_invmass[1],
-			&m_grid_cell, &m_cell_slot, &m_cell_count, &m_cell_start, &m_cell_end,
-			&m_block_sums, &m_sorted_bodies,
+			&m_pos_radius, &m_vel_invmass,
+			&m_pos_sorted[0], &m_pos_sorted[1], &m_vel_sorted[0], &m_vel_sorted[1],
+			&m_grid_cell, &m_cell_slot, &m_cell_key, &m_cell_count, &m_cell_range,
+			&m_block_sums, &m_sorted_bodies, &m_max_radius_bits,
 		};
 		for (gpu::BufferHandle *h : handles) {
 			if (h->is_valid()) { m_runtime->destroy_buffer(*h); *h = {}; }
@@ -149,7 +161,7 @@ void MetalRigidBatchSolver::release() noexcept {
 	m_front_index = 0u;
 	m_block_count = 0u;
 	m_pso_clear = m_pso_integrate_hash = m_pso_scan_local = m_pso_scan_blocks = {};
-	m_pso_scan_add = m_pso_scatter = m_pso_jacobi = {};
+	m_pso_scan_add = m_pso_scatter = m_pso_jacobi = m_pso_unsort = {};
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
 	m_cpu_pos[0].clear(); m_cpu_pos[1].clear();
@@ -178,6 +190,7 @@ Result<void> MetalRigidBatchSolver::init_gpu_pipelines() noexcept {
 		{"boil_rigid_scan_add", &m_pso_scan_add},
 		{"boil_rigid_scatter", &m_pso_scatter},
 		{"boil_rigid_jacobi_collide", &m_pso_jacobi},
+		{"boil_rigid_unsort", &m_pso_unsort},
 	};
 	for (const Entry &e : entries) {
 		const auto res = m_runtime->create_pipeline(e.name);
@@ -189,11 +202,13 @@ Result<void> MetalRigidBatchSolver::init_gpu_pipelines() noexcept {
 
 Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const RigidBatchConfig &config) noexcept {
 	release();
-	if (config.max_bodies == 0u || !is_valid_table_size(config.hash_table_size) || config.cell_size <= 0.0f) {
+	const uint32_t table_size = resolve_table_size(config.hash_table_size, config.max_bodies);
+	if (config.max_bodies == 0u || !is_valid_table_size(table_size) || config.cell_size <= 0.0f) {
 		return ErrorCode::InvalidArgument;
 	}
 	m_config = config;
-	m_block_count = m_config.hash_table_size / kGroupSize;
+	m_config.hash_table_size = table_size;
+	m_block_count = (table_size + kScanBlockSize - 1u) / kScanBlockSize;
 	m_runtime = runtime;
 
 	if (m_runtime == nullptr) {
@@ -217,15 +232,17 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 	const uint64_t bv = static_cast<uint64_t>(m_config.max_bodies) * sizeof(BoilVec4f);
 	const uint64_t bu = static_cast<uint64_t>(m_config.max_bodies) * sizeof(uint32_t);
 	const uint64_t tu = static_cast<uint64_t>(m_config.hash_table_size) * sizeof(uint32_t);
-	const uint64_t ku = static_cast<uint64_t>(m_block_count) * sizeof(uint32_t);
+	const uint64_t tr = static_cast<uint64_t>(m_config.hash_table_size) * sizeof(uint32_t) * 2ull;
+	const uint64_t ku = std::max<uint64_t>(16u, static_cast<uint64_t>(m_block_count) * sizeof(uint32_t));
 
 	struct BufSpec { uint64_t bytes; gpu::BufferHandle *dst; };
 	const BufSpec specs[] = {
-		{bv, &m_pos_radius[0]}, {bv, &m_pos_radius[1]},
-		{bv, &m_vel_invmass[0]}, {bv, &m_vel_invmass[1]},
-		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bu, &m_sorted_bodies},
-		{tu, &m_cell_count}, {tu, &m_cell_start}, {tu, &m_cell_end},
-		{ku, &m_block_sums},
+		{bv, &m_pos_radius}, {bv, &m_vel_invmass},
+		{bv, &m_pos_sorted[0]}, {bv, &m_pos_sorted[1]},
+		{bv, &m_vel_sorted[0]}, {bv, &m_vel_sorted[1]},
+		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bu, &m_cell_key}, {bu, &m_sorted_bodies},
+		{tu, &m_cell_count}, {tr, &m_cell_range},
+		{ku, &m_block_sums}, {16u, &m_max_radius_bits},
 	};
 	for (const BufSpec &s : specs) {
 		const auto res = m_runtime->create_shared_buffer(s.bytes);
@@ -265,12 +282,11 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
-	m_dispatch_scratch.reserve(substeps * (6u + jacobi_iters));
-	m_binding_scratch.reserve(substeps * (20u + jacobi_iters * 7u));
+	m_dispatch_scratch.reserve(substeps * (7u + jacobi_iters));
+	m_binding_scratch.reserve(substeps * (30u + jacobi_iters * 7u));
 
-	const uint32_t table_grid = round_up_group(m_config.hash_table_size);
+	const uint32_t table_vec_grid = round_up_group(m_config.hash_table_size / kScanElemsPerThread);
 	const uint32_t body_grid = round_up_group(count);
-	uint32_t front = m_front_index;
 
 	auto add_pass = [&](gpu::PipelineHandle pso, uint32_t grid, std::initializer_list<gpu::BufferBinding> list) {
 		const size_t offset = m_binding_scratch.size();
@@ -283,34 +299,41 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 	};
 
 	for (uint32_t s = 0u; s < substeps; ++s) {
-		add_pass(m_pso_clear, table_grid, {{0u, m_cell_count, 0u}, {1u, m_cell_start, 0u}, {2u, m_cell_end, 0u}});
+		add_pass(m_pso_clear, table_vec_grid, {{0u, m_cell_count, 0u}, {1u, m_max_radius_bits, 0u}});
 		add_pass(m_pso_integrate_hash, body_grid, {
-			{0u, m_pos_radius[front], 0u}, {1u, m_vel_invmass[front], 0u},
-			{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u}, {4u, m_cell_count, 0u},
+			{0u, m_pos_radius, 0u}, {1u, m_vel_invmass, 0u},
+			{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u},
+			{4u, m_cell_count, 0u}, {5u, m_max_radius_bits, 0u},
 		});
-		add_pass(m_pso_scan_local, table_grid, {{0u, m_cell_count, 0u}, {1u, m_cell_start, 0u}, {2u, m_block_sums, 0u}});
+		add_pass(m_pso_scan_local, table_vec_grid, {
+			{0u, m_cell_count, 0u}, {1u, m_cell_range, 0u}, {2u, m_block_sums, 0u},
+		});
 		add_pass(m_pso_scan_blocks, kGroupSize, {{0u, m_block_sums, 0u}});
-		add_pass(m_pso_scan_add, table_grid, {
-			{0u, m_cell_count, 0u}, {1u, m_cell_start, 0u}, {2u, m_cell_end, 0u}, {3u, m_block_sums, 0u},
-		});
+		add_pass(m_pso_scan_add, table_vec_grid, {{0u, m_cell_range, 0u}, {1u, m_block_sums, 0u}});
 		add_pass(m_pso_scatter, body_grid, {
-			{0u, m_grid_cell, 0u}, {1u, m_cell_slot, 0u}, {2u, m_cell_start, 0u}, {3u, m_sorted_bodies, 0u},
+			{0u, m_pos_radius, 0u}, {1u, m_vel_invmass, 0u},
+			{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u}, {4u, m_cell_range, 0u},
+			{5u, m_pos_sorted[0], 0u}, {6u, m_vel_sorted[0], 0u},
+			{7u, m_cell_key, 0u}, {8u, m_sorted_bodies, 0u},
 		});
+		uint32_t sfront = 0u;
 		for (uint32_t it = 0u; it < jacobi_iters; ++it) {
-			const uint32_t back = front ^ 1u;
+			const uint32_t sback = sfront ^ 1u;
 			add_pass(m_pso_jacobi, body_grid, {
-				{0u, m_pos_radius[front], 0u}, {1u, m_vel_invmass[front], 0u},
-				{2u, m_pos_radius[back], 0u}, {3u, m_vel_invmass[back], 0u},
-				{4u, m_cell_start, 0u}, {5u, m_cell_end, 0u}, {6u, m_sorted_bodies, 0u},
+				{0u, m_pos_sorted[sfront], 0u}, {1u, m_vel_sorted[sfront], 0u},
+				{2u, m_pos_sorted[sback], 0u}, {3u, m_vel_sorted[sback], 0u},
+				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u}, {6u, m_max_radius_bits, 0u},
 			});
-			front = back;
+			sfront = sback;
 		}
+		add_pass(m_pso_unsort, body_grid, {
+			{0u, m_pos_sorted[sfront], 0u}, {1u, m_vel_sorted[sfront], 0u},
+			{2u, m_sorted_bodies, 0u}, {3u, m_pos_radius, 0u}, {4u, m_vel_invmass, 0u},
+		});
 	}
 
-	const auto res = m_runtime->dispatch_batch_sync(
+	return m_runtime->dispatch_batch_sync(
 		m_dispatch_scratch.data(), static_cast<uint32_t>(m_dispatch_scratch.size()), out_gpu_ms);
-	if (res) { m_front_index = front; }
-	return res;
 }
 
 Result<void> MetalRigidBatchSolver::step_cpu_fallback(
@@ -319,7 +342,7 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 	const auto t0 = std::chrono::steady_clock::now();
 	const uint32_t mask = m_config.hash_table_size - 1u;
 	const BoilRigidBatchParams params = make_params(count, m_block_count, dt, gravity, floor_y, substeps, m_config);
-	const float inv_cell = 1.0f / std::max(params.cell_size, 1e-4f);
+	const float inv_cell = params.inv_cell_size;
 
 	for (uint32_t s = 0u; s < substeps; ++s) {
 		std::fill(m_cpu_count.begin(), m_cpu_count.end(), 0u);
@@ -328,6 +351,7 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 
 		auto &pos = m_cpu_pos[m_front_index];
 		auto &vel = m_cpu_vel[m_front_index];
+		float max_r = 0.0f;
 		for (uint32_t i = 0u; i < count; ++i) {
 			if (vel[i].w > 0.0f) {
 				vel[i].y += params.gravity * params.dt;
@@ -337,6 +361,7 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 				apply_bounds_cpu(pos[i], vel[i], params);
 			}
 			sanitize_cpu(pos[i], vel[i], floor_y);
+			max_r = std::max(max_r, pos[i].w);
 			const uint32_t h = hash_cell_cpu(
 				static_cast<int32_t>(std::floor(pos[i].x * inv_cell)),
 				static_cast<int32_t>(std::floor(pos[i].y * inv_cell)),
@@ -359,19 +384,23 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 			for (uint32_t i = 0u; i < count; ++i) {
 				BoilVec4f pi = pin[i], vi = vin[i];
 				if (vi.w <= 0.0f) { pout[i] = pi; vout[i] = vi; continue; }
-				const int32_t bx = static_cast<int32_t>(std::floor(pi.x * inv_cell));
-				const int32_t by = static_cast<int32_t>(std::floor(pi.y * inv_cell));
-				const int32_t bz = static_cast<int32_t>(std::floor(pi.z * inv_cell));
+				const float reach = std::max(pi.w, 1e-4f) + max_r + 1e-4f;
+				const int32_t x0 = static_cast<int32_t>(std::floor((pi.x - reach) * inv_cell));
+				const int32_t y0 = static_cast<int32_t>(std::floor((pi.y - reach) * inv_cell));
+				const int32_t z0 = static_cast<int32_t>(std::floor((pi.z - reach) * inv_cell));
+				const int32_t x1 = static_cast<int32_t>(std::floor((pi.x + reach) * inv_cell));
+				const int32_t y1 = static_cast<int32_t>(std::floor((pi.y + reach) * inv_cell));
+				const int32_t z1 = static_cast<int32_t>(std::floor((pi.z + reach) * inv_cell));
 				float cx = 0.0f, cy = 0.0f, cz = 0.0f, dvx = 0.0f, dvy = 0.0f, dvz = 0.0f;
 				uint32_t hits = 0u, seen[27]{}, seen_count = 0u;
-				for (int32_t dz = -1; dz <= 1; ++dz) {
-					for (int32_t dy = -1; dy <= 1; ++dy) {
-						for (int32_t dx = -1; dx <= 1; ++dx) {
-							const uint32_t h = hash_cell_cpu(bx + dx, by + dy, bz + dz, mask);
+				for (int32_t cz_i = z0; cz_i <= z1; ++cz_i) {
+					for (int32_t cy_i = y0; cy_i <= y1; ++cy_i) {
+						for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
+							const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
 							bool dup = false;
 							for (uint32_t k = 0u; k < seen_count; ++k) { if (seen[k] == h) { dup = true; break; } }
 							if (dup || m_cpu_start[h] == kEmptyCell) { continue; }
-							seen[seen_count++] = h;
+							if (seen_count < 27u) { seen[seen_count++] = h; }
 							for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
 								const uint32_t j = m_cpu_sorted[k];
 								if (j == i) { continue; }
@@ -429,25 +458,25 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 std::span<BoilVec4f> MetalRigidBatchSolver::positions() noexcept {
 	if (!m_initialized) { return {}; }
 	if (!m_using_gpu) { return m_cpu_pos[m_front_index]; }
-	return {static_cast<BoilVec4f *>(m_runtime->buffer_contents(m_pos_radius[m_front_index])), m_config.max_bodies};
+	return {static_cast<BoilVec4f *>(m_runtime->buffer_contents(m_pos_radius)), m_config.max_bodies};
 }
 
 std::span<const BoilVec4f> MetalRigidBatchSolver::positions() const noexcept {
 	if (!m_initialized) { return {}; }
 	if (!m_using_gpu) { return m_cpu_pos[m_front_index]; }
-	return {static_cast<const BoilVec4f *>(m_runtime->buffer_contents(m_pos_radius[m_front_index])), m_config.max_bodies};
+	return {static_cast<const BoilVec4f *>(m_runtime->buffer_contents(m_pos_radius)), m_config.max_bodies};
 }
 
 std::span<BoilVec4f> MetalRigidBatchSolver::velocities() noexcept {
 	if (!m_initialized) { return {}; }
 	if (!m_using_gpu) { return m_cpu_vel[m_front_index]; }
-	return {static_cast<BoilVec4f *>(m_runtime->buffer_contents(m_vel_invmass[m_front_index])), m_config.max_bodies};
+	return {static_cast<BoilVec4f *>(m_runtime->buffer_contents(m_vel_invmass)), m_config.max_bodies};
 }
 
 std::span<const BoilVec4f> MetalRigidBatchSolver::velocities() const noexcept {
 	if (!m_initialized) { return {}; }
 	if (!m_using_gpu) { return m_cpu_vel[m_front_index]; }
-	return {static_cast<const BoilVec4f *>(m_runtime->buffer_contents(m_vel_invmass[m_front_index])), m_config.max_bodies};
+	return {static_cast<const BoilVec4f *>(m_runtime->buffer_contents(m_vel_invmass)), m_config.max_bodies};
 }
 
 const char *MetalRigidBatchSolver::last_error() const noexcept {

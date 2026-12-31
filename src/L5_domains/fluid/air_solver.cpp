@@ -556,17 +556,20 @@ Result<void> AirSolver::step(double dt, const substrate::AdaptiveBudget &budget,
 Result<void> AirSolver::compute_body_wrenches(
 	const matter::BodyStore &bodies,
 	const geom::ShapeStore &shapes,
-	core::AlignedBuffer<matter::FluidWrench, 16> &out_wrenches) const noexcept
+	core::AlignedBuffer<matter::FluidWrench, 16> &out_wrenches,
+	float dt) const noexcept
 {
 	out_wrenches.clear();
 	const auto active_slots = bodies.active_slots();
 	if (active_slots.empty()) return Result<void>::success();
+	const double safe_dt = (std::isfinite(dt) && dt > 0.0f) ? std::max(static_cast<double>(dt), 1.0e-5) : (1.0 / 60.0);
 
 	const auto positions = bodies.positions();
 	const auto rotations = bodies.rotations();
 	const auto lin_vels = bodies.linear_velocities();
 	const auto ang_vels = bodies.angular_velocities();
 	const auto inv_masses = bodies.inv_masses();
+	const auto inv_inertias = bodies.inv_inertia_diags();
 	const auto motion_types = bodies.motion_types();
 	const auto body_shapes = bodies.shapes();
 	const uint8_t dynamic_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
@@ -583,27 +586,41 @@ Result<void> AirSolver::compute_body_wrenches(
 		if (air.density <= 0.0f) continue;
 
 		const math::SimdVec3 body_w = ang_vels[slot].to_vec3f();
-		const math::SimdVec3 v_rel = air.wind_velocity - lin_vels[slot].to_vec3f();
-		const float speed_sq = v_rel.length_sq();
-		const float speed = std::sqrt(speed_sq);
-		const math::SimdVec3 flow_dir = (speed > kMinFlowSpeed) ? (v_rel / speed) : math::SimdVec3::unit_x();
+		const math::SimdDVec3 v_rel_d = math::SimdDVec3(air.wind_velocity) - lin_vels[slot];
+		const double speed_sq_d = v_rel_d.length_sq();
+		const double speed_d = std::sqrt(speed_sq_d);
+		const math::SimdDVec3 flow_dir_d = (speed_d > static_cast<double>(kMinFlowSpeed))
+			? (v_rel_d / speed_d)
+			: math::SimdDVec3::unit_x();
 
 		float area = 0.0f, char_rad = 0.0f;
-		estimate_shape_drag_geometry(shapes, body_shapes[slot], rotations[slot].inv_rotate(math::SimdDVec3(flow_dir)).to_vec3f(), area, char_rad, 0u);
-		const float q_dyn = 0.5f * air.density * speed_sq;
+		estimate_shape_drag_geometry(shapes, body_shapes[slot], rotations[slot].inv_rotate(flow_dir_d).to_vec3f(), area, char_rad, 0u);
+		const double q_dyn_d = 0.5 * static_cast<double>(air.density) * speed_sq_d;
+		const float q_dyn = static_cast<float>(std::min(q_dyn_d, 1.0e30));
+		const double mass = 1.0 / static_cast<double>(inv_masses[slot]);
+		const double max_drag_d = 0.85 * mass * speed_d / safe_dt;
 		math::SimdDVec3 force = math::SimdDVec3::zero();
 		math::SimdDVec3 torque = math::SimdDVec3::zero();
-		if (area > 0.0f && speed > kMinFlowSpeed && m_default_drag_cd > 0.0f) {
-			force = math::SimdDVec3(flow_dir * (q_dyn * m_default_drag_cd * area));
+		if (area > 0.0f && speed_d > static_cast<double>(kMinFlowSpeed) && m_default_drag_cd > 0.0f) {
+			double f_mag = q_dyn_d * static_cast<double>(m_default_drag_cd) * static_cast<double>(area);
+			if (!std::isfinite(f_mag) || f_mag > max_drag_d) f_mag = max_drag_d;
+			force = flow_dir_d * f_mag;
 		}
 		if (area > 0.0f && char_rad > 0.0f && m_angular_drag_coeff > 0.0f) {
-			const float w_len = body_w.length();
-			if (w_len > kMinFlowSpeed) {
-				torque = math::SimdDVec3(body_w * (-air.density * m_angular_drag_coeff * area * char_rad * char_rad * char_rad * w_len));
+			const double w_len = static_cast<double>(body_w.length());
+			if (w_len > static_cast<double>(kMinFlowSpeed)) {
+				const double r3 = static_cast<double>(char_rad) * char_rad * char_rad;
+				double t_mag = static_cast<double>(air.density) * m_angular_drag_coeff * area * r3 * w_len * w_len;
+				const float max_ii = std::max({inv_inertias[slot].x(), inv_inertias[slot].y(), inv_inertias[slot].z()});
+				if (max_ii > 0.0f) {
+					const double max_t = 0.85 * (1.0 / static_cast<double>(max_ii)) * w_len / safe_dt;
+					if (!std::isfinite(t_mag) || t_mag > max_t) t_mag = max_t;
+				}
+				torque = math::SimdDVec3(body_w) * (-t_mag / w_len);
 			}
 		}
 
-		if (speed > kMinFlowSpeed || torque.length_sq() > 0.0) {
+		if (speed_d > static_cast<double>(kMinFlowSpeed) || torque.length_sq() > 0.0) {
 			const uint32_t out_idx = static_cast<uint32_t>(out_wrenches.size());
 			const ErrorCode err = out_wrenches.try_push_back(matter::FluidWrench{slot, 0.0f, q_dyn, 0u, force, torque});
 			if (err != ErrorCode::Ok) return err;
@@ -622,10 +639,12 @@ Result<void> AirSolver::compute_body_wrenches(
 		const AirSample air = sample_air(positions[slot].translated(r_cp_d));
 		if (air.density <= 0.0f) continue;
 
-		const math::SimdVec3 v_rel = air.wind_velocity - (lin_vels[slot] + math::SimdDVec3::cross(ang_vels[slot], r_cp_d)).to_vec3f();
-		const float speed_sq = v_rel.length_sq();
-		if (speed_sq <= kMinFlowSpeed * kMinFlowSpeed) continue;
-		const math::SimdVec3 flow_dir = v_rel / std::sqrt(speed_sq);
+		const math::SimdDVec3 v_rel_d = math::SimdDVec3(air.wind_velocity) - (lin_vels[slot] + math::SimdDVec3::cross(ang_vels[slot], r_cp_d));
+		const double speed_sq_d = v_rel_d.length_sq();
+		if (speed_sq_d <= static_cast<double>(kMinFlowSpeed) * static_cast<double>(kMinFlowSpeed)) continue;
+		const double speed_d = std::sqrt(speed_sq_d);
+		const math::SimdDVec3 flow_dir_d = v_rel_d / speed_d;
+		const math::SimdVec3 flow_dir = flow_dir_d.to_vec3f();
 
 		const math::SimdVec3 normal_w = rot.rotate(math::SimdDVec3(surf.local_normal)).to_vec3f().normalized_or(math::SimdVec3::unit_y());
 		const math::SimdVec3 chord_raw = rot.rotate(math::SimdDVec3(surf.local_chord_axis)).to_vec3f();
@@ -636,12 +655,23 @@ Result<void> AirSolver::compute_body_wrenches(
 		float cl = 0.0f, cd = 0.0f;
 		evaluate_surface_coefficients(surf, alpha_rad, cl, cd);
 
-		const float q_dyn = 0.5f * air.density * speed_sq;
-		const math::SimdVec3 lift_dir = (normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero());
-		const math::SimdDVec3 f_d(flow_dir * (q_dyn * cd * surf.area) + lift_dir * (q_dyn * cl * surf.area));
+		const double q_dyn_d = 0.5 * static_cast<double>(air.density) * speed_sq_d;
+		const float q_dyn = static_cast<float>(std::min(q_dyn_d, 1.0e30));
+		const double mass = 1.0 / static_cast<double>(inv_masses[slot]);
+		const double max_drag_d = 0.85 * mass * speed_d / safe_dt;
+		double f_drag_mag = q_dyn_d * static_cast<double>(cd) * static_cast<double>(surf.area);
+		if (!std::isfinite(f_drag_mag) || f_drag_mag > max_drag_d) f_drag_mag = max_drag_d;
+		uint32_t w_idx = slot_to_wrench[slot];
+		if (w_idx != kInvalidIndex) {
+			const double used_drag = std::max(0.0, math::SimdDVec3::dot(out_wrenches[w_idx].force, flow_dir_d));
+			f_drag_mag = std::min(f_drag_mag, std::max(0.0, max_drag_d - used_drag));
+		}
+		double f_lift_mag = q_dyn_d * static_cast<double>(cl) * static_cast<double>(surf.area);
+		if (!std::isfinite(f_lift_mag)) f_lift_mag = 0.0;
+		const math::SimdDVec3 lift_dir_d((normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero()));
+		const math::SimdDVec3 f_d = flow_dir_d * f_drag_mag + lift_dir_d * f_lift_mag;
 		const math::SimdDVec3 tau_d = math::SimdDVec3::cross(r_cp_d, f_d);
 
-		uint32_t w_idx = slot_to_wrench[slot];
 		if (w_idx == kInvalidIndex) {
 			w_idx = static_cast<uint32_t>(out_wrenches.size());
 			const ErrorCode err = out_wrenches.try_push_back(matter::FluidWrench{slot, 0.0f, q_dyn, 0u, f_d, tau_d});

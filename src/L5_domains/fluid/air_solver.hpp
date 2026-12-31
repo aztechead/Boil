@@ -167,10 +167,12 @@ public:
 
 	/// Computes drag, rotational air damping, and AeroSurface wrenches for all active Dynamic bodies.
 	/// Bodies in vacuum orbit (density == 0) emit zero wrenches.
+	/// Aerodynamic drag is bounded to 0.85 * m * |v_rel| / dt to prevent explicit reversal/overflow.
 	[[nodiscard]] Result<void> compute_body_wrenches(
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
-		core::AlignedBuffer<matter::FluidWrench, 16> &out_wrenches) const noexcept;
+		core::AlignedBuffer<matter::FluidWrench, 16> &out_wrenches,
+		float dt = 1.0f / 60.0f) const noexcept;
 
 	/// Scans the active wake grid buffer for maximum speed, vorticity, and any non-finite values.
 	[[nodiscard]] WakeGridStats wake_grid_stats() const noexcept;

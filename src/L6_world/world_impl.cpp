@@ -530,9 +530,14 @@ Result<SoftBodyHandle> core_create_cloth_grid(
 	if (nx < 2u || nz < 2u || !std::isfinite(spacing) || spacing <= 0.0f || !std::isfinite(total_mass) || total_mass <= 0.0f) return ErrorCode::InvalidArgument;
 	soft::SoftBodySim sb;
 	sb.set_origin(to_space_pos(origin));
+	soft::SoftBodyConfig cfg{};
+	cfg.substeps = 2u;
+	cfg.iterations = 3u;
+	sb.set_config(cfg);
 	soft::ClothGridDesc cd{nx, nz, spacing, math::SimdVec3::zero(), total_mass / static_cast<float>(nx * nz), 0.0f, 1.0e-4f, pin_top_corners, true, true};
 	if (const Result<void> r = sb.build_cloth_grid(cd); !r.ok()) return r.error();
 	if (const Result<void> r = sb.build_edge_colors(); !r.ok()) return r.error();
+	if (const Result<void> r = sb.build_bend_colors(); !r.ok()) return r.error();
 	return core.soft_bodies.insert(std::move(sb));
 }
 

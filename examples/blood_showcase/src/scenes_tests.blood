@@ -1,0 +1,91 @@
+namespace blood_showcase
+
+test "boil_c_abi_roundtrip" {
+    provide { BoilC } {
+        assert World.abi_version() == BOIL_C_ABI_VERSION
+        let w_opt = World.create(.Balanced, vec3d(0.0, -9.80665, 0.0))
+        assert w_opt.is_some()
+        let w = match w_opt {
+            .Some(world) => world,
+            .None => World.empty(),
+        }
+        defer w.destroy()
+
+        let floor = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        assert BoilHandle.is_valid(floor)
+
+        let ball = w.create_sphere(0.5, BoilWorldPos.local(0.0, 5.0, 0.0), vec3d(0.0, 0.0, 0.0), 2.0, .Dynamic, .LinearCast)
+        assert BoilHandle.is_valid(ball)
+        assert w.body_count() == 2u32
+
+        assert w.apply_impulse(ball, vec3d(4.0, 0.0, 0.0)) == .Ok
+        let i: u64 = 0u64
+        while i < 30u64 {
+            assert w.step(1.0 / 60.0, 1u32) == .Ok
+            i = i + 1u64
+        }
+        let pose = w.pose(ball)
+        assert pose.position.local_y < 5.0
+        assert pose.position.local_x > 0.2
+
+        let telem = w.telemetry()
+        assert telem.step_time_us >= 0.0
+        assert telem.thermal_state <= 3u8
+    }
+}
+
+test "showcase_pyramid_cannonball" {
+    provide { BoilC } {
+        let s = create_state(.Pyramid)
+        defer s.destroy()
+        assert s.bodies.len() == 21u64
+        let f: u64 = 0u64
+        while f < 60u64 {
+            if f == 12u64 { s.fire_cannonball() }
+            s.step_frame()
+            f = f + 1u64
+        }
+        assert s.cannon_fired
+        assert s.max_pyramid_disp > 0.05
+    }
+}
+
+test "showcase_crater_deforms_terrain" {
+    provide { BoilC } {
+        let s = create_state(.Crater)
+        defer s.destroy()
+        s.drop_asteroid()
+        assert s.last_crater.deformed
+        assert s.last_crater.new_revision > 0u64
+        assert s.last_crater.depth > 0.0
+        assert s.terrain_profile.len() == 32u64
+    }
+}
+
+test "showcase_buoyancy_wood_vs_steel" {
+    provide { BoilC } {
+        let s = create_state(.Buoyancy)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 60u64 {
+            s.step_frame()
+            f = f + 1u64
+        }
+        assert s.water_probe.submerged
+        assert s.average_y_of(.BoxWood) > s.average_y_of(.BoxSteel)
+    }
+}
+
+test "showcase_space_atmosphere_and_interstellar_ray" {
+    provide { BoilC } {
+        let s = create_state(.Space)
+        defer s.destroy()
+        assert s.air_sea.density > 1.2
+        assert s.air_sea.density < 1.25
+        assert s.air_scale_h.density > 0.4
+        assert s.air_scale_h.density < 0.5
+        assert s.air_orbit.density < 0.0001
+        assert s.last_ray.hit
+        assert s.last_ray.point.cell_x == CELL_1E15
+    }
+}

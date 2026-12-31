@@ -1,0 +1,690 @@
+namespace blood_showcase
+
+pub const EARTH_RADIUS_M: f64 = 6371000.0
+pub const CELL_1E15: i64 = 244140625000i64
+
+@derive(Copy, Eq, Show)
+pub enum SceneKind {
+    Pyramid
+    Crater
+    Buoyancy
+    Space
+}
+
+pub fn SceneKind.title(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "Box Pyramid & LinearCast Cannonball",
+        .Crater => "Impact-Driven Deformable Terrain",
+        .Buoyancy => "2-Way Water Hydrodynamics",
+        .Space => "Planetary Atmosphere & 10^15 m Ray",
+    }
+}
+
+pub fn SceneKind.short_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "1. Pyramid",
+        .Crater => "2. Terrain Crater",
+        .Buoyancy => "3. Water Buoyancy",
+        .Space => "4. Space & 10^15m",
+    }
+}
+
+pub fn SceneKind.action_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "Fire Cannonball",
+        .Crater => "Drop Asteroid",
+        .Buoyancy => "Drop Crate",
+        .Space => "Ping 10^15m Ray",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BodyVisualKind {
+    BoxWood
+    BoxSteel
+    BoxPyramid
+    Cannonball
+    Boulder
+    Probe
+    TargetSphere
+}
+
+@derive(Copy)
+pub struct SceneBody {
+    pub handle: BoilHandle
+    pub kind: BodyVisualKind
+    pub half_w: f32
+    pub half_h: f32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub angle_z: f32
+    pub init_x: f64
+    pub init_y: f64
+}
+
+pub struct ShowcaseState {
+    pub world: World
+    pub scene: SceneKind
+    pub profile: BoilPowerProfile
+    pub running: bool
+    pub frame: u64
+    pub abi_version: u32
+    pub telemetry: BoilTelemetry
+    pub bodies: Vec<SceneBody>
+
+    // Pyramid state
+    pub cannonball: BoilHandle
+    pub cannon_fired: bool
+    pub max_pyramid_disp: f64
+
+    // Crater state
+    pub terrain: BoilHandle
+    pub terrain_profile: Vec<f32>
+    pub last_crater: BoilCraterReport
+    pub crater_count: u32
+    pub last_impact_x: f64
+
+    // Buoyancy state
+    pub water: BoilHandle
+    pub water_probe: BoilWaterSample
+    pub drop_count: u32
+
+    // Space state
+    pub probe_alt_m: f64
+    pub air_probe: BoilAirSample
+    pub air_sea: BoilAirSample
+    pub air_scale_h: BoilAirSample
+    pub air_orbit: BoilAirSample
+    pub last_ray: BoilRayHit
+    pub ray_pulse: u32
+}
+
+pub fn fmt_fixed(v: f64, decimals: u32) -> str {
+    let neg = v < 0.0
+    let a = std.f64.abs(v)
+    let scale: f64 = 1.0
+    let d: u32 = 0u32
+    while d < decimals {
+        scale = scale * 10.0f64
+        d = d + 1u32
+    }
+    let scaled = (a * scale + 0.5).to_i64()
+    let whole = scaled / scale.to_i64()
+    let frac = scaled - whole * scale.to_i64()
+    let sign = if neg { "-" } else { "" }
+    if decimals == 0u32 {
+        return "${sign}${whole}"
+    }
+    let frac_s = "${frac}"
+    while frac_s.len() < decimals.to_u64() {
+        frac_s = "0${frac_s}"
+    }
+    "${sign}${whole}.${frac_s}"
+}
+
+fn quat_z_angle(q: BoilQuatd) -> f32 {
+    let siny = 2.0 * (q.w * q.z + q.x * q.y)
+    let cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    std.f64.atan2(siny, cosy).to_f32()
+}
+
+pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
+    let s = ShowcaseState {
+        world: World.empty(),
+        scene: initial,
+        profile: .Balanced,
+        running: true,
+        frame: 0u64,
+        abi_version: World.abi_version(),
+        telemetry: BoilTelemetry {},
+        bodies: Vec.new(),
+        cannonball: BoilHandle.invalid(),
+        cannon_fired: false,
+        max_pyramid_disp: 0.0,
+        terrain: BoilHandle.invalid(),
+        terrain_profile: Vec.new(),
+        last_crater: BoilCraterReport {},
+        crater_count: 0u32,
+        last_impact_x: 16.0,
+        water: BoilHandle.invalid(),
+        water_probe: BoilWaterSample {},
+        drop_count: 0u32,
+        probe_alt_m: 200000.0,
+        air_probe: BoilAirSample {},
+        air_sea: BoilAirSample {},
+        air_scale_h: BoilAirSample {},
+        air_orbit: BoilAirSample {},
+        last_ray: BoilRayHit {},
+        ray_pulse: 0u32,
+    }
+    s.load_scene(initial)
+    s
+}
+
+pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
+    s.world.destroy()
+    s.bodies.clear()
+    s.terrain_profile.clear()
+}
+
+pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { BoilC } {
+    s.world.destroy()
+    s.bodies.clear()
+    s.terrain_profile.clear()
+    s.scene = kind
+    s.frame = 0u64
+    s.cannonball = BoilHandle.invalid()
+    s.cannon_fired = false
+    s.max_pyramid_disp = 0.0
+    s.terrain = BoilHandle.invalid()
+    s.last_crater = BoilCraterReport {}
+    s.crater_count = 0u32
+    s.last_impact_x = 16.0
+    s.water = BoilHandle.invalid()
+    s.water_probe = BoilWaterSample {}
+    s.drop_count = 0u32
+    s.probe_alt_m = 200000.0
+    s.last_ray = BoilRayHit {}
+    s.ray_pulse = 0u32
+
+    let gravity = match kind {
+        .Space => vec3d(0.0, 0.0, 0.0),
+        _ => vec3d(0.0, -9.80665, 0.0),
+    }
+    match World.create(s.profile, gravity) {
+        .Some(w) => s.world = w,
+        .None => return,
+    }
+
+    match kind {
+        .Pyramid => s.setup_pyramid(),
+        .Crater => s.setup_crater(),
+        .Buoyancy => s.setup_buoyancy(),
+        .Space => s.setup_space(),
+    }
+    s.sync_from_boil()
+}
+
+fn ShowcaseState.setup_pyramid(mut s: ShowcaseState) needs { BoilC } {
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+    let layers: i64 = 6i64
+    let row: i64 = 0i64
+    while row < layers {
+        let count = layers - row
+        let col: i64 = 0i64
+        while col < count {
+            let x = (col.to_f64() - (count - 1i64).to_f64() * 0.5) * 1.04
+            let y = 0.5 + row.to_f64() * 1.01
+            let h = s.world.create_box(
+                vec3f(0.5, 0.5, 0.5),
+                BoilWorldPos.local(x, y, 0.0),
+                2.0,
+                .Dynamic,
+                0.05,
+                0.05,
+            )
+            s.bodies.push(SceneBody {
+                handle: h,
+                kind: .BoxPyramid,
+                half_w: 0.5,
+                half_h: 0.5,
+                x,
+                y,
+                z: 0.0,
+                angle_z: 0.0,
+                init_x: x,
+                init_y: y,
+            })
+            col = col + 1i64
+        }
+        row = row + 1i64
+    }
+}
+
+fn ShowcaseState.setup_crater(mut s: ShowcaseState) needs { BoilC } {
+    s.terrain = s.world.create_terrain(
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        32u32,
+        32u32,
+        vec3f(1.0, 1.0, 1.0),
+    )
+    let i: i64 = 0i64
+    while i < 4i64 {
+        let bx = 10.0 + i.to_f64() * 4.0
+        let by = 8.0 + (i % 2i64).to_f64() * 2.5
+        let h = s.world.create_sphere(
+            0.75,
+            BoilWorldPos.local(bx, by, 16.0),
+            vec3d(0.0, 0.0, 0.0),
+            12.0,
+            .Dynamic,
+            .Discrete,
+        )
+        s.bodies.push(SceneBody {
+            handle: h,
+            kind: .Boulder,
+            half_w: 0.75,
+            half_h: 0.75,
+            x: bx,
+            y: by,
+            z: 16.0,
+            angle_z: 0.0,
+            init_x: bx,
+            init_y: by,
+        })
+        i = i + 1i64
+    }
+    s.sample_terrain_slice()
+}
+
+fn ShowcaseState.setup_buoyancy(mut s: ShowcaseState) needs { BoilC } {
+    // Static tank floor at y = -4.0 m so sinking steel blocks rest visibly.
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 4.0)
+    s.water = s.world.create_water(
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        0.5,
+        32u32,
+        16u32,
+        32u32,
+        0.0,
+        1000.0,
+    )
+
+    // Two light wooden crates (450 kg/m^3 -> float half-submerged).
+    let wood_xs = [-4.2f64, -1.6f64]
+    let wi: u64 = 0u64
+    while wi < wood_xs.len() {
+        let wx = wood_xs[wi]
+        let wy = 1.6 + wi.to_f64() * 0.8
+        let wh = s.world.create_box(
+            vec3f(0.5, 0.5, 0.5),
+            BoilWorldPos.local(wx, wy, 0.0),
+            450.0,
+            .Dynamic,
+            0.8,
+            0.8,
+        )
+        s.bodies.push(SceneBody {
+            handle: wh,
+            kind: .BoxWood,
+            half_w: 0.5,
+            half_h: 0.5,
+            x: wx,
+            y: wy,
+            z: 0.0,
+            angle_z: 0.0,
+            init_x: wx,
+            init_y: wy,
+        })
+        wi = wi + 1u64
+    }
+
+    // Two heavy steel blocks (1800 kg/m^3 -> sink to tank floor).
+    let steel_xs = [1.6f64, 4.2f64]
+    let si: u64 = 0u64
+    while si < steel_xs.len() {
+        let sx = steel_xs[si]
+        let sy = 1.0 + si.to_f64() * 0.6
+        let sh = s.world.create_box(
+            vec3f(0.5, 0.5, 0.5),
+            BoilWorldPos.local(sx, sy, 0.0),
+            1800.0,
+            .Dynamic,
+            0.4,
+            0.4,
+        )
+        s.bodies.push(SceneBody {
+            handle: sh,
+            kind: .BoxSteel,
+            half_w: 0.5,
+            half_h: 0.5,
+            x: sx,
+            y: sy,
+            z: 0.0,
+            angle_z: 0.0,
+            init_x: sx,
+            init_y: sy,
+        })
+        si = si + 1u64
+    }
+}
+
+fn ShowcaseState.setup_space(mut s: ShowcaseState) needs { BoilC } {
+    let center = BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0)
+    let _ = s.world.set_planetary_atmosphere(center, EARTH_RADIUS_M, 1.225, 8500.0, 120000.0)
+
+    s.air_sea = s.world.sample_air(BoilWorldPos.local(0.0, 0.0, 0.0))
+    s.air_scale_h = s.world.sample_air(BoilWorldPos.local(0.0, 8500.0, 0.0))
+    s.air_orbit = s.world.sample_air(BoilWorldPos.local(0.0, 200000.0, 0.0))
+    s.probe_alt_m = 200000.0
+    s.air_probe = s.world.sample_air(BoilWorldPos.local(0.0, s.probe_alt_m, 0.0))
+
+    // Interstellar target sphere at exactly 10^15 m = 244,140,625,000 * 4096 m.
+    let target = s.world.create_sphere(
+        5.0,
+        BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        0.0,
+        .Static,
+        .Discrete,
+    )
+    s.bodies.push(SceneBody {
+        handle: target,
+        kind: .TargetSphere,
+        half_w: 5.0,
+        half_h: 5.0,
+        x: 1.0e15,
+        y: 0.0,
+        z: 0.0,
+        angle_z: 0.0,
+        init_x: 1.0e15,
+        init_y: 0.0,
+    })
+    s.ping_interstellar_ray()
+}
+
+pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
+    match s.scene {
+        .Pyramid => s.fire_cannonball(),
+        .Crater => s.drop_asteroid(),
+        .Buoyancy => s.drop_crate(),
+        .Space => s.ping_interstellar_ray(),
+    }
+    s.sync_from_boil()
+}
+
+pub fn ShowcaseState.fire_cannonball(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.cannonball) {
+        let _ = s.world.destroy_body(s.cannonball)
+        let filtered: Vec<SceneBody> = Vec.new()
+        let i: u64 = 0u64
+        while i < s.bodies.len() {
+            if s.bodies[i].kind != .Cannonball {
+                filtered.push(s.bodies[i])
+            }
+            i = i + 1u64
+        }
+        s.bodies = move filtered
+    }
+    let ball = s.world.create_sphere(
+        0.65,
+        BoilWorldPos.local(-12.0, 2.3, 0.0),
+        vec3d(120.0, 1.0, 0.0),
+        25.0,
+        .Dynamic,
+        .LinearCast,
+    )
+    s.cannonball = ball
+    s.cannon_fired = true
+    s.bodies.push(SceneBody {
+        handle: ball,
+        kind: .Cannonball,
+        half_w: 0.65,
+        half_h: 0.65,
+        x: -12.0,
+        y: 2.3,
+        z: 0.0,
+        angle_z: 0.0,
+        init_x: -12.0,
+        init_y: 2.3,
+    })
+}
+
+pub fn ShowcaseState.drop_asteroid(mut s: ShowcaseState) needs { BoilC } {
+    if !BoilHandle.is_valid(s.terrain) { return }
+    let offset = match (s.crater_count % 3u32) {
+        0u32 => 16.0,
+        1u32 => 11.5,
+        _ => 20.5,
+    }
+    s.last_impact_x = offset
+    let rep = s.world.apply_crater(
+        s.terrain,
+        BoilWorldPos.local(offset, 0.0, 16.0),
+        50000.0,
+        2.5,
+    )
+    s.last_crater = rep
+    s.crater_count = s.crater_count + 1u32
+    s.sample_terrain_slice()
+
+    // Also drop a fresh boulder above the fresh crater.
+    if s.bodies.len() < 8u64 {
+        let bh = s.world.create_sphere(
+            0.7,
+            BoilWorldPos.local(offset, 11.5, 16.0),
+            vec3d(0.0, -4.0, 0.0),
+            14.0,
+            .Dynamic,
+            .Discrete,
+        )
+        s.bodies.push(SceneBody {
+            handle: bh,
+            kind: .Boulder,
+            half_w: 0.7,
+            half_h: 0.7,
+            x: offset,
+            y: 11.5,
+            z: 16.0,
+            angle_z: 0.0,
+            init_x: offset,
+            init_y: 11.5,
+        })
+    }
+}
+
+pub fn ShowcaseState.drop_crate(mut s: ShowcaseState) needs { BoilC } {
+    if s.bodies.len() >= 14u64 { return }
+    let lane = (s.drop_count % 5u32).to_f64()
+    let x = -5.0 + lane * 2.5
+    let is_wood = (s.drop_count % 2u32) == 0u32
+    let mass = if is_wood { 450.0 } else { 1800.0 }
+    let kind = if is_wood { BodyVisualKind.BoxWood } else { BodyVisualKind.BoxSteel }
+    let h = s.world.create_box(
+        vec3f(0.5, 0.5, 0.5),
+        BoilWorldPos.local(x, 3.2, 0.0),
+        mass,
+        .Dynamic,
+        0.7,
+        0.7,
+    )
+    s.bodies.push(SceneBody {
+        handle: h,
+        kind,
+        half_w: 0.5,
+        half_h: 0.5,
+        x,
+        y: 3.2,
+        z: 0.0,
+        angle_z: 0.0,
+        init_x: x,
+        init_y: 3.2,
+    })
+    s.drop_count = s.drop_count + 1u32
+}
+
+pub fn ShowcaseState.ping_interstellar_ray(mut s: ShowcaseState) needs { BoilC } {
+    s.last_ray = s.world.ray_cast(
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        vec3d(1.0, 0.0, 0.0),
+        1.0e15 + 100.0,
+    )
+    s.ray_pulse = 45u32
+}
+
+pub fn ShowcaseState.cycle_power_profile(mut s: ShowcaseState) needs { BoilC } {
+    s.profile = next_power_profile(s.profile)
+    s.world.set_power_profile(s.profile)
+    s.telemetry = s.world.telemetry()
+}
+
+pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
+    let substeps: u32 = match s.scene {
+        .Pyramid => 2u32,
+        _ => 1u32,
+    }
+    let _ = s.world.step(1.0 / 60.0, substeps)
+    s.frame = s.frame + 1u64
+
+    if s.scene == .Space {
+        // Descend smoothly from 200 km vacuum down to sea level, then loop.
+        s.probe_alt_m = s.probe_alt_m - 2500.0
+        if s.probe_alt_m < 0.0 {
+            s.probe_alt_m = 200000.0
+        }
+        s.air_probe = s.world.sample_air(BoilWorldPos.local(0.0, s.probe_alt_m, 0.0))
+        if s.ray_pulse > 0u32 {
+            s.ray_pulse = s.ray_pulse - 1u32
+        }
+    }
+    s.sync_from_boil()
+}
+
+pub fn ShowcaseState.sample_terrain_slice(mut s: ShowcaseState) needs { BoilC } {
+    s.terrain_profile.clear()
+    let i: i64 = 0i64
+    while i < 32i64 {
+        let rx = i.to_f64() + 0.5
+        let hit = s.world.ray_cast(
+            BoilWorldPos.local(rx, 25.0, 16.0),
+            vec3d(0.0, -1.0, 0.0),
+            60.0,
+        )
+        if hit.hit {
+            s.terrain_profile.push(hit.point.local_y.to_f32())
+        } else {
+            s.terrain_profile.push(0.0)
+        }
+        i = i + 1i64
+    }
+}
+
+pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
+    s.telemetry = s.world.telemetry()
+    let max_d = 0.0
+    let i: u64 = 0u64
+    while i < s.bodies.len() {
+        let b = s.bodies[i]
+        if BoilHandle.is_valid(b.handle) && b.kind != .TargetSphere {
+            let p = s.world.pose(b.handle)
+            let wx = p.position.cell_x.to_f64() * 4096.0 + p.position.local_x
+            let wy = p.position.cell_y.to_f64() * 4096.0 + p.position.local_y
+            let wz = p.position.cell_z.to_f64() * 4096.0 + p.position.local_z
+            let dx = wx - b.init_x
+            let dy = wy - b.init_y
+            let disp = std.f64.sqrt(dx * dx + dy * dy)
+            if b.kind == .BoxPyramid && disp > max_d {
+                max_d = disp
+            }
+            s.bodies[i] = SceneBody {
+                handle: b.handle,
+                kind: b.kind,
+                half_w: b.half_w,
+                half_h: b.half_h,
+                x: wx,
+                y: wy,
+                z: wz,
+                angle_z: quat_z_angle(p.rotation),
+                init_x: b.init_x,
+                init_y: b.init_y,
+            }
+        }
+        i = i + 1u64
+    }
+    s.max_pyramid_disp = max_d
+
+    if s.scene == .Buoyancy && BoilHandle.is_valid(s.water) {
+        s.water_probe = s.world.sample_water(s.water, BoilWorldPos.local(0.0, -1.0, 0.0))
+    }
+}
+
+pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.bodies.len() {
+        if s.bodies[i].kind == kind {
+            sum = sum + s.bodies[i].y
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    if count == 0u64 { 0.0 } else { sum / count.to_f64() }
+}
+
+fn print_str(msg: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(msg)
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () }
+}
+
+pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
+    let abi = World.abi_version()
+    print_str("Boil Physics Showcase — Blood 0.0.28 (Headless Verification, ABI v${abi})\n")
+    let sep = "------------------------------------------------------------------------------------\n"
+    print_str(sep)
+
+    let s = create_state(.Pyramid)
+    defer s.destroy()
+    let ok = true
+
+    // 1. Pyramid + LinearCast Cannonball
+    let f: u64 = 0u64
+    let peak_contacts: u32 = 0u32
+    let peak_active: u32 = 0u32
+    while f < 60u64 {
+        if f == 12u64 { s.fire_cannonball() }
+        s.step_frame()
+        if s.telemetry.contacts > peak_contacts { peak_contacts = s.telemetry.contacts }
+        if s.telemetry.active_bodies > peak_active { peak_active = s.telemetry.active_bodies }
+        f = f + 1u64
+    }
+    let pyr_ok = s.cannon_fired && s.max_pyramid_disp > 0.05
+    if !pyr_ok { ok = false }
+    let bp = s.world.pose(s.cannonball)
+    let bx = bp.position.cell_x.to_f64() * 4096.0 + bp.position.local_x
+    print_str("1. Pyramid   | step=${fmt_fixed(s.telemetry.step_time_us, 1)}us peak_act=${peak_active} peak_cnt=${peak_contacts} | max_disp=${fmt_fixed(s.max_pyramid_disp, 2)}m ball_x=${fmt_fixed(bx, 1)}m | ok=${pyr_ok}\n")
+
+    // 2. Deformable Terrain Crater
+    s.load_scene(.Crater)
+    f = 0u64
+    while f < 60u64 {
+        if f == 10u64 { s.drop_asteroid() }
+        s.step_frame()
+        f = f + 1u64
+    }
+    let cr_ok = s.last_crater.deformed && s.last_crater.new_revision > 0u64 && s.last_crater.depth > 0.0
+    if !cr_ok { ok = false }
+    print_str("2. Crater    | step=${fmt_fixed(s.telemetry.step_time_us, 1)}us rev=${s.last_crater.new_revision} depth=${fmt_fixed(s.last_crater.depth.to_f64(), 2)}m rad=${fmt_fixed(s.last_crater.radius.to_f64(), 2)}m | ok=${cr_ok}\n")
+
+    // 3. Water Buoyancy
+    s.load_scene(.Buoyancy)
+    f = 0u64
+    while f < 60u64 {
+        s.step_frame()
+        f = f + 1u64
+    }
+    let wood_y = s.average_y_of(.BoxWood)
+    let steel_y = s.average_y_of(.BoxSteel)
+    let buo_ok = wood_y > steel_y && s.water_probe.submerged
+    if !buo_ok { ok = false }
+    print_str("3. Buoyancy  | step=${fmt_fixed(s.telemetry.step_time_us, 1)}us wood_y=${fmt_fixed(wood_y, 2)}m steel_y=${fmt_fixed(steel_y, 2)}m sub=${s.water_probe.submerged} | ok=${buo_ok}\n")
+
+    // 4. Space Atmosphere & 10^15 m Interstellar Ray
+    s.load_scene(.Space)
+    f = 0u64
+    while f < 60u64 {
+        s.step_frame()
+        f = f + 1u64
+    }
+    let rho0 = s.air_sea.density.to_f64()
+    let rho_h = s.air_scale_h.density.to_f64()
+    let rho_orb = s.air_orbit.density.to_f64()
+    let sp_ok = rho0 > 1.2 && rho0 < 1.25 && rho_h > 0.4 && rho_h < 0.5 && rho_orb < 0.0001 && s.last_ray.hit && s.last_ray.point.cell_x == CELL_1E15
+    if !sp_ok { ok = false }
+    print_str("4. Space     | rho(0)=${fmt_fixed(rho0, 3)} rho(8.5k)=${fmt_fixed(rho_h, 3)} rho(200k)=${fmt_fixed(rho_orb, 3)} | ray_hit=${s.last_ray.hit} cell_x=${s.last_ray.point.cell_x} | ok=${sp_ok}\n")
+
+    print_str(sep)
+    print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | Result: ${if ok { "PASS" } else { "FAIL" }}\n")
+    if ok { 0u8 } else { 1u8 }
+}

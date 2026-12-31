@@ -15,19 +15,8 @@
 namespace boil::soft {
 namespace {
 
-inline constexpr uint32_t kXpbdGroupSize = 256u;
-inline constexpr uint32_t kEdgeTensionOnly = 1u;
 inline constexpr uint32_t kParallelMin = 1024u;
 inline constexpr uint32_t kMaxColorWords = 4u;
-
-struct alignas(16) GpuVec4f { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
-struct alignas(16) GpuSphere { float cx = 0.0f, cy = 0.0f, cz = 0.0f, radius = 0.0f; };
-struct alignas(16) GpuEdge { uint32_t v0 = 0u, v1 = 0u; float rest_len = 0.0f, compliance = 0.0f; uint32_t flags = 0u, _p0 = 0u, _p1 = 0u, _p2 = 0u; };
-struct alignas(16) GpuPredictParams { uint32_t vert_count = 0u; float dt = 0.0f, damping = 1.0f; uint32_t _p0 = 0u; GpuVec4f accel{}, wind_vel{}; };
-struct alignas(16) GpuEdgeParams { uint32_t edge_offset = 0u, edge_count = 0u; float inv_dt_sq = 0.0f; uint32_t first_iter = 0u; };
-struct alignas(16) GpuFinalizeParams { uint32_t vert_count = 0u; float inv_dt = 0.0f, floor_y = 0.0f; uint32_t has_floor = 0u; float restitution = 0.0f, friction = 0.0f; uint32_t sphere_count = 0u, _p0 = 0u; };
-static_assert(sizeof(GpuSphere) == 16 && sizeof(GpuEdge) == 32);
-static_assert(sizeof(GpuPredictParams) == 48 && sizeof(GpuEdgeParams) == 16 && sizeof(GpuFinalizeParams) == 32);
 
 [[nodiscard]] inline bool resolve_spheres_cpu(
 	math::SimdVec3 &io_p, std::span<const SphereCollider> spheres, math::SimdVec3 &out_n) noexcept {
@@ -64,17 +53,6 @@ static_assert(sizeof(GpuPredictParams) == 48 && sizeof(GpuEdgeParams) == 16 && s
 		(m & matter::kDofRx) ? w.x() : 0.0, (m & matter::kDofRy) ? w.y() : 0.0, (m & matter::kDofRz) ? w.z() : 0.0);
 }
 
-[[nodiscard]] inline bool ensure_shared_buf(
-	gpu::MetalRuntime *metal, gpu::BufferHandle &io_buf, uint64_t min_bytes) noexcept {
-	const uint64_t req = std::max<uint64_t>(min_bytes, 16u);
-	if (io_buf.is_valid() && metal->buffer_size(io_buf) >= req) return true;
-	if (io_buf.is_valid()) { metal->destroy_buffer(io_buf); io_buf = gpu::BufferHandle{}; }
-	auto created = metal->create_shared_buffer(req);
-	if (!created.ok()) return false;
-	io_buf = created.value();
-	return true;
-}
-
 template <typename Fn>
 inline void maybe_par(substrate::JobScheduler *sched, uint32_t count, Fn &&fn) noexcept {
 	if (sched != nullptr && count >= kParallelMin) sched->parallel_for(count, 256u, fn);
@@ -98,12 +76,14 @@ void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 	m_force_x = std::move(o.m_force_x); m_force_y = std::move(o.m_force_y); m_force_z = std::move(o.m_force_z);
 	m_edges_raw = std::move(o.m_edges_raw); m_edges_colored = std::move(o.m_edges_colored);
 	m_edge_lambda = std::move(o.m_edge_lambda); m_color_ranges = std::move(o.m_color_ranges);
-	m_bends = std::move(o.m_bends); m_bend_lambda = std::move(o.m_bend_lambda);
+	m_bends = std::move(o.m_bends); m_bends_colored = std::move(o.m_bends_colored);
+	m_bend_lambda = std::move(o.m_bend_lambda); m_bend_color_ranges = std::move(o.m_bend_color_ranges);
 	m_volumes = std::move(o.m_volumes); m_vol_lambda = std::move(o.m_vol_lambda);
 	m_pins = std::move(o.m_pins); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres);
 	m_config = o.m_config; m_origin = o.m_origin; m_origin_vel = o.m_origin_vel;
-	m_colors_dirty = o.m_colors_dirty; m_last_used_gpu = o.m_last_used_gpu; m_last_gpu_ms = o.m_last_gpu_ms;
-	m_gpu = o.m_gpu; o.m_gpu = GpuState{};
+	m_colors_dirty = o.m_colors_dirty; m_bend_colors_dirty = o.m_bend_colors_dirty;
+	m_last_used_gpu = o.m_last_used_gpu; m_gpu_dirty_cpu = o.m_gpu_dirty_cpu; m_last_gpu_ms = o.m_last_gpu_ms;
+	m_gpu = std::move(o.m_gpu); o.m_gpu = GpuState{}; o.m_gpu_dirty_cpu = false;
 }
 
 void SoftBodySim::clear() noexcept {
@@ -112,26 +92,12 @@ void SoftBodySim::clear() noexcept {
 	m_vel_x.clear(); m_vel_y.clear(); m_vel_z.clear();
 	m_inv_mass.clear(); m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
 	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
-	m_bends.clear(); m_bend_lambda.clear(); m_volumes.clear(); m_vol_lambda.clear();
+	m_bends.clear(); m_bends_colored.clear(); m_bend_lambda.clear(); m_bend_color_ranges.clear();
+	m_volumes.clear(); m_vol_lambda.clear();
 	m_pins.clear(); m_tris.clear(); m_spheres.clear();
-	m_colors_dirty = false; m_last_used_gpu = false; m_last_gpu_ms = 0.0;
-	m_gpu.dirty_verts = true; m_gpu.dirty_edges = true; m_gpu.dirty_spheres = true;
-}
-
-void SoftBodySim::detach_metal() noexcept { release_gpu_buffers(); }
-
-void SoftBodySim::release_gpu_buffers() noexcept {
-	if (m_gpu.runtime != nullptr) {
-		auto *rt = m_gpu.runtime;
-		auto kill = [rt](gpu::BufferHandle &h) noexcept {
-			if (h.is_valid()) { rt->destroy_buffer(h); h = gpu::BufferHandle{}; }
-		};
-		kill(m_gpu.pos_x); kill(m_gpu.pos_y); kill(m_gpu.pos_z);
-		kill(m_gpu.prev_x); kill(m_gpu.prev_y); kill(m_gpu.prev_z);
-		kill(m_gpu.vel_x); kill(m_gpu.vel_y); kill(m_gpu.vel_z);
-		kill(m_gpu.inv_mass); kill(m_gpu.edges); kill(m_gpu.edge_lambda); kill(m_gpu.spheres);
-	}
-	m_gpu = GpuState{};
+	m_colors_dirty = false; m_bend_colors_dirty = false; m_last_used_gpu = false;
+	m_gpu_dirty_cpu = false; m_last_gpu_ms = 0.0;
+	m_gpu.dirty_verts = true; m_gpu.dirty_edges = true; m_gpu.dirty_bends = true; m_gpu.dirty_spheres = true;
 }
 
 Result<void> SoftBodySim::reserve_vertices(std::size_t n) noexcept {
@@ -146,6 +112,7 @@ Result<void> SoftBodySim::reserve_vertices(std::size_t n) noexcept {
 
 Result<uint32_t> SoftBodySim::add_vertex(math::SimdVec3 p, float mass, math::SimdVec3 v) noexcept {
 	if (!p.is_finite() || !v.is_finite() || !std::isfinite(mass) || mass < 0.0f) return ErrorCode::InvalidArgument;
+	sync_from_gpu();
 	const uint32_t id = vertex_count();
 	const float w = (mass > 0.0f) ? (1.0f / mass) : 0.0f;
 	const bool ok =
@@ -178,6 +145,7 @@ Result<void> SoftBodySim::add_bend(const BendConstraint &b) noexcept {
 	if (b.v0 >= nv || b.v1 >= nv || b.v2 >= nv || b.v3 >= nv ||
 	    !std::isfinite(b.rest_angle) || !std::isfinite(b.compliance) || b.compliance < 0.0f) return ErrorCode::InvalidArgument;
 	if (m_bends.try_push_back(b) != ErrorCode::Ok || m_bend_lambda.try_push_back(0.0f) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	m_bend_colors_dirty = true; m_gpu.dirty_bends = true;
 	return Result<void>::success();
 }
 
@@ -254,11 +222,13 @@ Result<void> SoftBodySim::build_cloth_grid(const ClothGridDesc &d) noexcept {
 			}
 		}
 	}
-	return build_edge_colors();
+	if (const auto er = build_edge_colors(); !er.ok()) return er;
+	return build_bend_colors();
 }
 
 bool SoftBodySim::apply_impulse(uint32_t v, math::SimdVec3 impulse) noexcept {
 	if (v >= vertex_count() || !impulse.is_finite() || m_inv_mass[v] <= 0.0f) return false;
+	sync_from_gpu();
 	const float w = m_inv_mass[v];
 	m_vel_x[v] += impulse.x() * w; m_vel_y[v] += impulse.y() * w; m_vel_z[v] += impulse.z() * w;
 	m_gpu.dirty_verts = true;
@@ -267,18 +237,21 @@ bool SoftBodySim::apply_impulse(uint32_t v, math::SimdVec3 impulse) noexcept {
 
 void SoftBodySim::set_vertex_position(uint32_t v, math::SimdVec3 p) noexcept {
 	if (v >= vertex_count() || !p.is_finite()) return;
+	sync_from_gpu();
 	m_pos_x[v] = m_prev_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = p.z();
 	m_gpu.dirty_verts = true;
 }
 
 void SoftBodySim::set_vertex_velocity(uint32_t v, math::SimdVec3 vel) noexcept {
 	if (v >= vertex_count() || !vel.is_finite()) return;
+	sync_from_gpu();
 	m_vel_x[v] = vel.x(); m_vel_y[v] = vel.y(); m_vel_z[v] = vel.z();
 	m_gpu.dirty_verts = true;
 }
 
 void SoftBodySim::set_vertex_inv_mass(uint32_t v, float w) noexcept {
 	if (v >= vertex_count() || !std::isfinite(w) || w < 0.0f) return;
+	sync_from_gpu();
 	m_inv_mass[v] = w; m_gpu.dirty_verts = true;
 }
 
@@ -328,11 +301,75 @@ Result<void> SoftBodySim::build_edge_colors() noexcept {
 	return Result<void>::success();
 }
 
-math::SimdVec3 SoftBodySim::vertex_pos(uint32_t v) const noexcept { return math::SimdVec3(m_pos_x[v], m_pos_y[v], m_pos_z[v]); }
-math::SimdVec3 SoftBodySim::vertex_vel(uint32_t v) const noexcept { return math::SimdVec3(m_vel_x[v], m_vel_y[v], m_vel_z[v]); }
-matter::SpacePos SoftBodySim::world_vertex_pos(uint32_t v) const noexcept { return m_origin.translated(math::SimdDVec3::from_vec3f(vertex_pos(v))); }
+Result<void> SoftBodySim::build_bend_colors() noexcept {
+	m_bends_colored.clear(); m_bend_color_ranges.clear(); m_bend_lambda.clear();
+	const uint32_t nb = bend_count(), nv = vertex_count();
+	if (nb == 0u) { m_bend_colors_dirty = false; m_gpu.dirty_bends = true; return Result<void>::success(); }
+
+	core::AlignedBuffer<uint64_t, 16> masks;
+	core::AlignedBuffer<uint32_t, 16> bcolor, counts, cursor;
+	if (masks.try_resize(static_cast<std::size_t>(nv) * kMaxColorWords, 0ull) != ErrorCode::Ok ||
+	    bcolor.try_resize(nb, 0u) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+
+	uint32_t num_colors = 0u;
+	constexpr uint32_t kMaxBits = kMaxColorWords * 64u;
+	for (uint32_t i = 0u; i < nb; ++i) {
+		const BendConstraint &b = m_bends[i];
+		const uint32_t raw_v[4] = {b.v0, b.v1, b.v2, b.v3};
+		uint32_t uniq_v[4] = {};
+		uint32_t nu = 0u;
+		for (uint32_t v : raw_v) {
+			bool seen = false;
+			for (uint32_t k = 0u; k < nu; ++k) { if (uniq_v[k] == v) { seen = true; break; } }
+			if (!seen) { uniq_v[nu++] = v; }
+		}
+		uint32_t c = kMaxBits;
+		for (uint32_t w = 0u; w < kMaxColorWords; ++w) {
+			uint64_t used = 0ull;
+			for (uint32_t k = 0u; k < nu; ++k) { used |= masks[static_cast<std::size_t>(uniq_v[k]) * kMaxColorWords + w]; }
+			const uint64_t avail = ~used;
+			if (avail != 0ull) { c = w * 64u + static_cast<uint32_t>(std::countr_zero(avail)); break; }
+		}
+		if (c < kMaxBits) {
+			const uint64_t bit = 1ull << (c % 64u);
+			const uint32_t word = c / 64u;
+			for (uint32_t k = 0u; k < nu; ++k) { masks[static_cast<std::size_t>(uniq_v[k]) * kMaxColorWords + word] |= bit; }
+		} else {
+			c = std::max(num_colors, kMaxBits);
+		}
+		bcolor[i] = c;
+		num_colors = std::max(num_colors, c + 1u);
+	}
+	if (counts.try_resize(num_colors, 0u) != ErrorCode::Ok || cursor.try_resize(num_colors, 0u) != ErrorCode::Ok ||
+	    m_bends_colored.try_resize(nb) != ErrorCode::Ok || m_bend_lambda.try_resize(nb, 0.0f) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+	for (uint32_t i = 0u; i < nb; ++i) ++counts[bcolor[i]];
+	uint32_t off = 0u;
+	for (uint32_t c = 0u; c < num_colors; ++c) {
+		if (counts[c] == 0u) continue;
+		if (m_bend_color_ranges.try_push_back(ColorRange{off, counts[c]}) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+		cursor[c] = off; off += counts[c];
+	}
+	for (uint32_t i = 0u; i < nb; ++i) m_bends_colored[cursor[bcolor[i]]++] = m_bends[i];
+	m_bend_colors_dirty = false; m_gpu.dirty_bends = true;
+	return Result<void>::success();
+}
+
+math::SimdVec3 SoftBodySim::vertex_pos(uint32_t v) const noexcept {
+	sync_from_gpu();
+	return math::SimdVec3(m_pos_x[v], m_pos_y[v], m_pos_z[v]);
+}
+math::SimdVec3 SoftBodySim::vertex_vel(uint32_t v) const noexcept {
+	sync_from_gpu();
+	return math::SimdVec3(m_vel_x[v], m_vel_y[v], m_vel_z[v]);
+}
+matter::SpacePos SoftBodySim::world_vertex_pos(uint32_t v) const noexcept {
+	return m_origin.translated(math::SimdDVec3::from_vec3f(vertex_pos(v)));
+}
 
 spatial::SpaceBounds SoftBodySim::aggregate_bounds() const noexcept {
+	sync_from_gpu();
 	const uint32_t nv = vertex_count();
 	if (nv == 0u) return spatial::SpaceBounds::empty();
 	float min_x = m_pos_x[0], max_x = m_pos_x[0], min_y = m_pos_y[0], max_y = m_pos_y[0], min_z = m_pos_z[0], max_z = m_pos_z[0];
@@ -346,6 +383,7 @@ spatial::SpaceBounds SoftBodySim::aggregate_bounds() const noexcept {
 }
 
 bool SoftBodySim::all_finite() const noexcept {
+	sync_from_gpu();
 	for (uint32_t i = 0u; i < vertex_count(); ++i) {
 		if (!std::isfinite(m_pos_x[i]) || !std::isfinite(m_pos_y[i]) || !std::isfinite(m_pos_z[i]) ||
 		    !std::isfinite(m_vel_x[i]) || !std::isfinite(m_vel_y[i]) || !std::isfinite(m_vel_z[i])) return false;
@@ -354,10 +392,13 @@ bool SoftBodySim::all_finite() const noexcept {
 }
 
 float SoftBodySim::compute_dihedral_angle(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) const noexcept {
-	const math::SimdVec3 p1 = vertex_pos(v0), e = vertex_pos(v1) - p1;
+	sync_from_gpu();
+	const math::SimdVec3 p1(m_pos_x[v0], m_pos_y[v0], m_pos_z[v0]);
+	const math::SimdVec3 e = math::SimdVec3(m_pos_x[v1], m_pos_y[v1], m_pos_z[v1]) - p1;
 	const float e_len = e.length();
 	if (e_len <= 1e-7f) return 0.0f;
-	const math::SimdVec3 c1 = math::SimdVec3::cross(e, vertex_pos(v2) - p1), c2 = math::SimdVec3::cross(vertex_pos(v3) - p1, e);
+	const math::SimdVec3 c1 = math::SimdVec3::cross(e, math::SimdVec3(m_pos_x[v2], m_pos_y[v2], m_pos_z[v2]) - p1);
+	const math::SimdVec3 c2 = math::SimdVec3::cross(math::SimdVec3(m_pos_x[v3], m_pos_y[v3], m_pos_z[v3]) - p1, e);
 	const float l1 = c1.length(), l2 = c2.length();
 	if (l1 <= 1e-8f || l2 <= 1e-8f) return 0.0f;
 	const math::SimdVec3 n1 = c1 / l1, n2 = c2 / l2;
@@ -365,8 +406,12 @@ float SoftBodySim::compute_dihedral_angle(uint32_t v0, uint32_t v1, uint32_t v2,
 }
 
 float SoftBodySim::compute_tet_signed_volume(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) const noexcept {
-	const math::SimdVec3 p0 = vertex_pos(v0);
-	return math::SimdVec3::dot(math::SimdVec3::cross(vertex_pos(v1) - p0, vertex_pos(v2) - p0), vertex_pos(v3) - p0) * (1.0f / 6.0f);
+	sync_from_gpu();
+	const math::SimdVec3 p0(m_pos_x[v0], m_pos_y[v0], m_pos_z[v0]);
+	const math::SimdVec3 e1 = math::SimdVec3(m_pos_x[v1], m_pos_y[v1], m_pos_z[v1]) - p0;
+	const math::SimdVec3 e2 = math::SimdVec3(m_pos_x[v2], m_pos_y[v2], m_pos_z[v2]) - p0;
+	const math::SimdVec3 e3 = math::SimdVec3(m_pos_x[v3], m_pos_y[v3], m_pos_z[v3]) - p0;
+	return math::SimdVec3::dot(math::SimdVec3::cross(e1, e2), e3) * (1.0f / 6.0f);
 }
 
 void SoftBodySim::accumulate_face_forces_cpu() noexcept {
@@ -378,14 +423,19 @@ void SoftBodySim::accumulate_face_forces_cpu() noexcept {
 	std::memset(m_force_z.data(), 0, nv * sizeof(float));
 	const float p_coeff = 0.5f * m_config.pressure_pa, rho = std::max(0.0f, m_config.air_density);
 	for (const TriangleFace &tri : m_tris.span()) {
-		const math::SimdVec3 p0 = vertex_pos(tri.v0);
-		const math::SimdVec3 cn = math::SimdVec3::cross(vertex_pos(tri.v1) - p0, vertex_pos(tri.v2) - p0);
+		const math::SimdVec3 p0(m_pos_x[tri.v0], m_pos_y[tri.v0], m_pos_z[tri.v0]);
+		const math::SimdVec3 cn = math::SimdVec3::cross(
+			math::SimdVec3(m_pos_x[tri.v1], m_pos_y[tri.v1], m_pos_z[tri.v1]) - p0,
+			math::SimdVec3(m_pos_x[tri.v2], m_pos_y[tri.v2], m_pos_z[tri.v2]) - p0);
 		const float twice_a = cn.length();
 		if (twice_a <= 1e-8f) continue;
-		math::SimdVec3 f = cn * p_coeff; // P * A * n = 0.5 * P * (e1 x e2)
+		math::SimdVec3 f = cn * p_coeff;
 		if (rho > 0.0f) {
 			const math::SimdVec3 n = cn / twice_a;
-			const math::SimdVec3 v_avg = (vertex_vel(tri.v0) + vertex_vel(tri.v1) + vertex_vel(tri.v2)) * (1.0f / 3.0f);
+			const math::SimdVec3 v0(m_vel_x[tri.v0], m_vel_y[tri.v0], m_vel_z[tri.v0]);
+			const math::SimdVec3 v1(m_vel_x[tri.v1], m_vel_y[tri.v1], m_vel_z[tri.v1]);
+			const math::SimdVec3 v2(m_vel_x[tri.v2], m_vel_y[tri.v2], m_vel_z[tri.v2]);
+			const math::SimdVec3 v_avg = (v0 + v1 + v2) * (1.0f / 3.0f);
 			const float vn = math::SimdVec3::dot(m_config.wind_vel - v_avg, n);
 			f += n * (0.25f * rho * m_config.drag_coeff * std::abs(vn) * vn * twice_a);
 		}
@@ -401,7 +451,8 @@ void SoftBodySim::solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_d
 		const EdgeConstraint &e = m_edges_colored[i];
 		const float w0 = m_inv_mass[e.v0], w1 = m_inv_mass[e.v1], ws = w0 + w1;
 		if (ws <= 0.0f) { m_edge_lambda[i] = 0.0f; continue; }
-		const math::SimdVec3 p0 = vertex_pos(e.v0), d = vertex_pos(e.v1) - p0;
+		const math::SimdVec3 p0(m_pos_x[e.v0], m_pos_y[e.v0], m_pos_z[e.v0]);
+		const math::SimdVec3 d = math::SimdVec3(m_pos_x[e.v1], m_pos_y[e.v1], m_pos_z[e.v1]) - p0;
 		const float lsq = d.length_sq(), lp = first_iter ? 0.0f : m_edge_lambda[i];
 		if (lsq <= 1e-16f) { m_edge_lambda[i] = lp; continue; }
 		const float len = std::sqrt(lsq), alpha = e.compliance * inv_dt_sq;
@@ -421,10 +472,12 @@ void SoftBodySim::solve_bends_cpu(float inv_dt_sq) noexcept {
 		const BendConstraint &b = m_bends[i];
 		const float w0 = m_inv_mass[b.v0], w1 = m_inv_mass[b.v1], w2 = m_inv_mass[b.v2], w3 = m_inv_mass[b.v3];
 		if (w0 + w1 + w2 + w3 <= 0.0f) continue;
-		const math::SimdVec3 p1 = vertex_pos(b.v0), e = vertex_pos(b.v1) - p1;
+		const math::SimdVec3 p1(m_pos_x[b.v0], m_pos_y[b.v0], m_pos_z[b.v0]);
+		const math::SimdVec3 e = math::SimdVec3(m_pos_x[b.v1], m_pos_y[b.v1], m_pos_z[b.v1]) - p1;
 		const float e_len = e.length();
 		if (e_len <= 1e-7f) continue;
-		const math::SimdVec3 p3r = vertex_pos(b.v2) - p1, p4r = vertex_pos(b.v3) - p1;
+		const math::SimdVec3 p3r = math::SimdVec3(m_pos_x[b.v2], m_pos_y[b.v2], m_pos_z[b.v2]) - p1;
+		const math::SimdVec3 p4r = math::SimdVec3(m_pos_x[b.v3], m_pos_y[b.v3], m_pos_z[b.v3]) - p1;
 		const math::SimdVec3 c1 = math::SimdVec3::cross(e, p3r), c2 = math::SimdVec3::cross(p4r, e);
 		const float l1 = c1.length(), l2 = c2.length();
 		if (l1 <= 1e-8f || l2 <= 1e-8f) continue;
@@ -451,8 +504,10 @@ void SoftBodySim::solve_volumes_cpu(float inv_dt_sq) noexcept {
 		const VolumeConstraint &vc = m_volumes[i];
 		const float w0 = m_inv_mass[vc.v0], w1 = m_inv_mass[vc.v1], w2 = m_inv_mass[vc.v2], w3 = m_inv_mass[vc.v3];
 		if (w0 + w1 + w2 + w3 <= 0.0f) continue;
-		const math::SimdVec3 p0 = vertex_pos(vc.v0);
-		const math::SimdVec3 e1 = vertex_pos(vc.v1) - p0, e2 = vertex_pos(vc.v2) - p0, e3 = vertex_pos(vc.v3) - p0;
+		const math::SimdVec3 p0(m_pos_x[vc.v0], m_pos_y[vc.v0], m_pos_z[vc.v0]);
+		const math::SimdVec3 e1 = math::SimdVec3(m_pos_x[vc.v1], m_pos_y[vc.v1], m_pos_z[vc.v1]) - p0;
+		const math::SimdVec3 e2 = math::SimdVec3(m_pos_x[vc.v2], m_pos_y[vc.v2], m_pos_z[vc.v2]) - p0;
+		const math::SimdVec3 e3 = math::SimdVec3(m_pos_x[vc.v3], m_pos_y[vc.v3], m_pos_z[vc.v3]) - p0;
 		const math::SimdVec3 g1 = math::SimdVec3::cross(e2, e3) * (1.0f / 6.0f);
 		const math::SimdVec3 g2 = math::SimdVec3::cross(e3, e1) * (1.0f / 6.0f);
 		const math::SimdVec3 g3 = math::SimdVec3::cross(e1, e2) * (1.0f / 6.0f);
@@ -475,11 +530,17 @@ Result<void> SoftBodySim::step(
 	if (!std::isfinite(params.dt) || params.dt <= 0.0f || !params.gravity.is_finite()) return ErrorCode::InvalidArgument;
 	if (vertex_count() == 0u) { m_last_used_gpu = false; m_last_gpu_ms = 0.0; return Result<void>::success(); }
 	if (m_colors_dirty) if (const auto cr = build_edge_colors(); !cr.ok()) return cr;
+	if (m_bend_colors_dirty) if (const auto br = build_bend_colors(); !br.ok()) return br;
 	const bool wants_gpu = (metal != nullptr) && (vertex_count() >= m_config.gpu_vertex_threshold) &&
-	                       m_bends.empty() && m_volumes.empty() && m_pins.empty() && (m_config.pressure_pa == 0.0f);
+	                       m_volumes.empty() && m_pins.empty() && (m_config.pressure_pa == 0.0f);
 	if (wants_gpu && ensure_gpu_ready(metal)) {
-		if (const auto gr = step_gpu(params.dt, params.gravity, metal); gr.ok()) { m_last_used_gpu = true; return gr; }
+		if (const auto gr = step_gpu(params.dt, params.gravity, metal); gr.ok()) {
+			m_last_used_gpu = true;
+			m_gpu_dirty_cpu = true;
+			return gr;
+		}
 	}
+	sync_from_gpu();
 	m_last_used_gpu = false; m_last_gpu_ms = 0.0;
 	return step_cpu(params.dt, params.gravity, scheduler, bodies);
 }
@@ -576,8 +637,8 @@ Result<void> SoftBodySim::step_cpu(
 				if (!ps.valid) continue;
 				const PinConstraint &pin = m_pins[p];
 				const float wv = m_inv_mass[pin.vertex];
-				const math::SimdDVec3 c_vec = math::SimdDVec3::from_vec3f(vertex_pos(pin.vertex)) -
-				                              (ps.anchor_rel + ps.dp_b + math::SimdDVec3::cross(ps.dtheta_b, ps.r_world));
+				const math::SimdDVec3 pv(m_pos_x[pin.vertex], m_pos_y[pin.vertex], m_pos_z[pin.vertex]);
+				const math::SimdDVec3 c_vec = pv - (ps.anchor_rel + ps.dp_b + math::SimdDVec3::cross(ps.dtheta_b, ps.r_world));
 				const double d = c_vec.length();
 				if (d <= 1e-12) continue;
 				const math::SimdDVec3 n = c_vec / d, rxn = math::SimdDVec3::cross(ps.r_world, n);
@@ -629,7 +690,7 @@ Result<void> SoftBodySim::step_cpu(
 			}
 			for (uint32_t i = begin; i < end; ++i) {
 				if (m_inv_mass[i] <= 0.0f) { m_vel_x[i] = m_vel_y[i] = m_vel_z[i] = 0.0f; continue; }
-				math::SimdVec3 p = vertex_pos(i), prev(m_prev_x[i], m_prev_y[i], m_prev_z[i]);
+				math::SimdVec3 p(m_pos_x[i], m_pos_y[i], m_pos_z[i]), prev(m_prev_x[i], m_prev_y[i], m_prev_z[i]);
 				const math::SimdVec3 v_pre = (p - prev) * inv_dt;
 				math::SimdVec3 n = math::SimdVec3::unit_y();
 				bool hit = resolve_spheres_cpu(p, spheres, n);
@@ -644,111 +705,7 @@ Result<void> SoftBodySim::step_cpu(
 			}
 		});
 	}
-	return Result<void>::success();
-}
-
-bool SoftBodySim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
-	if (m_gpu.runtime != metal) {
-		release_gpu_buffers();
-		auto p0 = metal->create_pipeline("boil_xpbd_predict");
-		auto p1 = metal->create_pipeline("boil_xpbd_edge_batch");
-		auto p2 = metal->create_pipeline("boil_xpbd_finalize");
-		if (!p0.ok() || !p1.ok() || !p2.ok()) return false;
-		m_gpu.runtime = metal; m_gpu.pso_predict = p0.value(); m_gpu.pso_edge = p1.value(); m_gpu.pso_finalize = p2.value();
-		m_gpu.dirty_verts = m_gpu.dirty_edges = m_gpu.dirty_spheres = true;
-	}
-	const uint64_t vb = static_cast<uint64_t>(vertex_count()) * sizeof(float);
-	const uint64_t ne = static_cast<uint64_t>(m_edges_colored.size()), ns = static_cast<uint64_t>(m_spheres.size());
-	const bool ok =
-		ensure_shared_buf(metal, m_gpu.pos_x, vb) && ensure_shared_buf(metal, m_gpu.pos_y, vb) && ensure_shared_buf(metal, m_gpu.pos_z, vb) &&
-		ensure_shared_buf(metal, m_gpu.prev_x, vb) && ensure_shared_buf(metal, m_gpu.prev_y, vb) && ensure_shared_buf(metal, m_gpu.prev_z, vb) &&
-		ensure_shared_buf(metal, m_gpu.vel_x, vb) && ensure_shared_buf(metal, m_gpu.vel_y, vb) && ensure_shared_buf(metal, m_gpu.vel_z, vb) &&
-		ensure_shared_buf(metal, m_gpu.inv_mass, vb) && ensure_shared_buf(metal, m_gpu.edges, ne * sizeof(GpuEdge)) &&
-		ensure_shared_buf(metal, m_gpu.edge_lambda, ne * sizeof(float)) && ensure_shared_buf(metal, m_gpu.spheres, ns * sizeof(GpuSphere));
-	if (!ok) return false;
-	if (m_gpu.dirty_verts) {
-		const std::size_t nb = static_cast<std::size_t>(vb);
-		std::memcpy(metal->buffer_contents(m_gpu.pos_x), m_pos_x.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.pos_y), m_pos_y.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.pos_z), m_pos_z.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.prev_x), m_prev_x.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.prev_y), m_prev_y.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.prev_z), m_prev_z.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.vel_x), m_vel_x.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.vel_y), m_vel_y.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.vel_z), m_vel_z.data(), nb);
-		std::memcpy(metal->buffer_contents(m_gpu.inv_mass), m_inv_mass.data(), nb);
-		m_gpu.dirty_verts = false;
-	}
-	if (m_gpu.dirty_edges) {
-		auto *dst = static_cast<GpuEdge *>(metal->buffer_contents(m_gpu.edges));
-		for (uint32_t i = 0u; i < static_cast<uint32_t>(ne); ++i) {
-			const EdgeConstraint &e = m_edges_colored[i];
-			dst[i] = GpuEdge{e.v0, e.v1, e.rest_len, e.compliance, e.tension_only ? kEdgeTensionOnly : 0u, 0u, 0u, 0u};
-		}
-		std::memset(metal->buffer_contents(m_gpu.edge_lambda), 0, std::max<std::size_t>(static_cast<std::size_t>(ne) * sizeof(float), 16u));
-		m_gpu.dirty_edges = false;
-	}
-	if (m_gpu.dirty_spheres) {
-		auto *dst = static_cast<GpuSphere *>(metal->buffer_contents(m_gpu.spheres));
-		if (ns == 0u) dst[0] = GpuSphere{};
-		else for (uint32_t i = 0u; i < static_cast<uint32_t>(ns); ++i) dst[i] = {m_spheres[i].center.x(), m_spheres[i].center.y(), m_spheres[i].center.z(), m_spheres[i].radius};
-		m_gpu.dirty_spheres = false;
-	}
-	return true;
-}
-
-Result<void> SoftBodySim::step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept {
-	const uint32_t nv = vertex_count(), substeps = std::max(1u, m_config.substeps), iters = std::max(1u, m_config.iterations);
-	const uint32_t ncolors = static_cast<uint32_t>(m_color_ranges.size());
-	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub, inv_dt_sq = inv_dt * inv_dt;
-	const float damping = std::exp(-std::max(0.0f, m_config.linear_damping) * dt_sub);
-	const gpu::BufferBinding pred_b[10] = {
-		{0u, m_gpu.pos_x, 0u}, {1u, m_gpu.pos_y, 0u}, {2u, m_gpu.pos_z, 0u},
-		{3u, m_gpu.prev_x, 0u}, {4u, m_gpu.prev_y, 0u}, {5u, m_gpu.prev_z, 0u},
-		{6u, m_gpu.vel_x, 0u}, {7u, m_gpu.vel_y, 0u}, {8u, m_gpu.vel_z, 0u}, {9u, m_gpu.inv_mass, 0u},
-	};
-	const gpu::BufferBinding edge_b[6] = {
-		{0u, m_gpu.pos_x, 0u}, {1u, m_gpu.pos_y, 0u}, {2u, m_gpu.pos_z, 0u},
-		{3u, m_gpu.inv_mass, 0u}, {4u, m_gpu.edges, 0u}, {5u, m_gpu.edge_lambda, 0u},
-	};
-	const gpu::BufferBinding fin_b[11] = {
-		{0u, m_gpu.pos_x, 0u}, {1u, m_gpu.pos_y, 0u}, {2u, m_gpu.pos_z, 0u},
-		{3u, m_gpu.prev_x, 0u}, {4u, m_gpu.prev_y, 0u}, {5u, m_gpu.prev_z, 0u},
-		{6u, m_gpu.vel_x, 0u}, {7u, m_gpu.vel_y, 0u}, {8u, m_gpu.vel_z, 0u},
-		{9u, m_gpu.inv_mass, 0u}, {10u, m_gpu.spheres, 0u},
-	};
-	const GpuPredictParams pred_p{nv, dt_sub, damping, 0u, {gravity.x(), gravity.y(), gravity.z(), 0.0f},
-	                              {m_config.wind_vel.x(), m_config.wind_vel.y(), m_config.wind_vel.z(), m_config.air_density}};
-	const GpuFinalizeParams fin_p{nv, inv_dt, m_config.floor_y, m_config.has_floor ? 1u : 0u,
-	                              m_config.floor_restitution, m_config.floor_friction, static_cast<uint32_t>(m_spheres.size()), 0u};
-
-	const std::size_t ep_count = static_cast<std::size_t>(iters) * ncolors;
-	core::AlignedBuffer<GpuEdgeParams, 16> ep;
-	core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
-	if (ep.try_reserve(ep_count) != ErrorCode::Ok || descs.try_reserve(static_cast<std::size_t>(substeps) * (2u + ep_count)) != ErrorCode::Ok) {
-		return ErrorCode::OutOfMemory;
-	}
-	for (uint32_t it = 0u; it < iters; ++it) {
-		for (const ColorRange &cr : m_color_ranges.span()) (void)ep.try_push_back(GpuEdgeParams{cr.offset, cr.count, inv_dt_sq, it == 0u ? 1u : 0u});
-	}
-	for (uint32_t s = 0u; s < substeps; ++s) {
-		(void)descs.try_push_back({m_gpu.pso_predict, nv, 1u, 1u, kXpbdGroupSize, 1u, 1u, pred_b, 10u, &pred_p, sizeof(pred_p), 10u});
-		for (uint32_t i = 0u; i < static_cast<uint32_t>(ep_count); ++i) {
-			(void)descs.try_push_back({m_gpu.pso_edge, ep[i].edge_count, 1u, 1u, kXpbdGroupSize, 1u, 1u, edge_b, 6u, &ep[i], sizeof(GpuEdgeParams), 6u});
-		}
-		(void)descs.try_push_back({m_gpu.pso_finalize, nv, 1u, 1u, kXpbdGroupSize, 1u, 1u, fin_b, 11u, &fin_p, sizeof(fin_p), 11u});
-	}
-	double gpu_ms = 0.0;
-	if (const auto dr = metal->dispatch_batch_sync(descs.data(), static_cast<uint32_t>(descs.size()), &gpu_ms); !dr.ok()) return dr;
-	m_last_gpu_ms = gpu_ms;
-	const std::size_t nb = static_cast<std::size_t>(nv) * sizeof(float);
-	std::memcpy(m_pos_x.data(), metal->buffer_contents(m_gpu.pos_x), nb);
-	std::memcpy(m_pos_y.data(), metal->buffer_contents(m_gpu.pos_y), nb);
-	std::memcpy(m_pos_z.data(), metal->buffer_contents(m_gpu.pos_z), nb);
-	std::memcpy(m_vel_x.data(), metal->buffer_contents(m_gpu.vel_x), nb);
-	std::memcpy(m_vel_y.data(), metal->buffer_contents(m_gpu.vel_y), nb);
-	std::memcpy(m_vel_z.data(), metal->buffer_contents(m_gpu.vel_z), nb);
+	m_gpu.dirty_verts = true;
 	return Result<void>::success();
 }
 

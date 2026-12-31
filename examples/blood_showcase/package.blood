@@ -1,0 +1,16 @@
+Package {
+    name: "blood_showcase"
+    entry: "blood_showcase.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["boil_*"]
+        macos: Link {
+            ld_flags: ["-Lvendor/lib"]
+            libs: ["boil", "c++"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+}

@@ -13,6 +13,7 @@
 #include "L4_spatial/spatial_types.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -29,74 +30,86 @@ struct ContactSolverConfig {
 	float max_position_correction = 0.2f;        ///< Clamp (m) on single-point overlap correction per iteration
 };
 
-/// Precompiled per-point contact constraint term using cached world_inv_inertia.
-struct alignas(16) CompiledContactPoint {
-	math::SimdVec3 r_a = math::SimdVec3::zero();
-	math::SimdVec3 r_b = math::SimdVec3::zero();
-	math::SimdVec3 r_a_local = math::SimdVec3::zero();
-	math::SimdVec3 r_b_local = math::SimdVec3::zero();
-	math::SimdVec3 r_a_cross_n = math::SimdVec3::zero();
-	math::SimdVec3 r_b_cross_n = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_a_rn = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_b_rn = math::SimdVec3::zero();
-	float inv_k_n = 0.0f;
-	float restitution_bias = 0.0f;
-	float normal_impulse = 0.0f;
-	float initial_vn = 0.0f;
-	float pen_offset = 0.0f;
-	float _pad0 = 0.0f;
-	float _pad1 = 0.0f;
-	float _pad2 = 0.0f;
-};
-
-/// Flat fixed-stride compiled manifold with orthonormal tangent basis and shared 2-axis Coulomb friction.
-struct alignas(16) CompiledContactConstraint {
+/// Cold per-manifold data used exclusively during position projection and impulse/impact writeback.
+/// Stored separately on ContactSolver so the hot velocity loop streams only 288 B per manifold.
+struct alignas(16) CompiledContactCold {
 	static constexpr uint32_t kMaxPoints = spatial::ContactManifold::kMaxPoints;
 
+	float r_a_local[kMaxPoints][3] = {};
+	float r_b_local[kMaxPoints][3] = {};
+	float pen_offset[kMaxPoints] = {};
+
+	float normal[3] = {0.0f, 1.0f, 0.0f};
 	uint32_t manifold_index = 0u;
+
 	uint32_t local_a = kInvalidIndex;
 	uint32_t local_b = kInvalidIndex;
 	uint32_t point_count = 0u;
-
-	math::SimdVec3 normal = math::SimdVec3::unit_y(); // unit A -> B
-	math::SimdVec3 tangent1 = math::SimdVec3::unit_x();
-	math::SimdVec3 tangent2 = math::SimdVec3::unit_z();
-	math::SimdVec3 friction_anchor_a = math::SimdVec3::zero();
-	math::SimdVec3 friction_anchor_b = math::SimdVec3::zero();
-	math::SimdVec3 friction_point = math::SimdVec3::zero(); // relative to island origin
-
-	math::SimdVec3 ra_cross_t1 = math::SimdVec3::zero();
-	math::SimdVec3 rb_cross_t1 = math::SimdVec3::zero();
-	math::SimdVec3 ra_cross_t2 = math::SimdVec3::zero();
-	math::SimdVec3 rb_cross_t2 = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_a_rt1 = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_b_rt1 = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_a_rt2 = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_b_rt2 = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_a_n = math::SimdVec3::zero();
-	math::SimdVec3 inv_i_b_n = math::SimdVec3::zero();
-
-	// Inverse 2x2 effective mass matrix for isotropic Coulomb tangent impulse solve.
-	float k_t_inv_00 = 0.0f;
-	float k_t_inv_01 = 0.0f;
-	float k_t_inv_11 = 0.0f;
-	float inv_k_twist = 0.0f;
-
-	float tangent1_impulse = 0.0f;
-	float tangent2_impulse = 0.0f;
-	float twist_impulse = 0.0f;
-	float friction_static = 0.5f;
-	float friction_kinetic = 0.45f;
-	float restitution = 0.0f;
-	float restitution_threshold = 1.0f;
-	float twist_radius = 0.0f;
-	float footprint_radius = 0.1f;
 	uint8_t a_dynamic = 0u;
 	uint8_t b_dynamic = 0u;
 	uint16_t _pad = 0u;
 
-	CompiledContactPoint points[kMaxPoints] = {};
+	float initial_vn[kMaxPoints] = {};
+
+	float friction_point[3] = {}; // relative to island origin
+	float footprint_radius = 0.1f;
+
+	float restitution = 0.0f;
+	float restitution_threshold = 1.0f;
+	float _pad0 = 0.0f;
+	float _pad1 = 0.0f;
 };
+static_assert(sizeof(CompiledContactCold) == 192u);
+
+/// Hot velocity-only compiled manifold (288 B, packed 16 B rows for single-cycle NEON loads).
+/// Exploits the exact orthonormal basis (n, t1, t2) with t2 = n x t1:
+///   r_a_i x n = alpha1[i] * t1 + alpha2[i] * t2   (alpha1 = dot(r_a_i, t2), alpha2 = -dot(r_a_i, t1))
+///   r_b_i x n = beta1[i]  * t1 + beta2[i]  * t2   (beta1  = dot(r_b_i, t2), beta2  = -dot(r_b_i, t1))
+///   u_a1 = invI_a * t1, u_a2 = invI_a * t2, u_an = invI_a * n (same for b)
+struct alignas(16) CompiledContactConstraint {
+	static constexpr uint32_t kMaxPoints = spatial::ContactManifold::kMaxPoints;
+
+	uint32_t local_a = kInvalidIndex;
+	uint32_t local_b = kInvalidIndex;
+	uint32_t point_count = 0u;
+	uint8_t a_dynamic = 0u;
+	uint8_t b_dynamic = 0u;
+	uint16_t _pad = 0u;
+
+	float normal[3] = {0.0f, 1.0f, 0.0f};
+	float k_t_inv_00 = 0.0f;
+	float tangent1[3] = {1.0f, 0.0f, 0.0f};
+	float k_t_inv_01 = 0.0f;
+	float tangent2[3] = {0.0f, 0.0f, 1.0f};
+	float k_t_inv_11 = 0.0f;
+
+	float u_an[3] = {};
+	float inv_k_twist = 0.0f;
+	float u_bn[3] = {};
+	float twist_radius = 0.0f;
+	float u_a1[3] = {};
+	float tangent1_impulse = 0.0f;
+	float u_a2[3] = {};
+	float tangent2_impulse = 0.0f;
+	float u_b1[3] = {};
+	float twist_impulse = 0.0f;
+	float u_b2[3] = {};
+	float friction_static = 0.5f;
+
+	float s_an = 0.0f;
+	float s_bn = 0.0f;
+	float friction_kinetic = 0.45f;
+	uint32_t cold_index = 0u;
+
+	float alpha1[kMaxPoints] = {};
+	float alpha2[kMaxPoints] = {};
+	float beta1[kMaxPoints] = {};
+	float beta2[kMaxPoints] = {};
+	float inv_k_n[kMaxPoints] = {};
+	float restitution_bias[kMaxPoints] = {};
+	float normal_impulse[kMaxPoints] = {};
+};
+static_assert(sizeof(CompiledContactConstraint) == 288u);
 
 /// Flat SoA warm-started PGS/TGS contact solver operating directly on LocalSolverBody and ContactManifold spans.
 /// Uses cached world_inv_inertia with zero virtual/function-pointer dispatch tables.
@@ -107,7 +120,7 @@ public:
 	/// Helper to compute and cache body.world_inv_inertia = R * diag(inv_inertia_diag) * R^T.
 	static void update_world_inv_inertia(matter::LocalSolverBody &body) noexcept;
 
-	/// Compiles contact manifolds into flat fixed-stride solver constraints.
+	/// Compiles contact manifolds into flat fixed-stride hot constraints + parallel cold array.
 	/// `manifold.slot_a/b` must index directly into `bodies`.
 	void compile(
 		std::span<const matter::LocalSolverBody> bodies,
@@ -116,13 +129,23 @@ public:
 		const matter::SpacePos &island_origin = matter::SpacePos::origin(),
 		const ContactSolverConfig &config = ContactSolverConfig{}) const noexcept;
 
+	/// Parallel overload of compile(); dispatches via JobScheduler when manifolds.size() >= parallel_threshold.
+	void compile(
+		std::span<const matter::LocalSolverBody> bodies,
+		std::span<const spatial::ContactManifold> manifolds,
+		std::vector<CompiledContactConstraint> &out_compiled,
+		const matter::SpacePos &island_origin,
+		const ContactSolverConfig &config,
+		substrate::JobScheduler *scheduler,
+		uint32_t parallel_threshold = 128u) const noexcept;
+
 	/// Applies warm-start normal and tangent impulses stored in `compiled` directly to `bodies`.
 	void warm_start(
 		std::span<matter::LocalSolverBody> bodies,
 		std::span<const CompiledContactConstraint> compiled) const noexcept;
 
-	/// Runs warm-started PGS velocity iterations. Uses LargeIslandSplitter + JobScheduler when
-	/// `compiled.size() >= parallel_threshold` and `scheduler != nullptr`.
+	/// Runs warm-started PGS velocity iterations. Uses LargeIslandSplitter + single persistent
+	/// JobScheduler worker team when `compiled.size() >= parallel_threshold` and `scheduler != nullptr`.
 	void solve_velocity(
 		std::span<matter::LocalSolverBody> bodies,
 		std::span<CompiledContactConstraint> compiled,
@@ -132,7 +155,7 @@ public:
 		uint32_t parallel_threshold = 128u) noexcept;
 
 	/// Resolves penetration overlap directly on body pos/rot without injecting rebound velocity (CNT-16).
-	/// Uses each body's cached world_inv_inertia without recomputing inertia tensors per iteration.
+	/// Uses fast linearized small-angle quaternion updates and cached cold contact data.
 	void solve_position(
 		std::span<matter::LocalSolverBody> bodies,
 		std::span<const CompiledContactConstraint> compiled,
@@ -140,6 +163,18 @@ public:
 		float penetration_slop = 0.01f,
 		float baumgarte = 0.25f,
 		float max_corr = 0.2f) const noexcept;
+
+	/// Parallel overload of solve_position(); reuses color batches built in solve_velocity when valid.
+	void solve_position(
+		std::span<matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled,
+		uint32_t iterations,
+		float penetration_slop,
+		float baumgarte,
+		float max_corr,
+		LargeIslandSplitter *splitter,
+		substrate::JobScheduler *scheduler,
+		uint32_t parallel_threshold = 128u) noexcept;
 
 	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting) and emits
 	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`.
@@ -151,13 +186,55 @@ public:
 		std::vector<matter::ImpactEvent> &out_impacts,
 		const matter::SpacePos &island_origin = matter::SpacePos::origin()) const noexcept;
 
+	/// Read-only view of the cold per-manifold array populated by the most recent compile().
+	[[nodiscard]] std::span<const CompiledContactCold> cold_contacts() const noexcept {
+		return m_cold_contacts;
+	}
+
 private:
 	static void solve_constraint_velocity(
 		std::span<matter::LocalSolverBody> bodies,
 		CompiledContactConstraint &c) noexcept;
 
+	static void solve_constraint_position(
+		std::span<matter::LocalSolverBody> bodies,
+		const CompiledContactCold &cold,
+		float slop,
+		float gain,
+		float max_corr) noexcept;
+
+	void ensure_color_split(
+		std::span<const matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled,
+		LargeIslandSplitter *splitter) noexcept;
+
+	using PhaseBatchFn = void (*)(void *, const LargeIslandSplitter::BatchRange &, uint32_t, uint32_t) noexcept;
+	using PhaseSerialFn = void (*)(void *) noexcept;
+
+	void dispatch_color_phases(
+		substrate::JobScheduler *scheduler,
+		uint32_t iterations,
+		PhaseBatchFn batch_fn,
+		PhaseSerialFn serial_fn,
+		void *ctx) const noexcept;
+
+	mutable std::vector<CompiledContactCold> m_cold_contacts;
+	mutable std::vector<uint8_t> m_valid_flags;
+
+	std::vector<CompiledContactConstraint> m_ordered_hot;
+	std::vector<CompiledContactCold> m_ordered_cold;
 	std::vector<LargeIslandSplitter::EdgeRef> m_edge_scratch;
 	LargeIslandSplitter m_internal_splitter;
+
+	// Cached color-batch split from solve_velocity() so solve_position() avoids re-splitting.
+	std::array<LargeIslandSplitter::BatchRange, LargeIslandSplitter::kMaxColorBatches> m_cached_batches{};
+	uint32_t m_cached_active_count = 0u;
+	uint32_t m_cached_max_batch = 0u;
+	LargeIslandSplitter::BatchRange m_cached_serial{};
+	std::vector<uint32_t> m_cached_order;
+	const CompiledContactConstraint *m_cached_compiled_ptr = nullptr;
+	uint32_t m_cached_count = 0u;
+	mutable bool m_cached_split_valid = false;
 };
 
 } // namespace boil::rigid

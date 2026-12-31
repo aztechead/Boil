@@ -4,8 +4,10 @@
 #include "L2_geometry/bvh4.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace boil::geom {
 
@@ -99,12 +101,112 @@ inline void set_node_lane(Bvh4Node &node, uint32_t lane, const LocalBounds &b, u
 	};
 }
 
+[[nodiscard]] inline uint32_t expand_bits_10(uint32_t v) noexcept {
+	v &= 0x000003FFu;
+	v = (v | (v << 16u)) & 0x030000FFu;
+	v = (v | (v << 8u)) & 0x0300F00Fu;
+	v = (v | (v << 4u)) & 0x030C30C3u;
+	v = (v | (v << 2u)) & 0x09249249u;
+	return v;
+}
+
+[[nodiscard]] inline uint32_t compute_morton_30(
+	const LocalBounds &b,
+	float c_min_x, float c_min_y, float c_min_z,
+	float scale_x, float scale_y, float scale_z) noexcept {
+	const math::SimdVec3 c2 = b.min + b.max;
+	const float fx = std::clamp((c2.x() - c_min_x) * scale_x, 0.0f, 1023.0f);
+	const float fy = std::clamp((c2.y() - c_min_y) * scale_y, 0.0f, 1023.0f);
+	const float fz = std::clamp((c2.z() - c_min_z) * scale_z, 0.0f, 1023.0f);
+	return (expand_bits_10(static_cast<uint32_t>(fx)) << 2u) |
+	       (expand_bits_10(static_cast<uint32_t>(fy)) << 1u) |
+	       expand_bits_10(static_cast<uint32_t>(fz));
+}
+
+[[nodiscard]] inline float compute_tree_sah_cost(std::span<const Bvh4Node> nodes) noexcept {
+	float total = 0.0f;
+	for (const Bvh4Node &node : nodes) {
+		for (uint32_t lane = 0u; lane < 4u; ++lane) {
+			if (node.counts[lane] > 0u || node.children[lane] != kInvalidIndex) {
+				const float ex = node.max_x[lane] - node.min_x[lane];
+				const float ey = node.max_y[lane] - node.min_y[lane];
+				const float ez = node.max_z[lane] - node.min_z[lane];
+				if (ex >= 0.0f && ey >= 0.0f && ez >= 0.0f) {
+					const float sa = 2.0f * (ex * ey + ey * ez + ez * ex);
+					if (sa > 0.0f) {
+						total += sa;
+					}
+				}
+			}
+		}
+	}
+	return total;
+}
+
+[[nodiscard]] inline float refit_nodes_and_sah(
+	std::span<Bvh4Node> nodes,
+	std::span<const uint32_t> item_indices,
+	std::span<const LocalBounds> item_bounds) noexcept {
+	float total_sah = 0.0f;
+	for (uint32_t n = static_cast<uint32_t>(nodes.size()); n > 0u; --n) {
+		Bvh4Node &node = nodes[n - 1u];
+		for (uint32_t lane = 0u; lane < 4u; ++lane) {
+			const uint32_t child = node.children[lane];
+			const uint32_t count = node.counts[lane];
+			if (count > 0u) {
+				LocalBounds leaf_b = LocalBounds::empty();
+				for (uint32_t j = 0u; j < count; ++j) {
+					const LocalBounds &ib = item_bounds[item_indices[child + j]];
+					if (ib.is_valid()) {
+						leaf_b.expand(ib);
+					}
+				}
+				set_node_lane(node, lane, leaf_b, child, count);
+				total_sah += safe_surface_area(leaf_b);
+			} else if (child != kInvalidIndex) {
+				const LocalBounds child_b = compute_node_bounds(nodes[child]);
+				set_node_lane(node, lane, child_b, child, 0u);
+				total_sah += safe_surface_area(child_b);
+			} else {
+				set_node_lane(node, lane, LocalBounds::empty(), kInvalidIndex, 0u);
+			}
+		}
+	}
+	return total_sah;
+}
+
+[[nodiscard]] inline uint32_t split_morton_range(
+	const uint32_t *codes,
+	uint32_t begin,
+	uint32_t end) noexcept {
+	const uint32_t first = codes[begin];
+	const uint32_t last = codes[end - 1u];
+	if (first == last) {
+		return begin + ((end - begin) >> 1u);
+	}
+	const uint32_t split_bit = static_cast<uint32_t>(std::bit_width(first ^ last)) - 1u;
+	const uint32_t split_mask = 1u << split_bit;
+	uint32_t lo = begin;
+	uint32_t hi = end - 1u;
+	while (lo + 1u < hi) {
+		const uint32_t mid = lo + ((hi - lo) >> 1u);
+		if ((codes[mid] & split_mask) == 0u) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return hi;
+}
+
 } // namespace
 
 void Bvh4Tree::clear() noexcept {
 	m_nodes.clear();
 	m_item_indices.clear();
 	m_root_bounds = LocalBounds::empty();
+	m_build_sah_cost = 0.0f;
+	m_cur_sah_cost = 0.0f;
 	m_item_count = 0u;
 	m_max_depth = 0u;
 }
@@ -160,6 +262,8 @@ Result<void> Bvh4Tree::build(
 		reset_node_empty(m_nodes[0u]);
 		set_node_lane(m_nodes[0u], 0u, root_bounds, 0u, item_count);
 		m_root_bounds = root_bounds;
+		m_build_sah_cost = safe_surface_area(root_bounds);
+		m_cur_sah_cost = m_build_sah_cost;
 		m_item_count = item_count;
 		m_max_depth = 1u;
 		return Result<void>::success();
@@ -448,6 +552,217 @@ Result<void> Bvh4Tree::build(
 	}
 
 	m_root_bounds = root_bounds;
+	m_build_sah_cost = compute_tree_sah_cost(m_nodes.span());
+	m_cur_sah_cost = m_build_sah_cost;
+	m_item_count = item_count;
+	m_max_depth = max_depth;
+	return Result<void>::success();
+}
+
+Result<void> Bvh4Tree::build_fast_dynamic(
+	std::span<const LocalBounds> item_bounds,
+	Bvh4BuildScratch &scratch,
+	uint32_t max_leaf_items) noexcept {
+	clear();
+
+	if (max_leaf_items == 0u) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (item_bounds.size() > static_cast<std::size_t>(kInvalidIndex - 1u)) {
+		return ErrorCode::OutOfCapacity;
+	}
+	if (item_bounds.empty()) {
+		return Result<void>::success();
+	}
+
+	const uint32_t item_count = static_cast<uint32_t>(item_bounds.size());
+	if (m_item_indices.try_resize(item_count) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+
+	LocalBounds root_bounds = LocalBounds::empty();
+	LocalBounds c2_bounds = LocalBounds::empty();
+	for (uint32_t i = 0u; i < item_count; ++i) {
+		const LocalBounds &b = item_bounds[i];
+		if (b.is_valid()) {
+			if (!is_finite_bounds(b)) {
+				clear();
+				return ErrorCode::InvalidArgument;
+			}
+			root_bounds.expand(b);
+			c2_bounds.expand(b.min + b.max);
+		}
+	}
+
+	if (item_count <= max_leaf_items) {
+		for (uint32_t i = 0u; i < item_count; ++i) {
+			m_item_indices[i] = i;
+		}
+		if (m_nodes.try_resize(1u) != ErrorCode::Ok) {
+			clear();
+			return ErrorCode::OutOfMemory;
+		}
+		reset_node_empty(m_nodes[0u]);
+		set_node_lane(m_nodes[0u], 0u, root_bounds, 0u, item_count);
+		m_root_bounds = root_bounds;
+		m_build_sah_cost = safe_surface_area(root_bounds);
+		m_cur_sah_cost = m_build_sah_cost;
+		m_item_count = item_count;
+		m_max_depth = 1u;
+		return Result<void>::success();
+	}
+
+	if (scratch.morton_codes.try_resize(item_count) != ErrorCode::Ok ||
+	    scratch.morton_codes_tmp.try_resize(item_count) != ErrorCode::Ok ||
+	    scratch.indices_tmp.try_resize(item_count) != ErrorCode::Ok ||
+	    scratch.build_stack.try_reserve(128u) != ErrorCode::Ok ||
+	    m_nodes.try_reserve(item_count) != ErrorCode::Ok) {
+		clear();
+		return ErrorCode::OutOfMemory;
+	}
+	scratch.build_stack.clear();
+
+	float c_min_x = 0.0f, c_min_y = 0.0f, c_min_z = 0.0f;
+	float scale_x = 0.0f, scale_y = 0.0f, scale_z = 0.0f;
+	if (c2_bounds.is_valid()) {
+		c_min_x = c2_bounds.min.x();
+		c_min_y = c2_bounds.min.y();
+		c_min_z = c2_bounds.min.z();
+		const math::SimdVec3 ext = c2_bounds.max - c2_bounds.min;
+		scale_x = (ext.x() > 1.0e-7f) ? (1023.0f / ext.x()) : 0.0f;
+		scale_y = (ext.y() > 1.0e-7f) ? (1023.0f / ext.y()) : 0.0f;
+		scale_z = (ext.z() > 1.0e-7f) ? (1023.0f / ext.z()) : 0.0f;
+	}
+
+	uint32_t hist[3][1024] = {};
+	uint32_t *src_codes = scratch.morton_codes.data();
+	uint32_t *src_idx = m_item_indices.data();
+	for (uint32_t i = 0u; i < item_count; ++i) {
+		const LocalBounds &b = item_bounds[i];
+		const uint32_t code = b.is_valid()
+			? compute_morton_30(b, c_min_x, c_min_y, c_min_z, scale_x, scale_y, scale_z)
+			: 0u;
+		src_codes[i] = code;
+		src_idx[i] = i;
+		++hist[0][code & 0x3FFu];
+		++hist[1][(code >> 10u) & 0x3FFu];
+		++hist[2][(code >> 20u) & 0x3FFu];
+	}
+
+	uint32_t *dst_codes = scratch.morton_codes_tmp.data();
+	uint32_t *dst_idx = scratch.indices_tmp.data();
+	for (uint32_t p = 0u; p < 3u; ++p) {
+		uint32_t *h = hist[p];
+		uint32_t sum = 0u;
+		bool skip = false;
+		for (uint32_t b = 0u; b < 1024u; ++b) {
+			const uint32_t c = h[b];
+			if (c == item_count) {
+				skip = true;
+				break;
+			}
+			h[b] = sum;
+			sum += c;
+		}
+		if (skip) {
+			continue;
+		}
+		const uint32_t shift = p * 10u;
+		for (uint32_t i = 0u; i < item_count; ++i) {
+			const uint32_t code = src_codes[i];
+			const uint32_t dst = h[(code >> shift) & 0x3FFu]++;
+			dst_codes[dst] = code;
+			dst_idx[dst] = src_idx[i];
+		}
+		std::swap(src_codes, dst_codes);
+		std::swap(src_idx, dst_idx);
+	}
+
+	if (src_idx != m_item_indices.data()) {
+		std::swap(m_item_indices, scratch.indices_tmp);
+		std::swap(scratch.morton_codes, scratch.morton_codes_tmp);
+	}
+
+	const uint32_t *codes = scratch.morton_codes.data();
+	Bvh4Node root_node;
+	reset_node_empty(root_node);
+	if (m_nodes.try_push_back(root_node) != ErrorCode::Ok ||
+	    scratch.build_stack.try_push_back(Bvh4BuildScratch::StackItem{0u, 0u, item_count, 1u}) != ErrorCode::Ok) {
+		clear();
+		return ErrorCode::OutOfMemory;
+	}
+
+	struct Range {
+		uint32_t begin;
+		uint32_t end;
+	};
+
+	uint32_t max_depth = 1u;
+	while (!scratch.build_stack.empty()) {
+		const Bvh4BuildScratch::StackItem work = scratch.build_stack.back();
+		scratch.build_stack.pop_back();
+		if (work.depth > max_depth) {
+			max_depth = work.depth;
+		}
+
+		Range ranges[4] = {};
+		ranges[0] = Range{work.start, work.start + work.count};
+		uint32_t range_count = 1u;
+
+		while (range_count < 4u) {
+			uint32_t best_slot = kInvalidIndex;
+			uint64_t best_score = 0u;
+			for (uint32_t s = 0u; s < range_count; ++s) {
+				const uint32_t cnt = ranges[s].end - ranges[s].begin;
+				if (cnt <= max_leaf_items) {
+					continue;
+				}
+				const uint32_t first = codes[ranges[s].begin];
+				const uint32_t last = codes[ranges[s].end - 1u];
+				const uint32_t diff_bits = (first != last)
+					? static_cast<uint32_t>(std::bit_width(first ^ last))
+					: 0u;
+				const uint64_t score = (static_cast<uint64_t>(diff_bits) << 32u) | static_cast<uint64_t>(cnt);
+				if (score > best_score) {
+					best_score = score;
+					best_slot = s;
+				}
+			}
+			if (best_slot == kInvalidIndex) {
+				break;
+			}
+			const Range chosen = ranges[best_slot];
+			const uint32_t mid = split_morton_range(codes, chosen.begin, chosen.end);
+			ranges[best_slot] = Range{chosen.begin, mid};
+			ranges[range_count++] = Range{mid, chosen.end};
+		}
+
+		reset_node_empty(m_nodes[work.node_idx]);
+		for (uint32_t s = 0u; s < range_count; ++s) {
+			const uint32_t cnt = ranges[s].end - ranges[s].begin;
+			if (cnt <= max_leaf_items) {
+				m_nodes[work.node_idx].children[s] = ranges[s].begin;
+				m_nodes[work.node_idx].counts[s] = cnt;
+			} else {
+				const uint32_t child_node_idx = static_cast<uint32_t>(m_nodes.size());
+				Bvh4Node placeholder;
+				reset_node_empty(placeholder);
+				if (m_nodes.try_push_back(placeholder) != ErrorCode::Ok ||
+				    scratch.build_stack.try_push_back(Bvh4BuildScratch::StackItem{
+				        child_node_idx, ranges[s].begin, cnt, work.depth + 1u}) != ErrorCode::Ok) {
+					clear();
+					return ErrorCode::OutOfMemory;
+				}
+				m_nodes[work.node_idx].children[s] = child_node_idx;
+				m_nodes[work.node_idx].counts[s] = 0u;
+			}
+		}
+	}
+
+	const float total_sah = refit_nodes_and_sah(m_nodes.span(), m_item_indices.span(), item_bounds);
+	m_root_bounds = compute_node_bounds(m_nodes[0u]);
+	m_build_sah_cost = total_sah;
+	m_cur_sah_cost = total_sah;
 	m_item_count = item_count;
 	m_max_depth = max_depth;
 	return Result<void>::success();
@@ -461,31 +776,9 @@ Result<void> Bvh4Tree::refit(std::span<const LocalBounds> item_bounds) noexcept 
 		return Result<void>::success();
 	}
 
-	// Because collapse allocates child indices strictly greater than parent indices,
-	// scanning backwards visits every child before its parent.
-	for (uint32_t n = static_cast<uint32_t>(m_nodes.size()); n > 0u; --n) {
-		Bvh4Node &node = m_nodes[n - 1u];
-		for (uint32_t lane = 0u; lane < 4u; ++lane) {
-			const uint32_t child = node.children[lane];
-			const uint32_t count = node.counts[lane];
-			if (count > 0u) {
-				LocalBounds leaf_b = LocalBounds::empty();
-				for (uint32_t j = 0u; j < count; ++j) {
-					const LocalBounds &ib = item_bounds[m_item_indices[child + j]];
-					if (ib.is_valid()) {
-						leaf_b.expand(ib);
-					}
-				}
-				set_node_lane(node, lane, leaf_b, child, count);
-			} else if (child != kInvalidIndex) {
-				const LocalBounds child_b = compute_node_bounds(m_nodes[child]);
-				set_node_lane(node, lane, child_b, child, 0u);
-			} else {
-				set_node_lane(node, lane, LocalBounds::empty(), kInvalidIndex, 0u);
-			}
-		}
-	}
-
+	// Child indices are strictly greater than parent indices in both builders,
+	// so scanning backwards visits every child before its parent.
+	m_cur_sah_cost = refit_nodes_and_sah(m_nodes.span(), m_item_indices.span(), item_bounds);
 	m_root_bounds = compute_node_bounds(m_nodes[0u]);
 	return Result<void>::success();
 }

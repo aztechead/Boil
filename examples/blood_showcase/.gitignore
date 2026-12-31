@@ -1,0 +1,4 @@
+vendor/
+.blood-store/
+*.o
+blood_showcase

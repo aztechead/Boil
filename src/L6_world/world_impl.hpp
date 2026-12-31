@@ -78,6 +78,9 @@ struct IslandScratch {
 	std::vector<rigid::CompiledContactConstraint> compiled_contacts;
 	std::vector<rigid::ConstraintEntry> local_constraints;
 	std::vector<uint32_t> global_constraint_idx;
+	std::vector<uint32_t> slot_hash_keys;
+	std::vector<uint32_t> slot_hash_vals;
+	uint32_t slot_hash_mask = 0u;
 	std::vector<matter::ImpactEvent> impacts;
 	rigid::ContactSolver solver;
 	rigid::LargeIslandSplitter splitter;
@@ -129,11 +132,17 @@ struct WorldCore {
 	core::AlignedBuffer<spatial::SpaceBounds> scratch_bounds;
 	core::AlignedBuffer<spatial::BroadPhasePair> scratch_pairs;
 	core::AlignedBuffer<spatial::ContactManifold> scratch_manifolds;
+	spatial::NarrowphaseScratch scratch_np;
 	core::AlignedBuffer<matter::ConstraintEdge> scratch_edges;
 	core::AlignedBuffer<uint32_t> scratch_ground_joints;
+	core::AlignedBuffer<uint32_t> scratch_large_islands;
+	core::AlignedBuffer<uint32_t> scratch_small_islands;
+	core::AlignedBuffer<math::SimdDVec3> scratch_pos_deltas;
+	core::AlignedBuffer<uint8_t> scratch_has_pos_delta;
 	core::AlignedBuffer<uint8_t> scratch_ccd_handled;
 	core::AlignedBuffer<uint32_t> scratch_ccd_slots;
 	core::AlignedBuffer<uint32_t> scratch_ccd_candidates;
+	core::AlignedBuffer<spatial::CcdHit> scratch_ccd_hits;
 	core::AlignedBuffer<matter::ImpactEvent> scratch_ccd_impacts;
 	core::AlignedBuffer<matter::FluidWrench, 16> scratch_wrenches;
 	core::AlignedBuffer<matter::DirtyTerrainRegion> scratch_dirty_terrain;

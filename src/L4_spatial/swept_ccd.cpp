@@ -85,12 +85,17 @@ struct LocalSweepHit {
 	if (depth >= kMaxShapeDepth) return false;
 	const ShapeRecord *rec = shapes.find(h);
 	if (rec == nullptr) return false;
-	if (rec->kind == ShapeKind::Plane) return true;
-	if (rec->kind == ShapeKind::SdfVolume) {
+	const ShapeKind k = rec->kind;
+	if (is_solid_only_primitive(k) || k == ShapeKind::ConvexHull || k == ShapeKind::TriangleMesh ||
+	    k == ShapeKind::HeightField || k == ShapeKind::Compound || k == ShapeKind::Empty) {
+		return false;
+	}
+	if (k == ShapeKind::Plane) return true;
+	if (k == ShapeKind::SdfVolume) {
 		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
 		return sdf != nullptr && sdf->background_value() < 0.0f;
 	}
-	if (rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom) {
+	if (k == ShapeKind::Scaled || k == ShapeKind::Transformed || k == ShapeKind::OffsetCom) {
 		return is_unbounded_shape(shapes, rec->decorator.child, depth + 1u);
 	}
 	return false;
@@ -223,6 +228,139 @@ void compute_support_aabb(SupportFn sup, SimdDVec3 &out_min, SimdDVec3 &out_max)
 	return out;
 }
 
+[[nodiscard]] bool try_decompose_obb_f64(
+	const AffineSupport &sup_b, SimdDVec3 &out_c, SimdDVec3 out_u[3],
+	SimdDVec3 &out_core_he, double &out_rb) noexcept {
+	if (sup_b.prim == nullptr || sup_b.prim->kind != ShapeKind::Box) return false;
+	const SimdDVec3 c0 = SimdDVec3::from_vec3f(SimdVec3(sup_b.tf.c[0]));
+	const SimdDVec3 c1 = SimdDVec3::from_vec3f(SimdVec3(sup_b.tf.c[1]));
+	const SimdDVec3 c2 = SimdDVec3::from_vec3f(SimdVec3(sup_b.tf.c[2]));
+	const double l0 = c0.length(), l1 = c1.length(), l2 = c2.length();
+	if (l0 <= 1.0e-6 || l1 <= 1.0e-6 || l2 <= 1.0e-6) return false;
+	out_u[0] = c0 / l0; out_u[1] = c1 / l1; out_u[2] = c2 / l2;
+	if (std::abs(SimdDVec3::dot(out_u[0], out_u[1])) > 1.0e-5 ||
+	    std::abs(SimdDVec3::dot(out_u[0], out_u[2])) > 1.0e-5 ||
+	    std::abs(SimdDVec3::dot(out_u[1], out_u[2])) > 1.0e-5) return false;
+	const SimdDVec3 he_raw = SimdDVec3::from_vec3f(sup_b.prim->data.box.half_extents);
+	const double cr = static_cast<double>(sup_b.prim->data.box.convex_radius);
+	if (cr > 0.0) {
+		if (std::abs(l0 - l1) > 1.0e-4 || std::abs(l0 - l2) > 1.0e-4) return false;
+		const double min_h = std::min(he_raw.x(), std::min(he_raw.y(), he_raw.z()));
+		out_rb = std::clamp(cr, 0.0, std::max(0.0, min_h)) * l0;
+		out_core_he = SimdDVec3::max(he_raw * l0 - SimdDVec3::splat(out_rb), SimdDVec3::zero());
+	} else {
+		out_rb = 0.0;
+		out_core_he = SimdDVec3::max(SimdDVec3(he_raw.x() * l0, he_raw.y() * l1, he_raw.z() * l2), SimdDVec3::zero());
+	}
+	out_c = SimdDVec3::from_vec3f(sup_b.tf.translation());
+	return true;
+}
+
+/// Exact FP64 sweep of a sphere against an oriented (optionally rounded) box via slab +
+/// 12 edge-cylinder + 8 corner-sphere tests, returning exact TOI and flat-face normal.
+[[nodiscard]] LocalSweepHit sweep_sphere_obb_f64(
+	SimdDVec3 ca, double ra, SimdDVec3 disp,
+	SimdDVec3 box_c, const SimdDVec3 box_u[3], SimdDVec3 core_he, double rb, double max_t) noexcept {
+	LocalSweepHit out;
+	const auto to_w = [&](SimdDVec3 v) noexcept {
+		return (box_u[0] * v.x() + box_u[1] * v.y() + box_u[2] * v.z()).normalized_or(SimdDVec3::unit_y());
+	};
+	const SimdDVec3 rel = ca - box_c;
+	const double p0[3] = {SimdDVec3::dot(rel, box_u[0]), SimdDVec3::dot(rel, box_u[1]), SimdDVec3::dot(rel, box_u[2])};
+	const double d[3] = {SimdDVec3::dot(disp, box_u[0]), SimdDVec3::dot(disp, box_u[1]), SimdDVec3::dot(disp, box_u[2])};
+	const double h[3] = {core_he.x(), core_he.y(), core_he.z()};
+	const double R = ra + rb;
+
+	const double q0[3] = {std::clamp(p0[0], -h[0], h[0]), std::clamp(p0[1], -h[1], h[1]), std::clamp(p0[2], -h[2], h[2])};
+	const double df[3] = {p0[0] - q0[0], p0[1] - q0[1], p0[2] - q0[2]};
+	const double dist0_sq = df[0] * df[0] + df[1] * df[1] + df[2] * df[2];
+	if (dist0_sq <= 1.0e-24) {
+		int ax = 0; double best_m = h[0] - std::abs(p0[0]);
+		if (h[1] - std::abs(p0[1]) < best_m) { best_m = h[1] - std::abs(p0[1]); ax = 1; }
+		if (h[2] - std::abs(p0[2]) < best_m) { best_m = h[2] - std::abs(p0[2]); ax = 2; }
+		double nl[3] = {0.0, 0.0, 0.0}; nl[ax] = (p0[ax] >= 0.0) ? -1.0 : 1.0;
+		const SimdDVec3 n_ab_l(nl[0], nl[1], nl[2]);
+		const SimdDVec3 n_w = to_w(n_ab_l);
+		return LocalSweepHit{d[ax] * nl[ax] > 0.0, true, 0.0, SubShapeId::empty(), SubShapeId::empty(), ca + n_w * ra, n_w};
+	}
+	const double dist0 = std::sqrt(dist0_sq), sd0 = dist0 - R;
+	if (sd0 <= 0.0) {
+		const SimdDVec3 n_ab_l(-df[0] / dist0, -df[1] / dist0, -df[2] / dist0);
+		const double vn = d[0] * n_ab_l.x() + d[1] * n_ab_l.y() + d[2] * n_ab_l.z();
+		const SimdDVec3 n_w = to_w(n_ab_l);
+		if (sd0 < -static_cast<double>(kOverlapEps)) {
+			return LocalSweepHit{vn > 0.0, true, 0.0, SubShapeId::empty(), SubShapeId::empty(), ca + n_w * ra, n_w};
+		}
+		return (vn > 1.0e-12) ? LocalSweepHit{true, false, 0.0, SubShapeId::empty(), SubShapeId::empty(), ca + n_w * ra, n_w} : out;
+	}
+
+	double t0 = 0.0, t1 = max_t, hit_s = 1.0; int hit_ax = -1;
+	for (int i = 0; i < 3; ++i) {
+		const double ext = h[i] + R;
+		if (std::abs(d[i]) <= kDirEps) { if (p0[i] < -ext || p0[i] > ext) return out; continue; }
+		const double inv_d = 1.0 / d[i];
+		double ta = (-ext - p0[i]) * inv_d, tb = (ext - p0[i]) * inv_d, sa = -1.0;
+		if (ta > tb) { std::swap(ta, tb); sa = 1.0; }
+		if (ta > t0) { t0 = ta; hit_ax = i; hit_s = sa; }
+		t1 = std::min(t1, tb);
+		if (t0 > t1) return out;
+	}
+	if (hit_ax >= 0) {
+		const int i1 = (hit_ax + 1) % 3, i2 = (hit_ax + 2) % 3;
+		if (std::abs(p0[i1] + d[i1] * t0) <= h[i1] && std::abs(p0[i2] + d[i2] * t0) <= h[i2]) {
+			double nl[3] = {0.0, 0.0, 0.0}; nl[hit_ax] = -hit_s;
+			const SimdDVec3 n_w = to_w(SimdDVec3(nl[0], nl[1], nl[2]));
+			return LocalSweepHit{true, false, t0, SubShapeId::empty(), SubShapeId::empty(), ca + disp * t0 + n_w * ra, n_w};
+		}
+	}
+	bool found = false; double best_t = max_t + 1.0; SimdDVec3 best_n_l = SimdDVec3::unit_y();
+	for (int ax = 0; ax < 3; ++ax) {
+		const int i1 = (ax + 1) % 3, i2 = (ax + 2) % 3;
+		for (int si = -1; si <= 1; si += 2) {
+			const double s = static_cast<double>(si), ext = h[ax] + R;
+			if (s * d[ax] >= -kDirEps || s * p0[ax] < ext - 1.0e-12) continue;
+			const double t = (s * ext - p0[ax]) / d[ax];
+			if (t >= 0.0 && t <= max_t && t < best_t && std::abs(p0[i1] + d[i1] * t) <= h[i1] && std::abs(p0[i2] + d[i2] * t) <= h[i2]) {
+				double nl[3] = {0.0, 0.0, 0.0}; nl[ax] = -s;
+				found = true; best_t = t; best_n_l = SimdDVec3(nl[0], nl[1], nl[2]);
+			}
+		}
+	}
+	if (R > 1.0e-12) {
+		const double R2 = R * R, a_all = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+		for (int ax = 0; ax < 3; ++ax) {
+			const int i1 = (ax + 1) % 3, i2 = (ax + 2) % 3;
+			const double a = d[i1] * d[i1] + d[i2] * d[i2];
+			if (a <= kDirEps) continue;
+			for (int s1 = -1; s1 <= 1; s1 += 2) for (int s2 = -1; s2 <= 1; s2 += 2) {
+				const double o1 = p0[i1] - static_cast<double>(s1) * h[i1], o2 = p0[i2] - static_cast<double>(s2) * h[i2];
+				const double b = o1 * d[i1] + o2 * d[i2]; if (b >= 0.0) continue;
+				const double disc = b * b - a * (o1 * o1 + o2 * o2 - R2); if (disc < 0.0) continue;
+				const double t = (-b - std::sqrt(disc)) / a;
+				if (t >= 0.0 && t <= max_t && t < best_t && std::abs(p0[ax] + d[ax] * t) <= h[ax]) {
+					double nl[3] = {0.0, 0.0, 0.0};
+					nl[i1] = -(o1 + d[i1] * t) / R; nl[i2] = -(o2 + d[i2] * t) / R;
+					found = true; best_t = t; best_n_l = SimdDVec3(nl[0], nl[1], nl[2]);
+				}
+			}
+		}
+		if (a_all > kDirEps) {
+			for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2) for (int sz = -1; sz <= 1; sz += 2) {
+				const double ox = p0[0] - sx * h[0], oy = p0[1] - sy * h[1], oz = p0[2] - sz * h[2];
+				const double b = ox * d[0] + oy * d[1] + oz * d[2]; if (b >= 0.0) continue;
+				const double disc = b * b - a_all * (ox * ox + oy * oy + oz * oz - R2); if (disc < 0.0) continue;
+				const double t = (-b - std::sqrt(disc)) / a_all;
+				if (t >= 0.0 && t <= max_t && t < best_t) {
+					found = true; best_t = t; best_n_l = SimdDVec3(-(ox + d[0] * t) / R, -(oy + d[1] * t) / R, -(oz + d[2] * t) / R);
+				}
+			}
+		}
+	}
+	if (!found) return out;
+	const SimdDVec3 n_w = to_w(best_n_l);
+	return LocalSweepHit{true, false, best_t, SubShapeId::empty(), SubShapeId::empty(), ca + disp * best_t + n_w * ra, n_w};
+}
+
 [[nodiscard]] LocalSweepHit sweep_affine_against_affine(
 	const AffineSupport &sup_a, SimdDVec3 disp_a, const AffineSupport &sup_b, double max_t) noexcept {
 	LocalSweepHit out;
@@ -232,6 +370,15 @@ void compute_support_aabb(SupportFn sup, SimdDVec3 &out_min, SimdDVec3 &out_max)
 		return sweep_sphere_sphere_f64(
 			SimdDVec3::from_vec3f(sup_a.tf.translation()), static_cast<double>(ra), disp_a,
 			SimdDVec3::from_vec3f(sup_b.tf.translation()), static_cast<double>(rb), max_t);
+	}
+	if (a_is_sphere) {
+		SimdDVec3 box_c, box_u[3], core_he;
+		double rb_box = 0.0;
+		if (try_decompose_obb_f64(sup_b, box_c, box_u, core_he, rb_box)) {
+			return sweep_sphere_obb_f64(
+				SimdDVec3::from_vec3f(sup_a.tf.translation()), static_cast<double>(ra), disp_a,
+				box_c, box_u, core_he, rb_box, max_t);
+		}
 	}
 	const SupportFn fn_a = sup_a.as_support(), fn_b = sup_b.as_support();
 	SimdDVec3 a_min, a_max, b_min, b_max;
@@ -265,24 +412,8 @@ void compute_support_aabb(SupportFn sup, SimdDVec3 &out_min, SimdDVec3 &out_max)
 
 	const double t_total = t_shift + static_cast<double>(res.t) * rem_t;
 	if (t_total > max_t) return out;
-	SimdDVec3 n = SimdDVec3::from_vec3f(res.normal).normalized_or(SimdDVec3::from_vec3f(disp_a.to_vec3f()).normalized_or(SimdDVec3::unit_y()));
-	SimdDVec3 cp = SimdDVec3::from_vec3f((res.point_a + res.point_b) * 0.5f);
-	// Refine Sphere-vs-Box contact normal analytically so flat-face orbital bounces suffer zero tangential bleed.
-	if (a_is_sphere && sup_b.prim != nullptr && sup_b.prim->kind == ShapeKind::Box && sup_b.prim->data.box.convex_radius == 0.0f) {
-		const SimdVec3 s0(sup_b.tf.c[0]), s1(sup_b.tf.c[1]), s2(sup_b.tf.c[2]);
-		const float l0 = s0.length(), l1 = s1.length(), l2 = s2.length();
-		if (l0 > 1.0e-6f && std::abs(l0 - l1) < 1.0e-4f && std::abs(l0 - l2) < 1.0e-4f) {
-			SimdMat44 rigid = sup_b.tf;
-			rigid.c[0] = (s0 / l0).to_vec4(0.0f);
-			rigid.c[1] = (s1 / l0).to_vec4(0.0f);
-			rigid.c[2] = (s2 / l0).to_vec4(0.0f);
-			const SimdVec3 hit_ca = sup_a.tf.translation() + (disp_a * t_total).to_vec3f();
-			const ConvexPrimitive scaled_box = ConvexPrimitive::make_box(sup_b.prim->data.box.half_extents * l0, 0.0f);
-			const geom::ClosestPointResult bcp = geom::closest_point(scaled_box, rigid.inversed_rigid().transform_point(hit_ca));
-			n = (-SimdDVec3::from_vec3f(rigid.transform_dir(bcp.normal))).normalized_or(n);
-			cp = SimdDVec3::from_vec3f(hit_ca) + n * static_cast<double>(ra);
-		}
-	}
+	const SimdDVec3 n = SimdDVec3::from_vec3f(res.normal).normalized_or(SimdDVec3::from_vec3f(disp_a.to_vec3f()).normalized_or(SimdDVec3::unit_y()));
+	const SimdDVec3 cp = SimdDVec3::from_vec3f((res.point_a + res.point_b) * 0.5f);
 	if (t_total <= 0.0 && SimdDVec3::dot(disp_a, n) <= 0.0) return out;
 	return LocalSweepHit{true, false, t_total, SubShapeId::empty(), SubShapeId::empty(), cp, n};
 }
@@ -582,35 +713,58 @@ CcdHit SweptCcd::sweep_convex_against_body(
 		local.normal.normalized_or(SimdDVec3::unit_y()).to_vec3f()};
 }
 
-CcdHit SweptCcd::sweep_body_pair(
-	uint32_t slot_a, uint32_t slot_b, const BodyStore &bodies, const ShapeStore &shapes, double dt) noexcept {
+namespace {
+[[nodiscard]] CcdHit sweep_body_pair_impl(
+	uint32_t slot_a, uint32_t slot_b, const BodyStore &bodies, const ShapeStore &shapes, double dt,
+	const SpaceBounds *bounds_a, const SpaceBounds *bounds_b, double max_t) noexcept {
 	CcdHit out;
-	if (slot_a == slot_b || slot_a >= bodies.size() || slot_b >= bodies.size() || dt <= 0.0) return out;
+	if (slot_a == slot_b || slot_a >= bodies.size() || slot_b >= bodies.size() || dt <= 0.0 || max_t < 0.0) return out;
 	const ShapeHandle ha = bodies.shapes()[slot_a], hb = bodies.shapes()[slot_b];
 	const ShapeRecord *rec_a = shapes.find(ha), *rec_b = shapes.find(hb);
 	if (rec_a == nullptr || rec_b == nullptr || rec_a->kind == ShapeKind::Empty || rec_b->kind == ShapeKind::Empty) return out;
 	const bool a_cvx = is_convex_shape(shapes, ha), b_cvx = is_convex_shape(shapes, hb);
 	if (!a_cvx && !b_cvx) return out;
-
 	const bool swapped = !a_cvx && b_cvx;
 	const uint32_t sa = swapped ? slot_b : slot_a, sb = swapped ? slot_a : slot_b;
 	const ShapeHandle h_src = swapped ? hb : ha, h_dst = swapped ? ha : hb;
 	const ShapeRecord *r_src = swapped ? rec_b : rec_a, *r_dst = swapped ? rec_a : rec_b;
+	const SimdDVec3 rel_disp = (bodies.linear_velocities()[sa] - bodies.linear_velocities()[sb]) * dt;
+	if (!is_unbounded_shape(shapes, h_dst)) {
+		if (bounds_a != nullptr && bounds_b != nullptr) {
+			if (!bounds_a->is_valid() || !bounds_b->is_valid()) return out;
+			const SpaceBounds &b_src = swapped ? *bounds_b : *bounds_a, &b_dst = swapped ? *bounds_a : *bounds_b;
+			const SimdDVec3 diff_c = b_dst.center - b_src.center;
+			const SimdDVec3 diff_he = b_src.half_extents + b_dst.half_extents + SimdDVec3::splat(1.0e-4);
+			double te = 0.0, tx = 0.0;
+			if (!ray_slab_d(SimdDVec3::zero(), rel_disp, diff_c - diff_he, diff_c + diff_he, max_t, te, tx)) return out;
+		} else if (!bounds_sweep_overlap(bodies.rotations()[sa], r_src->local_bounds, bodies.positions()[sb] - bodies.positions()[sa], bodies.rotations()[sb], r_dst->local_bounds, rel_disp, max_t)) {
+			return out;
+		}
+	}
 	const SpacePos pos_src = bodies.positions()[sa];
 	const SimdDVec3 rel_dst = bodies.positions()[sb] - pos_src;
 	const DQuat rot_src = bodies.rotations()[sa], rot_dst = bodies.rotations()[sb];
-	const SimdDVec3 rel_disp = (bodies.linear_velocities()[sa] - bodies.linear_velocities()[sb]) * dt;
-	if (!is_unbounded_shape(shapes, h_dst) && !bounds_sweep_overlap(rot_src, r_src->local_bounds, rel_dst, rot_dst, r_dst->local_bounds, rel_disp, 1.0)) {
-		return out;
-	}
-	const SimdMat44 tf_src = SimdMat44::from_quat(rot_src.to_quat_f32());
-	const LocalSweepHit local = sweep_shape_a_against_shape_b(h_src, tf_src, rel_disp, h_dst, shapes, LocalFrame64{rel_dst, rot_dst, SimdDVec3(1.0, 1.0, 1.0)}, 1.0);
+	const LocalSweepHit local = sweep_shape_a_against_shape_b(
+		h_src, SimdMat44::from_quat(rot_src.to_quat_f32()), rel_disp, h_dst, shapes,
+		LocalFrame64{rel_dst, rot_dst, SimdDVec3(1.0, 1.0, 1.0)}, max_t);
 	if (!local.hit && !local.initial_overlap) return out;
 	const SimdDVec3 n = swapped ? -local.normal : local.normal;
 	return CcdHit{local.hit, local.initial_overlap, static_cast<float>(std::clamp(local.toi, 0.0, 1.0)),
 		slot_a, slot_b, swapped ? local.sub_b : local.sub_a, swapped ? local.sub_a : local.sub_b,
 		pos_src.translated(local.contact_point + bodies.linear_velocities()[sb] * (dt * local.toi)),
 		n.normalized_or(SimdDVec3::unit_y()).to_vec3f()};
+}
+} // namespace
+
+CcdHit SweptCcd::sweep_body_pair(
+	uint32_t slot_a, uint32_t slot_b, const BodyStore &bodies, const ShapeStore &shapes, double dt) noexcept {
+	return sweep_body_pair_impl(slot_a, slot_b, bodies, shapes, dt, nullptr, nullptr, 1.0);
+}
+
+CcdHit SweptCcd::sweep_body_pair(
+	uint32_t slot_a, uint32_t slot_b, const BodyStore &bodies, const ShapeStore &shapes, double dt,
+	const SpaceBounds &bounds_a, const SpaceBounds &bounds_b, double max_t) noexcept {
+	return sweep_body_pair_impl(slot_a, slot_b, bodies, shapes, dt, &bounds_a, &bounds_b, max_t);
 }
 
 bool SweptCcd::resolve_ccd_time_steal(
@@ -628,7 +782,9 @@ bool SweptCcd::resolve_ccd_time_steal(
 	const double slop_frac = std::clamp(static_cast<double>(linear_slop_fraction), 0.0, 1.0);
 	double safe_toi = std::clamp(static_cast<double>(hit.toi), 0.0, 1.0);
 	if (!hit.initial_overlap && v_n > kDirEps) {
-		safe_toi = std::max(0.0, safe_toi - std::min(1.0e-3 * slop_frac, 0.05 * v_n * dt) / (v_n * dt));
+		const double travel = v_n * dt;
+		const double backoff = std::min(std::max(1.5e-3, 1.0e-3 * slop_frac), 0.05 * travel);
+		safe_toi = std::max(0.0, safe_toi - backoff / travel);
 	} else if (hit.initial_overlap) {
 		safe_toi = 0.0;
 	}

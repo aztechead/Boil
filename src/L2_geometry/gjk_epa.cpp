@@ -101,32 +101,35 @@ void eval_witness(const SimplexVert s[4], uint32_t count, SimdVec3 target, SimdV
 	out_a = pa; out_b = pb;
 }
 
-struct EpaFace { uint32_t i0 = 0u, i1 = 0u, i2 = 0u; SimdVec3 normal = SimdVec3::zero(); float distance = 0.0f; bool alive = false; };
-struct EpaEdge { uint32_t u = 0u, v = 0u; };
+struct EpaFace { uint32_t i0, i1, i2; float32x4_t normal; float distance; bool alive; };
+struct EpaEdge { uint32_t u, v; };
 
 struct EpaPolytope {
-	SimdVec3 y[kEpaMaxVerts] = {}, a[kEpaMaxVerts] = {}, b[kEpaMaxVerts] = {};
-	EpaFace faces[kEpaMaxFaces] = {};
+	float32x4_t y[kEpaMaxVerts], a[kEpaMaxVerts], b[kEpaMaxVerts];
+	EpaFace faces[kEpaMaxFaces];
 	uint32_t num_verts = 0u, num_faces = 0u;
 	SimdVec3 ref_center = SimdVec3::zero();
 
 	uint32_t add_vert(SupportFn sa, SupportFn sb, SimdVec3 dir) noexcept {
 		const uint32_t idx = num_verts++;
-		a[idx] = sa(dir); b[idx] = sb(-dir); y[idx] = a[idx] - b[idx];
+		const SimdVec3 pa = sa(dir), pb = sb(-dir);
+		a[idx] = pa.v; b[idx] = pb.v; y[idx] = (pa - pb).v;
 		return idx;
 	}
 	bool add_face(uint32_t i0, uint32_t i1, uint32_t i2) noexcept {
 		if (num_faces >= kEpaMaxFaces) return false;
-		SimdVec3 n = SimdVec3::cross(y[i1] - y[i0], y[i2] - y[i0]);
+		const SimdVec3 y0(y[i0]), y1(y[i1]), y2(y[i2]);
+		SimdVec3 n = SimdVec3::cross(y1 - y0, y2 - y0);
 		const float l2 = n.length_sq();
 		if (l2 <= kEpsSq) return false;
 		n /= std::sqrt(l2);
-		if (SimdVec3::dot(n, y[i0] - ref_center) < 0.0f) { std::swap(i1, i2); n = -n; }
-		faces[num_faces++] = EpaFace{i0, i1, i2, n, SimdVec3::dot(n, y[i0]), true};
+		if (SimdVec3::dot(n, y0 - ref_center) < 0.0f) { std::swap(i1, i2); n = -n; }
+		faces[num_faces++] = EpaFace{i0, i1, i2, n.v, SimdVec3::dot(n, y0), true};
 		return true;
 	}
 	void compute_face_result(const EpaFace &f, EpaResult &out) const noexcept {
-		const SimdVec3 v0 = y[f.i0], e0 = y[f.i1] - v0, e1 = y[f.i2] - v0, ep = f.normal * f.distance - v0;
+		const SimdVec3 fn(f.normal);
+		const SimdVec3 v0(y[f.i0]), e0 = SimdVec3(y[f.i1]) - v0, e1 = SimdVec3(y[f.i2]) - v0, ep = fn * f.distance - v0;
 		const float d00 = SimdVec3::dot(e0, e0), d01 = SimdVec3::dot(e0, e1), d11 = SimdVec3::dot(e1, e1);
 		const float d20 = SimdVec3::dot(ep, e0), d21 = SimdVec3::dot(ep, e1), denom = d00 * d11 - d01 * d01;
 		float w0 = 1.0f / 3.0f, w1 = 1.0f / 3.0f, w2 = 1.0f / 3.0f;
@@ -138,12 +141,12 @@ struct EpaPolytope {
 				if (sum > kEps) { w0 /= sum; w1 /= sum; w2 /= sum; } else { w0 = 1.0f; w1 = 0.0f; w2 = 0.0f; }
 			}
 		}
-		out = EpaResult{true, std::max(0.0f, f.distance), f.normal,
-		                a[f.i0] * w0 + a[f.i1] * w1 + a[f.i2] * w2,
-		                b[f.i0] * w0 + b[f.i1] * w1 + b[f.i2] * w2};
+		out = EpaResult{true, std::max(0.0f, f.distance), fn,
+		                SimdVec3(a[f.i0]) * w0 + SimdVec3(a[f.i1]) * w1 + SimdVec3(a[f.i2]) * w2,
+		                SimdVec3(b[f.i0]) * w0 + SimdVec3(b[f.i1]) * w1 + SimdVec3(b[f.i2]) * w2};
 	}
 	bool expand_horizon(uint32_t new_idx) noexcept {
-		const SimdVec3 w = y[new_idx];
+		const SimdVec3 w(y[new_idx]);
 		EpaEdge edges[kEpaMaxEdges]; uint32_t edge_n = 0u;
 		auto push_edge = [&](uint32_t u, uint32_t v) noexcept {
 			for (uint32_t i = 0; i < edge_n; ++i) {
@@ -155,7 +158,7 @@ struct EpaPolytope {
 		bool removed = false;
 		for (uint32_t i = 0; i < num_faces; ++i) {
 			EpaFace &f = faces[i];
-			if (f.alive && SimdVec3::dot(f.normal, w - y[f.i0]) > 1.0e-6f) {
+			if (f.alive && SimdVec3::dot(SimdVec3(f.normal), w - SimdVec3(y[f.i0])) > 1.0e-6f) {
 				removed = true; f.alive = false;
 				if (!push_edge(f.i0, f.i1) || !push_edge(f.i1, f.i2) || !push_edge(f.i2, f.i0)) return false;
 			}
@@ -171,14 +174,16 @@ struct EpaPolytope {
 
 bool init_epa_polytope(EpaPolytope &poly, SupportFn sa, SupportFn sb, const GjkResult &gjk) noexcept {
 	auto init_tet = [&](uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3) noexcept {
-		poly.ref_center = (poly.y[i0] + poly.y[i1] + poly.y[i2] + poly.y[i3]) * 0.25f;
-		const float det = SimdVec3::dot(poly.y[i1] - poly.y[i0], SimdVec3::cross(poly.y[i2] - poly.y[i0], poly.y[i3] - poly.y[i0]));
+		const SimdVec3 y0(poly.y[i0]), y1(poly.y[i1]), y2(poly.y[i2]), y3(poly.y[i3]);
+		poly.ref_center = (y0 + y1 + y2 + y3) * 0.25f;
+		const float det = SimdVec3::dot(y1 - y0, SimdVec3::cross(y2 - y0, y3 - y0));
 		if (std::abs(det) <= 1.0e-9f) return false;
 		poly.num_faces = 0u;
 		return poly.add_face(i0, i1, i2) && poly.add_face(i0, i2, i3) && poly.add_face(i0, i3, i1) && poly.add_face(i1, i3, i2);
 	};
 	auto from_tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) noexcept {
-		const SimdVec3 n = SimdVec3::cross(poly.y[i1] - poly.y[i0], poly.y[i2] - poly.y[i0]).normalized_or(SimdVec3::unit_y());
+		const SimdVec3 y0(poly.y[i0]), y1(poly.y[i1]), y2(poly.y[i2]);
+		const SimdVec3 n = SimdVec3::cross(y1 - y0, y2 - y0).normalized_or(SimdVec3::unit_y());
 		if (poly.num_verts + 2u > kEpaMaxVerts) return false;
 		const uint32_t pp = poly.add_vert(sa, sb, n), pn = poly.add_vert(sa, sb, -n);
 		if (init_tet(i0, i1, i2, pp)) { (void)poly.expand_horizon(pn); return true; }
@@ -186,7 +191,7 @@ bool init_epa_polytope(EpaPolytope &poly, SupportFn sa, SupportFn sb, const GjkR
 		return false;
 	};
 	auto from_line = [&](uint32_t i0, uint32_t i1) noexcept {
-		const SimdVec3 axis = (poly.y[i1] - poly.y[i0]).normalized_or(SimdVec3::unit_y()), d0 = axis.perpendicular();
+		const SimdVec3 axis = (SimdVec3(poly.y[i1]) - SimdVec3(poly.y[i0])).normalized_or(SimdVec3::unit_y()), d0 = axis.perpendicular();
 		if (poly.num_verts + 3u > kEpaMaxVerts) return false;
 		const uint32_t p0 = poly.add_vert(sa, sb, d0);
 		const uint32_t p1 = poly.add_vert(sa, sb, math::SimdQuat::from_axis_angle(axis, units::deg_to_rad(120.0f)).rotate(d0));
@@ -197,7 +202,8 @@ bool init_epa_polytope(EpaPolytope &poly, SupportFn sa, SupportFn sb, const GjkR
 	if (gjk.simplex_size == 0u) return false;
 	poly.num_verts = std::min(gjk.simplex_size, 4u);
 	for (uint32_t i = 0; i < poly.num_verts; ++i) {
-		poly.a[i] = gjk.simplex_a[i]; poly.b[i] = gjk.simplex_b[i]; poly.y[i] = poly.a[i] - poly.b[i];
+		poly.a[i] = gjk.simplex_a[i].v; poly.b[i] = gjk.simplex_b[i].v;
+		poly.y[i] = (gjk.simplex_a[i] - gjk.simplex_b[i]).v;
 	}
 	if (poly.num_verts == 4u) {
 		if (init_tet(0u, 1u, 2u, 3u)) return true;
@@ -205,13 +211,14 @@ bool init_epa_polytope(EpaPolytope &poly, SupportFn sa, SupportFn sb, const GjkR
 		for (uint32_t i = 0; i < 4u; ++i)
 			for (uint32_t j = i + 1u; j < 4u; ++j)
 				for (uint32_t k = j + 1u; k < 4u; ++k) {
-					const float a2 = SimdVec3::cross(poly.y[j] - poly.y[i], poly.y[k] - poly.y[i]).length_sq();
+					const SimdVec3 yi(poly.y[i]);
+					const float a2 = SimdVec3::cross(SimdVec3(poly.y[j]) - yi, SimdVec3(poly.y[k]) - yi).length_sq();
 					if (a2 > best_a) { best_a = a2; b0 = i; b1 = j; b2 = k; }
 				}
 		if (best_a > 1.0e-8f && from_tri(b0, b1, b2)) return true;
 	}
-	if (poly.num_verts >= 3u && SimdVec3::cross(poly.y[1] - poly.y[0], poly.y[2] - poly.y[0]).length_sq() > 1.0e-8f && from_tri(0u, 1u, 2u)) return true;
-	if (poly.num_verts >= 2u && (poly.y[1] - poly.y[0]).length_sq() > 1.0e-8f && from_line(0u, 1u)) return true;
+	if (poly.num_verts >= 3u && SimdVec3::cross(SimdVec3(poly.y[1]) - SimdVec3(poly.y[0]), SimdVec3(poly.y[2]) - SimdVec3(poly.y[0])).length_sq() > 1.0e-8f && from_tri(0u, 1u, 2u)) return true;
+	if (poly.num_verts >= 2u && (SimdVec3(poly.y[1]) - SimdVec3(poly.y[0])).length_sq() > 1.0e-8f && from_line(0u, 1u)) return true;
 	poly.num_verts = 0u; poly.num_faces = 0u;
 	const uint32_t p0 = poly.add_vert(sa, sb, SimdVec3(0.0f, 1.0f, 0.0f));
 	const uint32_t p1 = poly.add_vert(sa, sb, SimdVec3(-1.0f, -1.0f, -1.0f));
@@ -283,15 +290,16 @@ EpaResult epa_penetration(SupportFn a, SupportFn b, const GjkResult &gjk, float 
 		const uint32_t best_idx = find_closest();
 		if (best_idx == UINT32_MAX) break;
 		const EpaFace best = poly.faces[best_idx];
-		const SimdVec3 sa = a(best.normal), sb = b(-best.normal), w = sa - sb;
-		if (SimdVec3::dot(w, best.normal) - best.distance <= tolerance * std::max(1.0e-2f, std::abs(best.distance))) {
+		const SimdVec3 best_n(best.normal);
+		const SimdVec3 sa = a(best_n), sb = b(-best_n), w = sa - sb;
+		if (SimdVec3::dot(w, best_n) - best.distance <= tolerance * std::max(1.0e-2f, std::abs(best.distance))) {
 			poly.compute_face_result(best, out); return out;
 		}
 		bool dup = false;
-		for (uint32_t i = 0; i < poly.num_verts; ++i) if ((poly.y[i] - w).length_sq() <= kEpsSq) { dup = true; break; }
+		for (uint32_t i = 0; i < poly.num_verts; ++i) if ((SimdVec3(poly.y[i]) - w).length_sq() <= kEpsSq) { dup = true; break; }
 		if (dup || poly.num_verts >= kEpaMaxVerts) { poly.compute_face_result(best, out); return out; }
 		const uint32_t new_idx = poly.num_verts++;
-		poly.y[new_idx] = w; poly.a[new_idx] = sa; poly.b[new_idx] = sb;
+		poly.y[new_idx] = w.v; poly.a[new_idx] = sa.v; poly.b[new_idx] = sb.v;
 		if (!poly.expand_horizon(new_idx)) { poly.compute_face_result(best, out); return out; }
 	}
 	const uint32_t final_idx = find_closest();
@@ -454,8 +462,8 @@ ContactPatch collide_convex_pair(const ConvexPrimitive &a, const SimdMat44 &tf_a
 	if (b.kind == ShapeKind::Plane) return collide_convex_plane(a, tf_a, b.data.plane, tf_b);
 	if (a.kind == ShapeKind::Plane) return swap_patch(collide_convex_plane(b, tf_b, a.data.plane, tf_a));
 	if (a.kind == ShapeKind::Sphere && b.kind == ShapeKind::Sphere) return collide_sphere_sphere(a.data.sphere, tf_a, b.data.sphere, tf_b);
-	if (a.kind == ShapeKind::Sphere && b.kind == ShapeKind::Box && b.data.box.convex_radius == 0.0f) return collide_sphere_box(a.data.sphere, tf_a, b.data.box, tf_b);
-	if (a.kind == ShapeKind::Box && a.data.box.convex_radius == 0.0f && b.kind == ShapeKind::Sphere) return swap_patch(collide_sphere_box(b.data.sphere, tf_b, a.data.box, tf_a));
+	if (a.kind == ShapeKind::Sphere && b.kind == ShapeKind::Box) return collide_sphere_box(a.data.sphere, tf_a, b.data.box, tf_b);
+	if (a.kind == ShapeKind::Box && b.kind == ShapeKind::Sphere) return swap_patch(collide_sphere_box(b.data.sphere, tf_b, a.data.box, tf_a));
 	if (a.kind == ShapeKind::Sphere && b.kind == ShapeKind::Capsule) return collide_sphere_capsule(a.data.sphere, tf_a, b.data.capsule, tf_b);
 	if (a.kind == ShapeKind::Capsule && b.kind == ShapeKind::Sphere) return swap_patch(collide_sphere_capsule(b.data.sphere, tf_b, a.data.capsule, tf_a));
 	if (a.kind == ShapeKind::Capsule && b.kind == ShapeKind::Capsule) return collide_capsule_capsule(a.data.capsule, tf_a, b.data.capsule, tf_b);

@@ -11,8 +11,10 @@ using namespace metal;
 
 struct BOIL_SHADER_ALIGN(16) BoilXpbdSphereCollider { boil_f32 cx, cy, cz, radius; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdEdge { boil_u32 v0, v1; boil_f32 rest_len, compliance; boil_u32 flags, _pad0, _pad1, _pad2; };
+struct BOIL_SHADER_ALIGN(16) BoilXpbdBend { boil_u32 v0, v1, v2, v3; boil_f32 rest_angle, compliance, _pad0, _pad1; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdPredictParams { boil_u32 vert_count; boil_f32 dt, damping; boil_u32 _pad0; BoilVec4f accel, wind_vel; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdEdgeParams { boil_u32 edge_offset, edge_count; boil_f32 inv_dt_sq; boil_u32 first_iter; };
+struct BOIL_SHADER_ALIGN(16) BoilXpbdBendParams { boil_u32 bend_offset, bend_count; boil_f32 inv_dt_sq; boil_u32 first_iter; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdFinalizeParams {
 	boil_u32 vert_count;
 	boil_f32 inv_dt, floor_y;
@@ -29,8 +31,10 @@ struct BOIL_SHADER_ALIGN(16) BoilHairParams {
 
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdSphereCollider) == 16, "SphereCollider must be 16 B");
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdEdge) == 32, "XpbdEdge must be 32 B");
+BOIL_STATIC_ASSERT(sizeof(BoilXpbdBend) == 32, "XpbdBend must be 32 B");
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdPredictParams) == 48, "PredictParams must be 48 B");
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdEdgeParams) == 16, "EdgeParams must be 16 B");
+BOIL_STATIC_ASSERT(sizeof(BoilXpbdBendParams) == 16, "BendParams must be 16 B");
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdFinalizeParams) == 32, "FinalizeParams must be 32 B");
 BOIL_STATIC_ASSERT(sizeof(BoilHairParams) == 80, "HairParams must be 80 B");
 
@@ -108,16 +112,11 @@ kernel void boil_xpbd_predict(
 	pos_z[gid] = fma(v.z, params.dt, pz);
 }
 
-kernel void boil_xpbd_edge_batch(
-	device float *pos_x [[buffer(0)]], device float *pos_y [[buffer(1)]], device float *pos_z [[buffer(2)]],
-	device const float *inv_mass [[buffer(3)]],
-	device const BoilXpbdEdge *edges [[buffer(4)]],
-	device float *edge_lambda [[buffer(5)]],
-	constant BoilXpbdEdgeParams &params [[buffer(6)]],
-	uint gid [[thread_position_in_grid]])
+inline void boil_solve_edge_one(
+	device float *pos_x, device float *pos_y, device float *pos_z,
+	device const float *inv_mass, device const BoilXpbdEdge *edges, device float *edge_lambda,
+	uint ei, float inv_dt_sq, bool first_iter)
 {
-	if (gid >= params.edge_count) return;
-	const uint ei = params.edge_offset + gid;
 	const BoilXpbdEdge e = edges[ei];
 	const float w0 = inv_mass[e.v0], w1 = inv_mass[e.v1], w_sum = w0 + w1;
 	if (w_sum <= 0.0f) { edge_lambda[ei] = 0.0f; return; }
@@ -125,11 +124,11 @@ kernel void boil_xpbd_edge_batch(
 	const float3 p1 = float3(pos_x[e.v1], pos_y[e.v1], pos_z[e.v1]);
 	const float3 d = p1 - p0;
 	const float len_sq = dot(d, d);
-	const float lambda_prev = (params.first_iter != 0u) ? 0.0f : edge_lambda[ei];
+	const float lambda_prev = first_iter ? 0.0f : edge_lambda[ei];
 	if (len_sq <= 1e-16f) { edge_lambda[ei] = lambda_prev; return; }
 
 	const float len = sqrt(len_sq);
-	const float alpha = e.compliance * params.inv_dt_sq;
+	const float alpha = e.compliance * inv_dt_sq;
 	float dlambda = -((len - e.rest_len) + alpha * lambda_prev) / (w_sum + alpha);
 	float lambda_next = lambda_prev + dlambda;
 	if ((e.flags & BOIL_XPBD_EDGE_TENSION_ONLY) != 0u && lambda_next > 0.0f) {
@@ -150,6 +149,71 @@ kernel void boil_xpbd_edge_batch(
 		pos_y[e.v1] = fma(w1, corr.y, p1.y);
 		pos_z[e.v1] = fma(w1, corr.z, p1.z);
 	}
+}
+
+inline void boil_solve_bend_one(
+	device float *pos_x, device float *pos_y, device float *pos_z,
+	device const float *inv_mass, device const BoilXpbdBend *bends, device float *bend_lambda,
+	uint bi, float inv_dt_sq, bool first_iter)
+{
+	const BoilXpbdBend b = bends[bi];
+	const float w0 = inv_mass[b.v0], w1 = inv_mass[b.v1], w2 = inv_mass[b.v2], w3 = inv_mass[b.v3];
+	const float lambda_prev = first_iter ? 0.0f : bend_lambda[bi];
+	if (w0 + w1 + w2 + w3 <= 0.0f) { bend_lambda[bi] = 0.0f; return; }
+	const float3 p1 = float3(pos_x[b.v0], pos_y[b.v0], pos_z[b.v0]);
+	const float3 p2 = float3(pos_x[b.v1], pos_y[b.v1], pos_z[b.v1]);
+	const float3 p3 = float3(pos_x[b.v2], pos_y[b.v2], pos_z[b.v2]);
+	const float3 p4 = float3(pos_x[b.v3], pos_y[b.v3], pos_z[b.v3]);
+	const float3 e = p2 - p1;
+	const float e_len = length(e);
+	if (e_len <= 1e-7f) { bend_lambda[bi] = lambda_prev; return; }
+	const float3 p3r = p3 - p1, p4r = p4 - p1;
+	const float3 c1 = cross(e, p3r), c2 = cross(p4r, e);
+	const float l1 = length(c1), l2 = length(c2);
+	if (l1 <= 1e-8f || l2 <= 1e-8f) { bend_lambda[bi] = lambda_prev; return; }
+	const float3 n1 = c1 / l1, n2 = c2 / l2, eh = e / e_len;
+	const float theta = atan2(dot(cross(n1, n2), eh), dot(n1, n2));
+	const float kTwoPi = 6.28318530717958647692f;
+	const float kInvTwoPi = 0.15915494309189533577f;
+	const float diff = theta - b.rest_angle;
+	const float c = diff - kTwoPi * rint(diff * kInvTwoPi);
+	const float3 g3 = n1 * (-e_len / l1), g4 = n2 * (-e_len / l2);
+	const float t3 = dot(eh, p3r) / e_len, t4 = dot(eh, p4r) / e_len;
+	const float3 g2 = g3 * (-t3) + g4 * (-t4);
+	const float3 g1 = g3 * (t3 - 1.0f) + g4 * (t4 - 1.0f);
+	const float alpha = b.compliance * inv_dt_sq;
+	const float denom = w0 * dot(g1, g1) + w1 * dot(g2, g2) + w2 * dot(g3, g3) + w3 * dot(g4, g4) + alpha;
+	if (denom <= 1e-12f) { bend_lambda[bi] = lambda_prev; return; }
+	const float dl = -(c + alpha * lambda_prev) / denom;
+	bend_lambda[bi] = lambda_prev + dl;
+	if (w0 > 0.0f) { const float3 dp = g1 * (w0 * dl); pos_x[b.v0] = p1.x + dp.x; pos_y[b.v0] = p1.y + dp.y; pos_z[b.v0] = p1.z + dp.z; }
+	if (w1 > 0.0f) { const float3 dp = g2 * (w1 * dl); pos_x[b.v1] = p2.x + dp.x; pos_y[b.v1] = p2.y + dp.y; pos_z[b.v1] = p2.z + dp.z; }
+	if (w2 > 0.0f) { const float3 dp = g3 * (w2 * dl); pos_x[b.v2] = p3.x + dp.x; pos_y[b.v2] = p3.y + dp.y; pos_z[b.v2] = p3.z + dp.z; }
+	if (w3 > 0.0f) { const float3 dp = g4 * (w3 * dl); pos_x[b.v3] = p4.x + dp.x; pos_y[b.v3] = p4.y + dp.y; pos_z[b.v3] = p4.z + dp.z; }
+}
+
+kernel void boil_xpbd_edge_batch(
+	device float *pos_x [[buffer(0)]], device float *pos_y [[buffer(1)]], device float *pos_z [[buffer(2)]],
+	device const float *inv_mass [[buffer(3)]],
+	device const BoilXpbdEdge *edges [[buffer(4)]],
+	device float *edge_lambda [[buffer(5)]],
+	constant BoilXpbdEdgeParams &params [[buffer(6)]],
+	uint gid [[thread_position_in_grid]])
+{
+	if (gid >= params.edge_count) return;
+	boil_solve_edge_one(pos_x, pos_y, pos_z, inv_mass, edges, edge_lambda, params.edge_offset + gid, params.inv_dt_sq, params.first_iter != 0u);
+}
+
+kernel void boil_xpbd_bend_batch(
+	device float *pos_x [[buffer(0)]], device float *pos_y [[buffer(1)]], device float *pos_z [[buffer(2)]],
+	device const float *inv_mass [[buffer(3)]],
+	device const BoilXpbdBend *bends [[buffer(4)]],
+	device float *bend_lambda [[buffer(5)]],
+	constant BoilXpbdBendParams &params [[buffer(6)]],
+	uint gid [[thread_position_in_grid]])
+{
+	if (gid >= params.bend_count) return;
+	boil_solve_bend_one(pos_x, pos_y, pos_z, inv_mass, bends, bend_lambda, params.bend_offset + gid, params.inv_dt_sq, params.first_iter != 0u);
 }
 
 kernel void boil_xpbd_finalize(
