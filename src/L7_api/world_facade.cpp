@@ -65,7 +65,9 @@ void World::set_gpu_render_active(bool active) noexcept {
 }
 
 void World::set_uniform_gravity(Vec3d gravity) noexcept {
-	if (std::isfinite(gravity.x) && std::isfinite(gravity.y) && std::isfinite(gravity.z)) {
+	constexpr double kMaxMag = 1.0e100;
+	if (std::isfinite(gravity.x) && std::isfinite(gravity.y) && std::isfinite(gravity.z) &&
+	    std::abs(gravity.x) <= kMaxMag && std::abs(gravity.y) <= kMaxMag && std::abs(gravity.z) <= kMaxMag) {
 		m_impl->core->gravity.set_uniform_gravity(world::to_dvec3(gravity));
 	}
 }
@@ -465,7 +467,8 @@ Result<void> World::set_character_desired_velocity(CharacterHandle ch, Vec3d vel
 		return ErrorCode::InvalidHandle;
 	}
 	const math::SimdDVec3 v = world::to_dvec3(velocity);
-	if (!v.is_finite()) {
+	constexpr double kMaxMag = 1.0e100;
+	if (!v.is_finite() || std::abs(v.x()) > kMaxMag || std::abs(v.y()) > kMaxMag || std::abs(v.z()) > kMaxMag) {
 		return ErrorCode::InvalidArgument;
 	}
 	cv->velocity = v;

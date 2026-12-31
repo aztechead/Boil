@@ -1,0 +1,594 @@
+namespace blood_showcase
+
+// Scene 12: Driftfall `shipping-divers` (`DF_STRESS` / `Game+Stress.swift`) Emulation @ 120 Hz
+// - Sunlit rocky coastal headland (x in [-140, +32]) descending into open seawater basin (x in [+32, +144])
+// - Atmosphere air density (1.225 kg/m^3 at sea level) with coastal breeze
+// - Modular 3-part diving craft (core hull + nosecone + rear booster joined with breakable JOINT_FIXED)
+//   diving at 150-400 m/s, 50-80 deg steep angle using MotionQuality::LinearCast CCD
+// - ~65% aim over rocky headland (carving real DeformableTerrain craters + bursting 56 loose debris shards)
+// - ~35% aim over open sea (splashing 36 buoyant/sinking shards into Boil's 2-way WaterSolver)
+
+pub const DIVERS_DT: f64 = 1.0 / 120.0
+pub const DIVERS_TERRAIN_OX: f64 = -140.0
+pub const DIVERS_TERRAIN_OZ: f64 = -32.0
+pub const DIVERS_TERRAIN_W: u32 = 72u32
+pub const DIVERS_TERRAIN_H: u32 = 17u32
+pub const DIVERS_CELL_XZ: f32 = 4.0
+pub const DIVERS_WATER_OX: f64 = 88.0
+pub const DIVERS_WATER_CELL: f32 = 4.0
+pub const DIVERS_WATER_DX: u32 = 28u32
+pub const DIVERS_WATER_DY: u32 = 8u32
+pub const DIVERS_WATER_DZ: u32 = 16u32
+pub const DIVERS_MAX_DEBRIS: u32 = 3200u32
+pub const DIVERS_SCHEDULE_TARGET: u32 = 12u32
+
+fn divers_next_rng(state: u64) -> u64 {
+    // Deterministic 64-bit LCG (Knuth MMIX constants, avoids unsigned overflow quirks via mask).
+    let x = state ^ (state >> 12u64)
+    let y = x ^ (x << 25u64)
+    let z = y ^ (y >> 27u64)
+    let out = z ^ 2685821657u64
+    if out == 0u64 { 1469598103934665603u64 } else { out }
+}
+
+fn divers_rng_u01(mut s: ShowcaseState) -> f64 {
+    s.divers_rng = divers_next_rng(s.divers_rng)
+    (s.divers_rng & 16777215u64).to_f64() / 16777216.0
+}
+
+pub fn divers_headland_height(wx: f32) -> f32 {
+    // Dramatic sunlit coastal headland overlooking open sea at shoreline wx ~ +32 m:
+    // - Plateau/ridge at wx <= -100: +44..+52 m relief
+    // - Coastal cliff & terraced headland (-100..+32): slopes smoothly to 0 m with rocky crags
+    // - Seabed (+32..+144): descends to -14 m ocean basin
+    if wx >= 32.0 {
+        let t = (wx - 32.0) / 112.0
+        let tc = if t > 1.0 { 1.0 } else { t }
+        return -14.0 * (tc * tc * (3.0 - 2.0 * tc)) - 0.8 * tc
+    }
+    let u = (32.0 - wx) / 172.0
+    let uc = if u > 1.0 { 1.0 } else if u < 0.0 { 0.0 } else { u }
+    let base_slope = 48.0 * std.f32.pow(uc, 0.82)
+    let crag1 = 2.8 * std.f32.sin(wx * 0.085 + 0.4) * (0.25 + 0.75 * uc)
+    let crag2 = 1.4 * std.f32.sin(wx * 0.21 - 0.9) * (0.20 + 0.80 * uc)
+    let h = base_slope + crag1 + crag2
+    if h < 0.2 { 0.2 } else { h }
+}
+
+pub fn ShowcaseState.setup_divers_stress(mut s: ShowcaseState) needs { BoilC } {
+    s.divers_rng = 1592647845u64
+    s.divers_ticks = 0u64
+    s.divers_spawned = 0u32
+    s.divers_live = 0u32
+    s.divers_crashes = 0u32
+    s.divers_splashes = 0u32
+    s.divers_craters = 0u32
+    s.divers_debris_count = 0u32
+    s.divers_total_bodies = 0u32
+    s.divers_active_bodies = 0u32
+    s.divers_max_speed = 0.0
+    s.divers_step_ms = 0.0
+    s.divers_step_sum_ms = 0.0
+    s.divers_peak_step_ms = 0.0
+    s.divers_water_peak_eta = 0.0
+    s.divers_crafts.clear()
+    s.divers_markers.clear()
+    s.divers_base_profile.clear()
+    s.divers_terrain_profile.clear()
+    s.divers_water_surface.clear()
+    s.bodies.clear()
+
+    // Register rocky coastal soil material so 150-400 m/s craft impacts carve dramatic visible craters.
+    let soil = BoilMaterialDesc {
+        friction_static: 0.72,
+        friction_kinetic: 0.62,
+        restitution: 0.08,
+        density: 1850.0,
+        hardness: 6500.0,
+        compaction: 0.25,
+        angle_of_repose_rad: 0.62,
+        drag_coeff: 0.47,
+    }
+    s.divers_mat_soil = s.world.register_material(soil)
+
+    // 1. Coastal headland deformable terrain (72x17 grid, 4m spacing -> x in [-140, +144], z in [-32, +32])
+    let heights: Vec<f32> = Vec.new()
+    let gz: u32 = 0u32
+    while gz < DIVERS_TERRAIN_H {
+        let wz = DIVERS_TERRAIN_OZ.to_f32() + gz.to_f32() * DIVERS_CELL_XZ
+        let ridge_z = 1.6 * std.f32.sin(wz * 0.14)
+        let gx: u32 = 0u32
+        while gx < DIVERS_TERRAIN_W {
+            let wx = DIVERS_TERRAIN_OX.to_f32() + gx.to_f32() * DIVERS_CELL_XZ
+            let h = divers_headland_height(wx)
+            let z_mod = if wx < 28.0 { ridge_z * 0.45 } else { 0.0 }
+            heights.push(h + z_mod)
+            gx = gx + 1u32
+        }
+        gz = gz + 1u32
+    }
+    s.terrain = s.world.create_terrain(
+        BoilWorldPos.local(DIVERS_TERRAIN_OX, 0.0, DIVERS_TERRAIN_OZ),
+        DIVERS_TERRAIN_W,
+        DIVERS_TERRAIN_H,
+        vec3f(DIVERS_CELL_XZ, 1.0, DIVERS_CELL_XZ),
+        Option.Some(heights.view_of()),
+        true,
+    )
+    s.divers_terrain_rev_init = s.world.terrain_revision(s.terrain)
+    s.divers_terrain_rev_cur = s.divers_terrain_rev_init
+
+    // 2. Open ocean water basin covering x in [+32, +144] m, z in [-32, +32] m, surface_y = 0 m
+    let use_water_gpu = s.enable_metal_gpu && s.profile != .BatterySaver && s.profile != .CpuOnly
+    s.water_gpu_active = use_water_gpu
+    s.water = s.world.create_water(
+        BoilWorldPos.local(DIVERS_WATER_OX, 0.0, 0.0),
+        DIVERS_WATER_CELL,
+        DIVERS_WATER_DX,
+        DIVERS_WATER_DY,
+        DIVERS_WATER_DZ,
+        0.0,
+        1025.0,
+        use_water_gpu,
+    )
+
+    // 3. Atmosphere (sea-level air density 1.225 kg/m^3 with gentle offshore coastal breeze)
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(-4.5, 0.0, 0.0),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 4.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+    s.divers_air_rho = s.world.sample_air(BoilWorldPos.local(0.0, 120.0, 0.0)).density
+
+    // 4. Cache shared shape handles for modular divers and loose debris shards
+    let sh_hull = BoilHandle.invalid()
+    let sh_nose = BoilHandle.invalid()
+    let sh_boost = BoilHandle.invalid()
+    let sh_dbox = BoilHandle.invalid()
+    let sh_dcap = BoilHandle.invalid()
+    let sh_dsph = BoilHandle.invalid()
+    let sh_dflt = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.6, 0.85, 0.90), 0.04, mut sh_hull)
+    let _ = BoilC.shape_create_tapered_capsule(s.world.handle, 0.65, 0.35, 0.78, mut sh_nose)
+    let _ = BoilC.shape_create_tapered_cylinder(s.world.handle, 0.90, 0.58, 0.88, 0.04, mut sh_boost)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.55, 0.24, 0.42), 0.02, mut sh_dbox)
+    let _ = BoilC.shape_create_capsule(s.world.handle, 0.38, 0.22, mut sh_dcap)
+    let _ = BoilC.shape_create_sphere(s.world.handle, 0.34, mut sh_dsph)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.68, 0.28, 0.56), 0.02, mut sh_dflt)
+    s.divers_sh_hull = sh_hull
+    s.divers_sh_nose = sh_nose
+    s.divers_sh_booster = sh_boost
+    s.divers_sh_dbox = sh_dbox
+    s.divers_sh_dcap = sh_dcap
+    s.divers_sh_dsph = sh_dsph
+    s.divers_sh_dfloat = sh_dflt
+
+    // Snapshot initial coastal headland silhouette for crater-delta rendering
+    s.sample_divers_terrain()
+    let i: u64 = 0u64
+    while i < s.divers_terrain_profile.len() {
+        s.divers_base_profile.push(s.divers_terrain_profile[i])
+        i = i + 1u64
+    }
+    s.sample_divers_water()
+
+    // Launch opening wave of 6 staggered modular divers so headland craters & sea splashes cascade immediately!
+    s.spawn_diver_wave(6u32)
+    s.divers_total_bodies = s.world.body_count()
+    s.divers_active_bodies = s.world.active_body_count()
+}
+
+pub fn ShowcaseState.spawn_diver_wave(mut s: ShowcaseState, count: u32) needs { BoilC } {
+    let k: u32 = 0u32
+    while k < count {
+        s.spawn_one_diver(s.divers_spawned < 6u32)
+        k = k + 1u32
+    }
+}
+
+pub fn ShowcaseState.spawn_one_diver(mut s: ShowcaseState, low_alt_wave: bool) needs { BoilC } {
+    if !BoilHandle.is_valid(s.divers_sh_hull) { return }
+    let idx = s.divers_spawned
+    // ~65% over rocky coastal headland (x in [-112, +24]), ~35% over open ocean (x in [+44, +126])
+    let over_sea = (idx % 3u32) == 2u32
+    let r_aim = divers_rng_u01(mut s)
+    let aim_x = if over_sea {
+        44.0 + r_aim * 80.0
+    } else {
+        -112.0 + r_aim * 134.0
+    }
+    let aim_z = (divers_rng_u01(mut s) - 0.5) * 18.0
+    let ground_h = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(aim_x, 0.0, aim_z))
+    let aim_y = if over_sea || ground_h < 0.0 { 0.0 } else { ground_h }
+
+    // Steep 50-80 deg dive angle & 150-400 m/s speed matching Driftfall's shipping-divers envelope
+    let angle_deg = 50.0 + divers_rng_u01(mut s) * 30.0
+    let angle_rad = angle_deg * (PI_F.to_f64() / 180.0)
+    let speed = if low_alt_wave {
+        // Initial wave spans 185-370 m/s so all hits stay squarely inside 150-400 m/s and crash inside 240 ticks
+        185.0 + divers_rng_u01(mut s) * 185.0
+    } else {
+        150.0 + divers_rng_u01(mut s) * 245.0
+    }
+    // 120-300 m visible dive corridor above target (opening wave 120-185 m for snappy first impacts)
+    let alt = if low_alt_wave {
+        120.0 + (idx % 6u32).to_f64() * 11.0
+    } else {
+        130.0 + divers_rng_u01(mut s) * 160.0
+    }
+
+    let side_sign = if (idx % 2u32) == 0u32 { -1.0 } else { 1.0 }
+    let horiz = alt / (std.f64.sin(angle_rad) / std.f64.cos(angle_rad))
+    let sx = aim_x + side_sign * horiz * 0.65
+    let sy = aim_y + alt
+    let sz = aim_z + (divers_rng_u01(mut s) - 0.5) * 4.0
+
+    let dx = aim_x - sx
+    let dy = aim_y - sy
+    let dz = aim_z - sz
+    let dlen = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let inv = if dlen > 1.0e-6 { 1.0 / dlen } else { 1.0 }
+    let nx = dx * inv
+    let ny = dy * inv
+    let nz = dz * inv
+    let vel = vec3d(nx * speed, ny * speed, nz * speed)
+    let pitch_z = std.f64.atan2(ny, nx)
+    let rot = quat_from_axis_angle_d(0.0, 0.0, 1.0, pitch_z)
+
+    // 3-part modular diving craft with MotionQuality::LinearCast CCD on every module!
+    let core = s.world.create_body_from_shape(
+        s.divers_sh_hull, BoilWorldPos.local(sx, sy, sz), rot, vel,
+        420.0, .Dynamic, .LinearCast, 0.005, 0.02, 0u32,
+    )
+    let nose_pos = BoilWorldPos.local(sx + nx * 2.15, sy + ny * 2.15, sz + nz * 2.15)
+    let nose = s.world.create_body_from_shape(
+        s.divers_sh_nose, nose_pos, rot, vel,
+        120.0, .Dynamic, .LinearCast, 0.005, 0.02, 0u32,
+    )
+    let boost_pos = BoilWorldPos.local(sx - nx * 2.35, sy - ny * 2.35, sz - nz * 2.35)
+    let booster = s.world.create_body_from_shape(
+        s.divers_sh_booster, boost_pos, rot, vel,
+        260.0, .Dynamic, .LinearCast, 0.005, 0.02, 0u32,
+    )
+
+    // Join nosecone & booster to core hull via breakable JOINT_FIXED joints
+    let jn_desc = BoilC.joint_desc_default()
+    jn_desc.kind = JOINT_FIXED
+    jn_desc.body_a = core
+    jn_desc.body_b = nose
+    jn_desc.local_pos_a = vec3f(1.55, 0.0, 0.0)
+    jn_desc.local_pos_b = vec3f(-0.60, 0.0, 0.0)
+    jn_desc.break_force = 35000.0
+    jn_desc.break_torque = 35000.0
+    let j_nose = s.world.create_joint(jn_desc)
+
+    let jb_desc = BoilC.joint_desc_default()
+    jb_desc.kind = JOINT_FIXED
+    jb_desc.body_a = core
+    jb_desc.body_b = booster
+    jb_desc.local_pos_a = vec3f(-1.55, 0.0, 0.0)
+    jb_desc.local_pos_b = vec3f(0.80, 0.0, 0.0)
+    jb_desc.break_force = 35000.0
+    jb_desc.break_torque = 35000.0
+    let j_booster = s.world.create_joint(jb_desc)
+
+    let trail: Vec<OrbitPt> = Vec.new()
+    trail.push(OrbitPt { x: sx.to_f32(), y: sy.to_f32() })
+    s.divers_crafts.push(DiverCraft {
+        core, nose, booster, j_nose, j_booster,
+        alive: BoilHandle.is_valid(core),
+        x: sx, y: sy, z: sz,
+        vx: vel.x, vy: vel.y,
+        angle_z: pitch_z.to_f32(),
+        prev_y: sy, prev_spd: speed, launch_spd: speed, aim_x,
+        age_ticks: 0u32,
+        trail,
+    })
+    s.divers_spawned = s.divers_spawned + 1u32
+    s.divers_live = s.divers_live + 1u32
+    if speed > s.divers_max_speed { s.divers_max_speed = speed }
+}
+
+fn ShowcaseState.shatter_diver(
+    mut s: ShowcaseState,
+    wx: f64, wy: f64, wz: f64,
+    vx: f64, vy: f64,
+    is_water: bool,
+) needs { BoilC } {
+    if s.divers_debris_count >= DIVERS_MAX_DEBRIS { return }
+    let want: u32 = if is_water { 36u32 } else { 56u32 }
+    let room = DIVERS_MAX_DEBRIS - s.divers_debris_count
+    let shard_n = if want < room { want } else { room }
+    if shard_n == 0u32 { return }
+
+    let descs: Vec<BoilBodyDesc> = Vec.new()
+    let out_h: Vec<BoilHandle> = Vec.new()
+    let kinds: Vec<BodyVisualKind> = Vec.new()
+    let hws: Vec<f32> = Vec.new()
+    let hhs: Vec<f32> = Vec.new()
+    let base_d = BoilC.body_desc_default()
+    base_d.motion_type = .Dynamic
+    base_d.motion_quality = .Discrete
+    base_d.start_active = true
+    base_d.material_id = s.divers_mat_soil
+
+    let i: u32 = 0u32
+    while i < shard_n {
+        let u0 = divers_rng_u01(mut s)
+        let u1 = divers_rng_u01(mut s)
+        let u2 = divers_rng_u01(mut s)
+        let u3 = divers_rng_u01(mut s)
+        let ang = u0 * TWO_PI_F.to_f64()
+        let ring_r = if is_water { 0.8 + u1 * 3.8 } else { 0.6 + u1 * 4.8 }
+        let px = wx + std.f64.cos(ang) * ring_r
+        let pz = wz + std.f64.sin(ang) * ring_r * 0.75
+        let py = if is_water {
+            0.8 + u2 * 3.0
+        } else {
+            let gh = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(px, 0.0, pz))
+            let base_y = if gh > wy { gh } else { wy }
+            base_y + 1.4 + u2 * 4.4
+        }
+
+        let d = base_d
+        d.position = BoilWorldPos.local(px, py, pz)
+        d.rotation = quat_from_axis_angle_d(u1 - 0.5, u2 - 0.5, u3 - 0.5 + 0.1, u0 * TWO_PI_F.to_f64())
+        if is_water {
+            // Mix buoyant hull panels (density ~440 kg/m^3 -> bob on waves!) & heavy sinking chunks (density ~2400 kg/m^3)
+            let is_buoyant = (i % 2u32) == 0u32
+            d.shape = if is_buoyant { s.divers_sh_dfloat } else { s.divers_sh_dsph }
+            d.mass = if is_buoyant { 320.0 } else { 420.0 }
+            d.linear_damping = 0.25
+            d.angular_damping = 0.28
+            d.linear_velocity = vec3d(
+                vx * 0.08 + std.f64.cos(ang) * (4.0 + u3 * 14.0),
+                -18.0 - u2 * 24.0,
+                std.f64.sin(ang) * (4.0 + u1 * 10.0),
+            )
+            kinds.push(if is_buoyant { BodyVisualKind.DiverDebrisFloat } else { BodyVisualKind.DiverDebrisSph })
+            hws.push(if is_buoyant { 0.68 } else { 0.34 })
+            hhs.push(if is_buoyant { 0.28 } else { 0.34 })
+        } else {
+            let slot = i % 3u32
+            d.shape = match slot { 0u32 => s.divers_sh_dbox, 1u32 => s.divers_sh_dcap, _ => s.divers_sh_dsph }
+            d.mass = match slot { 0u32 => 26.0, 1u32 => 22.0, _ => 18.0 }
+            d.linear_damping = 0.06
+            d.angular_damping = 0.08
+            // Radial crater ejecta burst!
+            let kick = 6.0 + u3 * 24.0
+            d.linear_velocity = vec3d(
+                vx * 0.06 + std.f64.cos(ang) * kick,
+                9.0 + u2 * 22.0 + std.f64.abs(vy) * 0.04,
+                std.f64.sin(ang) * kick * 0.55,
+            )
+            kinds.push(match slot { 0u32 => BodyVisualKind.DiverDebrisBox, 1u32 => BodyVisualKind.DiverDebrisCap, _ => BodyVisualKind.DiverDebrisSph })
+            hws.push(match slot { 0u32 => 0.55, 1u32 => 0.22, _ => 0.34 })
+            hhs.push(match slot { 0u32 => 0.24, 1u32 => 0.38, _ => 0.34 })
+        }
+        d.angular_velocity = vec3d((u1 - 0.5) * 14.0, (u2 - 0.5) * 14.0, (u3 - 0.5) * 16.0)
+        descs.push(d)
+        out_h.push(BoilHandle.invalid())
+        i = i + 1u32
+    }
+
+    if s.world.create_body_batch(descs.view_of(), mut out_h.view_of_mut()) == .Ok {
+        let j: u32 = 0u32
+        while j < shard_n {
+            let h = out_h[j.to_u64()]
+            if BoilHandle.is_valid(h) {
+                let p = descs[j.to_u64()].position
+                s.bodies.push(SceneBody {
+                    handle: h,
+                    kind: kinds[j.to_u64()],
+                    half_w: hws[j.to_u64()],
+                    half_h: hhs[j.to_u64()],
+                    x: p.local_x,
+                    y: p.local_y,
+                    z: p.local_z,
+                    angle_z: 0.0,
+                    init_x: p.local_x,
+                    init_y: p.local_y,
+                })
+                s.divers_debris_count = s.divers_debris_count + 1u32
+            }
+            j = j + 1u32
+        }
+    }
+}
+
+pub fn ShowcaseState.step_divers_tick(mut s: ShowcaseState) needs { BoilC } {
+    if !s.world.is_valid() { return }
+    let _ = s.world.step(DIVERS_DT, 1u32)
+    s.divers_ticks = s.divers_ticks + 1u64
+
+    let t = s.world.telemetry()
+    s.telemetry = t
+    let ms = t.step_time_us / 1000.0
+    s.divers_step_sum_ms = s.divers_step_sum_ms + ms
+    if ms > s.divers_peak_step_ms { s.divers_peak_step_ms = ms }
+    s.divers_step_ms = if s.divers_ticks == 1u64 { ms } else { s.divers_step_ms * 0.85 + ms * 0.15 }
+    let us_f = t.step_time_us.to_f32()
+    s.step_history.push(us_f)
+    if us_f > s.stress_peak_us { s.stress_peak_us = us_f }
+    if s.step_history.len() > 80u64 {
+        let trimmed: Vec<f32> = Vec.new()
+        let hi: u64 = 1u64
+        while hi < s.step_history.len() { trimmed.push(s.step_history[hi]); hi = hi + 1u64 }
+        s.step_history = move trimmed
+    }
+
+    // Age crater/splash visual flashes
+    let mi: u64 = 0u64
+    while mi < s.divers_markers.len() {
+        let m = s.divers_markers[mi]
+        if m.age < 240u32 {
+            s.divers_markers[mi] = CraterMarker { x: m.x, y: m.y, radius: m.radius, age: m.age + 1u32, is_water: m.is_water }
+        }
+        mi = mi + 1u64
+    }
+
+    // Update each active modular diver & detect high-speed headland craters / sea splashes
+    let live_now: u32 = 0u32
+    let terrain_dirty = false
+    let ci: u64 = 0u64
+    while ci < s.divers_crafts.len() {
+        if s.divers_crafts[ci].alive {
+            let core_h = s.divers_crafts[ci].core
+            let pose = s.world.pose(core_h)
+            if !is_finite_pose(pose) {
+                s.stress_finite_ok = false
+                s.divers_crafts[ci].alive = false
+            } else {
+                let wx = world_pos_x(pose.position)
+                let wy = world_pos_y(pose.position)
+                let wz = world_pos_z(pose.position)
+                let vel = s.world.velocity(core_h)
+                let spd = std.f64.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
+                if spd > s.divers_max_speed && spd < 1000.0 { s.divers_max_speed = spd }
+
+                let prev_spd = s.divers_crafts[ci].prev_spd
+                let prev_y = s.divers_crafts[ci].prev_y
+                s.divers_crafts[ci].x = wx
+                s.divers_crafts[ci].y = wy
+                s.divers_crafts[ci].z = wz
+                s.divers_crafts[ci].vx = vel.x
+                s.divers_crafts[ci].vy = vel.y
+                s.divers_crafts[ci].angle_z = quat_z_angle(pose.rotation)
+                s.divers_crafts[ci].prev_y = wy
+                s.divers_crafts[ci].prev_spd = spd
+                s.divers_crafts[ci].age_ticks = s.divers_crafts[ci].age_ticks + 1u32
+                s.divers_crafts[ci].trail.push(OrbitPt { x: wx.to_f32(), y: wy.to_f32() })
+                if s.divers_crafts[ci].trail.len() > 22u64 {
+                    let tr: Vec<OrbitPt> = Vec.new()
+                    let ti: u64 = 1u64
+                    while ti < s.divers_crafts[ci].trail.len() { tr.push(s.divers_crafts[ci].trail[ti]); ti = ti + 1u64 }
+                    s.divers_crafts[ci].trail = move tr
+                }
+
+                let in_terrain = wx >= DIVERS_TERRAIN_OX && wx <= DIVERS_TERRAIN_OX + (DIVERS_TERRAIN_W - 1u32).to_f64() * DIVERS_CELL_XZ.to_f64()
+                let gh = if in_terrain { s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(wx, 0.0, wz)) } else { -20.0 }
+                let over_sea = !in_terrain || gh <= 0.1 || wx >= 31.5
+                let hit_land = !over_sea && ((wy <= gh + 3.2) || (wy <= gh + 9.0 && prev_spd - spd > 40.0) || (prev_y > gh && wy <= gh + 4.0))
+                let hit_sea = over_sea && ((wy <= 1.2) || (prev_y > 0.0 && wy <= 2.0))
+                let out_of_bounds = wx < -190.0 || wx > 190.0 || wy < -40.0
+
+                if hit_land {
+                    let impact_spd = if prev_spd > spd { prev_spd } else { spd }
+                    let ke_raw = 0.5 * 800.0 * impact_spd * impact_spd
+                    let ke_clamped = if ke_raw > 5.0e7 { 5.0e7 } else if ke_raw < 2.0e6 { 2.0e6 } else { ke_raw }
+                    let fp_r = (6.5 + (impact_spd / 400.0) * 3.5).to_f32()
+                    let imp_pt = BoilWorldPos.local(wx, gh, wz)
+                    let rep = s.world.apply_terrain_crater(s.terrain, imp_pt, ke_clamped.to_f32(), fp_r)
+                    let marker_r = if rep.deformed && rep.radius > fp_r { rep.radius } else { fp_r }
+                    if rep.deformed {
+                        s.divers_craters = s.divers_craters + 1u32
+                        s.divers_terrain_rev_cur = rep.new_revision
+                        terrain_dirty = true
+                    }
+                    s.divers_markers.push(CraterMarker { x: wx.to_f32(), y: gh.to_f32(), radius: marker_r, age: 0u32, is_water: false })
+                    s.divers_crashes = s.divers_crashes + 1u32
+
+                    // Destroy intact modular craft joints & bodies, then shatter into 56 loose debris shards!
+                    let dc = s.divers_crafts[ci]
+                    let _ = s.world.destroy_joint(dc.j_nose)
+                    let _ = s.world.destroy_joint(dc.j_booster)
+                    let _ = s.world.destroy_body(dc.core)
+                    let _ = s.world.destroy_body(dc.nose)
+                    let _ = s.world.destroy_body(dc.booster)
+                    s.divers_crafts[ci].alive = false
+                    s.shatter_diver(wx, gh, wz, vel.x, vel.y, false)
+                } else if hit_sea {
+                    s.divers_crashes = s.divers_crashes + 1u32
+                    s.divers_splashes = s.divers_splashes + 1u32
+                    s.divers_markers.push(CraterMarker { x: wx.to_f32(), y: 0.0, radius: 7.5, age: 0u32, is_water: true })
+                    let dc = s.divers_crafts[ci]
+                    let _ = s.world.destroy_joint(dc.j_nose)
+                    let _ = s.world.destroy_joint(dc.j_booster)
+                    let _ = s.world.destroy_body(dc.core)
+                    let _ = s.world.destroy_body(dc.nose)
+                    let _ = s.world.destroy_body(dc.booster)
+                    s.divers_crafts[ci].alive = false
+                    s.shatter_diver(wx, 0.5, wz, vel.x, vel.y, true)
+                } else if out_of_bounds {
+                    let dc = s.divers_crafts[ci]
+                    let _ = s.world.destroy_joint(dc.j_nose)
+                    let _ = s.world.destroy_joint(dc.j_booster)
+                    let _ = s.world.destroy_body(dc.core)
+                    let _ = s.world.destroy_body(dc.nose)
+                    let _ = s.world.destroy_body(dc.booster)
+                    s.divers_crafts[ci].alive = false
+                } else {
+                    live_now = live_now + 1u32
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    s.divers_live = live_now
+
+    // Deterministic replacement schedule: maintain up to 12 live/scheduled divers on 18-tick cadence.
+    if s.divers_live < DIVERS_SCHEDULE_TARGET && (s.divers_ticks % 18u64) == 0u64 && s.divers_debris_count < DIVERS_MAX_DEBRIS {
+        s.spawn_one_diver(false)
+    }
+
+    if terrain_dirty || (s.divers_ticks % 4u64) == 0u64 {
+        s.sample_divers_terrain()
+    }
+    if (s.divers_ticks % 2u64) == 0u64 {
+        s.sample_divers_water()
+    }
+    s.divers_total_bodies = s.world.body_count()
+    s.divers_active_bodies = s.world.active_body_count()
+}
+
+pub fn ShowcaseState.sample_divers_terrain(mut s: ShowcaseState) needs { BoilC } {
+    s.divers_terrain_profile.clear()
+    if !BoilHandle.is_valid(s.terrain) { return }
+    let i: u32 = 0u32
+    while i < DIVERS_TERRAIN_W {
+        let wx = DIVERS_TERRAIN_OX + i.to_f64() * DIVERS_CELL_XZ.to_f64()
+        let h = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(wx, 0.0, 0.0))
+        s.divers_terrain_profile.push(h.to_f32())
+        i = i + 1u32
+    }
+    s.divers_terrain_rev_cur = s.world.terrain_revision(s.terrain)
+}
+
+pub fn ShowcaseState.sample_divers_water(mut s: ShowcaseState) needs { BoilC } {
+    s.divers_water_surface.clear()
+    if !BoilHandle.is_valid(s.water) { return }
+    let peak = s.divers_water_peak_eta
+    let span = DIVERS_WATER_DX.to_f64() * DIVERS_WATER_CELL.to_f64()
+    let x_start = DIVERS_WATER_OX - span * 0.5 + 1.0
+    let x_step = (span - 2.0) / 55.0
+    let i: i64 = 0i64
+    while i < 56i64 {
+        let wx = x_start + i.to_f64() * x_step
+        let smp = s.world.sample_water(s.water, BoilWorldPos.local(wx, -0.5, 0.0))
+        let ey = smp.surface_y
+        s.divers_water_surface.push(ey)
+        let ae = std.f32.abs(ey)
+        if ae > peak { peak = ae }
+        i = i + 1i64
+    }
+    s.divers_water_peak_eta = peak
+}
+
+pub fn ShowcaseState.sync_divers_visuals(mut s: ShowcaseState) needs { BoilC } {
+    // Sync terrain/water and verify all debris + diver bodies are finite.
+    s.divers_total_bodies = s.world.body_count()
+    s.divers_active_bodies = s.world.active_body_count()
+    s.sample_divers_terrain()
+    s.sample_divers_water()
+    s.divers_air_rho = s.world.sample_air(BoilWorldPos.local(0.0, 120.0, 0.0)).density
+}

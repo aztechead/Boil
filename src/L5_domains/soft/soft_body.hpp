@@ -114,6 +114,7 @@ public:
 		uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3, float compliance = 0.0f) noexcept;
 	[[nodiscard]] Result<void> add_pin(const PinConstraint &pin) noexcept;
 	void refresh_pin_slots(const matter::BodyStore &bodies) noexcept;
+	uint32_t prune_dead_pins(const matter::BodyStore &bodies) noexcept;
 	[[nodiscard]] Result<void> add_triangle(uint32_t v0, uint32_t v1, uint32_t v2) noexcept;
 	[[nodiscard]] Result<void> add_sphere_collider(math::SimdVec3 center, float radius) noexcept;
 	void clear_sphere_colliders() noexcept;
@@ -189,7 +190,7 @@ private:
 	void solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_dt_sq, bool first_iter) noexcept;
 	void solve_bends_cpu(float inv_dt_sq) noexcept;
 	void solve_volumes_cpu(float inv_dt_sq) noexcept;
-	void accumulate_face_forces_cpu() noexcept;
+	[[nodiscard]] ErrorCode accumulate_face_forces_cpu(float dt_sub) noexcept;
 
 	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
 	core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;

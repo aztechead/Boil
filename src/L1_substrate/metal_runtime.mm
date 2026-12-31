@@ -104,6 +104,7 @@ struct MetalRuntime::Impl {
 	std::vector<uint8_t> deferred_push_bytes;
 	std::vector<uint32_t> deferred_bind_offsets;
 	std::vector<uint32_t> deferred_push_offsets;
+	std::vector<uint32_t> deferred_seen_buffers;
 
 	void clear_deferred() noexcept {
 		deferred_descs.clear();
@@ -111,6 +112,22 @@ struct MetalRuntime::Impl {
 		deferred_push_bytes.clear();
 		deferred_bind_offsets.clear();
 		deferred_push_offsets.clear();
+		deferred_seen_buffers.clear();
+	}
+
+	[[nodiscard]] bool deferred_uses_buffer(uint32_t buf_id) const noexcept {
+		for (uint32_t seen : deferred_seen_buffers) {
+			if (seen == buf_id) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void deferred_record_buffer(uint32_t buf_id) noexcept {
+		if (!deferred_uses_buffer(buf_id)) {
+			deferred_seen_buffers.push_back(buf_id);
+		}
 	}
 
 	~Impl() noexcept {
@@ -661,6 +678,9 @@ uint64_t MetalRuntime::buffer_size(BufferHandle handle) const noexcept {
 }
 
 void MetalRuntime::begin_deferred_batch() noexcept {
+	if (!m_impl->deferred_active) {
+		m_impl->clear_deferred();
+	}
 	m_impl->deferred_active = true;
 }
 
@@ -710,12 +730,30 @@ Result<void> MetalRuntime::dispatch_batch_sync(
 		}
 		if (m_impl->deferred_active) {
 			const size_t base_desc = m_impl->deferred_descs.size();
+			bool overlaps_prior = false;
+			if (base_desc > 0u) {
+				// Any pass from pass 0 up to the first intra-batch barrier can race prior queued passes.
+				for (uint32_t k = 0u; k < count && !overlaps_prior; ++k) {
+					if (k > 0u && descs[k].barrier_before) {
+						break;
+					}
+					for (uint32_t b = 0u; b < descs[k].buffer_count; ++b) {
+						if (m_impl->deferred_uses_buffer(descs[k].buffers[b].buffer.id)) {
+							overlaps_prior = true;
+							break;
+						}
+					}
+				}
+			}
 			for (uint32_t i = 0u; i < count; ++i) {
 				DispatchDesc copy = descs[i];
-				if (i == 0u && base_desc > 0u) { copy.barrier_before = false; }
+				if (i == 0u && base_desc > 0u) { copy.barrier_before = overlaps_prior; }
 				const uint32_t b_off = static_cast<uint32_t>(m_impl->deferred_bindings.size());
 				if (copy.buffer_count > 0u) {
 					m_impl->deferred_bindings.insert(m_impl->deferred_bindings.end(), copy.buffers, copy.buffers + copy.buffer_count);
+					for (uint32_t b = 0u; b < copy.buffer_count; ++b) {
+						m_impl->deferred_record_buffer(copy.buffers[b].buffer.id);
+					}
 				}
 				const uint32_t p_off = static_cast<uint32_t>(m_impl->deferred_push_bytes.size());
 				if (copy.push_size > 0u) {

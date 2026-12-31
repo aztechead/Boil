@@ -61,8 +61,9 @@ void SoftBodySim::release_gpu_buffers() noexcept {
 void SoftBodySim::sync_from_gpu_slow() const noexcept {
 	if (!m_gpu_dirty_cpu) return;
 	if (m_gpu.runtime != nullptr && m_gpu.pos_x.is_valid() && vertex_count() > 0u) {
-		const std::size_t nb = static_cast<std::size_t>(vertex_count()) * sizeof(float);
 		auto *rt = m_gpu.runtime;
+		if (rt->is_deferred_batch_active() && !rt->flush_deferred_batch().ok()) return;
+		const std::size_t nb = static_cast<std::size_t>(vertex_count()) * sizeof(float);
 		std::memcpy(m_pos_x.data(), rt->buffer_contents(m_gpu.pos_x), nb);
 		std::memcpy(m_pos_y.data(), rt->buffer_contents(m_gpu.pos_y), nb);
 		std::memcpy(m_pos_z.data(), rt->buffer_contents(m_gpu.pos_z), nb);

@@ -19,6 +19,26 @@ namespace {
 	return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w);
 }
 
+[[nodiscard]] bool segment_intersects_aabb(
+	const math::SimdDVec3 &a, const math::SimdDVec3 &b,
+	const math::SimdDVec3 &bmin, const math::SimdDVec3 &bmax) noexcept {
+	const math::SimdDVec3 d = b - a;
+	double t0 = 0.0, t1 = 1.0;
+	const double av[3] = {a.x(), a.y(), a.z()}, dv[3] = {d.x(), d.y(), d.z()};
+	const double lo[3] = {bmin.x(), bmin.y(), bmin.z()}, hi[3] = {bmax.x(), bmax.y(), bmax.z()};
+	for (int i = 0; i < 3; ++i) {
+		if (std::abs(dv[i]) <= 1.0e-12) {
+			if (av[i] < lo[i] || av[i] > hi[i]) return false;
+			continue;
+		}
+		double ta = (lo[i] - av[i]) / dv[i], tb = (hi[i] - av[i]) / dv[i];
+		if (ta > tb) std::swap(ta, tb);
+		t0 = std::max(t0, ta); t1 = std::min(t1, tb);
+		if (t0 > t1) return false;
+	}
+	return true;
+}
+
 void cleanup_ragdoll_resources(WorldCore &core, std::span<const ConstraintHandle> joints, const actors::RagdollRig &rig) noexcept {
 	for (const ConstraintHandle jh : joints) if (jh.is_valid()) (void)core_destroy_joint(core, jh);
 	for (const BodyHandle bh : rig.bone_bodies()) if (bh.is_valid()) (void)core_destroy_body(core, bh);
@@ -231,7 +251,9 @@ bool core_destroy_hair(WorldCore &core, HairHandle hair) noexcept {
 
 Result<CharacterHandle> core_create_character(WorldCore &core, const CharacterDesc &desc) noexcept {
 	if (!std::isfinite(desc.half_height) || desc.half_height < 0.0f || !std::isfinite(desc.radius) || desc.radius <= 0.0f ||
-	    !std::isfinite(desc.mass) || desc.mass <= 0.0f || !is_finite3f(desc.up)) return ErrorCode::InvalidArgument;
+	    !std::isfinite(desc.mass) || desc.mass <= 0.0f || !std::isfinite(desc.max_slope_rad) || desc.max_slope_rad <= 0.0f ||
+	    desc.max_slope_rad >= 1.5707964f || !std::isfinite(desc.max_step_height) || desc.max_step_height < 0.0f ||
+	    !std::isfinite(desc.push_strength) || desc.push_strength < 0.0f || !is_finite3f(desc.up)) return ErrorCode::InvalidArgument;
 	const math::SimdVec3 up_v = to_vec3(desc.up);
 	const matter::SpacePos pos = to_space_pos(desc.position);
 	if (up_v.length_sq() <= 1.0e-12f || !pos.is_finite()) return ErrorCode::InvalidArgument;
@@ -460,14 +482,25 @@ Result<ShapeHandle> core_create_compound(WorldCore &core, std::span<const Compou
 Result<TerrainHandle> core_create_terrain(WorldCore &core, const TerrainDesc &desc) noexcept {
 	if (desc.width < 2u || desc.height < 2u || !is_finite3f(desc.cell_scale) ||
 	    desc.cell_scale.x <= 0.0f || desc.cell_scale.y <= 0.0f || desc.cell_scale.z <= 0.0f ||
-	    !core.materials.is_valid(desc.material)) return ErrorCode::InvalidArgument;
+	    !to_space_pos(desc.origin).is_finite() || !std::isfinite(desc.crater_energy_threshold_j) ||
+	    desc.crater_energy_threshold_j < 0.0f || !core.materials.is_valid(desc.material)) return ErrorCode::InvalidArgument;
 	auto hf_res = geom::HeightFieldGrid::create(desc.width, desc.height, math::SimdVec3::zero(), to_vec3(desc.cell_scale), 0.0f, desc.material);
 	if (!hf_res.ok()) return hf_res.error();
 	geom::HeightFieldGrid &hf = hf_res.value();
+	float min_h = 0.0f, max_h = 0.0f;
 	if (desc.initial_heights != nullptr) {
-		for (uint32_t gy = 0u; gy < desc.height; ++gy)
-			for (uint32_t gx = 0u; gx < desc.width; ++gx)
-				hf.set_height(gx, gy, desc.initial_heights[static_cast<std::size_t>(gy) * desc.width + gx]);
+		min_h = 1.0e30f; max_h = -1.0e30f;
+		for (uint32_t gy = 0u; gy < desc.height; ++gy) {
+			for (uint32_t gx = 0u; gx < desc.width; ++gx) {
+				const float h = desc.initial_heights[static_cast<std::size_t>(gy) * desc.width + gx];
+				hf.set_height(gx, gy, h);
+				if (std::isfinite(h)) {
+					const float wy = h * desc.cell_scale.y;
+					min_h = std::min(min_h, wy); max_h = std::max(max_h, wy);
+				}
+			}
+		}
+		if (min_h > max_h) { min_h = 0.0f; max_h = 0.0f; }
 		(void)hf.commit_dirty_tiles();
 	}
 	auto hf_shape_res = core.shapes.add_heightfield(std::move(hf));
@@ -477,8 +510,14 @@ Result<TerrainHandle> core_create_terrain(WorldCore &core, const TerrainDesc &de
 	uint32_t sdf_payload = kInvalidIndex;
 	if (desc.attach_sdf_layer) {
 		if (!std::isfinite(desc.sdf_voxel_size) || desc.sdf_voxel_size <= 0.0f) { (void)core.shapes.remove(hf_shape); return ErrorCode::InvalidArgument; }
-		auto sdf_res = geom::SdfVolume::create(desc.sdf_voxel_size, -desc.sdf_voxel_size * 4.0f, math::SimdVec3::zero(), desc.material);
+		const float band = desc.sdf_voxel_size * 4.0f;
+		auto sdf_res = geom::SdfVolume::create(desc.sdf_voxel_size, band, math::SimdVec3::zero(), desc.material);
 		if (!sdf_res.ok()) { (void)core.shapes.remove(hf_shape); return sdf_res.error(); }
+		const float ext_x = static_cast<float>(desc.width - 1u) * desc.cell_scale.x;
+		const float ext_z = static_cast<float>(desc.height - 1u) * desc.cell_scale.z;
+		sdf_res.value().set_domain_bounds(geom::LocalBounds{
+			math::SimdVec3(0.0f, min_h - 64.0f, 0.0f),
+			math::SimdVec3(ext_x, max_h, ext_z)});
 		auto sr = core.shapes.add_sdf_volume(std::move(sdf_res.value()));
 		if (!sr.ok()) { (void)core.shapes.remove(hf_shape); return sr.error(); }
 		sdf_shape = sr.value(); sdf_payload = core.shapes.find(sdf_shape)->payload_index;
@@ -513,17 +552,30 @@ Result<CraterReport> core_apply_terrain_crater(
 	WorldCore &core, TerrainHandle terrain, const WorldPos &world_point, float kinetic_energy_j, float footprint_radius) noexcept {
 	TerrainEntry *entry = core.terrains.find(terrain);
 	if (entry == nullptr) return ErrorCode::InvalidHandle;
+	const matter::SpacePos wp = to_space_pos(world_point);
+	if (!wp.is_finite() || !std::isfinite(kinetic_energy_j) || kinetic_energy_j < 0.0f ||
+	    !std::isfinite(footprint_radius) || footprint_radius < 0.0f) return ErrorCode::InvalidArgument;
 	if (!entry->deformable) return CraterReport{};
 	rebind_terrain_entry(core, terrain, *entry);
-	const matter::SpacePos wp = to_space_pos(world_point);
 	const uint32_t t_slot = core.bodies.slot_of(entry->body);
 	matter::ImpactEvent ev{wp, math::SimdVec3::unit_y(), 0.0f, kinetic_energy_j, footprint_radius, kInvalidIndex, t_slot, entry->material};
 	core.scratch_dirty_terrain.clear();
 	const terrain::CraterResult res = entry->terrain.apply_impact(ev, &core.scratch_dirty_terrain);
 	if (res.deformed) {
 		core.manifold_cache.invalidate_slot(t_slot);
-		core.shapes.refresh_bounds(entry->shape); sync_single_body_bounds(core, t_slot); core.broadphase.optimize();
+		core.shapes.refresh_bounds(entry->shape); sync_single_body_bounds(core, t_slot);
 		const double r = std::max(res.radius, footprint_radius), d = std::max(res.depth, res.radius);
+		if (entry->sdf_shape.is_valid() && entry->sdf_payload != kInvalidIndex) {
+			const terrain::SdfCarveResult sdf_res = entry->terrain.carve_crater_sdf_world(wp, static_cast<float>(r));
+			if (sdf_res.carved) {
+				core.shapes.refresh_bounds(entry->sdf_shape);
+				if (entry->sdf_body.is_valid()) {
+					const uint32_t sdf_slot = core.bodies.slot_of(entry->sdf_body);
+					core.manifold_cache.invalidate_slot(sdf_slot); sync_single_body_bounds(core, sdf_slot);
+				}
+			}
+		}
+		core.broadphase.optimize();
 		wake_dynamic_in_bounds(core, spatial::SpaceBounds{wp, math::SimdDVec3(r, d, r)}, 0.25);
 	}
 	return CraterReport{res.deformed, res.radius, res.depth, res.excavated_volume, res.rim_deposited_volume, res.dirty_tiles, res.new_revision};
@@ -537,40 +589,92 @@ Result<double> core_carve_terrain_tunnel(
 	const matter::SpacePos s_pos = to_space_pos(start), e_pos = to_space_pos(end);
 	if (!s_pos.is_finite() || !e_pos.is_finite() || !std::isfinite(radius) || radius <= 0.0f) return ErrorCode::InvalidArgument;
 	rebind_terrain_entry(core, terrain, *entry);
+	geom::SdfVolume *sdf = core.shapes.sdf_mut(entry->sdf_payload);
+	geom::HeightFieldGrid *hf = core.shapes.heightfield_mut(entry->hf_payload);
+	if (sdf == nullptr || !sdf->is_initialized()) return ErrorCode::InvalidState;
+	if (sdf->background_value() > 0.0f) {
+		const math::SimdVec3 a = (s_pos - entry->origin).to_vec3f(), b = (e_pos - entry->origin).to_vec3f();
+		const float bw = static_cast<float>(geom::SdfVolume::kBrickSize) * sdf->voxel_size(), pad = std::max(bw, 1.0f);
+		const float ext_x = hf ? (static_cast<float>(hf->width() - 1u) * hf->cell_scale().x()) : 0.0f;
+		const float ext_z = hf ? (static_cast<float>(hf->height() - 1u) * hf->cell_scale().z()) : 0.0f;
+		const geom::LocalBounds hf_b = hf ? hf->bounds() : geom::LocalBounds::empty();
+		const float hf_max_y = hf_b.is_valid() ? hf_b.max.y() : 0.0f;
+		const bool above = std::max(a.y(), b.y()) > hf_max_y;
+		math::SimdVec3 rmin = math::SimdVec3::min(a, b) - math::SimdVec3::splat(radius + pad);
+		math::SimdVec3 rmax = math::SimdVec3::max(a, b) + math::SimdVec3::splat(radius + pad);
+		if (hf != nullptr) {
+			rmin = math::SimdVec3(std::max(rmin.x(), 0.0f), rmin.y(), std::max(rmin.z(), 0.0f));
+			rmax = math::SimdVec3(std::min(rmax.x(), ext_x), above ? rmax.y() : std::min(rmax.y(), hf_max_y), std::min(rmax.z(), ext_z));
+		}
+		if (rmin.x() < rmax.x() && rmin.y() < rmax.y() && rmin.z() < rmax.z()) {
+			const geom::BrickCoord bmin = sdf->world_to_brick(rmin + math::SimdVec3::splat(1.0e-4f));
+			const geom::BrickCoord bmax = sdf->world_to_brick(rmax - math::SimdVec3::splat(1.0e-4f));
+			const int64_t nx = int64_t{bmax.x} - bmin.x + 1, ny = int64_t{bmax.y} - bmin.y + 1, nz = int64_t{bmax.z} - bmin.z + 1;
+			if (nx > 0 && ny > 0 && nz > 0 && nx * ny * nz <= 65536) {
+				const geom::LocalBounds pa = sdf->active_bounds();
+				const bool hp = pa.is_valid();
+				const geom::BrickCoord pmin = hp ? sdf->world_to_brick(pa.min + math::SimdVec3::splat(1.0e-4f)) : geom::BrickCoord{};
+				const geom::BrickCoord pmax = hp ? sdf->world_to_brick(pa.max - math::SimdVec3::splat(1.0e-4f)) : geom::BrickCoord{};
+				if (sdf->has_domain_bounds()) {
+					geom::LocalBounds nd = sdf->domain_bounds();
+					const float by0 = static_cast<float>(bmin.y) * bw;
+					const float ty1 = above ? std::max(nd.max.y(), static_cast<float>(bmax.y + 1) * bw) : nd.max.y();
+					nd.min = math::SimdVec3(nd.min.x(), std::min(nd.min.y(), by0), nd.min.z());
+					nd.max = math::SimdVec3(nd.max.x(), ty1, nd.max.z());
+					sdf->set_domain_bounds(nd);
+				}
+				for (int32_t bz = bmin.z; bz <= bmax.z; ++bz)
+					for (int32_t by = bmin.y; by <= bmax.y; ++by)
+						for (int32_t bx = bmin.x; bx <= bmax.x; ++bx)
+							if (!(hp && bx >= pmin.x && bx <= pmax.x && by >= pmin.y && by <= pmax.y && bz >= pmin.z && bz <= pmax.z))
+								(void)sdf->set_brick_state(geom::BrickCoord{bx, by, bz}, geom::OccupancyState::Solid);
+			}
+		}
+	}
 	const terrain::SdfCarveResult res = entry->terrain.carve_tunnel_sdf_world(s_pos, e_pos, radius);
 	if (res.carved) {
 		core.shapes.refresh_bounds(entry->sdf_shape);
-		if (entry->sdf_body.is_valid()) sync_single_body_bounds(core, core.bodies.slot_of(entry->sdf_body));
-		if (geom::HeightFieldGrid *hf = core.shapes.heightfield_mut(entry->hf_payload)) {
+		const uint32_t t_slot = core.bodies.slot_of(entry->body);
+		if (entry->sdf_body.is_valid()) {
+			const uint32_t sdf_slot = core.bodies.slot_of(entry->sdf_body);
+			core.manifold_cache.invalidate_slot(sdf_slot); sync_single_body_bounds(core, sdf_slot);
+		}
+		if (hf != nullptr) {
 			const math::SimdDVec3 ra = s_pos - entry->origin, rb = e_pos - entry->origin, seg = rb - ra;
 			const math::SimdVec3 cs = hf->cell_scale();
-			const double sx = cs.x(), sy = cs.y(), sz = cs.z(), rd = radius, r_sq = rd * rd, seg_l2 = seg.length_sq();
-			const int32_t mgx = static_cast<int32_t>(hf->width() - 1u), mgy = static_cast<int32_t>(hf->height() - 1u);
-			const int32_t gx0 = std::clamp(static_cast<int32_t>(std::floor((std::min(ra.x(), rb.x()) - rd) / sx)), 0, mgx);
-			const int32_t gx1 = std::clamp(static_cast<int32_t>(std::ceil((std::max(ra.x(), rb.x()) + rd) / sx)), 0, mgx);
-			const int32_t gy0 = std::clamp(static_cast<int32_t>(std::floor((std::min(ra.z(), rb.z()) - rd) / sz)), 0, mgy);
-			const int32_t gy1 = std::clamp(static_cast<int32_t>(std::ceil((std::max(ra.z(), rb.z()) + rd) / sz)), 0, mgy);
+			const double sx = cs.x(), sy = cs.y(), sz = cs.z(), rd = radius, seg_l2 = seg.length_sq();
+			auto clamp_cell = [](double v, int32_t hi) noexcept -> int32_t {
+				return static_cast<int32_t>(std::clamp(std::floor(v), 0.0, static_cast<double>(hi)));
+			};
+			const int32_t cx_max = static_cast<int32_t>(hf->width() - 2u), cy_max = static_cast<int32_t>(hf->height() - 2u);
+			const int32_t gx0 = clamp_cell((std::min(ra.x(), rb.x()) - rd) / sx, cx_max);
+			const int32_t gx1 = clamp_cell((std::max(ra.x(), rb.x()) + rd) / sx, cx_max);
+			const int32_t gy0 = clamp_cell((std::min(ra.z(), rb.z()) - rd) / sz, cy_max);
+			const int32_t gy1 = clamp_cell((std::max(ra.z(), rb.z()) + rd) / sz, cy_max);
 			bool punched = false;
 			for (int32_t gy = gy0; gy <= gy1; ++gy) {
 				for (int32_t gx = gx0; gx <= gx1; ++gx) {
-					const float h = hf->height_at(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy));
-					if (!std::isfinite(h)) continue;
-					const math::SimdDVec3 p(gx * sx, h * sy, gy * sz);
-					const double t = (seg_l2 > 1.0e-12) ? std::clamp(math::SimdDVec3::dot(p - ra, seg) / seg_l2, 0.0, 1.0) : 0.0;
+					const uint32_t ux = static_cast<uint32_t>(gx), uy = static_cast<uint32_t>(gy);
+					const float h00 = hf->height_at(ux, uy), h10 = hf->height_at(ux + 1u, uy);
+					const float h01 = hf->height_at(ux, uy + 1u), h11 = hf->height_at(ux + 1u, uy + 1u);
+					if (!std::isfinite(h00) || !std::isfinite(h10) || !std::isfinite(h01) || !std::isfinite(h11)) continue;
+					const double h_lo = static_cast<double>(std::min(std::min(h00, h10), std::min(h01, h11))) * sy;
+					const double h_hi = static_cast<double>(std::max(std::max(h00, h10), std::max(h01, h11))) * sy;
+					const math::SimdDVec3 bmin(gx * sx - rd, h_lo - rd, gy * sz - rd);
+					const math::SimdDVec3 bmax((gx + 1) * sx + rd, h_hi + rd, (gy + 1) * sz + rd);
+					if (!segment_intersects_aabb(ra, rb, bmin, bmax)) continue;
+					const math::SimdDVec3 cc((gx + 0.5) * sx, 0.5 * (h_lo + h_hi), (gy + 0.5) * sz);
+					const double t = (seg_l2 > 1.0e-12) ? std::clamp(math::SimdDVec3::dot(cc - ra, seg) / seg_l2, 0.0, 1.0) : 0.0;
 					const math::SimdDVec3 q = ra + seg * t;
-					const double dx = p.x() - q.x(), dz = p.z() - q.z();
-					if (dx * dx + dz * dz <= r_sq && std::abs(p.y() - q.y()) <= rd) {
-						hf->set_hole(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy));
-						punched = true;
-					}
+					const uint32_t bx = (std::abs(q.x() - (gx + 1) * sx) < std::abs(q.x() - gx * sx)) ? (ux + 1u) : ux;
+					const uint32_t by = (std::abs(q.z() - (gy + 1) * sz) < std::abs(q.z() - gy * sz)) ? (uy + 1u) : uy;
+					hf->set_hole(bx, by);
+					punched = true;
 				}
 			}
-			if (punched) {
-				(void)hf->commit_dirty_tiles(); core.shapes.refresh_bounds(entry->shape);
-				const uint32_t t_slot = core.bodies.slot_of(entry->body);
-				core.manifold_cache.invalidate_slot(t_slot); sync_single_body_bounds(core, t_slot);
-			}
+			if (punched) { (void)hf->commit_dirty_tiles(); core.shapes.refresh_bounds(entry->shape); }
 		}
+		core.manifold_cache.invalidate_slot(t_slot); sync_single_body_bounds(core, t_slot);
 		const math::SimdDVec3 d = e_pos - s_pos;
 		core.broadphase.optimize();
 		wake_dynamic_in_bounds(core, spatial::SpaceBounds{s_pos.translated(d * 0.5), d.abs() * 0.5 + math::SimdDVec3::splat(radius)}, 0.25);

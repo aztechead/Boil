@@ -21,10 +21,17 @@ void clear_user_wrenches(WorldCore &core) noexcept;
 void sync_frame_attached_bodies(WorldCore &core) noexcept;
 
 /// Restores user wrenches, updates vehicles on the current substep, couples fluid/aero
-/// wrenches (waking submerged/wind-pushed bodies), adds gravity-gradient torques and
-/// non-inertial fictitious accelerations, advances unattached kinematics, and kicks
-/// dynamic velocities with damping and forces.
+/// wrenches (masking air drag on submerged bodies and waking non-submerged wind-pushed bodies),
+/// wakes sleeping dynamics overlapping moving kinematics/frames, adds gravity-gradient torques,
+/// and kicks dynamic velocities with damping and forces in true inertial world space.
 void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept;
+
+/// Advances unattached kinematic poses and rotations once after solve and CCD complete.
+/// Skips position advancement for slots already handled by swept CCD (`ccd_handled[slot] != 0`).
+void advance_unattached_kinematics_post_ccd(
+	WorldCore &core,
+	double dt_sub,
+	std::span<const uint8_t> ccd_handled) noexcept;
 
 /// Integrates orientation and angular velocity over `dt_sub` using an FP64 midpoint step
 /// that conserves world-space angular momentum L = R I R^T w when all 3 rotational DOFs are free.

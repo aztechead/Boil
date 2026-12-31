@@ -21,17 +21,17 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
     s.air_sea = s.world.sample_air(BoilWorldPos.local(0.0, 0.0, 0.0))
     s.air_scale_h = s.world.sample_air(BoilWorldPos.local(0.0, 8500.0, 0.0))
     s.air_orbit = s.world.sample_air(BoilWorldPos.local(0.0, 200000.0, 0.0))
+    s.air_curve.clear()
+    let ai: i64 = 0i64
+    while ai <= 28i64 {
+        let alt = (ai.to_f64() / 28.0) * 200000.0
+        s.air_curve.push(s.world.sample_air(BoilWorldPos.local(0.0, alt, 0.0)).density)
+        ai = ai + 1i64
+    }
     s.probe_alt_m = 200000.0
     s.air_probe = s.world.sample_air(BoilWorldPos.local(0.0, s.probe_alt_m, 0.0))
 
-    // Exercise frame_create, tapered shapes & convex hull at 10^15 m (CELL_1E15)!
-    let ship_frame = s.world.create_frame(
-        BoilHandle.invalid(),
-        BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, 0.0, 0.0),
-        vec3d(30000.0, 0.0, 0.0),
-    )
-    let _ = ship_frame
-
+    // Exercise tapered shapes & convex hull at 10^15 m (CELL_1E15)!
     let pod_sh_a = BoilHandle.invalid()
     let pod_sh_b = BoilHandle.invalid()
     let _ = BoilC.shape_create_tapered_capsule(s.world.handle, 2.2, 2.0, 3.2, mut pod_sh_a)
@@ -55,6 +55,7 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
 
     s.bodies.push(SceneBody { handle: s.ship_pod_a, kind: .ShipPod, half_w: 3.2, half_h: 2.2, x: 1.0e15, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15, init_y: 0.0 })
     s.bodies.push(SceneBody { handle: s.ship_pod_b, kind: .ShipPod, half_w: 2.5, half_h: 1.8, x: 1.0e15 + 8.0, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15 + 8.0, init_y: 0.0 })
+    s.ship_cell_x = CELL_1E15
 
     // Sibling world: visual Keplerian orbit around planetary GravitySource!
     match World.create_ex(s.profile, vec3d(0.0, 0.0, 0.0), false, 64u32) {
@@ -119,15 +120,22 @@ pub fn ShowcaseState.sync_space_orbit(mut s: ShowcaseState) needs { BoilC } {
         }
     }
     if BoilHandle.is_valid(s.ship_pod_a) {
+        let pa = s.world.pose(s.ship_pod_a)
+        s.ship_cell_x = pa.position.cell_x
         s.ship_speed_x = s.world.velocity(s.ship_pod_a).x
     }
 }
 
+pub fn stress_draw_cap() -> u64 { 2500u64 }
+
 pub fn ShowcaseState.setup_stress_bench(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
-    // Containment walls so 1k-5k batch cloud stays dramatically inside the viewport!
-    let _ = s.world.create_box(vec3f(0.5, 14.0, 14.0), BoilWorldPos.local(-16.5, 14.0, 0.0), 0.0, .Static, 0.0, 0.0)
-    let _ = s.world.create_box(vec3f(0.5, 14.0, 14.0), BoilWorldPos.local(16.5, 14.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    // Full box containment (left/right, ceiling, and +-Z walls) so even 5x burst impulses never escape the arena.
+    let _ = s.world.create_box(vec3f(0.5, 13.0, 9.0), BoilWorldPos.local(-16.5, 12.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.5, 13.0, 9.0), BoilWorldPos.local(16.5, 12.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 0.5, 9.0), BoilWorldPos.local(0.0, 24.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 13.0, 0.5), BoilWorldPos.local(0.0, 12.5, -6.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 13.0, 0.5), BoilWorldPos.local(0.0, 12.5, 10.0), 0.0, .Static, 0.0, 0.0)
 
     let target = s.stress_target
     if target < 100u32 { target = 1000u32 }
@@ -173,11 +181,13 @@ pub fn ShowcaseState.setup_stress_bench(mut s: ShowcaseState) needs { BoilC } {
     let i: u32 = 0u32
     while i < s.stress_bodies_spawned {
         let vk = match (i % 3u32) { 0u32 => BodyVisualKind.StressSphere, 1u32 => BodyVisualKind.StressBox, _ => BodyVisualKind.StressCyl }
+        let hw: f32 = match (i % 3u32) { 0u32 => 0.36, 1u32 => 0.32, _ => 0.36 }
+        let hh: f32 = match (i % 3u32) { 0u32 => 0.36, 1u32 => 0.32, _ => 0.34 }
         s.bodies.push(SceneBody {
             handle: out_handles[i.to_u64()],
             kind: vk,
-            half_w: 0.34,
-            half_h: 0.34,
+            half_w: hw,
+            half_h: hh,
             x: descs[i.to_u64()].position.local_x,
             y: descs[i.to_u64()].position.local_y,
             z: descs[i.to_u64()].position.local_z,

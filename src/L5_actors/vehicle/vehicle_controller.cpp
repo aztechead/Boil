@@ -27,7 +27,13 @@ using spatial::SpaceRay;
 using spatial::SpaceRayHit;
 
 constexpr uint32_t kInlineCandidateCap = 128u;
+constexpr uint32_t kInlineWheelHitCap = 16u;
 constexpr double kEps = 1.0e-9;
+constexpr double kMaxSuspCompRate = 10.0; // Caps finite-diff damper spikes across discrete curbs/steps
+
+[[nodiscard]] double sanitize_clamped(float val, double lo, double hi) noexcept {
+	return std::isfinite(val) ? std::clamp(static_cast<double>(val), lo, hi) : 0.0;
+}
 
 struct CandidateScratch {
 	uint32_t inline_slots[kInlineCandidateCap]{};
@@ -153,12 +159,31 @@ struct WheelGroundHit {
 ErrorCode VehicleController::configure(
 	const VehicleConfig &config,
 	std::span<const WheelConfig> wheels) noexcept {
-	if (wheels.empty()) {
+	if (wheels.empty() ||
+	    !config.local_right.is_finite() || !config.local_up.is_finite() || !config.local_forward.is_finite() ||
+	    !std::isfinite(config.max_drive_torque) || config.max_drive_torque < 0.0f ||
+	    !std::isfinite(config.min_slip_speed) || config.min_slip_speed <= 0.0f ||
+	    !std::isfinite(config.lean_max_rad) || config.lean_max_rad < 0.0f ||
+	    !std::isfinite(config.lean_kp) || config.lean_kp < 0.0f ||
+	    !std::isfinite(config.lean_kd) || config.lean_kd < 0.0f) {
 		return ErrorCode::InvalidArgument;
 	}
 	for (const WheelConfig &wc : wheels) {
-		if (wc.wheel_radius <= 0.0f || wc.wheel_inertia <= 0.0f || wc.max_len <= 0.0f ||
-		    wc.min_len < 0.0f || wc.min_len > wc.max_len) {
+		if (!wc.local_attach.is_finite() || !wc.suspension_dir.is_finite() ||
+		    !std::isfinite(wc.min_len) || wc.min_len < 0.0f ||
+		    !std::isfinite(wc.max_len) || wc.max_len <= 0.0f || wc.min_len > wc.max_len ||
+		    !std::isfinite(wc.spring_k) || wc.spring_k < 0.0f ||
+		    !std::isfinite(wc.damper_c) || wc.damper_c < 0.0f ||
+		    !std::isfinite(wc.bump_stop_k) || wc.bump_stop_k < 0.0f ||
+		    !std::isfinite(wc.wheel_radius) || wc.wheel_radius <= 0.0f ||
+		    !std::isfinite(wc.wheel_inertia) || wc.wheel_inertia <= 0.0f ||
+		    !std::isfinite(wc.max_steer_rad) || wc.max_steer_rad < 0.0f ||
+		    !std::isfinite(wc.caster_trail) ||
+		    !std::isfinite(wc.max_brake_torque) || wc.max_brake_torque < 0.0f ||
+		    !std::isfinite(wc.grip_long) || wc.grip_long < 0.0f ||
+		    !std::isfinite(wc.grip_lat) || wc.grip_lat < 0.0f ||
+		    !std::isfinite(wc.long_stiffness) || wc.long_stiffness < 0.0f ||
+		    !std::isfinite(wc.lat_stiffness) || wc.lat_stiffness < 0.0f) {
 			return ErrorCode::InvalidArgument;
 		}
 	}
@@ -198,11 +223,15 @@ double VehicleController::compute_suspension_force(
 	if (current_len >= max_len && compression_rate <= 0.0) {
 		return 0.0;
 	}
+	const double clamped_rate = std::clamp(compression_rate, -kMaxSuspCompRate, kMaxSuspCompRate);
 	const double f_spring = static_cast<double>(cfg.spring_k) * compression;
-	const double f_damper = static_cast<double>(cfg.damper_c) * compression_rate;
-	// Bump stop is strictly compression-only: zero force when current_len >= min_len (GRD-07).
+	const double f_damper = static_cast<double>(cfg.damper_c) * clamped_rate;
+	// Bump stop is strictly compression-only with extra compression damping on bottom-out (GRD-07).
 	const double bump_comp = std::max(0.0, min_len - current_len);
-	const double f_bump = static_cast<double>(cfg.bump_stop_k) * bump_comp;
+	const double f_bump_damp = (bump_comp > 0.0 && clamped_rate > 0.0)
+		? (2.0 * static_cast<double>(cfg.damper_c) * clamped_rate)
+		: 0.0;
+	const double f_bump = static_cast<double>(cfg.bump_stop_k) * bump_comp + f_bump_damp;
 	// Suspension never pulls chassis down on extension (GRD-07).
 	return std::max(0.0, f_spring + f_damper + f_bump);
 }
@@ -255,7 +284,8 @@ void VehicleController::update(
 		return;
 	}
 	const uint32_t cslot = bodies.slot_of(m_config.chassis);
-	if (bodies.motion_types()[cslot] != static_cast<uint8_t>(MotionType::Dynamic)) {
+	const double inv_mass = static_cast<double>(bodies.inv_masses()[cslot]);
+	if (bodies.motion_types()[cslot] != static_cast<uint8_t>(MotionType::Dynamic) || inv_mass <= 0.0) {
 		return;
 	}
 
@@ -263,50 +293,71 @@ void VehicleController::update(
 	const DQuat chassis_rot = bodies.rotations()[cslot];
 	const SimdDVec3 chassis_vel = bodies.linear_velocities()[cslot];
 	const SimdDVec3 chassis_omega = bodies.angular_velocities()[cslot];
+	const SimdDVec3 inv_inertia = SimdDVec3::from_vec3f(bodies.inv_inertia_diags()[cslot]);
 
 	const SimdDVec3 up_local = SimdDVec3::from_vec3f(m_config.local_up);
 	const SimdDVec3 fwd_local = SimdDVec3::from_vec3f(m_config.local_forward);
 	const SimdDVec3 right_local = SimdDVec3::from_vec3f(m_config.local_right);
 	const SimdDVec3 chassis_up_w = chassis_rot.rotate(up_local);
 	const SimdDVec3 chassis_fwd_w = chassis_rot.rotate(fwd_local);
+	const SimdDVec3 world_up = SimdDVec3::unit_y();
 
 	spatial::QueryFilter filter = m_config.query_filter;
 	filter.ignore_body = m_config.chassis;
 
-	const double throttle = std::clamp(static_cast<double>(m_input.throttle), -1.0, 1.0);
-	const double brake_in = std::clamp(static_cast<double>(m_input.brake), 0.0, 1.0);
-	const double handbrake_in = std::clamp(static_cast<double>(m_input.handbrake), 0.0, 1.0);
-	const double steer_in = std::clamp(static_cast<double>(m_input.steer), -1.0, 1.0);
+	const double throttle = sanitize_clamped(m_input.throttle, -1.0, 1.0);
+	const double brake_in = sanitize_clamped(m_input.brake, 0.0, 1.0);
+	const double handbrake_in = sanitize_clamped(m_input.handbrake, 0.0, 1.0);
+	const double steer_in = sanitize_clamped(m_input.steer, -1.0, 1.0);
 	const double brake_cmd = std::clamp(std::max(brake_in, handbrake_in), 0.0, 1.0);
 
 	// Count driven wheels for torque distribution.
 	uint32_t driven_total = 0u;
 	uint32_t driven_left = 0u;
 	uint32_t driven_right = 0u;
-	for (const WheelConfig &wc : m_wheel_configs) {
-		if (!wc.is_driven) {
-			continue;
-		}
+	uint32_t prev_grounded = 0u;
+	for (uint32_t i = 0u; i < m_wheel_configs.size(); ++i) {
+		const WheelConfig &wc = m_wheel_configs[i];
+		if (m_wheel_states[i].grounded) ++prev_grounded;
+		if (!wc.is_driven) continue;
 		++driven_total;
-		if (resolve_track_side(wc) < 0) {
-			++driven_left;
-		} else {
-			++driven_right;
-		}
+		if (resolve_track_side(wc) < 0) ++driven_left;
+		else ++driven_right;
 	}
 
 	const double left_cmd = m_input.use_independent_tracks
-		? std::clamp(static_cast<double>(m_input.left_track_throttle), -1.0, 1.0)
+		? sanitize_clamped(m_input.left_track_throttle, -1.0, 1.0)
 		: std::clamp(throttle + steer_in, -1.0, 1.0);
 	const double right_cmd = m_input.use_independent_tracks
-		? std::clamp(static_cast<double>(m_input.right_track_throttle), -1.0, 1.0)
+		? sanitize_clamped(m_input.right_track_throttle, -1.0, 1.0)
 		: std::clamp(throttle - steer_in, -1.0, 1.0);
 
+	auto compute_inv_eff_mass = [&](const SimdDVec3 &r_w, const SimdDVec3 &dir_w) noexcept -> double {
+		const SimdDVec3 rxn_local = chassis_rot.inv_rotate(SimdDVec3::cross(r_w, dir_w));
+		return inv_mass +
+			rxn_local.x() * rxn_local.x() * inv_inertia.x() +
+			rxn_local.y() * rxn_local.y() * inv_inertia.y() +
+			rxn_local.z() * rxn_local.z() * inv_inertia.z();
+	};
+
+	const uint32_t num_wheels = static_cast<uint32_t>(m_wheel_configs.size());
+	WheelGroundHit inline_hits[kInlineWheelHitCap]{};
+	const bool use_hit_cache = (num_wheels <= kInlineWheelHitCap);
 	CandidateScratch scratch{};
 	uint32_t grounded_count = 0u;
+	if (use_hit_cache) {
+		for (uint32_t i = 0u; i < num_wheels; ++i) {
+			const WheelConfig &wc = m_wheel_configs[i];
+			const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
+			const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
+			inline_hits[i] = query_wheel_ground(wc, attach_world, susp_dir_w, filter, bodies, shapes, broadphase, scratch);
+			if (inline_hits[i].hit) ++grounded_count;
+		}
+	}
+	const double eff_grounded = static_cast<double>(std::max(1u, use_hit_cache ? grounded_count : prev_grounded));
 	const double min_slip_v = std::max(0.05, static_cast<double>(m_config.min_slip_speed));
 
-	for (uint32_t i = 0u; i < m_wheel_configs.size(); ++i) {
+	for (uint32_t i = 0u; i < num_wheels; ++i) {
 		const WheelConfig &wc = m_wheel_configs[i];
 		WheelState &ws = m_wheel_states[i];
 
@@ -331,10 +382,15 @@ void VehicleController::update(
 		}
 		const double brake_torque = brake_cmd * static_cast<double>(wc.max_brake_torque);
 
-		const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
-		const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
-		const WheelGroundHit hit = query_wheel_ground(
-			wc, attach_world, susp_dir_w, filter, bodies, shapes, broadphase, scratch);
+		WheelGroundHit hit{};
+		if (use_hit_cache) {
+			hit = inline_hits[i];
+		} else {
+			const SpacePos attach_world = chassis_pos.translated(chassis_rot.rotate(SimdDVec3::from_vec3f(wc.local_attach)));
+			const SimdDVec3 susp_dir_w = chassis_rot.rotate(SimdDVec3::from_vec3f(wc.suspension_dir)).normalized_or(-chassis_up_w);
+			hit = query_wheel_ground(wc, attach_world, susp_dir_w, filter, bodies, shapes, broadphase, scratch);
+			if (hit.hit) ++grounded_count;
+		}
 
 		const double wheel_r = static_cast<double>(wc.wheel_radius);
 		const double wheel_I = static_cast<double>(wc.wheel_inertia);
@@ -359,7 +415,6 @@ void VehicleController::update(
 			continue;
 		}
 
-		++grounded_count;
 		ws.grounded = true;
 		ws.ground_body = hit.body;
 		ws.ground_slot = hit.slot;
@@ -368,8 +423,10 @@ void VehicleController::update(
 		ws.prev_suspension_len = static_cast<float>(prev_len);
 		ws.suspension_len = static_cast<float>(hit.susp_len);
 
-		// Avoid artificial damper impulse on the first frame touching down from air.
-		const double comp_rate = was_grounded ? ((prev_len - hit.susp_len) / dt) : 0.0;
+		// Avoid artificial damper impulse on touchdown and clamp finite-diff spikes over discrete steps.
+		const double comp_rate = was_grounded
+			? std::clamp((prev_len - hit.susp_len) / dt, -kMaxSuspCompRate, kMaxSuspCompRate)
+			: 0.0;
 		const double f_normal = compute_suspension_force(hit.susp_len, comp_rate, wc);
 		ws.suspension_force = static_cast<float>(f_normal);
 
@@ -389,19 +446,71 @@ void VehicleController::update(
 		const double v_long = SimdDVec3::dot(v_rel, tire_fwd);
 		const double v_lat = SimdDVec3::dot(v_rel, tire_right);
 
+		if (f_normal <= 0.0) {
+			ws.long_slip = 0.0f;
+			ws.lat_slip_rad = 0.0f;
+			ws.force_long = 0.0f;
+			ws.force_lat = 0.0f;
+			ws.aligning_torque = 0.0f;
+			// Wheel is unloaded in suspension rebound; track surface rolling speed without
+			// accumulating unbounded free spin that would spike traction on touchdown.
+			const double next_omega = apply_passive_brake(
+				(wheel_r > kEps) ? (v_long / wheel_r) : 0.0, wheel_I, brake_torque, dt);
+			ws.omega = static_cast<float>(next_omega);
+			ws.spin_angle_rad = static_cast<float>(std::fmod(static_cast<double>(ws.spin_angle_rad) + next_omega * dt, units::kTwoPi));
+			continue;
+		}
+
 		const double omega_0 = static_cast<double>(ws.omega);
 		const double v_ref = std::max({std::abs(v_long), std::abs(rolling_linear_speed(omega_0, wheel_r)), min_slip_v});
 
-		// Semi-implicit longitudinal wheel/tire coupling prevents oscillation at high tire stiffness.
+		// Semi-implicit longitudinal wheel/tire + Coulomb brake/handbrake coupling (GRD-02, GRD-08).
 		const double k_long = static_cast<double>(wc.long_stiffness) * f_normal / v_ref;
 		const double dt_over_I = dt / wheel_I;
-		const double omega_eq = (omega_0 + dt_over_I * (drive_torque + wheel_r * k_long * v_long)) /
-		                        (1.0 + dt_over_I * wheel_r * wheel_r * k_long);
-		double f_long = k_long * (rolling_linear_speed(omega_eq, wheel_r) - v_long);
+		const double denom = 1.0 + dt_over_I * wheel_r * wheel_r * k_long;
+		const double numer_free = omega_0 + dt_over_I * (drive_torque + wheel_r * k_long * v_long);
+		const double omega_free = numer_free / denom;
+		double omega_eq = omega_free;
+		bool wheel_locked = false;
+		if (brake_torque > 0.0) {
+			const double max_tire_torque = wheel_r * static_cast<double>(wc.grip_long) * f_normal;
+			const double t_tire_at_lock = std::clamp(wheel_r * k_long * v_long, -max_tire_torque, max_tire_torque);
+			const double t_lock_req = -(omega_0 / dt_over_I + drive_torque + t_tire_at_lock);
+			if (std::abs(t_lock_req) <= brake_torque) {
+				omega_eq = 0.0;
+				wheel_locked = true;
+			} else {
+				const double t_brake_signed = (omega_free > 0.0) ? -brake_torque : brake_torque;
+				omega_eq = (numer_free + dt_over_I * t_brake_signed) / denom;
+				if (omega_free * omega_eq <= 0.0) {
+					omega_eq = 0.0;
+					wheel_locked = true;
+				}
+			}
+		}
 
-		// Lateral slip angle force opposing lateral patch velocity (GRD-03).
+		double f_long = k_long * (rolling_linear_speed(omega_eq, wheel_r) - v_long);
+		if (wheel_locked && std::abs(v_long) < min_slip_v) {
+			const double k_eff_long = compute_inv_eff_mass(r_chassis, tire_fwd);
+			const double f_damp = (k_eff_long > kEps) ? (-v_long / (k_eff_long * dt * eff_grounded)) : f_long;
+			const double n_dot_up = SimdDVec3::dot(hit.normal, world_up);
+			const double f_slope = (n_dot_up > 0.1)
+				? (f_normal * SimdDVec3::dot(tire_fwd, world_up) / n_dot_up)
+				: 0.0;
+			const double max_brake_force = (wheel_r > kEps) ? (brake_torque / wheel_r) : 0.0;
+			f_long = std::clamp(f_damp + f_slope, -max_brake_force, max_brake_force);
+		}
+
+		// Semi-implicit effective-mass-clamped lateral tire force prevents 30 Hz Nyquist oscillation (GRD-03).
 		const double slip_angle = std::atan2(v_lat, std::max(std::abs(v_long), min_slip_v));
 		double f_lat = -static_cast<double>(wc.lat_stiffness) * f_normal * slip_angle;
+		const double k_eff_lat = compute_inv_eff_mass(r_chassis, tire_right);
+		if (k_eff_lat > kEps) {
+			const double f_lat_max_damp = std::abs(v_lat) / (k_eff_lat * dt * eff_grounded);
+			if (std::abs(f_lat) > f_lat_max_damp) {
+				f_lat = std::copysign(f_lat_max_damp, f_lat);
+			}
+		}
 
 		// Combined friction ellipse clamp (GRD-04).
 		const double max_fx = static_cast<double>(wc.grip_long) * f_normal;
@@ -423,11 +532,14 @@ void VehicleController::update(
 		// Advance wheel spin using clamped ground reaction torque and passive braking (GRD-08).
 		double omega_next = omega_0 + dt_over_I * (drive_torque - wheel_r * f_long);
 		omega_next = apply_passive_brake(omega_next, wheel_I, brake_torque, dt);
+		if (wheel_locked && std::abs(drive_torque - wheel_r * f_long) <= brake_torque) {
+			omega_next = 0.0;
+		}
 		ws.omega = static_cast<float>(omega_next);
 		ws.spin_angle_rad = static_cast<float>(std::fmod(static_cast<double>(ws.spin_angle_rad) + omega_next * dt, units::kTwoPi));
 	}
 
-	// Motorcycle lean-stability assist torque around chassis forward axis.
+	// Motorcycle lean-stability assist torque in world space (negative angle around +Z leans right/inward).
 	if (m_config.kind == VehicleKind::Motorcycle) {
 		const double v_fwd = SimdDVec3::dot(chassis_vel, chassis_fwd_w);
 		const double yaw_rate = SimdDVec3::dot(chassis_omega, chassis_up_w);
@@ -436,8 +548,11 @@ void VehicleController::update(
 			             -static_cast<double>(m_config.lean_max_rad),
 			             static_cast<double>(m_config.lean_max_rad))
 			: 0.0;
-		const SimdDVec3 desired_up = DQuat::from_axis_angle(chassis_fwd_w, lean_ref).rotate(up_local);
-		const double roll_err = SimdDVec3::dot(SimdDVec3::cross(chassis_up_w, desired_up), chassis_fwd_w);
+		const SimdDVec3 ref_up = (world_up - chassis_fwd_w * SimdDVec3::dot(world_up, chassis_fwd_w)).normalized_or(chassis_up_w);
+		const SimdDVec3 desired_up = DQuat::from_axis_angle(chassis_fwd_w, -lean_ref).rotate(ref_up);
+		const double roll_err = std::atan2(
+			SimdDVec3::dot(SimdDVec3::cross(chassis_up_w, desired_up), chassis_fwd_w),
+			SimdDVec3::dot(chassis_up_w, desired_up));
 		const double roll_rate = SimdDVec3::dot(chassis_omega, chassis_fwd_w);
 		const double lean_torque = roll_err * static_cast<double>(m_config.lean_kp) -
 		                           roll_rate * static_cast<double>(m_config.lean_kd);

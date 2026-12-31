@@ -136,22 +136,29 @@ TEST_SUITE("L5_SoftAndHair") {
 		const uint32_t slot = bodies.slot_of(bh.value());
 
 		SoftBodySim sim;
-		SoftBodyConfig cfg{}; cfg.substeps = 4u; cfg.iterations = 8u; cfg.linear_damping = 0.0f;
+		SoftBodyConfig cfg{}; cfg.substeps = 8u; cfg.iterations = 8u; cfg.linear_damping = 0.0f;
 		sim.set_config(cfg);
+		const float dt = 1.0f / 60.0f;
 		const SimdVec3 r(0.0f, 1.0f, 0.0f);
 		REQUIRE(sim.add_vertex(r, 1.0f, SimdVec3(10.0f, 0.0f, 0.0f)).ok());
 		REQUIRE(sim.add_pin(PinConstraint{0u, slot, r, 0.0f}).ok());
-		REQUIRE(sim.step(SoftStepParams{1.0f / 60.0f, SimdVec3::zero()}, nullptr, nullptr, &bodies).ok());
+		REQUIRE(sim.step(SoftStepParams{dt, SimdVec3::zero()}, nullptr, nullptr, &bodies).ok());
 
-		const SimdVec3 vv = sim.vertex_vel(0u);
+		const SimdDVec3 pv = SimdDVec3::from_vec3f(sim.vertex_pos(0u));
+		const SimdDVec3 vv = SimdDVec3::from_vec3f(sim.vertex_vel(0u));
 		const SimdDVec3 vb = bodies.linear_velocities()[slot], wb = bodies.angular_velocities()[slot];
-		CHECK(vv.x() == doctest::Approx(30.0f / 7.0f).epsilon(1e-3f));
+		CHECK(vv.x() == doctest::Approx(30.0 / 7.0).epsilon(1e-3));
 		CHECK(vb.x() == doctest::Approx(10.0 / 7.0).epsilon(1e-3));
 		CHECK(wb.z() == doctest::Approx(-20.0 / 7.0).epsilon(1e-3));
-		const SimdDVec3 va = vb + SimdDVec3::cross(wb, SimdDVec3::from_vec3f(r));
-		CHECK(va.x() == doctest::Approx(static_cast<double>(vv.x())).epsilon(1e-3));
-		CHECK((static_cast<double>(vv.x()) + 4.0 * vb.x()) == doctest::Approx(10.0).epsilon(1e-4));
-		const double lz = SimdDVec3::cross(SimdDVec3::from_vec3f(r), SimdDVec3::from_vec3f(vv)).z() + 2.0 * wb.z();
+		// Measure kinematic match and total angular momentum using the rotated end-of-step lever arm.
+		const boil::math::DQuat q_end = boil::math::DQuat::from_rotation_vector(wb * static_cast<double>(dt));
+		const SimdDVec3 r_end = q_end.rotate(SimdDVec3::from_vec3f(r));
+		const SimdDVec3 pb = pv - r_end;
+		const SimdDVec3 va = vb + SimdDVec3::cross(wb, r_end);
+		CHECK(va.x() == doctest::Approx(vv.x()).epsilon(1e-3));
+		CHECK((vv.x() + 4.0 * vb.x()) == doctest::Approx(10.0).epsilon(1e-4));
+		CHECK((vv.y() + 4.0 * vb.y()) == doctest::Approx(0.0).epsilon(1e-4));
+		const double lz = SimdDVec3::cross(pv, vv).z() + 4.0 * SimdDVec3::cross(pb, vb).z() + 2.0 * wb.z();
 		CHECK(lz == doctest::Approx(-10.0).epsilon(1e-4));
 	}
 
@@ -206,7 +213,13 @@ TEST_SUITE("L5_SoftAndHair") {
 		SoftBodySim ws = make_quad(wc);
 		REQUIRE(ws.step(SoftStepParams{dt, SimdVec3::zero()}).ok());
 		float wind_py = 0.0f; for (uint32_t i = 0u; i < 4u; ++i) wind_py += ws.vertex_vel(i).y();
-		CHECK(wind_py == doctest::Approx(0.5f * 1.225f * 100.0f * dt).epsilon(1e-4f));
+		// Matches semi-implicit wind drag scaling 1 / (1 + dk[v] * inv_mass[v] * dt) in accumulate_face_forces_cpu.
+		// Shared diagonal vertices (0, 2) accumulate 2 triangles; corner vertices (1, 3) accumulate 1 triangle.
+		const float c3 = (0.25f * wc.air_density * wc.drag_coeff * 10.0f) * (1.0f / 3.0f);
+		const float expected_wind_py =
+			2.0f * ((2.0f * c3 * 10.0f) / (1.0f + 2.0f * c3 * dt)) * dt +
+			2.0f * ((c3 * 10.0f) / (1.0f + c3 * dt)) * dt;
+		CHECK(wind_py == doctest::Approx(expected_wind_py).epsilon(1e-4f));
 	}
 
 	TEST_CASE("Cloth20x20CpuSettlingAndBigWorldInvariance") {

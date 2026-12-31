@@ -113,10 +113,12 @@ struct ConstraintEntry {
 	AxisConstraintPart linear[3]{};
 	AngleConstraintPart angular[3]{};
 	AxisConstraintPart motor_linear{};
-	AngleConstraintPart motor_angular{}, secondary_motor_angular{};
+	AngleConstraintPart motor_angular{}, secondary_motor_angular{}, secondary_motor_angular_z{};
 	DualAxisConstraintPart dual{};
 	float cached_length = 0.0f;
+	float unwrapped_angle = 0.0f;
 	bool initialized = false;
+	bool has_unwrapped_angle = false;
 	void reset_impulses() noexcept;
 };
 
@@ -164,6 +166,12 @@ namespace detail {
 void build_basis(const math::SimdVec3 &axis, const math::SimdVec3 &normal_hint, math::SimdVec3 &out_a, math::SimdVec3 &out_n1, math::SimdVec3 &out_n2) noexcept;
 [[nodiscard]] float wrap_angle(float angle) noexcept;
 [[nodiscard]] float signed_angle(const math::SimdVec3 &n_ref, const math::SimdVec3 &n_cur, const math::SimdVec3 &axis) noexcept;
+[[nodiscard]] math::SimdVec3 mask_lin_dof(const matter::LocalSolverBody &b, const math::SimdVec3 &v) noexcept;
+[[nodiscard]] math::SimdVec3 mask_ang_dof(const matter::LocalSolverBody &b, const math::SimdVec3 &v) noexcept;
+[[nodiscard]] float effective_inv_mass_axis(const matter::LocalSolverBody &b, const math::SimdVec3 &axis) noexcept;
+[[nodiscard]] math::SimdVec3 effective_inv_mass_diag(const matter::LocalSolverBody &b) noexcept;
+[[nodiscard]] math::SimdMat44 effective_inv_inertia(const matter::LocalSolverBody &b) noexcept;
+[[nodiscard]] float unwrap_angle(ConstraintEntry &e, float raw_angle, bool enable_limits, float lo, float hi) noexcept;
 void apply_body_impulse(matter::LocalSolverBody &b, const math::SimdVec3 &lin, const math::SimdVec3 &ang) noexcept;
 void apply_body_pos_delta(matter::LocalSolverBody &b, const math::SimdVec3 &dpos, const math::SimdVec3 &drot_vec) noexcept;
 void setup_limit_axis(AxisConstraintPart &part, const matter::LocalSolverBody &a, const math::SimdVec3 &r1u, const matter::LocalSolverBody &b, const math::SimdVec3 &r2, const math::SimdVec3 &axis, float val, float lo, float hi) noexcept;

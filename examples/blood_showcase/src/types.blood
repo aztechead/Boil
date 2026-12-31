@@ -18,6 +18,7 @@ pub enum SceneKind {
     SoftHair
     SpaceOrbit
     StressBench
+    DiversStress
 }
 
 pub fn SceneKind.title(k: SceneKind) -> str {
@@ -33,6 +34,7 @@ pub fn SceneKind.title(k: SceneKind) -> str {
         .SoftHair => "9. XPBD Soft Cloth Canopy, Pinned Payload & Strand Hair",
         .SpaceOrbit => "10. Keplerian Orbit, Atmosphere & 10^15 m Relativistic Ship",
         .StressBench => "11. Live Stress, Thermal & Power Benchmark (Batch Spawn)",
+        .DiversStress => "12. Divers Stress (Driftfall Coastal Headland @ 120 Hz)",
     }
 }
 
@@ -49,6 +51,7 @@ pub fn SceneKind.short_label(k: SceneKind) -> str {
         .SoftHair => "09. Cloth & Hair",
         .SpaceOrbit => "10. Space 10^15m",
         .StressBench => "11. Stress Bench",
+        .DiversStress => "12. Divers Stress",
     }
 }
 
@@ -65,6 +68,7 @@ pub fn SceneKind.action_label(k: SceneKind) -> str {
         .SoftHair => "Toggle Wind/Vacuum [Space]",
         .SpaceOrbit => "Fire Laser Pulse [Space]",
         .StressBench => "Burst +Impulse [Space]",
+        .DiversStress => "Launch +4 Divers [Space]",
     }
 }
 
@@ -80,7 +84,8 @@ pub fn scene_at(idx: u32) -> SceneKind {
         7u32 => .AeroGlider,
         8u32 => .SoftHair,
         9u32 => .SpaceOrbit,
-        _ => .StressBench,
+        10u32 => .StressBench,
+        _ => .DiversStress,
     }
 }
 
@@ -110,6 +115,10 @@ pub enum BodyVisualKind {
     StressSphere
     StressBox
     StressCyl
+    DiverDebrisBox
+    DiverDebrisCap
+    DiverDebrisSph
+    DiverDebrisFloat
 }
 
 @derive(Copy)
@@ -146,12 +155,47 @@ pub struct OrbitPt {
     pub y: f32
 }
 
+@derive(Copy)
+pub struct CraterMarker {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub age: u32
+    pub is_water: bool
+}
+
+pub struct DiverCraft {
+    pub core: BoilHandle
+    pub nose: BoilHandle
+    pub booster: BoilHandle
+    pub j_nose: BoilHandle
+    pub j_booster: BoilHandle
+    pub alive: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub angle_z: f32
+    pub prev_y: f64
+    pub prev_spd: f64
+    pub launch_spd: f64
+    pub aim_x: f64
+    pub age_ticks: u32
+    pub trail: Vec<OrbitPt>
+}
+
 pub struct ShowcaseState {
     pub world: World
     pub aux_world: World
     pub scene: SceneKind
     pub profile: BoilPowerProfile
     pub enable_metal_gpu: bool
+    pub metallib_path: str
+    pub gpu_metallib_found: bool
+    pub gpu_init_ok: bool
+    pub gpu_fell_back: bool
+    pub water_gpu_active: bool
     pub running: bool
     pub frame: u64
     pub abi_version: u32
@@ -181,6 +225,8 @@ pub struct ShowcaseState {
     pub cannon_impact_y: f32
     pub cannon_burst_age: u32
     pub cannon_prev_vx: f64
+    pub cannon_prev_max_disp: f64
+    pub cannon_shot_age: u32
 
     // 2. Joints
     pub j_pendulum: BoilHandle
@@ -192,6 +238,7 @@ pub struct ShowcaseState {
     pub j_bridge_r: BoilHandle
     pub bridge_anvil_dropped: bool
     pub bridge_broken: bool
+    pub anvil_drop_count: u32
     pub windmill_angle: f32
     pub gear_a_angle: f32
     pub gear_b_angle: f32
@@ -216,6 +263,7 @@ pub struct ShowcaseState {
     pub vehicle_handbrake: bool
     pub vehicle_x: f64
     pub vehicle_y: f64
+    pub vehicle_z: f64
     pub vehicle_angle: f32
 
     // 5. Characters
@@ -227,6 +275,7 @@ pub struct ShowcaseState {
     pub ch_pusher_state: BoilCharacterState
     pub ch_crate: BoilHandle
     pub ch_stairs_init_y: f64
+    pub ch_stairs_dir: f64
     pub ch_crate_init_x: f64
     pub ch_crate_x: f64
     pub ch_ramp_saw_steep: bool
@@ -269,6 +318,7 @@ pub struct ShowcaseState {
     pub rock_trail: Vec<OrbitPt>
     pub glider_vx: f64
     pub glider_vy: f64
+    pub aero_flight_frames: u32
 
     // 9. Soft Cloth & Hair
     pub cloth_vertical: BoilHandle
@@ -297,8 +347,10 @@ pub struct ShowcaseState {
     pub air_sea: BoilAirSample
     pub air_scale_h: BoilAirSample
     pub air_orbit: BoilAirSample
+    pub air_curve: Vec<f32>
     pub ship_pod_a: BoilHandle
     pub ship_pod_b: BoilHandle
+    pub ship_cell_x: i64
     pub ship_speed_x: f64
     pub ship_overlap_cnt: u32
     pub last_ray: BoilRayHit
@@ -308,6 +360,39 @@ pub struct ShowcaseState {
     pub stress_bodies_spawned: u32
     pub stress_finite_ok: bool
     pub stress_peak_us: f32
+
+    // 12. Divers Stress (Driftfall shipping-divers emulation @ 120 Hz)
+    pub divers_base_profile: Vec<f32>
+    pub divers_terrain_profile: Vec<f32>
+    pub divers_water_surface: Vec<f32>
+    pub divers_water_peak_eta: f32
+    pub divers_crafts: Vec<DiverCraft>
+    pub divers_markers: Vec<CraterMarker>
+    pub divers_rng: u64
+    pub divers_ticks: u64
+    pub divers_spawned: u32
+    pub divers_live: u32
+    pub divers_crashes: u32
+    pub divers_splashes: u32
+    pub divers_craters: u32
+    pub divers_debris_count: u32
+    pub divers_total_bodies: u32
+    pub divers_active_bodies: u32
+    pub divers_terrain_rev_init: u64
+    pub divers_terrain_rev_cur: u64
+    pub divers_max_speed: f64
+    pub divers_step_ms: f64
+    pub divers_step_sum_ms: f64
+    pub divers_peak_step_ms: f64
+    pub divers_air_rho: f32
+    pub divers_mat_soil: u32
+    pub divers_sh_hull: BoilHandle
+    pub divers_sh_nose: BoilHandle
+    pub divers_sh_booster: BoilHandle
+    pub divers_sh_dbox: BoilHandle
+    pub divers_sh_dcap: BoilHandle
+    pub divers_sh_dsph: BoilHandle
+    pub divers_sh_dfloat: BoilHandle
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {

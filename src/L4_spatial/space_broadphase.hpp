@@ -101,7 +101,9 @@ struct ItemEntry {
 	SpaceBounds bounds = SpaceBounds::empty();
 	CollisionMask mask = 0ull;
 	uint32_t slot = kInvalidIndex;
+	uint32_t handle_index = kInvalidIndex;
 	uint32_t handle_generation = 0u;
+	uint32_t collision_group = 0u;
 	CollisionLayer layer = 0u;
 	uint8_t is_kinematic = 0u;
 	uint8_t is_unbounded = 0u;
@@ -177,6 +179,8 @@ public:
 	/// Inserts or incrementally updates a body slot in the static or dynamic tree layer.
 	/// Passing invalid bounds removes the slot unless `is_unbounded` is true (or half-extents >= 1e15).
 	/// Unchanged state is a no-op so static trees stay clean.
+	/// When `handle_index == kInvalidIndex` on a new slot, it defaults to `slot`; on an existing slot,
+	/// defaulted `handle_index` / `collision_group` preserve the stored handle metadata and group.
 	void update_body(
 		uint32_t slot,
 		const SpaceBounds &bounds,
@@ -184,7 +188,9 @@ public:
 		CollisionLayer layer,
 		CollisionMask mask,
 		bool is_kinematic = false,
-		bool is_unbounded = false) noexcept;
+		bool is_unbounded = false,
+		uint32_t handle_index = kInvalidIndex,
+		uint32_t collision_group = 0u) noexcept;
 
 	/// Removes a body slot if present.
 	void remove_body(uint32_t slot) noexcept;
@@ -301,7 +307,9 @@ private:
 		SectorKey sector_key{};
 		CollisionMask mask = 0ull;
 		uint32_t local_index = kInvalidIndex;
+		uint32_t handle_index = kInvalidIndex;
 		uint32_t handle_generation = 0u;
+		uint32_t collision_group = 0u;
 		CollisionLayer layer = 0u;
 		uint8_t in_use = 0u;
 		uint8_t is_static = 0u;
@@ -344,7 +352,9 @@ private:
 		CollisionLayer layer,
 		CollisionMask mask,
 		bool is_kinematic,
+		uint32_t handle_index,
 		uint32_t handle_generation,
+		uint32_t collision_group,
 		bool is_unbounded) noexcept;
 
 	void collect_pairs_for_slot(

@@ -267,6 +267,7 @@ kernel void boil_hair_step_strand(
 	const float alpha_s = params.stretch_compliance * inv_dt_sq;
 	const float alpha_b = params.bend_compliance * inv_dt_sq;
 	const float3 root_p = float3(pos_x[base], pos_y[base], pos_z[base]);
+	const bool root_pinned = (inv_mass[base] <= 0.0f);
 	const float3 g = float3(params.accel.x, params.accel.y, params.accel.z);
 
 	for (uint i = 0u; i < count; ++i) {
@@ -289,7 +290,7 @@ kernel void boil_hair_step_strand(
 			}
 			if (inv_mass[i1] > 0.0f) {
 				float3 p1 = float3(pos_x[i1], pos_y[i1], pos_z[i1]);
-				boil_clamp_lra(p1, root_p, lra_rest_len[i1], params.lra_slack);
+				if (root_pinned) boil_clamp_lra(p1, root_p, lra_rest_len[i1], params.lra_slack);
 				float3 n = float3(0.0f, 1.0f, 0.0f);
 				(void)boil_resolve_spheres(p1, spheres, params.sphere_count, params.hair_radius, n);
 				pos_x[i1] = p1.x; pos_y[i1] = p1.y; pos_z[i1] = p1.z;
@@ -302,7 +303,7 @@ kernel void boil_hair_step_strand(
 		const uint vi = base + i;
 		if (inv_mass[vi] <= 0.0f) { vel_x[vi] = 0.0f; vel_y[vi] = 0.0f; vel_z[vi] = 0.0f; continue; }
 		float3 p = float3(pos_x[vi], pos_y[vi], pos_z[vi]);
-		if (i > 0u) boil_clamp_lra(p, root_p, lra_rest_len[vi], params.lra_slack);
+		if (root_pinned && i > 0u) boil_clamp_lra(p, root_p, lra_rest_len[vi], params.lra_slack);
 		float3 n = float3(0.0f, 1.0f, 0.0f);
 		const bool hit = boil_resolve_spheres(p, spheres, params.sphere_count, params.hair_radius, n);
 		float3 v = (p - float3(prev_x[vi], prev_y[vi], prev_z[vi])) * params.inv_dt;

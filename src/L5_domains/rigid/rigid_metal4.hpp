@@ -137,6 +137,7 @@ private:
 	std::vector<BoilVec4f> m_cpu_pos[2];
 	std::vector<BoilVec4f> m_cpu_vel[2];
 	std::vector<uint32_t> m_cpu_cell;
+	std::vector<uint32_t> m_cpu_cell_key;
 	std::vector<uint32_t> m_cpu_slot;
 	std::vector<uint32_t> m_cpu_count;
 	std::vector<uint32_t> m_cpu_start;

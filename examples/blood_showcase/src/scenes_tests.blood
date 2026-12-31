@@ -436,3 +436,211 @@ test "metal_gpu_world_init_and_step" {
         assert w.step(1.0 / 60.0, 1u32) == .Ok
     }
 }
+
+test "wave1g_ux_and_fidelity_fixes" {
+    provide { BoilC } {
+        let s = create_state(.Pyramid)
+        defer s.destroy()
+
+        // 1. Latched directional keys & handbrake clear on load_scene / Reset.
+        s.input_left = true
+        s.input_right = true
+        s.input_up = true
+        s.input_down = true
+        s.vehicle_handbrake = true
+        s.load_scene(.Pyramid)
+        assert !s.input_left && !s.input_right && !s.input_up && !s.input_down && !s.vehicle_handbrake
+
+        // 3. Pyramid 2nd cannonball does not trigger muzzle burst on frame 0/1.
+        s.fire_cannonball()
+        let f: u64 = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.cannon_impacted && s.max_pyramid_disp > 1.0
+        s.fire_cannonball()
+        assert !s.cannon_impacted
+        s.step_frame()
+        assert !s.cannon_impacted
+
+        // 8. Joints 5x anvils spawn cleanly staggered (no overlap).
+        s.load_scene(.Joints)
+        let d: u32 = 0u32
+        while d < 5u32 { s.drop_bridge_anvil(); d = d + 1u32 }
+        let anvils: Vec<SceneBody> = Vec.new()
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            if s.bodies[bi].kind == .Anvil { anvils.push(s.bodies[bi]) }
+            bi = bi + 1u64
+        }
+        assert anvils.len() == 5u64
+        let ai: u64 = 0u64
+        while ai < 5u64 {
+            let aj: u64 = ai + 1u64
+            while aj < 5u64 {
+                let dx = anvils[ai].init_x - anvils[aj].init_x
+                let dy = anvils[ai].init_y - anvils[aj].init_y
+                assert std.f64.abs(dx) > 1.4 || std.f64.abs(dy) > 1.2
+                aj = aj + 1u64
+            }
+            ai = ai + 1u64
+        }
+
+        // 1 (Vehicle). Manual brake overrides auto_cruise; out-of-bounds respawns safely.
+        s.load_scene(.Vehicle)
+        s.auto_cruise = true
+        s.input_down = true
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.vehicle_x < 0.5
+        s.input_down = false
+        let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+        let _ = s.world.set_pose(s.vehicle_chassis, BoilWorldPose { position: BoilWorldPos.local(0.0, 0.95, 10.0), rotation: rot_y90 }, true)
+        s.sync_vehicle()
+        assert std.f64.abs(s.vehicle_x) < 0.1 && std.f64.abs(s.vehicle_z) < 0.1 && s.vehicle_y > 0.5
+
+        // 7. Characters stair climber patrols onto upper landing past 2.8s; jump gated on grounded.
+        s.load_scene(.Characters)
+        f = 0u64
+        while f < 190u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_stairs_state.position.local_y > 1.4
+        // Verify jump is strictly gated on GROUND_ON_GROUND (no mid-air double-jump).
+        s.input_left = true
+        f = 0u64
+        while f < 20u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_pusher_state.ground_state == GROUND_ON_GROUND
+        s.jump_characters()
+        f = 0u64
+        while f < 10u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_pusher_state.ground_state != GROUND_ON_GROUND
+        let vy_before = s.ch_pusher_state.velocity.y
+        s.jump_characters()
+        let vy_after = s.world.character_state(s.ch_pusher).velocity.y
+        assert vy_after <= vy_before + 0.01
+        s.input_left = false
+
+        // 6. Buoyancy disables 3D GPU water in BatterySaver.
+        s.enable_metal_gpu = true
+        s.profile = .BatterySaver
+        s.load_scene(.Buoyancy)
+        assert !s.water_gpu_active
+        s.enable_metal_gpu = false
+        s.profile = .Balanced
+
+        // 2. Aero Glider floor plane stops rock at y >= 0.30 and auto-relaunches past 240 frames.
+        s.load_scene(.AeroGlider)
+        f = 0u64
+        while f < 160u64 { s.step_frame(); f = f + 1u64 }
+        assert s.rock_y >= 0.28 && s.rock_y < 0.50
+        f = 0u64
+        while f < 100u64 { s.step_frame(); f = f + 1u64 }
+        assert s.aero_flight_frames < 100u32
+
+        // 4. Cloth & Hair wind slider works down to 0.0 m/s and payload spawns centered at (1.08, 3.52, 1.08).
+        s.wind_speed = 0.0
+        s.load_scene(.SoftHair)
+        let pp0 = s.world.pose(s.cloth_payload)
+        assert std.f64.abs(world_pos_x(pp0.position) - 1.08) < 0.01
+        assert std.f64.abs(world_pos_y(pp0.position) - 3.52) < 0.01
+        assert std.f64.abs(world_pos_z(pp0.position) - 1.08) < 0.01
+        f = 0u64
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert std.f32.abs(s.cloth_mean_x) < 0.1
+        assert std.f32.abs(s.hair_tip_dx) < 0.1
+        s.wind_speed = 14.0
+
+        // 9. Space live ship_cell_x advances without Space press & air_curve uses sample_air.
+        s.load_scene(.SpaceOrbit)
+        assert s.ship_cell_x == CELL_1E15
+        assert s.air_curve.len() == 29u64
+        assert s.air_curve[0] > 1.20 && s.air_curve[0] < 1.25
+        assert s.air_curve[28] == 0.0
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ship_cell_x > CELL_1E15
+
+        // 5. Stress Bench 5x bursts remain strictly contained within walls, ceiling, and +-Z bounds.
+        s.stress_target = 100u32
+        s.load_scene(.StressBench)
+        let b_cnt: u32 = 0u32
+        while b_cnt < 5u32 {
+            s.stress_burst_impulse()
+            s.step_frame()
+            s.step_frame()
+            b_cnt = b_cnt + 1u32
+        }
+        f = 0u64
+        while f < 40u64 {
+            s.step_frame()
+            let si: u64 = 0u64
+            while si < s.bodies.len() {
+                let sb = s.bodies[si]
+                assert sb.y >= -0.1 && sb.y <= 24.5
+                assert sb.x >= -16.5 && sb.x <= 16.5
+                assert sb.z >= -6.0 && sb.z <= 10.0
+                si = si + 1u64
+            }
+            f = f + 1u64
+        }
+    }
+}
+
+test "divers_stress_emulation_proof" {
+    provide { BoilC } {
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        assert s.divers_spawned >= 6u32
+        assert s.divers_live >= 6u32
+        assert s.divers_air_rho > 1.15 && s.divers_air_rho < 1.30
+        assert s.divers_terrain_profile.len() == DIVERS_TERRAIN_W.to_u64()
+        assert s.divers_water_surface.len() == 56u64
+
+        // Step 240 exact ticks at 120 Hz (2.0 s simulated time).
+        let t: u64 = 0u64
+        while t < 240u64 {
+            s.step_divers_tick()
+            assert s.stress_finite_ok
+            t = t + 1u64
+        }
+        s.sync_divers_visuals()
+
+        // Verify diver speeds stay in Driftfall's 150-400 m/s dive envelope, craters carved, shards spawned, zero NaNs.
+        assert s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0
+        assert s.divers_crashes >= 2u32
+        assert s.divers_craters >= 1u32
+        assert s.divers_debris_count >= 80u32
+        assert s.divers_terrain_rev_cur > s.divers_terrain_rev_init
+        assert std.f64.is_finite(s.divers_step_ms) && s.divers_step_ms >= 0.0
+
+        // Confirm real terrain heightfield actually dented (> 0.1 m carved below baseline).
+        let max_dent: f32 = 0.0
+        let i: u64 = 0u64
+        while i < s.divers_terrain_profile.len() {
+            let d = s.divers_base_profile[i] - s.divers_terrain_profile[i]
+            if d > max_dent { max_dent = d }
+            i = i + 1u64
+        }
+        assert max_dent > 0.1
+
+        // Verify all sampled ocean wave heights are finite.
+        let wi: u64 = 0u64
+        while wi < s.divers_water_surface.len() {
+            assert std.f32.is_finite(s.divers_water_surface[wi])
+            wi = wi + 1u64
+        }
+
+        // Verify every live debris shard pose is finite.
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            assert is_finite_pose(p)
+            bi = bi + 1u64
+        }
+
+        // Verify [Space] launches +4 extra divers immediately and [P] cycles power profile cleanly.
+        let sp0 = s.divers_spawned
+        s.trigger_action()
+        assert s.divers_spawned == sp0 + 4u32
+        let prof0 = s.profile
+        s.cycle_power_profile()
+        assert s.profile != prof0
+    }
+}

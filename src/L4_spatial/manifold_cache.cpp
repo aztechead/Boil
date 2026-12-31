@@ -63,6 +63,45 @@ BOIL_FORCE_INLINE void zero_manifold_impulses(ContactManifold &manifold, uint32_
 	}
 }
 
+// Matches rigid/contact_solver.cpp build_tangent_basis exactly.
+BOIL_FORCE_INLINE void build_tangent_basis(
+	const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::SimdVec3 &out_t2) noexcept {
+	out_t1 = n.perpendicular();
+	out_t2 = math::SimdVec3::cross(n, out_t1).normalized_or(math::SimdVec3::unit_z());
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE CachedManifold build_cached_manifold(
+	const ContactManifold &manifold, uint32_t count, bool swapped, uint8_t persisted) noexcept {
+	CachedManifold entry{};
+	entry.point_count = count;
+	entry.normal = swapped ? -manifold.normal : manifold.normal;
+	entry.persisted = persisted;
+
+	const math::SimdVec3 n_m = manifold.normal.normalized_or(math::SimdVec3::unit_y());
+	math::SimdVec3 t1_m = math::SimdVec3::unit_x();
+	math::SimdVec3 t2_m = math::SimdVec3::unit_z();
+	build_tangent_basis(n_m, t1_m, t2_m);
+
+	float sum_t1 = 0.0f;
+	float sum_t2 = 0.0f;
+	for (uint32_t i = 0u; i < count; ++i) {
+		const ContactPoint &pt = manifold.points[i];
+		entry.local_a[i] = swapped ? pt.local_b : pt.local_a;
+		entry.local_b[i] = swapped ? pt.local_a : pt.local_b;
+		entry.normal_impulse[i] = pt.normal_impulse;
+		// For -n, (-n).perpendicular() == -t1 and cross(-n, -t1) == +t2, so canonicalizing
+		// the per-point tangent components negates only tangent2_impulse.
+		entry.tangent1_impulse[i] = pt.tangent1_impulse;
+		entry.tangent2_impulse[i] = swapped ? -pt.tangent2_impulse : pt.tangent2_impulse;
+		entry.feature_ids[i] = pt.feature_id;
+		sum_t1 += pt.tangent1_impulse;
+		sum_t2 += pt.tangent2_impulse;
+	}
+	const math::SimdVec3 manifold_tangent = t1_m * sum_t1 + t2_m * sum_t2;
+	entry.total_tangent_impulse = swapped ? -manifold_tangent : manifold_tangent;
+	return entry;
+}
+
 } // namespace
 
 ManifoldCache::ManifoldCache(uint32_t initial_capacity) noexcept {
@@ -322,14 +361,13 @@ ContactState ManifoldCache::warm_start_manifold(
 
 	uint8_t used_mask = 0u;
 	uint8_t matched_mask = 0u;
+	uint8_t matched_old[ContactManifold::kMaxPoints] = {};
 
-	auto copy_impulses = [&](uint32_t new_i, uint32_t old_j) noexcept {
-		ContactPoint &dst = io_manifold.points[new_i];
-		dst.normal_impulse = cached.normal_impulse[old_j];
-		dst.tangent1_impulse = cached.tangent1_impulse[old_j];
-		dst.tangent2_impulse = cached.tangent2_impulse[old_j];
+	auto match_point = [&](uint32_t new_i, uint32_t old_j) noexcept {
+		io_manifold.points[new_i].normal_impulse = cached.normal_impulse[old_j];
 		used_mask |= static_cast<uint8_t>(1u << old_j);
 		matched_mask |= static_cast<uint8_t>(1u << new_i);
+		matched_old[new_i] = static_cast<uint8_t>(old_j);
 	};
 
 	// Pass 1: exact non-zero feature_id matching (breaking ties by closest local distance).
@@ -359,7 +397,7 @@ ContactState ManifoldCache::warm_start_manifold(
 			}
 		}
 		if (best_j != kInvalidIndex) {
-			copy_impulses(i, best_j);
+			match_point(i, best_j);
 		}
 	}
 
@@ -389,9 +427,51 @@ ContactState ManifoldCache::warm_start_manifold(
 			}
 		}
 		if (best_j != kInvalidIndex) {
-			copy_impulses(i, best_j);
+			match_point(i, best_j);
 		} else {
 			zero_point_impulses(io_manifold.points[i]);
+		}
+	}
+
+	// Re-project the cached world-space tangent impulse onto the new tangent basis so 45-degree
+	// perpendicular() flips and point-count drops (e.g. 4 -> 2) conserve total friction impulse.
+	const uint32_t matched_count = static_cast<uint32_t>(std::popcount(static_cast<unsigned>(matched_mask)));
+	if (matched_count > 0u) {
+		const math::SimdVec3 new_n = io_manifold.normal.normalized_or(math::SimdVec3::unit_y());
+		math::SimdVec3 new_t1 = math::SimdVec3::unit_x();
+		math::SimdVec3 new_t2 = math::SimdVec3::unit_z();
+		build_tangent_basis(new_n, new_t1, new_t2);
+
+		const math::SimdVec3 old_n = cached.normal.normalized_or(math::SimdVec3::unit_y());
+		math::SimdVec3 old_t1 = math::SimdVec3::unit_x();
+		math::SimdVec3 old_t2 = math::SimdVec3::unit_z();
+		build_tangent_basis(old_n, old_t1, old_t2);
+		const math::SimdVec3 old_world_t1 = swapped ? -old_t1 : old_t1;
+		constexpr float kBasisMatchCos = 1.0f - 1.0e-5f;
+		const bool same_basis =
+			math::SimdVec3::dot(old_world_t1, new_t1) > kBasisMatchCos &&
+			math::SimdVec3::dot(old_t2, new_t2) > kBasisMatchCos;
+
+		if (same_basis && matched_count == cached_count && matched_count == count) {
+			for (uint32_t i = 0u; i < count; ++i) {
+				const uint8_t old_j = matched_old[i];
+				io_manifold.points[i].tangent1_impulse = cached.tangent1_impulse[old_j];
+				io_manifold.points[i].tangent2_impulse = swapped
+					? -cached.tangent2_impulse[old_j]
+					: cached.tangent2_impulse[old_j];
+			}
+		} else {
+			const math::SimdVec3 world_tangent =
+				swapped ? -cached.total_tangent_impulse : cached.total_tangent_impulse;
+			const float inv_matched = 1.0f / static_cast<float>(matched_count);
+			const float share_t1 = math::SimdVec3::dot(world_tangent, new_t1) * inv_matched;
+			const float share_t2 = math::SimdVec3::dot(world_tangent, new_t2) * inv_matched;
+			for (uint32_t i = 0u; i < count; ++i) {
+				if ((matched_mask & static_cast<uint8_t>(1u << i)) != 0u) {
+					io_manifold.points[i].tangent1_impulse = share_t1;
+					io_manifold.points[i].tangent2_impulse = share_t2;
+				}
+			}
 		}
 	}
 
@@ -419,22 +499,10 @@ ErrorCode ManifoldCache::store_impulses(const ContactManifold &manifold) noexcep
 		return ErrorCode::Ok;
 	}
 
-	CachedManifold entry{};
-	entry.point_count = count;
-	entry.normal = swapped ? -manifold.normal : manifold.normal;
-	for (uint32_t i = 0u; i < count; ++i) {
-		const ContactPoint &pt = manifold.points[i];
-		entry.local_a[i] = swapped ? pt.local_b : pt.local_a;
-		entry.local_b[i] = swapped ? pt.local_a : pt.local_b;
-		entry.normal_impulse[i] = pt.normal_impulse;
-		entry.tangent1_impulse[i] = pt.tangent1_impulse;
-		entry.tangent2_impulse[i] = pt.tangent2_impulse;
-		entry.feature_ids[i] = pt.feature_id;
-	}
-
 	// Immutable read buffer lookup requires no lock and minimizes write spinlock hold time.
 	const Shard &read_shard = m_buffers[m_read_idx].shards[s];
-	entry.persisted = (find_slot_const(read_shard, key, hash) != kInvalidIndex) ? 1u : 0u;
+	const uint8_t persisted = (find_slot_const(read_shard, key, hash) != kInvalidIndex) ? 1u : 0u;
+	const CachedManifold entry = build_cached_manifold(manifold, count, swapped, persisted);
 
 	Shard &write_shard = m_buffers[m_write_idx].shards[s];
 	SpinLockGuard guard(write_shard.lock);
@@ -462,19 +530,7 @@ bool ManifoldCache::store_impulses_fast(const ContactManifold &manifold) noexcep
 		return true;
 	}
 
-	CachedManifold entry{};
-	entry.point_count = count;
-	entry.normal = swapped ? -manifold.normal : manifold.normal;
-	entry.persisted = 0u;
-	for (uint32_t i = 0u; i < count; ++i) {
-		const ContactPoint &pt = manifold.points[i];
-		entry.local_a[i] = swapped ? pt.local_b : pt.local_a;
-		entry.local_b[i] = swapped ? pt.local_a : pt.local_b;
-		entry.normal_impulse[i] = pt.normal_impulse;
-		entry.tangent1_impulse[i] = pt.tangent1_impulse;
-		entry.tangent2_impulse[i] = pt.tangent2_impulse;
-		entry.feature_ids[i] = pt.feature_id;
-	}
+	const CachedManifold entry = build_cached_manifold(manifold, count, swapped, 0u);
 
 	SpinLockGuard guard(write_shard.lock);
 	return upsert_locked(write_shard, key, hash, entry) == ErrorCode::Ok;
@@ -573,8 +629,10 @@ ErrorCode ManifoldCache::remap_buffer(
 				const uint32_t pc = std::min(new_val.point_count, ContactManifold::kMaxPoints);
 				for (uint32_t p = 0u; p < pc; ++p) {
 					std::swap(new_val.local_a[p], new_val.local_b[p]);
+					new_val.tangent2_impulse[p] = -new_val.tangent2_impulse[p];
 				}
 				new_val.normal = -new_val.normal;
+				new_val.total_tangent_impulse = -new_val.total_tangent_impulse;
 			}
 			if (const ErrorCode err = moved_keys.try_push_back(new_key); err != ErrorCode::Ok) {
 				return err;

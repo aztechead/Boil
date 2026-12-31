@@ -258,7 +258,8 @@ math::SimdDVec3 GravityField::gravity_gradient_torque(
 			continue;
 		}
 		const double eps2 = (src.softening > 0.0) ? (src.softening * src.softening) : 0.0;
-		const double r_eff = std::sqrt(r2 + eps2);
+		const double r_eff_sq = r2 + eps2;
+		const double r_eff = std::sqrt(r_eff_sq);
 		const double r_raw = std::sqrt(r2);
 		if (r_eff <= 0.0 || r_raw <= 0.0) {
 			continue;
@@ -267,7 +268,9 @@ math::SimdDVec3 GravityField::gravity_gradient_torque(
 		const math::SimdDVec3 r_hat_local = body_orientation.inv_rotate(r_hat);
 		const math::SimdDVec3 i_r_local = inertia_diag_local * r_hat_local;
 		const double inv_r_eff = 1.0 / r_eff;
-		const double scale = 3.0 * src.mu_gm * inv_r_eff * inv_r_eff * inv_r_eff;
+		const double inv_r_eff3 = inv_r_eff * inv_r_eff * inv_r_eff;
+		// Exact Plummer-softened Hessian factor: 3 * mu * r^2 / (r^2 + eps^2)^(5/2) so torque vanishes smoothly as r -> 0.
+		const double scale = 3.0 * src.mu_gm * inv_r_eff3 * (r2 / r_eff_sq);
 		if (!std::isfinite(scale)) {
 			continue;
 		}

@@ -51,6 +51,7 @@ struct alignas(16) LocalSolverBody {
 	math::SimdVec3 pos = math::SimdVec3::zero();              // meters relative to island origin_pos
 	math::SimdVec3 vel = math::SimdVec3::zero();              // m/s relative to island origin_vel
 	math::SimdVec3 omega = math::SimdVec3::zero();            // rad/s
+	math::SimdVec3 grav_delta_v = math::SimdVec3::zero();     // pre-solve gravity velocity kick g * dt applied before contact compilation, used by ContactSolver so gravity never inflates restitution bounces
 	math::SimdQuat rot = math::SimdQuat::identity();          // orientation
 	math::SimdMat44 world_inv_inertia = math::SimdMat44::zero(); // cached R * diag(invI) * R^T
 	math::SimdVec3 inv_inertia_diag = math::SimdVec3::zero();

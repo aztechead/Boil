@@ -200,12 +200,15 @@ private:
 	[[nodiscard]] const AirWakeCell *active_wake_cells() const noexcept;
 	[[nodiscard]] AirWakeCell *active_wake_cells_mut() noexcept;
 	[[nodiscard]] AirWakeCell *scratch_wake_cells_mut() noexcept;
+	[[nodiscard]] float active_cell_size() const noexcept;
+	void resample_wake_grid(uint32_t nx, uint32_t ny, uint32_t nz) noexcept;
 	[[nodiscard]] math::SimdVec3 sample_gust(const matter::SpacePos &world_pos) const noexcept;
 	[[nodiscard]] math::SimdVec3 sample_wake_trilinear(const matter::SpacePos &world_pos) const noexcept;
 	void step_wake_cpu(float dt) noexcept;
 	[[nodiscard]] Result<void> step_wake_gpu(float dt, double *out_gpu_ms) noexcept;
 
 	AtmosphereDesc m_desc{};
+	uint32_t m_active_nx = 0u, m_active_ny = 0u, m_active_nz = 0u;
 	double m_time_sec = 0.0;
 	float m_default_drag_cd = 0.47f;
 	float m_angular_drag_coeff = 0.15f;

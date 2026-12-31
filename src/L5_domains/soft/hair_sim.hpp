@@ -25,7 +25,7 @@ struct HairSphereCollider {
 };
 
 struct HairConfig {
-	uint32_t gpu_vertex_threshold = 4096u;
+	uint32_t gpu_vertex_threshold = 2048u;
 	uint32_t substeps = 2u;
 	uint32_t iterations = 4u;
 	float linear_damping = 0.08f;

@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace boil::matter {
 
@@ -14,6 +15,105 @@ namespace {
 
 constexpr std::size_t kStackChainCapacity = 64u;
 constexpr double kMinQuatLengthSq = 1e-24;
+
+// Minimal double-double (106-bit) arithmetic so composing 63-bit integer SpacePos cells
+// under rotated parent frames preserves sub-meter accuracy past 10^20 m without overflow.
+struct DD {
+	double hi = 0.0;
+	double lo = 0.0;
+};
+
+[[nodiscard]] inline DD two_sum(double a, double b) noexcept {
+	const double s = a + b;
+	const double bb = s - a;
+	const double e = (a - (s - bb)) + (b - bb);
+	return DD{s, e};
+}
+
+[[nodiscard]] inline DD quick_two_sum(double a, double b) noexcept {
+	const double s = a + b;
+	return DD{s, b - (s - a)};
+}
+
+[[nodiscard]] inline DD two_prod(double a, double b) noexcept {
+	const double p = a * b;
+	return DD{p, std::fma(a, b, -p)};
+}
+
+[[nodiscard]] inline DD dd_add(DD a, DD b) noexcept {
+	const DD s = two_sum(a.hi, b.hi);
+	const DD t = two_sum(a.lo, b.lo);
+	const DD u = quick_two_sum(s.hi, s.lo + t.hi);
+	return quick_two_sum(u.hi, u.lo + t.lo);
+}
+
+[[nodiscard]] inline DD dd_sub(DD a, DD b) noexcept {
+	return dd_add(a, DD{-b.hi, -b.lo});
+}
+
+[[nodiscard]] inline DD dd_mul(DD a, DD b) noexcept {
+	const DD p = two_prod(a.hi, b.hi);
+	return quick_two_sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi));
+}
+
+[[nodiscard]] inline DD dd_div(DD a, DD b) noexcept {
+	const double q1 = a.hi / b.hi;
+	const DD r = dd_sub(a, dd_mul(DD{q1, 0.0}, b));
+	const double q2 = r.hi / b.hi;
+	return quick_two_sum(q1, q2);
+}
+
+[[nodiscard]] inline DD dd_from_i64(int64_t v) noexcept {
+	const double hi = static_cast<double>(v);
+	if (hi >= 9.223372036854775808e18) {
+		constexpr uint64_t kPow63 = 1ull << 63u;
+		const int64_t diff = -static_cast<int64_t>(kPow63 - static_cast<uint64_t>(v));
+		return DD{hi, static_cast<double>(diff)};
+	}
+	return DD{hi, static_cast<double>(v - static_cast<int64_t>(hi))};
+}
+
+[[nodiscard]] inline DD dd_from_cell_local(int64_t c, double l) noexcept {
+	const DD cd = dd_from_i64(c);
+	return dd_add(DD{cd.hi * kSpaceCellSize, cd.lo * kSpaceCellSize}, DD{l, 0.0});
+}
+
+inline void dd_to_cell_local(DD val, int64_t &out_c, double &out_l) noexcept {
+	if (!std::isfinite(val.hi) || !std::isfinite(val.lo)) {
+		out_c = 0;
+		out_l = 0.0;
+		return;
+	}
+	constexpr double kMaxExactI64 = 9.223372036854774784e18;
+	constexpr double kMinExactI64 = -9.223372036854775808e18;
+	const double q_hi = val.hi * kSpaceInvCellSize;
+	const double q_lo = val.lo * kSpaceInvCellSize;
+	const double q_sum = q_hi + q_lo;
+	if (q_sum >= kMaxExactI64) {
+		out_c = std::numeric_limits<int64_t>::max();
+		const DD rem = dd_sub(val, dd_from_cell_local(out_c, 0.0));
+		out_l = rem.hi + rem.lo;
+		return;
+	}
+	if (q_sum <= kMinExactI64) {
+		out_c = std::numeric_limits<int64_t>::min();
+		const DD rem = dd_sub(val, dd_from_cell_local(out_c, 0.0));
+		out_l = rem.hi + rem.lo;
+		return;
+	}
+	double c_hi_d = std::floor(q_hi + 0.5);
+	if (c_hi_d > kMaxExactI64) c_hi_d = kMaxExactI64;
+	if (c_hi_d < kMinExactI64) c_hi_d = kMinExactI64;
+	const int64_t c_hi = static_cast<int64_t>(c_hi_d);
+	const double rem_hi = (q_hi - c_hi_d) + q_lo;
+	double c_lo_d = std::floor(rem_hi + 0.5);
+	if (c_lo_d > kMaxExactI64) c_lo_d = kMaxExactI64;
+	if (c_lo_d < kMinExactI64) c_lo_d = kMinExactI64;
+	const int64_t c_lo = static_cast<int64_t>(c_lo_d);
+	out_c = saturating_add_i64(c_hi, c_lo);
+	const DD rem = dd_sub(val, dd_from_cell_local(out_c, 0.0));
+	out_l = rem.hi + rem.lo;
+}
 
 [[nodiscard]] bool is_exact_identity(const math::DQuat &q) noexcept {
 	return q.x() == 0.0 && q.y() == 0.0 && q.z() == 0.0 && (q.w() == 1.0 || q.w() == -1.0);
@@ -27,33 +127,61 @@ constexpr double kMinQuatLengthSq = 1e-24;
 	}
 	if (is_exact_identity(parent_q)) {
 		return SpacePos::from_cell_and_local(
-			parent_origin.cx + child_origin.cx,
-			parent_origin.cy + child_origin.cy,
-			parent_origin.cz + child_origin.cz,
+			saturating_add_i64(parent_origin.cx, child_origin.cx),
+			saturating_add_i64(parent_origin.cy, child_origin.cy),
+			saturating_add_i64(parent_origin.cz, child_origin.cz),
 			parent_origin.lx + child_origin.lx,
 			parent_origin.ly + child_origin.ly,
 			parent_origin.lz + child_origin.lz);
 	}
-	// Rotate coarse cell component and local residual separately before adding to parent origin.
-	SpacePos out = parent_origin;
-	if (child_origin.cx != 0 || child_origin.cy != 0 || child_origin.cz != 0) {
-		const math::SimdDVec3 cell_part(
-			static_cast<double>(child_origin.cx) * kSpaceCellSize,
-			static_cast<double>(child_origin.cy) * kSpaceCellSize,
-			static_cast<double>(child_origin.cz) * kSpaceCellSize);
-		const SpacePos rot_cell = SpacePos::from_dvec3(parent_q.rotate(cell_part));
-		out = SpacePos::from_cell_and_local(
-			out.cx + rot_cell.cx,
-			out.cy + rot_cell.cy,
-			out.cz + rot_cell.cz,
-			out.lx + rot_cell.lx,
-			out.ly + rot_cell.ly,
-			out.lz + rot_cell.lz);
+	// Rotate full 106-bit (cell + local) child vector in double-double precision before adding to parent origin.
+	const DD qx{parent_q.x(), 0.0};
+	const DD qy{parent_q.y(), 0.0};
+	const DD qz{parent_q.z(), 0.0};
+	const DD qw{parent_q.w(), 0.0};
+	const DD xx = dd_mul(qx, qx);
+	const DD yy = dd_mul(qy, qy);
+	const DD zz = dd_mul(qz, qz);
+	const DD ww = dd_mul(qw, qw);
+	const DD norm_sq = dd_add(dd_add(ww, xx), dd_add(yy, zz));
+	if (!std::isfinite(norm_sq.hi) || norm_sq.hi <= 0.0) {
+		return parent_origin;
 	}
-	if (child_origin.lx != 0.0 || child_origin.ly != 0.0 || child_origin.lz != 0.0) {
-		const math::SimdDVec3 local_part(child_origin.lx, child_origin.ly, child_origin.lz);
-		out.advance(parent_q.rotate(local_part));
-	}
+	const DD xy = dd_mul(qx, qy);
+	const DD xz = dd_mul(qx, qz);
+	const DD yz = dd_mul(qy, qz);
+	const DD wx = dd_mul(qw, qx);
+	const DD wy = dd_mul(qw, qy);
+	const DD wz = dd_mul(qw, qz);
+	const DD two{2.0, 0.0};
+
+	const DD r00 = dd_div(dd_sub(dd_add(ww, xx), dd_add(yy, zz)), norm_sq);
+	const DD r01 = dd_div(dd_mul(two, dd_sub(xy, wz)), norm_sq);
+	const DD r02 = dd_div(dd_mul(two, dd_add(xz, wy)), norm_sq);
+	const DD r10 = dd_div(dd_mul(two, dd_add(xy, wz)), norm_sq);
+	const DD r11 = dd_div(dd_sub(dd_add(ww, yy), dd_add(xx, zz)), norm_sq);
+	const DD r12 = dd_div(dd_mul(two, dd_sub(yz, wx)), norm_sq);
+	const DD r20 = dd_div(dd_mul(two, dd_sub(xz, wy)), norm_sq);
+	const DD r21 = dd_div(dd_mul(two, dd_add(yz, wx)), norm_sq);
+	const DD r22 = dd_div(dd_sub(dd_add(ww, zz), dd_add(xx, yy)), norm_sq);
+
+	const DD cx = dd_from_cell_local(child_origin.cx, child_origin.lx);
+	const DD cy = dd_from_cell_local(child_origin.cy, child_origin.ly);
+	const DD cz = dd_from_cell_local(child_origin.cz, child_origin.lz);
+
+	const DD rx = dd_add(dd_add(dd_mul(r00, cx), dd_mul(r01, cy)), dd_mul(r02, cz));
+	const DD ry = dd_add(dd_add(dd_mul(r10, cx), dd_mul(r11, cy)), dd_mul(r12, cz));
+	const DD rz = dd_add(dd_add(dd_mul(r20, cx), dd_mul(r21, cy)), dd_mul(r22, cz));
+
+	const DD sx = dd_add(dd_from_cell_local(parent_origin.cx, parent_origin.lx), rx);
+	const DD sy = dd_add(dd_from_cell_local(parent_origin.cy, parent_origin.ly), ry);
+	const DD sz = dd_add(dd_from_cell_local(parent_origin.cz, parent_origin.lz), rz);
+
+	SpacePos out{};
+	dd_to_cell_local(sx, out.cx, out.lx);
+	dd_to_cell_local(sy, out.cy, out.ly);
+	dd_to_cell_local(sz, out.cz, out.lz);
+	out.canonicalize();
 	return out;
 }
 
@@ -294,9 +422,9 @@ Result<void> ReferenceFrameTree::advance_frames(double dt) noexcept {
 			f.local_velocity += f.local_accel * dt;
 		}
 		if (!is_zero_vec(f.local_angular_vel) || !is_zero_vec(f.local_angular_accel)) {
+			// Exponential midpoint integration in the frame's local basis (exact for constant omega).
 			const math::SimdDVec3 omega_mid = f.local_angular_vel + f.local_angular_accel * half_dt;
-			const math::SimdDVec3 omega_parent_mid = f.local_orientation.rotate(omega_mid);
-			f.local_orientation = f.local_orientation.integrate_angular_velocity(omega_parent_mid, dt);
+			f.local_orientation = (f.local_orientation * math::DQuat::from_rotation_vector(omega_mid * dt)).normalized();
 			f.local_angular_vel += f.local_angular_accel * dt;
 		}
 	}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L5_domains/rigid/constraint_solver.hpp"
+#include "L3_matter/body_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,12 +26,12 @@ using matter::LocalSolverBody;
 
 [[nodiscard]] float effective_mass_linear(
 	const LocalSolverBody &a, const SimdVec3 &r1x, const LocalSolverBody &b, const SimdVec3 &r2x,
-	SimdVec3 &out_i1, SimdVec3 &out_i2) noexcept {
+	const SimdVec3 &axis, SimdVec3 &out_i1, SimdVec3 &out_i2) noexcept {
 	float k = 0.0f;
-	out_i1 = a.is_dynamic() ? a.world_inv_inertia.transform_dir(r1x) : SimdVec3::zero();
-	out_i2 = b.is_dynamic() ? b.world_inv_inertia.transform_dir(r2x) : SimdVec3::zero();
-	if (a.is_dynamic()) k += a.inv_mass + SimdVec3::dot(r1x, out_i1);
-	if (b.is_dynamic()) k += b.inv_mass + SimdVec3::dot(r2x, out_i2);
+	out_i1 = a.is_dynamic() ? detail::effective_inv_inertia(a).transform_dir(r1x) : SimdVec3::zero();
+	out_i2 = b.is_dynamic() ? detail::effective_inv_inertia(b).transform_dir(r2x) : SimdVec3::zero();
+	if (a.is_dynamic()) k += detail::effective_inv_mass_axis(a, axis) + SimdVec3::dot(r1x, out_i1);
+	if (b.is_dynamic()) k += detail::effective_inv_mass_axis(b, axis) + SimdVec3::dot(r2x, out_i2);
 	return k;
 }
 
@@ -38,8 +39,8 @@ using matter::LocalSolverBody;
 	const LocalSolverBody &a, const LocalSolverBody &b, const SimdVec3 &axis,
 	SimdVec3 &out_i1, SimdVec3 &out_i2) noexcept {
 	float k = 0.0f;
-	out_i1 = a.is_dynamic() ? a.world_inv_inertia.transform_dir(axis) : SimdVec3::zero();
-	out_i2 = b.is_dynamic() ? b.world_inv_inertia.transform_dir(axis) : SimdVec3::zero();
+	out_i1 = a.is_dynamic() ? detail::effective_inv_inertia(a).transform_dir(axis) : SimdVec3::zero();
+	out_i2 = b.is_dynamic() ? detail::effective_inv_inertia(b).transform_dir(axis) : SimdVec3::zero();
 	if (a.is_dynamic()) k += SimdVec3::dot(axis, out_i1);
 	if (b.is_dynamic()) k += SimdVec3::dot(axis, out_i2);
 	return k;
@@ -104,6 +105,7 @@ void update_reaction(ConstraintEntry &e) noexcept {
 	if (e.motor_linear.is_active()) lin += e.motor_linear.axis * e.motor_linear.total_lambda;
 	if (e.motor_angular.is_active()) ang += e.motor_angular.axis * e.motor_angular.total_lambda;
 	if (e.secondary_motor_angular.is_active()) ang += e.secondary_motor_angular.axis * e.secondary_motor_angular.total_lambda;
+	if (e.secondary_motor_angular_z.is_active()) ang += e.secondary_motor_angular_z.axis * e.secondary_motor_angular_z.total_lambda;
 	float lin_mag = lin.length();
 	float ang_mag = ang.length();
 	if (e.dual.is_active()) {
@@ -149,14 +151,21 @@ void setup_hinge(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintE
 	e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
 	e.angular[1].calculate_constraint_properties(a, b, n2);
 	e.angular[1].min_lambda = -kInfLambda; e.angular[1].max_lambda = kInfLambda;
-	const SimdVec3 ref_n = ortho_against((a.rot * e.desc.ref_rel_rot).rotate(e.desc.local_normal_a), axis_a);
+	const SimdVec3 ref_n = ortho_against((a.rot * e.desc.ref_rel_rot).rotate(e.desc.local_normal_b), axis_a);
 	const SimdVec3 cur_n = ortho_against(b.rot.rotate(e.desc.local_normal_b), axis_a);
-	const float angle = detail::signed_angle(ref_n, cur_n, axis_a);
+	const float raw_angle = detail::signed_angle(ref_n, cur_n, axis_a);
+	const float angle = detail::unwrap_angle(e, raw_angle, e.desc.enable_limits, e.desc.min_limit, e.desc.max_limit);
 	if (e.desc.enable_limits) detail::setup_limit_angle(e.angular[2], a, b, axis_a, angle, e.desc.min_limit, e.desc.max_limit);
 	else e.angular[2].deactivate();
-	if (e.desc.motor.is_active()) e.motor_angular.calculate_motor_properties(a, b, axis_a, dt, detail::wrap_angle(angle - e.desc.motor.target_position), e.desc.motor);
-	else if (e.desc.spring.is_soft()) e.motor_angular.calculate_spring_properties(a, b, axis_a, dt, detail::wrap_angle(angle - 0.5f * (e.desc.min_limit + e.desc.max_limit)), e.desc.spring);
-	else e.motor_angular.deactivate();
+	const bool bounded = e.desc.enable_limits && e.desc.min_limit < e.desc.max_limit;
+	if (e.desc.motor.is_active()) {
+		const float motor_err = bounded ? (angle - e.desc.motor.target_position) : detail::wrap_angle(angle - e.desc.motor.target_position);
+		e.motor_angular.calculate_motor_properties(a, b, axis_a, dt, motor_err, e.desc.motor);
+	} else if (e.desc.spring.is_soft()) {
+		const float target = 0.5f * (e.desc.min_limit + e.desc.max_limit);
+		const float spring_err = bounded ? (angle - target) : detail::wrap_angle(angle - target);
+		e.motor_angular.calculate_spring_properties(a, b, axis_a, dt, spring_err, e.desc.spring);
+	} else e.motor_angular.deactivate();
 }
 
 void setup_slider(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept {
@@ -222,9 +231,10 @@ void solve_core_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry
 			AngleConstraintPart::solve_position(a, b, n1, SimdVec3::dot(align_err, n1), baumgarte);
 			AngleConstraintPart::solve_position(a, b, n2, SimdVec3::dot(align_err, n2), baumgarte);
 			if (e.desc.enable_limits) {
-				const SimdVec3 ref_n = ortho_against((a.rot * e.desc.ref_rel_rot).rotate(e.desc.local_normal_a), axis_a);
-				const float angle = detail::signed_angle(ref_n, ortho_against(b.rot.rotate(e.desc.local_normal_b), axis_a), axis_a);
-				detail::solve_limit_angle_pos(a, b, axis_a, angle, e.desc.min_limit, e.desc.max_limit, baumgarte, true);
+				const SimdVec3 ref_n = ortho_against((a.rot * e.desc.ref_rel_rot).rotate(e.desc.local_normal_b), axis_a);
+				const float raw_angle = detail::signed_angle(ref_n, ortho_against(b.rot.rotate(e.desc.local_normal_b), axis_a), axis_a);
+				const float angle = detail::unwrap_angle(e, raw_angle, true, e.desc.min_limit, e.desc.max_limit);
+				detail::solve_limit_angle_pos(a, b, axis_a, angle, e.desc.min_limit, e.desc.max_limit, baumgarte, e.desc.min_limit == e.desc.max_limit);
 			}
 			break;
 		}
@@ -261,26 +271,29 @@ void solve_core_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry
 void warm_start_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e) noexcept {
 	if (e.point.is_active()) e.point.warm_start(a, b);
 	if (e.rotation.is_active()) e.rotation.warm_start(a, b);
+	if (e.motor_linear.is_active()) e.motor_linear.warm_start(a, b);
+	if (e.motor_angular.is_active()) e.motor_angular.warm_start(a, b);
+	if (e.secondary_motor_angular.is_active()) e.secondary_motor_angular.warm_start(a, b);
+	if (e.secondary_motor_angular_z.is_active()) e.secondary_motor_angular_z.warm_start(a, b);
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		if (e.linear[i].is_active()) e.linear[i].warm_start(a, b);
 		if (e.angular[i].is_active()) e.angular[i].warm_start(a, b);
 	}
-	if (e.motor_linear.is_active()) e.motor_linear.warm_start(a, b);
-	if (e.motor_angular.is_active()) e.motor_angular.warm_start(a, b);
-	if (e.secondary_motor_angular.is_active()) e.secondary_motor_angular.warm_start(a, b);
 	if (e.dual.is_active()) e.dual.warm_start(a, b);
 }
 
 void solve_velocity_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e) noexcept {
 	if (e.point.is_active()) e.point.solve_velocity(a, b);
 	if (e.rotation.is_active()) e.rotation.solve_velocity(a, b);
+	// Solve motors BEFORE hard limits so limits always have final authority and cannot be overshot.
+	if (e.motor_linear.is_active()) e.motor_linear.solve_velocity(a, b);
+	if (e.motor_angular.is_active()) e.motor_angular.solve_velocity(a, b);
+	if (e.secondary_motor_angular.is_active()) e.secondary_motor_angular.solve_velocity(a, b);
+	if (e.secondary_motor_angular_z.is_active()) e.secondary_motor_angular_z.solve_velocity(a, b);
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		if (e.linear[i].is_active()) e.linear[i].solve_velocity(a, b);
 		if (e.angular[i].is_active()) e.angular[i].solve_velocity(a, b);
 	}
-	if (e.motor_linear.is_active()) e.motor_linear.solve_velocity(a, b);
-	if (e.motor_angular.is_active()) e.motor_angular.solve_velocity(a, b);
-	if (e.secondary_motor_angular.is_active()) e.secondary_motor_angular.solve_velocity(a, b);
 	if (e.dual.is_active()) e.dual.solve_velocity(a, b);
 }
 
@@ -307,17 +320,76 @@ float signed_angle(const SimdVec3 &n_ref, const SimdVec3 &n_cur, const SimdVec3 
 	return std::atan2(SimdVec3::dot(SimdVec3::cross(n_ref, n_cur), axis), SimdVec3::dot(n_ref, n_cur));
 }
 
+SimdVec3 mask_lin_dof(const LocalSolverBody &b, const SimdVec3 &v) noexcept {
+	if ((b.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask) return v;
+	return SimdVec3(
+		(b.dof_mask & matter::kDofTx) != 0u ? v.x() : 0.0f,
+		(b.dof_mask & matter::kDofTy) != 0u ? v.y() : 0.0f,
+		(b.dof_mask & matter::kDofTz) != 0u ? v.z() : 0.0f);
+}
+
+SimdVec3 mask_ang_dof(const LocalSolverBody &b, const SimdVec3 &v) noexcept {
+	if ((b.dof_mask & matter::kDofRotationMask) == matter::kDofRotationMask) return v;
+	return SimdVec3(
+		(b.dof_mask & matter::kDofRx) != 0u ? v.x() : 0.0f,
+		(b.dof_mask & matter::kDofRy) != 0u ? v.y() : 0.0f,
+		(b.dof_mask & matter::kDofRz) != 0u ? v.z() : 0.0f);
+}
+
+float effective_inv_mass_axis(const LocalSolverBody &b, const SimdVec3 &axis) noexcept {
+	if (!b.is_dynamic()) return 0.0f;
+	if ((b.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask) return b.inv_mass * axis.length_sq();
+	return b.inv_mass * SimdVec3::dot(axis, mask_lin_dof(b, axis));
+}
+
+SimdVec3 effective_inv_mass_diag(const LocalSolverBody &b) noexcept {
+	if (!b.is_dynamic()) return SimdVec3::zero();
+	return mask_lin_dof(b, SimdVec3(b.inv_mass, b.inv_mass, b.inv_mass));
+}
+
+SimdMat44 effective_inv_inertia(const LocalSolverBody &b) noexcept {
+	if (!b.is_dynamic()) return SimdMat44::zero();
+	if ((b.dof_mask & matter::kDofRotationMask) == matter::kDofRotationMask) return b.world_inv_inertia;
+	const float rx = (b.dof_mask & matter::kDofRx) != 0u ? 1.0f : 0.0f;
+	const float ry = (b.dof_mask & matter::kDofRy) != 0u ? 1.0f : 0.0f;
+	const float rz = (b.dof_mask & matter::kDofRz) != 0u ? 1.0f : 0.0f;
+	auto mask_col = [&](const math::SimdVec4 &col, float pj) noexcept {
+		return math::SimdVec4(col.x() * rx * pj, col.y() * ry * pj, col.z() * rz * pj, 0.0f);
+	};
+	return SimdMat44(
+		mask_col(b.world_inv_inertia.c[0], rx),
+		mask_col(b.world_inv_inertia.c[1], ry),
+		mask_col(b.world_inv_inertia.c[2], rz),
+		math::SimdVec4(0.0f, 0.0f, 0.0f, 1.0f));
+}
+
+float unwrap_angle(ConstraintEntry &e, float raw_angle, bool enable_limits, float lo, float hi) noexcept {
+	if (!e.has_unwrapped_angle) {
+		float best = raw_angle;
+		if (enable_limits && lo <= hi) {
+			const float mid = 0.5f * (lo + hi);
+			best = mid + wrap_angle(raw_angle - mid);
+		}
+		e.unwrapped_angle = best;
+		e.has_unwrapped_angle = true;
+		return best;
+	}
+	e.unwrapped_angle += wrap_angle(raw_angle - e.unwrapped_angle);
+	return e.unwrapped_angle;
+}
+
 void apply_body_impulse(LocalSolverBody &b, const SimdVec3 &lin, const SimdVec3 &ang) noexcept {
 	if (!b.is_dynamic()) return;
-	b.vel += lin * b.inv_mass;
-	b.omega += b.world_inv_inertia.transform_dir(ang);
+	b.vel += mask_lin_dof(b, lin) * b.inv_mass;
+	b.omega += effective_inv_inertia(b).transform_dir(ang);
 }
 
 void apply_body_pos_delta(LocalSolverBody &b, const SimdVec3 &dpos, const SimdVec3 &drot_vec) noexcept {
 	if (!b.is_dynamic()) return;
-	b.pos += dpos;
-	if (drot_vec.length_sq() > 1.0e-16f) {
-		b.rot = (SimdQuat::from_rotation_vector(drot_vec) * b.rot).normalized();
+	b.pos += mask_lin_dof(b, dpos);
+	const SimdVec3 masked_rot = mask_ang_dof(b, drot_vec);
+	if (masked_rot.length_sq() > 1.0e-16f) {
+		b.rot = (SimdQuat::from_rotation_vector(masked_rot) * b.rot).normalized();
 		const SimdMat44 r = SimdMat44::from_quat(b.rot);
 		const SimdMat44 scaled(r.c[0] * b.inv_inertia_diag.x(), r.c[1] * b.inv_inertia_diag.y(), r.c[2] * b.inv_inertia_diag.z(), math::SimdVec4::zero());
 		b.world_inv_inertia = scaled * r.transposed_3x3();
@@ -373,7 +445,7 @@ void AxisConstraintPart::calculate_constraint_properties(const LocalSolverBody &
 	axis = world_axis;
 	r1_x_axis = SimdVec3::cross(r1_plus_u, world_axis);
 	r2_x_axis = SimdVec3::cross(r2, world_axis);
-	const float k = effective_mass_linear(a, r1_x_axis, b, r2_x_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis) + in_softness;
+	const float k = effective_mass_linear(a, r1_x_axis, b, r2_x_axis, world_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis) + in_softness;
 	inv_effective_mass = (k > kMassEps) ? (1.0f / k) : 0.0f;
 	softness = in_softness; bias = in_bias;
 }
@@ -382,7 +454,7 @@ void AxisConstraintPart::calculate_spring_properties(const LocalSolverBody &a, c
 	axis = world_axis;
 	r1_x_axis = SimdVec3::cross(r1_plus_u, world_axis);
 	r2_x_axis = SimdVec3::cross(r2, world_axis);
-	compute_spring_params(effective_mass_linear(a, r1_x_axis, b, r2_x_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis), dt, pos_err, spring, inv_effective_mass, bias, softness);
+	compute_spring_params(effective_mass_linear(a, r1_x_axis, b, r2_x_axis, world_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis), dt, pos_err, spring, inv_effective_mass, bias, softness);
 	min_lambda = -kInfLambda; max_lambda = kInfLambda;
 }
 
@@ -390,15 +462,15 @@ void AxisConstraintPart::calculate_motor_properties(const LocalSolverBody &a, co
 	axis = world_axis;
 	r1_x_axis = SimdVec3::cross(r1_plus_u, world_axis);
 	r2_x_axis = SimdVec3::cross(r2, world_axis);
-	compute_motor_params(effective_mass_linear(a, r1_x_axis, b, r2_x_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis), dt, pos_err, motor, inv_effective_mass, bias, softness, min_lambda, max_lambda);
+	compute_motor_params(effective_mass_linear(a, r1_x_axis, b, r2_x_axis, world_axis, inv_i1_r1_x_axis, inv_i2_r2_x_axis), dt, pos_err, motor, inv_effective_mass, bias, softness, min_lambda, max_lambda);
 }
 
 void AxisConstraintPart::warm_start(LocalSolverBody &a, LocalSolverBody &b, float scale) noexcept {
 	total_lambda = std::clamp(total_lambda * scale, min_lambda, max_lambda);
 	if (total_lambda == 0.0f) return;
 	const SimdVec3 lin = axis * total_lambda;
-	if (a.is_dynamic()) { a.vel -= lin * a.inv_mass; a.omega -= inv_i1_r1_x_axis * total_lambda; }
-	if (b.is_dynamic()) { b.vel += lin * b.inv_mass; b.omega += inv_i2_r2_x_axis * total_lambda; }
+	if (a.is_dynamic()) { a.vel -= detail::mask_lin_dof(a, lin) * a.inv_mass; a.omega -= inv_i1_r1_x_axis * total_lambda; }
+	if (b.is_dynamic()) { b.vel += detail::mask_lin_dof(b, lin) * b.inv_mass; b.omega += inv_i2_r2_x_axis * total_lambda; }
 }
 
 bool AxisConstraintPart::solve_velocity(LocalSolverBody &a, LocalSolverBody &b) noexcept {
@@ -408,20 +480,20 @@ bool AxisConstraintPart::solve_velocity(LocalSolverBody &a, LocalSolverBody &b) 
 	const float applied = total_lambda - old_l;
 	if (applied == 0.0f) return false;
 	const SimdVec3 lin = axis * applied;
-	if (a.is_dynamic()) { a.vel -= lin * a.inv_mass; a.omega -= inv_i1_r1_x_axis * applied; }
-	if (b.is_dynamic()) { b.vel += lin * b.inv_mass; b.omega += inv_i2_r2_x_axis * applied; }
+	if (a.is_dynamic()) { a.vel -= detail::mask_lin_dof(a, lin) * a.inv_mass; a.omega -= inv_i1_r1_x_axis * applied; }
+	if (b.is_dynamic()) { b.vel += detail::mask_lin_dof(b, lin) * b.inv_mass; b.omega += inv_i2_r2_x_axis * applied; }
 	return true;
 }
 
 bool AxisConstraintPart::solve_position(LocalSolverBody &a, const SimdVec3 &r1_plus_u, LocalSolverBody &b, const SimdVec3 &r2, const SimdVec3 &world_axis, float c_err, float baumgarte) noexcept {
 	if (std::abs(c_err) <= 1.0e-7f) return false;
 	SimdVec3 i1, i2;
-	const float k = effective_mass_linear(a, SimdVec3::cross(r1_plus_u, world_axis), b, SimdVec3::cross(r2, world_axis), i1, i2);
+	const float k = effective_mass_linear(a, SimdVec3::cross(r1_plus_u, world_axis), b, SimdVec3::cross(r2, world_axis), world_axis, i1, i2);
 	if (k <= kMassEps) return false;
 	const float lambda = -baumgarte * c_err / k;
 	const SimdVec3 lin = world_axis * lambda;
-	detail::apply_body_pos_delta(a, -lin * a.inv_mass, -i1 * lambda);
-	detail::apply_body_pos_delta(b, lin * b.inv_mass, i2 * lambda);
+	detail::apply_body_pos_delta(a, -detail::mask_lin_dof(a, lin) * a.inv_mass, -i1 * lambda);
+	detail::apply_body_pos_delta(b, detail::mask_lin_dof(b, lin) * b.inv_mass, i2 * lambda);
 	return true;
 }
 
@@ -473,10 +545,11 @@ bool AngleConstraintPart::solve_position(LocalSolverBody &a, LocalSolverBody &b,
 
 void PointConstraintPart::calculate_constraint_properties(const LocalSolverBody &a, const SimdVec3 &in_r1, const LocalSolverBody &b, const SimdVec3 &in_r2) noexcept {
 	r1 = in_r1; r2 = in_r2;
-	const float inv_m = (a.is_dynamic() ? a.inv_mass : 0.0f) + (b.is_dynamic() ? b.inv_mass : 0.0f);
-	float a00 = inv_m, a01 = 0.0f, a02 = 0.0f, a11 = inv_m, a12 = 0.0f, a22 = inv_m;
-	if (a.is_dynamic()) accumulate_sym_mat3(r1, a.world_inv_inertia, a00, a01, a02, a11, a12, a22);
-	if (b.is_dynamic()) accumulate_sym_mat3(r2, b.world_inv_inertia, a00, a01, a02, a11, a12, a22);
+	const SimdVec3 ma = detail::effective_inv_mass_diag(a);
+	const SimdVec3 mb = detail::effective_inv_mass_diag(b);
+	float a00 = ma.x() + mb.x(), a01 = 0.0f, a02 = 0.0f, a11 = ma.y() + mb.y(), a12 = 0.0f, a22 = ma.z() + mb.z();
+	if (a.is_dynamic()) accumulate_sym_mat3(r1, detail::effective_inv_inertia(a), a00, a01, a02, a11, a12, a22);
+	if (b.is_dynamic()) accumulate_sym_mat3(r2, detail::effective_inv_inertia(b), a00, a01, a02, a11, a12, a22);
 	solver.factor(a00, a01, a02, a11, a12, a22);
 }
 
@@ -504,8 +577,8 @@ bool PointConstraintPart::solve_position(LocalSolverBody &a, const SimdVec3 &in_
 	tmp.calculate_constraint_properties(a, in_r1, b, in_r2);
 	if (!tmp.solver.valid) return false;
 	const SimdVec3 dl = tmp.solver.solve(c_err * (-baumgarte));
-	detail::apply_body_pos_delta(a, -dl * a.inv_mass, -a.world_inv_inertia.transform_dir(SimdVec3::cross(in_r1, dl)));
-	detail::apply_body_pos_delta(b, dl * b.inv_mass, b.world_inv_inertia.transform_dir(SimdVec3::cross(in_r2, dl)));
+	detail::apply_body_pos_delta(a, -detail::mask_lin_dof(a, dl) * a.inv_mass, -detail::effective_inv_inertia(a).transform_dir(SimdVec3::cross(in_r1, dl)));
+	detail::apply_body_pos_delta(b, detail::mask_lin_dof(b, dl) * b.inv_mass, detail::effective_inv_inertia(b).transform_dir(SimdVec3::cross(in_r2, dl)));
 	return true;
 }
 
@@ -515,8 +588,8 @@ void RotationConstraintPart::calculate_constraint_properties(const LocalSolverBo
 		a00 += m.c[0].x(); a01 += 0.5f * (m.c[0].y() + m.c[1].x()); a02 += 0.5f * (m.c[0].z() + m.c[2].x());
 		a11 += m.c[1].y(); a12 += 0.5f * (m.c[1].z() + m.c[2].y()); a22 += m.c[2].z();
 	};
-	if (a.is_dynamic()) add_m(a.world_inv_inertia);
-	if (b.is_dynamic()) add_m(b.world_inv_inertia);
+	if (a.is_dynamic()) add_m(detail::effective_inv_inertia(a));
+	if (b.is_dynamic()) add_m(detail::effective_inv_inertia(b));
 	solver.factor(a00, a01, a02, a11, a12, a22);
 }
 
@@ -547,16 +620,19 @@ bool RotationConstraintPart::solve_position(LocalSolverBody &a, LocalSolverBody 
 	tmp.calculate_constraint_properties(a, b);
 	if (!tmp.solver.valid) return false;
 	const SimdVec3 dl = tmp.solver.solve(err_axis * (-baumgarte * err_angle));
-	detail::apply_body_pos_delta(a, SimdVec3::zero(), -a.world_inv_inertia.transform_dir(dl));
-	detail::apply_body_pos_delta(b, SimdVec3::zero(), b.world_inv_inertia.transform_dir(dl));
+	detail::apply_body_pos_delta(a, SimdVec3::zero(), -detail::effective_inv_inertia(a).transform_dir(dl));
+	detail::apply_body_pos_delta(b, SimdVec3::zero(), detail::effective_inv_inertia(b).transform_dir(dl));
 	return true;
 }
 
 void ConstraintEntry::reset_impulses() noexcept {
 	point.deactivate(); rotation.deactivate();
 	for (uint32_t i = 0u; i < 3u; ++i) { linear[i].deactivate(); angular[i].deactivate(); }
-	motor_linear.deactivate(); motor_angular.deactivate(); secondary_motor_angular.deactivate(); dual.deactivate();
+	motor_linear.deactivate(); motor_angular.deactivate();
+	secondary_motor_angular.deactivate(); secondary_motor_angular_z.deactivate();
+	dual.deactivate();
 	reaction.linear_impulse = 0.0f; reaction.angular_impulse = 0.0f;
+	if (!initialized) { unwrapped_angle = 0.0f; has_unwrapped_angle = false; }
 }
 
 Result<ConstraintHandle> ConstraintBank::create(const ConstraintDesc &desc) noexcept {

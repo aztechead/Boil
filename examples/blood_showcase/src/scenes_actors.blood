@@ -187,6 +187,11 @@ pub fn ShowcaseState.setup_vehicle(mut s: ShowcaseState) needs { BoilC } {
         Option.Some(heights.view_of()),
         false,
     )
+    // Containment guardrails around terrain border (x in [-12, 51], z in [-4, 3.5]) so steering can never drop into an abyss.
+    let _ = s.world.create_box(vec3f(32.5, 2.5, 0.4), BoilWorldPos.local(19.5, 1.5, -4.3), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(32.5, 2.5, 0.4), BoilWorldPos.local(19.5, 1.5, 3.8), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.4, 2.5, 4.5), BoilWorldPos.local(-12.4, 1.5, -0.25), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.4, 2.5, 4.5), BoilWorldPos.local(51.4, 1.5, -0.25), 0.0, .Static, 0.0, 0.0)
 
     // Orient chassis rotated +90 deg around Y so local +Z (VehicleController forward) points along world +X!
     let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
@@ -241,8 +246,9 @@ pub fn ShowcaseState.setup_vehicle(mut s: ShowcaseState) needs { BoilC } {
 
 pub fn ShowcaseState.update_vehicle_input(mut s: ShowcaseState) needs { BoilC } {
     if !BoilHandle.is_valid(s.vehicle) { return }
-    let throttle: f32 = if s.vehicle_handbrake { 0.0 } else if s.input_up { 1.0 } else if s.auto_cruise && s.vehicle_x < 42.0 { 0.52 } else { 0.0 }
     let brake: f32 = if s.input_down { 1.0 } else { 0.0 }
+    // Manual brake cleanly overrides auto-cruise and throttle instead of fighting them.
+    let throttle: f32 = if s.vehicle_handbrake || s.input_down { 0.0 } else if s.input_up { 1.0 } else if s.auto_cruise && s.vehicle_x < 42.0 { 0.52 } else { 0.0 }
     let steer: f32 = if s.input_left { 0.6 } else if s.input_right { -0.6 } else { 0.0 }
     let hb: f32 = if s.vehicle_handbrake { 1.0 } else { 0.0 }
     let _ = s.world.vehicle_set_input(s.vehicle, BoilVehicleInput { throttle, brake, steer, handbrake: hb })
@@ -253,14 +259,19 @@ pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
         let p = s.world.pose(s.vehicle_chassis)
         s.vehicle_x = world_pos_x(p.position)
         s.vehicle_y = world_pos_y(p.position)
+        s.vehicle_z = world_pos_z(p.position)
         // Chassis is rotated +90 deg around Y, so local +Z is vehicle forward along world +X.
         let fwd = quat_rotate_vec3d(p.rotation, 0.0, 0.0, 1.0)
         s.vehicle_angle = std.f64.atan2(fwd.y, fwd.x).to_f32()
-        // Loop gently past x = 44 in interactive mode so vehicle stays in frame.
-        if s.vehicle_x > 44.0 {
+        // Loop/respawn safely onto the track if the vehicle ever crosses terrain borders or drops below ground.
+        if s.vehicle_x > 44.0 || s.vehicle_x < -11.5 || s.vehicle_z < -3.6 || s.vehicle_z > 3.1 || s.vehicle_y < -2.0 {
             let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
             let _ = s.world.set_pose(s.vehicle_chassis, BoilWorldPose { position: BoilWorldPos.local(0.0, 0.95, 0.0), rotation: rot_y90 }, true)
             let _ = s.world.set_velocity(s.vehicle_chassis, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+            s.vehicle_x = 0.0
+            s.vehicle_y = 0.95
+            s.vehicle_z = 0.0
+            s.vehicle_angle = 0.0
         }
     }
     if BoilHandle.is_valid(s.vehicle) && s.vehicle_wheels.len() == 4u64 {
@@ -275,7 +286,7 @@ pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.create_box(vec3f(0.4, 3.0, 12.0), BoilWorldPos.local(-7.9, 3.0, 0.0), 0.0, .Static, 0.0, 0.0)
     let _ = s.world.create_box(vec3f(0.4, 3.0, 12.0), BoilWorldPos.local(9.9, 3.0, 0.0), 0.0, .Static, 0.0, 0.0)
 
-    // Lane A (z = -6): Stair climber walking along +X up 4 steps (0.25m rise < 0.35m max_step_height)
+    // Lane A (z = -6): Stair climber walking along +X up 4 steps (0.25m rise < 0.35m max_step_height) onto upper landing
     let st: i64 = 0i64
     while st < 4i64 {
         let sh = (st + 1i64).to_f64() * 0.25
@@ -289,6 +300,15 @@ pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
         )
         st = st + 1i64
     }
+    // Upper landing platform flush with top step (x in [5.35, 9.5], height 1.0m)
+    let _ = s.world.create_box(
+        vec3f(2.075, 0.5, 1.4),
+        BoilWorldPos.local(7.425, 0.5, -6.0),
+        0.0,
+        .Static,
+        0.0,
+        0.0,
+    )
 
     // Lane B (z = 0): Steep 65 deg ramp along +X (> 50 deg max_slope_rad)
     let ramp_rot = quat_from_axis_angle_d(0.0, 0.0, 1.0, 1.134464) // +65 deg around Z
@@ -336,21 +356,35 @@ pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.character_set_velocity(s.ch_pusher, vec3d(vx, 0.0, 0.0), true)
 
     s.ch_stairs_init_y = 0.95
+    s.ch_stairs_dir = 3.2
     s.ch_ramp_saw_steep = false
     s.sync_characters()
 }
 
 pub fn ShowcaseState.update_character_input(mut s: ShowcaseState) needs { BoilC } {
     let dir: f64 = if s.input_left { -3.5 } else if s.input_right { 3.5 } else { 3.2 }
-    if BoilHandle.is_valid(s.ch_stairs) { let _ = s.world.character_set_velocity(s.ch_stairs, vec3d(dir, 0.0, 0.0), true) }
+    // Patrol stair climber cleanly across stairs + upper landing when no manual override is active.
+    let st_x = s.ch_stairs_state.position.local_x
+    if !s.input_left && !s.input_right {
+        if st_x >= 8.2 { s.ch_stairs_dir = -3.2 }
+        if st_x <= -1.5 { s.ch_stairs_dir = 3.2 }
+    }
+    let st_dir: f64 = if s.input_left { -3.5 } else if s.input_right { 3.5 } else { s.ch_stairs_dir }
+    if BoilHandle.is_valid(s.ch_stairs) { let _ = s.world.character_set_velocity(s.ch_stairs, vec3d(st_dir, 0.0, 0.0), true) }
     if BoilHandle.is_valid(s.ch_ramp) { let _ = s.world.character_set_velocity(s.ch_ramp, vec3d(dir, 0.0, 0.0), true) }
     if BoilHandle.is_valid(s.ch_pusher) { let _ = s.world.character_set_velocity(s.ch_pusher, vec3d(dir, 0.0, 0.0), true) }
 }
 
 pub fn ShowcaseState.jump_characters(mut s: ShowcaseState) needs { BoilC } {
-    if BoilHandle.is_valid(s.ch_stairs) { let _ = s.world.character_jump(s.ch_stairs, 6.0) }
-    if BoilHandle.is_valid(s.ch_ramp) { let _ = s.world.character_jump(s.ch_ramp, 6.0) }
-    if BoilHandle.is_valid(s.ch_pusher) { let _ = s.world.character_jump(s.ch_pusher, 6.0) }
+    if BoilHandle.is_valid(s.ch_stairs) && s.world.character_state(s.ch_stairs).ground_state == GROUND_ON_GROUND {
+        let _ = s.world.character_jump(s.ch_stairs, 6.0)
+    }
+    if BoilHandle.is_valid(s.ch_ramp) && s.world.character_state(s.ch_ramp).ground_state == GROUND_ON_GROUND {
+        let _ = s.world.character_jump(s.ch_ramp, 6.0)
+    }
+    if BoilHandle.is_valid(s.ch_pusher) && s.world.character_state(s.ch_pusher).ground_state == GROUND_ON_GROUND {
+        let _ = s.world.character_jump(s.ch_pusher, 6.0)
+    }
 }
 
 pub fn ShowcaseState.sync_characters(mut s: ShowcaseState) needs { BoilC } {

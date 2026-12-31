@@ -73,12 +73,17 @@ constexpr float kEpsSq = 1.0e-12f;
 	return {c - he, c + he};
 }
 
-[[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, uint32_t pt_idx) noexcept {
+[[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, SimdVec3 la, SimdVec3 lb) noexcept {
+	auto q = [](float v) noexcept -> uint64_t {
+		return static_cast<uint64_t>(std::llround(std::clamp(static_cast<double>(v) * 100.0, -1.0e9, 1.0e9)));
+	};
 	uint64_t h = sub_a.bits ^ (sub_b.bits * 0x9E3779B97F4A7C15ull);
-	h ^= static_cast<uint64_t>(pt_idx + 1u) * 0xBF58476D1CE4E5B9ull;
+	h ^= (q(la.x()) * 0xBF58476D1CE4E5B9ull) ^ (q(la.y()) * 0x94D049BB133111EBull) ^ (q(la.z()) * 0xD6E8FEB86659FD93ull);
+	h ^= (q(lb.x()) * 0xA0761D6478BD642Full) ^ (q(lb.y()) * 0xE7037ED1A0B428DBull) ^ (q(lb.z()) * 0x8EBC6AF09C88C6E3ull);
 	h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
 	h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
-	return static_cast<uint32_t>(h ^ (h >> 31u));
+	const uint32_t res = static_cast<uint32_t>(h ^ (h >> 31u));
+	return res ? res : 1u;
 }
 
 [[nodiscard]] SubShapeId encode_sub_path(
@@ -148,7 +153,7 @@ void emit_manifold_raw(
 		m.points[i].local_a = SimdVec3(pts_a[i]);
 		m.points[i].local_b = SimdVec3(pts_b[i]);
 		m.points[i].penetration = std::max(0.0f, pens[i]);
-		m.points[i].feature_id = hash_feature(ctx.sub_a, sub_b, i);
+		m.points[i].feature_id = hash_feature(ctx.sub_a, sub_b, m.points[i].local_a, m.points[i].local_b);
 	}
 	m.friction_static = mat.friction_static;
 	m.friction_kinetic = mat.friction_kinetic;
@@ -482,7 +487,7 @@ void collide_convex_with_heightfield(const NonConvexCtx &ctx) noexcept {
 			ctx.tf_b_mat->transform_point(lv0),
 			ctx.tf_b_mat->transform_point(lv1),
 			ctx.tf_b_mat->transform_point(lv2),
-			active_edges, sub, tri_mat, false, clusters);
+			active_edges, sub, tri_mat, true, clusters);
 	});
 	clusters.flush(ctx);
 }
@@ -503,12 +508,13 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 	auto eval_pt = [&](SimdVec3 pw, bool is_sp, SimdVec3 sc, float sr) noexcept -> bool {
 		const SimdVec3 ps = inv_b.transform_point(pw);
 		const geom::SdfSample s = sdf->sample_sdf(ps);
-		if (!s.valid || s.distance > slop) return false;
+		if (!s.valid || s.distance > slop || s.normal.length_sq() < 1.0e-8f) return false;
 		SimdVec3 pz_s = ps - s.normal * s.distance, grad_s = s.normal;
-		if (const geom::SdfSample s2 = sdf->sample_sdf(pz_s); s2.valid && std::abs(s2.distance) < std::abs(s.distance)) {
+		if (const geom::SdfSample s2 = sdf->sample_sdf(pz_s); s2.valid && s2.normal.length_sq() >= 1.0e-8f && std::abs(s2.distance) < std::abs(s.distance)) {
 			pz_s -= s2.normal * s2.distance; grad_s = s2.normal;
 		}
-		const SimdVec3 n_ab = -inv_b_t.transform_dir(grad_s).normalized_or(grad_s);
+		const SimdVec3 n_ab = -inv_b_t.transform_dir(grad_s).normalized_or(SimdVec3::zero());
+		if (n_ab.length_sq() < 1.0e-8f) return false;
 		const SimdVec3 pz_w = ctx.tf_b_mat->transform_point(pz_s);
 		if (is_sp) add_sdf_hit(n_ab, sc + n_ab * sr, pz_s, pz_w, sr - SimdVec3::dot(pz_w - sc, n_ab), true);
 		else add_sdf_hit(n_ab, pw, pz_s, pz_w, SimdVec3::dot(pw - pz_w, n_ab), false);
@@ -522,13 +528,15 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 		bool hit = false;
 		for (uint32_t i = 0u; i < 26u; ++i) hit |= eval_pt(sc + dirs[i] * sr, true, sc, sr);
 		const SimdVec3 cs = inv_b.transform_point(sc);
-		if (const geom::SdfSample s0 = sdf->sample_sdf(cs); s0.valid) {
-			const SimdVec3 n_ab = -inv_b_t.transform_dir(s0.normal).normalized_or(s0.normal);
-			const SimdVec3 pz_s = cs - s0.normal * s0.distance;
-			const SimdVec3 pz_w = ctx.tf_b_mat->transform_point(pz_s);
-			const float dw = SimdVec3::dot(pz_w - sc, n_ab);
-			if (s0.distance <= 0.0f || (!hit && dw <= sr + slop && !eval_pt(sc + n_ab * sr, true, sc, sr))) {
-				add_sdf_hit(n_ab, sc + n_ab * sr, pz_s, pz_w, sr - dw, true);
+		if (const geom::SdfSample s0 = sdf->sample_sdf(cs); s0.valid && s0.normal.length_sq() >= 1.0e-8f) {
+			const SimdVec3 n_ab = -inv_b_t.transform_dir(s0.normal).normalized_or(SimdVec3::zero());
+			if (n_ab.length_sq() >= 1.0e-8f) {
+				const SimdVec3 pz_s = cs - s0.normal * s0.distance;
+				const SimdVec3 pz_w = ctx.tf_b_mat->transform_point(pz_s);
+				const float dw = SimdVec3::dot(pz_w - sc, n_ab);
+				if (s0.distance <= 0.0f || (!hit && dw <= sr + slop && !eval_pt(sc + n_ab * sr, true, sc, sr))) {
+					add_sdf_hit(n_ab, sc + n_ab * sr, pz_s, pz_w, sr - dw, true);
+				}
 			}
 		}
 		clusters.flush(ctx);
@@ -610,7 +618,7 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 				}
 			};
 			test_clamped(ps);
-			if (const geom::SdfSample s = sdf->sample_sdf(ps); s.valid && s.distance > 0.0f) {
+			if (const geom::SdfSample s = sdf->sample_sdf(ps); s.valid && s.distance > 0.0f && s.normal.length_sq() >= 1.0e-8f) {
 				test_clamped(ps - s.normal * s.distance);
 			}
 		};
@@ -675,7 +683,10 @@ void try_capsule_face_manifold(
 	const SimdVec3 p0 = cap_tf.transform_point(SimdVec3(0.0f, -hh, 0.0f)), p1 = cap_tf.transform_point(SimdVec3(0.0f, hh, 0.0f));
 	const SimdVec3 seg = p1 - p0;
 	if (seg.length_sq() <= 1.0e-8f || std::abs(SimdVec3::dot(seg.normalized(), rf_n)) >= 0.35f) return;
-	const SimdVec3 q0 = p0 - rf_n * rb, q1 = p1 - rf_n * rt;
+	const SimdVec3 mtd = cap_tf.transposed_3x3().transform_dir(-rf_n);
+	const float mtd_len = mtd.length();
+	const SimdVec3 radial_dir = (mtd_len > 1.0e-8f) ? cap_tf.transform_dir(mtd / mtd_len) : -rf_n;
+	const SimdVec3 q0 = p0 + radial_dir * rb, q1 = p1 + radial_dir * rt;
 	float t0 = 0.0f, t1 = 1.0f;
 	for (uint32_t e = 0u; e < rf_c; ++e) {
 		const SimdVec3 v0 = rf_v[e], v1 = rf_v[(e + 1u) % rf_c];

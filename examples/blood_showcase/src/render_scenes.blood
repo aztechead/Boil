@@ -14,6 +14,7 @@ pub fn build_scene_tris(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine
         .SoftHair => draw_soft_hair(s, w, h, mut out),
         .SpaceOrbit => draw_space_orbit(s, w, h, mut out),
         .StressBench => draw_stress_bench(s, w, h, mut out),
+        .DiversStress => draw_divers_stress(s, w, h, mut out),
     }
 }
 
@@ -114,8 +115,6 @@ fn draw_joints(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>
             .WindmillArm => {
                 tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
                     ui.Color.srgb(246u8, 168u8, 68u8, 0.95), ui.Color.srgb(255u8, 228u8, 168u8, 1.0))
-                tri_rot_box(mut out, sx, sy, b.half_h * scale, b.half_w * scale, b.angle_z,
-                    ui.Color.srgb(246u8, 168u8, 68u8, 0.72), ui.Color.srgb(255u8, 228u8, 168u8, 0.85))
                 tri_disc(mut out, ax, ay, 6.0, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 10i64)
             }
             .SpringBob => {
@@ -282,10 +281,22 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     let scale: f32 = 34.0
     let ox = w * 0.35
 
-    // Lane 0: Stair Climber
+    // Visible static arena end-walls matching physics boxes at x=-7.9 (inner -7.5) and x=9.9 (inner 9.5)
+    let wall_fill = ui.Color.srgb(76u8, 92u8, 118u8, 0.92)
+    let wall_edge = ui.Color.srgb(168u8, 198u8, 236u8, 0.95)
+    let wl0 = ox - 8.3 * scale
+    let wl1 = ox - 7.5 * scale
+    let wr0 = ox + 9.5 * scale
+    let wr1 = ox + 10.3 * scale
+
+    // Lane 0: Stair Climber + Upper Landing Platform
     let gy0 = lane_h - 32.0
     tri_quad(mut out, 0.0, gy0, w, lane_h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy0, w, gy0, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
+    tri_quad(mut out, wl0, gy0 - 5.2 * scale, wl1, gy0, wall_fill)
+    tri_rect_outline(mut out, wl0, gy0 - 5.2 * scale, wl1, gy0, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy0 - 5.2 * scale, wr1, gy0, wall_fill)
+    tri_rect_outline(mut out, wr0, gy0 - 5.2 * scale, wr1, gy0, 1.4, wall_edge)
     let st: i64 = 0i64
     while st < 4i64 {
         let sh = (st + 1i64).to_f32() * 0.25
@@ -293,6 +304,8 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
         tri_quad(mut out, ox + (sx - 0.55) * scale, gy0 - sh * scale, ox + (sx + 0.55) * scale, gy0, ui.Color.srgb(72u8, 120u8, 178u8, 0.95))
         st = st + 1i64
     }
+    tri_quad(mut out, ox + 5.35 * scale, gy0 - 1.0 * scale, ox + 9.5 * scale, gy0, ui.Color.srgb(72u8, 120u8, 178u8, 0.95))
+    tri_line(mut out, ox + 5.35 * scale, gy0 - 1.0 * scale, ox + 9.5 * scale, gy0 - 1.0 * scale, 1.8, ui.Color.srgb(162u8, 212u8, 255u8, 0.95))
     tri_capsule(mut out, ox + s.ch_stairs_state.position.local_x.to_f32() * scale, gy0 - s.ch_stairs_state.position.local_y.to_f32() * scale,
         0.6 * scale, 0.35 * scale, 0.0, ui.Color.srgb(88u8, 224u8, 168u8, 1.0), ui.Color.srgb(228u8, 255u8, 240u8, 1.0))
 
@@ -300,6 +313,10 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     let gy1 = lane_h * 2.0 - 32.0
     tri_quad(mut out, 0.0, gy1, w, lane_h * 2.0, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy1, w, gy1, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
+    tri_quad(mut out, wl0, gy1 - 5.2 * scale, wl1, gy1, wall_fill)
+    tri_rect_outline(mut out, wl0, gy1 - 5.2 * scale, wl1, gy1, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy1 - 5.2 * scale, wr1, gy1, wall_fill)
+    tri_rect_outline(mut out, wr0, gy1 - 5.2 * scale, wr1, gy1, 1.4, wall_edge)
     tri_rot_box(mut out, ox + 2.2 * scale, gy1 - 1.9 * scale, 2.6 * scale, 0.2 * scale, 1.134464,
         ui.Color.srgb(192u8, 76u8, 76u8, 0.95), ui.Color.srgb(255u8, 168u8, 168u8, 1.0))
     let rc = if s.ch_ramp_saw_steep { ui.Color.srgb(255u8, 108u8, 92u8, 1.0) } else { ui.Color.srgb(255u8, 198u8, 86u8, 1.0) }
@@ -310,6 +327,10 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     let gy2 = h - 32.0
     tri_quad(mut out, 0.0, gy2, w, h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy2, w, gy2, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
+    tri_quad(mut out, wl0, gy2 - 5.2 * scale, wl1, gy2, wall_fill)
+    tri_rect_outline(mut out, wl0, gy2 - 5.2 * scale, wl1, gy2, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy2 - 5.2 * scale, wr1, gy2, wall_fill)
+    tri_rect_outline(mut out, wr0, gy2 - 5.2 * scale, wr1, gy2, 1.4, wall_edge)
     let cr_x = s.ch_crate_x.to_f32()
     let cr_y: f32 = 0.5
     let cr_ang: f32 = 0.0
@@ -398,8 +419,8 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
         let wx1 = -15.5 + (i + 1u64).to_f32() * (31.0 / 63.0)
         let sx0 = ox + wx0 * scale_x
         let sx1 = ox + wx1 * scale_x
-        let sy0 = wy - s.water_surface[i] * scale_y * 2.2
-        let sy1 = wy - s.water_surface[i + 1u64] * scale_y * 2.2
+        let sy0 = wy - s.water_surface[i] * scale_y
+        let sy1 = wy - s.water_surface[i + 1u64] * scale_y
         let top = ui.Color.srgb(36u8, 138u8, 224u8, 0.62)
         let bot = ui.Color.srgb(12u8, 46u8, 96u8, 0.85)
         tri_grad(mut out, sx0, sy0, sx1, sy1, sx1, floor_y, top, top, bot)
@@ -453,17 +474,19 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
 fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     let sx_scale: f32 = 16.0
     let sy_scale: f32 = 16.0
+    // Gently track glider X so it remains cleanly framed across the flight range.
+    let cam_x: f32 = if s.glider_x.to_f32() - 6.0 > -2.0 { s.glider_x.to_f32() - 6.0 } else { -2.0 }
     let ox = w * 0.36
     let gy = h - 72.0
 
     // Live wind tunnel streamlines blowing left (-wind_speed)
-    let shift = ((s.frame.to_f32() * s.wind_speed * 0.4) % 90.0)
+    let shift = ((s.frame.to_f32() * s.wind_speed * 0.4 + cam_x * sx_scale) % 110.0)
     let row: i64 = 0i64
     while row < 8i64 {
         let ly = 48.0 + row.to_f32() * ((gy - 80.0) / 7.0)
         let col: i64 = 0i64
         while col < 10i64 {
-            let lx = w - ((col.to_f32() * 110.0 + shift) % (w + 80.0)) + 20.0
+            let lx = w - ((col.to_f32() * 110.0 + shift) % (w + 110.0)) + 20.0
             tri_line(mut out, lx, ly, lx + 42.0, ly, 1.2, ui.Color.srgb(88u8, 178u8, 248u8, 0.25))
             col = col + 1i64
         }
@@ -472,39 +495,69 @@ fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
 
     tri_quad(mut out, 0.0, gy, w, h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy, w, gy, 2.0, ui.Color.srgb(92u8, 142u8, 198u8, 1.0))
+    // Distance ticks every 10 m along the ground plane to make camera tracking clear
+    let m_tick = ((cam_x - 30.0) / 10.0).to_i64() * 10i64
+    let tk: i64 = 0i64
+    while tk < 12i64 {
+        let mx = (m_tick + tk * 10i64).to_f32()
+        let tx = ox + (mx - cam_x) * sx_scale
+        if tx >= 0.0 && tx <= w {
+            tri_line(mut out, tx, gy, tx, gy + 12.0, 1.6, ui.Color.srgb(122u8, 168u8, 224u8, 0.8))
+        }
+        tk = tk + 1i64
+    }
 
     // Glider trail (cyan) vs bare rock trail (coral)
     let i: u64 = 0u64
     while i + 1u64 < s.glider_trail.len() {
         let a = s.glider_trail[i]
         let b = s.glider_trail[i + 1u64]
-        tri_line(mut out, ox + a.x * sx_scale, gy - a.y * sy_scale, ox + b.x * sx_scale, gy - b.y * sy_scale, 2.2, ui.Color.srgb(72u8, 224u8, 255u8, 0.85))
+        tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 2.2, ui.Color.srgb(72u8, 224u8, 255u8, 0.85))
         i = i + 1u64
     }
     i = 0u64
     while i + 1u64 < s.rock_trail.len() {
         let a = s.rock_trail[i]
         let b = s.rock_trail[i + 1u64]
-        tri_line(mut out, ox + a.x * sx_scale, gy - a.y * sy_scale, ox + b.x * sx_scale, gy - b.y * sy_scale, 1.8, ui.Color.srgb(255u8, 108u8, 86u8, 0.72))
+        tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 1.8, ui.Color.srgb(255u8, 108u8, 86u8, 0.72))
         i = i + 1u64
     }
 
-    let gx = ox + s.glider_x.to_f32() * sx_scale
+    let gx = ox + (s.glider_x.to_f32() - cam_x) * sx_scale
     let gy_p = gy - s.glider_y.to_f32() * sy_scale
-    let rx = ox + s.rock_x.to_f32() * sx_scale
+    let rx = ox + (s.rock_x.to_f32() - cam_x) * sx_scale
     let ry_p = gy - s.rock_y.to_f32() * sy_scale
     let g_ang: f32 = 0.14
+    let g_hw: f32 = 0.85
+    let g_hh: f32 = 0.10
+    let r_rad: f32 = 0.32
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
-        if s.bodies[bi].kind == .Glider { g_ang = s.bodies[bi].angle_z }
+        if s.bodies[bi].kind == .Glider {
+            g_ang = s.bodies[bi].angle_z
+            g_hw = s.bodies[bi].half_w
+            g_hh = s.bodies[bi].half_h
+        }
+        if s.bodies[bi].kind == .RockControl {
+            r_rad = s.bodies[bi].half_w
+        }
         bi = bi + 1u64
     }
-    tri_rot_box(mut out, gx, gy_p, 1.4 * sx_scale, 0.25 * sy_scale, g_ang,
+    // Exact 1:1 physical dimensions for glider (0.85 x 0.10) and rock (r = 0.32)
+    tri_rot_box(mut out, gx, gy_p, g_hw * sx_scale, g_hh * sy_scale, g_ang,
         ui.Color.srgb(88u8, 224u8, 255u8, 1.0), ui.Color.srgb(228u8, 250u8, 255u8, 1.0))
-    // Live lift cue perpendicular to airfoil + velocity trail vector
     let la = g_ang + 1.5707963
-    tri_line(mut out, gx, gy_p, gx + std.f32.cos(la) * 38.0, gy_p - std.f32.sin(la) * 38.0, 2.2, ui.Color.srgb(112u8, 255u8, 168u8, 0.9))
-    tri_disc(mut out, rx, ry_p, 8.0, ui.Color.srgb(255u8, 108u8, 86u8, 1.0), 10i64)
+    tri_line(mut out, gx, gy_p, gx + std.f32.cos(la) * 34.0, gy_p - std.f32.sin(la) * 34.0, 2.0, ui.Color.srgb(112u8, 255u8, 168u8, 0.9))
+    tri_disc(mut out, rx, ry_p, r_rad * sy_scale, ui.Color.srgb(255u8, 108u8, 86u8, 1.0), 12i64)
+    tri_ring(mut out, rx, ry_p, r_rad * sy_scale, 1.4, ui.Color.srgb(255u8, 224u8, 210u8, 0.95), 12i64)
+}
+
+fn soft_proj_x(ox: f32, scale: f32, lx: f32, lz: f32) -> f32 {
+    ox + (lx + lz * 0.30) * scale
+}
+
+fn soft_proj_y(oy: f32, scale: f32, ly: f32, lz: f32) -> f32 {
+    oy + (-ly + lz * 0.18) * scale
 }
 
 fn draw_cloth_mesh(verts: [BoilVec3f], nx: u32, nz: u32, ox: f32, oy: f32, scale: f32, c1: ui.Color, c2: ui.Color, mut out: Vec<ui.engine.TriInst>) {
@@ -517,14 +570,14 @@ fn draw_cloth_mesh(verts: [BoilVec3f], nx: u32, nz: u32, ox: f32, oy: f32, scale
             let i10 = (z * nx + x + 1u32).to_u64()
             let i01 = ((z + 1u32) * nx + x).to_u64()
             let i11 = ((z + 1u32) * nx + x + 1u32).to_u64()
-            let ax = ox + verts[i00].x * scale + verts[i00].z * scale * 0.30
-            let ay = oy - verts[i00].y * scale + verts[i00].z * scale * 0.18
-            let bx = ox + verts[i10].x * scale + verts[i10].z * scale * 0.30
-            let by = oy - verts[i10].y * scale + verts[i10].z * scale * 0.18
-            let cx = ox + verts[i01].x * scale + verts[i01].z * scale * 0.30
-            let cy = oy - verts[i01].y * scale + verts[i01].z * scale * 0.18
-            let dx = ox + verts[i11].x * scale + verts[i11].z * scale * 0.30
-            let dy = oy - verts[i11].y * scale + verts[i11].z * scale * 0.18
+            let ax = soft_proj_x(ox, scale, verts[i00].x, verts[i00].z)
+            let ay = soft_proj_y(oy, scale, verts[i00].y, verts[i00].z)
+            let bx = soft_proj_x(ox, scale, verts[i10].x, verts[i10].z)
+            let by = soft_proj_y(oy, scale, verts[i10].y, verts[i10].z)
+            let cx = soft_proj_x(ox, scale, verts[i01].x, verts[i01].z)
+            let cy = soft_proj_y(oy, scale, verts[i01].y, verts[i01].z)
+            let dx = soft_proj_x(ox, scale, verts[i11].x, verts[i11].z)
+            let dy = soft_proj_y(oy, scale, verts[i11].y, verts[i11].z)
             let col = if ((x + z) % 2u32) == 0u32 { c1 } else { c2 }
             tri_solid(mut out, ax, ay, bx, by, dx, dy, col)
             tri_solid(mut out, ax, ay, dx, dy, cx, cy, col)
@@ -537,29 +590,37 @@ fn draw_cloth_mesh(verts: [BoilVec3f], nx: u32, nz: u32, ox: f32, oy: f32, scale
 fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     let scale: f32 = 58.0
     let oy = h * 0.25
+    let span_x = (s.cloth_nx - 1u32).to_f32() * 0.36
+    let half_span = span_x * 0.5
 
-    // Left: Vertical billowing banner cloth + top crossbar
-    let lx = w * 0.20
-    tri_line(mut out, lx - 12.0, oy - 6.0, lx + (s.cloth_nx - 1u32).to_f32() * 0.36 * scale + 12.0, oy - 6.0, 3.0, ui.Color.srgb(156u8, 178u8, 212u8, 0.85))
+    // Left: Vertical billowing banner cloth + top crossbar (unified 3D projection)
+    let lx = w * 0.20 - half_span * scale
+    let bar_x0 = soft_proj_x(lx, scale, -0.18, 0.0)
+    let bar_x1 = soft_proj_x(lx, scale, span_x + 0.18, 0.0)
+    let bar_y = soft_proj_y(oy, scale, 0.10, 0.0)
+    tri_line(mut out, bar_x0, bar_y, bar_x1, bar_y, 3.0, ui.Color.srgb(156u8, 178u8, 212u8, 0.85))
     draw_cloth_mesh(s.cloth_v_verts.view_of(), s.cloth_nx, s.cloth_nz, lx, oy, scale,
         ui.Color.srgb(72u8, 178u8, 255u8, 0.90), ui.Color.srgb(38u8, 112u8, 198u8, 0.90), mut out)
 
-    // Center: Horizontal canopy cloth + pin tether + hanging payload
-    let cx = w * 0.50
-    draw_cloth_mesh(s.cloth_h_verts.view_of(), s.cloth_nx, s.cloth_nz, cx, oy + 18.0, scale,
+    // Center: Horizontal canopy cloth + pin tether + hanging payload (unified 3D projection!)
+    let cx = w * 0.50 - half_span * scale
+    let cy = oy + 18.0
+    draw_cloth_mesh(s.cloth_h_verts.view_of(), s.cloth_nx, s.cloth_nz, cx, cy, scale,
         ui.Color.srgb(112u8, 224u8, 168u8, 0.88), ui.Color.srgb(54u8, 152u8, 118u8, 0.88), mut out)
     let cvi = ((s.cloth_nz / 2u32) * s.cloth_nx + (s.cloth_nx / 2u32)).to_u64()
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
         if b.kind == .ClothPayload {
-            let px = cx + b.x.to_f32() * scale + b.z.to_f32() * scale * 0.30
-            let py = oy + 18.0 - (b.y.to_f32() - 3.8) * scale + b.z.to_f32() * scale * 0.18
+            let px = soft_proj_x(cx, scale, b.x.to_f32(), b.z.to_f32())
+            let py = soft_proj_y(cy, scale, b.y.to_f32() - 3.8, b.z.to_f32())
+            let pax = soft_proj_x(cx, scale, b.x.to_f32(), b.z.to_f32())
+            let pay = soft_proj_y(cy, scale, (b.y.to_f32() + b.half_h) - 3.8, b.z.to_f32())
             if cvi < s.cloth_h_verts.len() {
                 let cv = s.cloth_h_verts[cvi]
-                let vx = cx + cv.x * scale + cv.z * scale * 0.30
-                let vy = oy + 18.0 - cv.y * scale + cv.z * scale * 0.18
-                tri_line(mut out, vx, vy, px, py - b.half_h * scale, 2.0, ui.Color.srgb(255u8, 232u8, 152u8, 0.95))
+                let vx = soft_proj_x(cx, scale, cv.x, cv.z)
+                let vy = soft_proj_y(cy, scale, cv.y, cv.z)
+                tri_line(mut out, vx, vy, pax, pay, 2.0, ui.Color.srgb(255u8, 232u8, 152u8, 0.95))
                 tri_disc(mut out, vx, vy, 3.6, ui.Color.srgb(255u8, 236u8, 148u8, 1.0), 8i64)
             }
             tri_rot_box(mut out, px, py, b.half_w * scale, b.half_h * scale, b.angle_z,
@@ -568,11 +629,13 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
         bi = bi + 1u64
     }
 
-    // Right: Head collider + 12x10 billowing strand hair
+    // Right: Head collider + 12x10 billowing strand hair (exact same unified 3D projection!)
     let hx = w * 0.78
     let hy = oy + 36.0
-    tri_disc(mut out, hx, hy + 0.45 * scale, 0.40 * scale, ui.Color.srgb(72u8, 82u8, 104u8, 0.95), 18i64)
-    tri_ring(mut out, hx, hy + 0.45 * scale, 0.40 * scale, 1.8, ui.Color.srgb(188u8, 206u8, 232u8, 0.9), 18i64)
+    let head_x = soft_proj_x(hx, scale, 0.0, 0.0)
+    let head_y = soft_proj_y(hy, scale, -0.45, 0.0)
+    tri_disc(mut out, head_x, head_y, 0.40 * scale, ui.Color.srgb(72u8, 82u8, 104u8, 0.95), 18i64)
+    tri_ring(mut out, head_x, head_y, 0.40 * scale, 1.8, ui.Color.srgb(188u8, 206u8, 232u8, 0.9), 18i64)
     let st: u32 = 0u32
     while st < s.hair_strands {
         let base = st * s.hair_v_per_strand
@@ -583,10 +646,10 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
             if i1 < s.hair_verts.len() {
                 let p0 = s.hair_verts[i0]
                 let p1 = s.hair_verts[i1]
-                let x0 = hx + p0.x * scale + p0.z * scale * 0.35
-                let y0 = hy - p0.y * scale
-                let x1 = hx + p1.x * scale + p1.z * scale * 0.35
-                let y1 = hy - p1.y * scale
+                let x0 = soft_proj_x(hx, scale, p0.x, p0.z)
+                let y0 = soft_proj_y(hy, scale, p0.y, p0.z)
+                let x1 = soft_proj_x(hx, scale, p1.x, p1.z)
+                let y1 = soft_proj_y(hy, scale, p1.y, p1.z)
                 tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(246u8, 188u8, 92u8, 0.95))
             }
             v = v + 1u32
@@ -614,7 +677,7 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
         tri_disc(mut out, px + last.x * rs, py - last.y * rs, 7.0, ui.Color.srgb(255u8, 216u8, 92u8, 1.0), 12i64)
     }
 
-    // Upper right: Exponential atmosphere density curve (0..200 km)
+    // Upper right: Real world.sample_air() density curve (0..200 km)
     let gx0 = w * 0.54
     let gx1 = w - 34.0
     let gy0: f32 = 38.0
@@ -623,18 +686,16 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     let gh = gy1 - gy0
     tri_line(mut out, gx0, gy0, gx0, gy1, 1.8, ui.Color.srgb(96u8, 128u8, 172u8, 0.9))
     tri_line(mut out, gx0, gy1, gx1, gy1, 1.8, ui.Color.srgb(96u8, 128u8, 172u8, 0.9))
-    let k: i64 = 0i64
-    while k < 28i64 {
-        let a0 = (k.to_f64() / 28.0) * 200000.0
-        let a1 = ((k + 1i64).to_f64() / 28.0) * 200000.0
-        let d0 = if a0 >= 120000.0 { 0.0 } else { 1.225 * std.f64.exp(-a0 / 8500.0) }
-        let d1 = if a1 >= 120000.0 { 0.0 } else { 1.225 * std.f64.exp(-a1 / 8500.0) }
-        let x0 = gx0 + (a0 / 200000.0).to_f32() * gw
-        let x1 = gx0 + (a1 / 200000.0).to_f32() * gw
-        let y0 = gy1 - (d0 / 1.3).to_f32() * gh
-        let y1 = gy1 - (d1 / 1.3).to_f32() * gh
+    let k: u64 = 0u64
+    let curve_n = s.air_curve.len()
+    while k + 1u64 < curve_n {
+        let denom = (curve_n - 1u64).to_f32()
+        let x0 = gx0 + (k.to_f32() / denom) * gw
+        let x1 = gx0 + ((k + 1u64).to_f32() / denom) * gw
+        let y0 = gy1 - (s.air_curve[k] / 1.3) * gh
+        let y1 = gy1 - (s.air_curve[k + 1u64] / 1.3) * gh
         tri_line(mut out, x0, y0, x1, y1, 2.6, ui.Color.srgb(76u8, 198u8, 255u8, 1.0))
-        k = k + 1i64
+        k = k + 1u64
     }
     let prx = gx0 + (s.probe_alt_m / 200000.0).to_f32() * gw
     let pry = gy1 - (s.air_probe.density.to_f64() / 1.3).to_f32() * gh
@@ -660,23 +721,29 @@ fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tr
     let gy = h - 42.0
     tri_quad(mut out, 0.0, gy, w, h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, ox - 16.0 * scale, gy, ox + 16.0 * scale, gy, 2.2, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
-    // Containment walls matching physics static boxes at x=+-16.5 (inner face +-16.0)
-    tri_quad(mut out, ox - 17.0 * scale, gy - 28.0 * scale, ox - 16.0 * scale, gy, ui.Color.srgb(42u8, 56u8, 82u8, 0.65))
-    tri_quad(mut out, ox + 16.0 * scale, gy - 28.0 * scale, ox + 17.0 * scale, gy, ui.Color.srgb(42u8, 56u8, 82u8, 0.65))
+    // Containment walls matching physics static boxes: left/right x=+-16.5 (inner +-16.0), ceiling y=24.5 (inner 24.0), +-Z wireframe cue
+    tri_quad(mut out, ox - 17.0 * scale, gy - 25.0 * scale, ox - 16.0 * scale, gy, ui.Color.srgb(42u8, 56u8, 82u8, 0.65))
+    tri_quad(mut out, ox + 16.0 * scale, gy - 25.0 * scale, ox + 17.0 * scale, gy, ui.Color.srgb(42u8, 56u8, 82u8, 0.65))
+    tri_quad(mut out, ox - 17.0 * scale, gy - 25.0 * scale, ox + 17.0 * scale, gy - 24.0 * scale, ui.Color.srgb(42u8, 56u8, 82u8, 0.45))
+    tri_rect_outline(mut out, ox - 16.0 * scale, gy - 24.0 * scale, ox + 16.0 * scale, gy, 1.4, ui.Color.srgb(112u8, 158u8, 212u8, 0.65))
 
     let i: u64 = 0u64
-    let draw_cap: u64 = if s.bodies.len() > 2500u64 { 2500u64 } else { s.bodies.len() }
-    let step: u64 = if s.bodies.len() > 2500u64 { 2u64 } else { 1u64 }
+    let cap = stress_draw_cap()
+    let draw_cap: u64 = if s.bodies.len() > cap { cap } else { s.bodies.len() }
+    let step: u64 = if s.bodies.len() > cap { 2u64 } else { 1u64 }
     let idx: u64 = 0u64
     while idx < s.bodies.len() && i < draw_cap {
         let b = s.bodies[idx]
         let sx = ox + b.x.to_f32() * scale
         let sy = gy - b.y.to_f32() * scale
-        let r: f32 = 4.5
+        // Exact 1:1 physical dimensions matching sphere (0.36), box (0.32), tapered cylinder (0.36 x 0.34).
+        let rw = b.half_w * scale
+        let rh = b.half_h * scale
         match b.kind {
-            .StressSphere => tri_disc(mut out, sx, sy, r, ui.Color.srgb(72u8, 198u8, 255u8, 0.90), 6i64),
-            .StressBox => tri_quad(mut out, sx - r, sy - r, sx + r, sy + r, ui.Color.srgb(246u8, 178u8, 72u8, 0.90)),
-            _ => tri_solid(mut out, sx, sy - r, sx + r, sy + r, sx - r, sy + r, ui.Color.srgb(112u8, 238u8, 162u8, 0.90)),
+            .StressSphere => tri_disc(mut out, sx, sy, rw, ui.Color.srgb(72u8, 198u8, 255u8, 0.90), 8i64),
+            .StressBox => tri_rot_box(mut out, sx, sy, rw, rh, b.angle_z,
+                ui.Color.srgb(246u8, 178u8, 72u8, 0.90), ui.Color.srgb(255u8, 224u8, 168u8, 0.45)),
+            _ => tri_solid(mut out, sx, sy - rh, sx + rw, sy + rh, sx - rw, sy + rh, ui.Color.srgb(112u8, 238u8, 162u8, 0.90)),
         }
         idx = idx + step
         i = i + 1u64
@@ -684,4 +751,178 @@ fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tr
 
     // Rolling us/step sparkline in top-right corner
     tri_sparkline(mut out, w - 248.0, 18.0, 228.0, 74.0, s.step_history.view_of())
+}
+
+fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
+    // World mapping: X in [-144, +148] m (292 m wide), Y in [-20, +240] m (260 m high)
+    let sx_scale = w / 292.0
+    let sy_scale = (h - 24.0) / 260.0
+    let ox = 144.0 * sx_scale
+    let sea_y = h - 38.0
+
+    // 1. Sunlit coastal sky gradient + warm coastal sun disk
+    tri_quad_vgrad(mut out, 0.0, 0.0, w, sea_y + 18.0,
+        ui.Color.srgb(26u8, 66u8, 122u8, 1.0),
+        ui.Color.srgb(122u8, 178u8, 214u8, 1.0))
+    let sun_x = w * 0.78
+    let sun_y = h * 0.20
+    tri_disc(mut out, sun_x, sun_y, 44.0, ui.Color.srgb(255u8, 228u8, 152u8, 0.20), 20i64)
+    tri_disc(mut out, sun_x, sun_y, 26.0, ui.Color.srgb(255u8, 238u8, 178u8, 0.55), 20i64)
+    tri_disc(mut out, sun_x, sun_y, 16.0, ui.Color.srgb(255u8, 250u8, 224u8, 0.96), 18i64)
+
+    // Faint horizon altitude ruler (120 m, 200 m dive corridor ticks)
+    let alt_120 = sea_y - 120.0 * sy_scale
+    let alt_200 = sea_y - 200.0 * sy_scale
+    tri_line(mut out, 0.0, alt_120, w, alt_120, 1.0, ui.Color.srgb(220u8, 240u8, 255u8, 0.22))
+    tri_line(mut out, 0.0, alt_200, w, alt_200, 1.0, ui.Color.srgb(220u8, 240u8, 255u8, 0.18))
+
+    // Distant coastal ridge haze silhouette
+    let rx: f32 = 0.0
+    while rx < w * 0.62 {
+        let rx2 = rx + 36.0
+        let ry1 = sea_y - (52.0 + 18.0 * std.f32.sin(rx * 0.012 + 0.5)) * sy_scale
+        let ry2 = sea_y - (52.0 + 18.0 * std.f32.sin(rx2 * 0.012 + 0.5)) * sy_scale
+        tri_solid(mut out, rx, ry1, rx2, ry2, rx2, sea_y + 10.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
+        tri_solid(mut out, rx, ry1, rx2, sea_y + 10.0, rx, sea_y + 10.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
+        rx = rx2
+    }
+
+    // 2. Open Ocean Water Basin on the right (live WaterSolver surface heights)
+    let wn = s.divers_water_surface.len()
+    let span_w = DIVERS_WATER_DX.to_f32() * DIVERS_WATER_CELL
+    let wx_start = DIVERS_WATER_OX.to_f32() - span_w * 0.5 + 1.0
+    let wx_step = (span_w - 2.0) / 55.0
+    let w_top = ui.Color.srgb(34u8, 152u8, 224u8, 0.80)
+    let w_bot = ui.Color.srgb(12u8, 52u8, 102u8, 0.96)
+    let wi: u64 = 0u64
+    while wi + 1u64 < wn {
+        let x0 = ox + (wx_start + wi.to_f32() * wx_step) * sx_scale
+        let x1 = ox + (wx_start + (wi + 1u64).to_f32() * wx_step) * sx_scale
+        let eta0 = s.divers_water_surface[wi]
+        let eta1 = s.divers_water_surface[wi + 1u64]
+        let y0 = sea_y - eta0 * sy_scale * 1.5
+        let y1 = sea_y - eta1 * sy_scale * 1.5
+        tri_grad(mut out, x0, y0, x1, y1, x1, h, w_top, w_top, w_bot)
+        tri_grad(mut out, x0, y0, x1, h, x0, h, w_top, w_bot, w_bot)
+        tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(184u8, 246u8, 255u8, 0.98))
+        wi = wi + 1u64
+    }
+
+    // 3. Coastal Headland DeformableTerrain (solid rock + sunlit grass crest + live carved craters!)
+    let tn = s.divers_terrain_profile.len()
+    let rock_top = ui.Color.srgb(112u8, 96u8, 78u8, 1.0)
+    let rock_bot = ui.Color.srgb(44u8, 38u8, 36u8, 1.0)
+    let ti: u64 = 0u64
+    while ti + 1u64 < tn {
+        let x0 = ox + (DIVERS_TERRAIN_OX.to_f32() + ti.to_f32() * DIVERS_CELL_XZ) * sx_scale
+        let x1 = ox + (DIVERS_TERRAIN_OX.to_f32() + (ti + 1u64).to_f32() * DIVERS_CELL_XZ) * sx_scale
+        let h0 = s.divers_terrain_profile[ti]
+        let h1 = s.divers_terrain_profile[ti + 1u64]
+        let y0 = sea_y - h0 * sy_scale
+        let y1 = sea_y - h1 * sy_scale
+        tri_grad(mut out, x0, y0, x1, y1, x1, h, rock_top, rock_top, rock_bot)
+        tri_grad(mut out, x0, y0, x1, h, x0, h, rock_top, rock_bot, rock_bot)
+
+        let base_h0 = if ti < s.divers_base_profile.len() { s.divers_base_profile[ti] } else { h0 }
+        let base_h1 = if ti + 1u64 < s.divers_base_profile.len() { s.divers_base_profile[ti + 1u64] } else { h1 }
+        let carved = (base_h0 - h0) > 0.25 || (base_h1 - h1) > 0.25
+        let crest_c = if carved {
+            ui.Color.srgb(246u8, 134u8, 68u8, 1.0)
+        } else if h0 > 0.2 {
+            ui.Color.srgb(122u8, 168u8, 86u8, 1.0)
+        } else {
+            ui.Color.srgb(68u8, 92u8, 118u8, 0.72)
+        }
+        tri_line(mut out, x0, y0, x1, y1, if carved { 3.2 } else { 2.4 }, crest_c)
+
+        // Draw faint original profile line directly above carved craters so deformation is unmistakable
+        if carved {
+            let by0 = sea_y - base_h0 * sy_scale
+            let by1 = sea_y - base_h1 * sy_scale
+            tri_line(mut out, x0, by0, x1, by1, 1.2, ui.Color.srgb(255u8, 224u8, 168u8, 0.55))
+        }
+        ti = ti + 1u64
+    }
+
+    // 4. Crater scars & expanding impact flashes / ocean splash plumes
+    let mi: u64 = 0u64
+    while mi < s.divers_markers.len() {
+        let m = s.divers_markers[mi]
+        let mx = ox + m.x * sx_scale
+        let my = sea_y - m.y * sy_scale
+        let mr = m.radius * sx_scale
+        if m.age < 42u32 {
+            let ft = m.age.to_f32() / 42.0
+            let fa = (1.0 - ft) * 0.92
+            let ring_r = mr * (0.45 + ft * 1.45)
+            if m.is_water {
+                tri_ring(mut out, mx, my, ring_r, 3.0 * (1.0 - ft * 0.5), ui.Color.srgb(212u8, 250u8, 255u8, fa), 16i64)
+                tri_line(mut out, mx - 8.0, my, mx - 18.0 - ft * 16.0, my - 22.0 - ft * 18.0, 2.5, ui.Color.srgb(220u8, 252u8, 255u8, fa))
+                tri_line(mut out, mx + 8.0, my, mx + 18.0 + ft * 16.0, my - 22.0 - ft * 18.0, 2.5, ui.Color.srgb(220u8, 252u8, 255u8, fa))
+            } else {
+                tri_disc(mut out, mx, my, ring_r * 0.65, ui.Color.srgb(255u8, 168u8, 72u8, fa * 0.45), 14i64)
+                tri_ring(mut out, mx, my, ring_r, 3.5 * (1.0 - ft * 0.5), ui.Color.srgb(255u8, 224u8, 128u8, fa), 18i64)
+            }
+        } else if !m.is_water {
+            tri_line(mut out, mx - mr * 0.7, my + 1.0, mx + mr * 0.7, my + 1.0, 3.0, ui.Color.srgb(255u8, 118u8, 56u8, 0.70))
+        }
+        mi = mi + 1u64
+    }
+
+    // 5. Tumbling loose debris shards (boxes, capsules, spheres, buoyant ocean panels)
+    let bi: u64 = 0u64
+    while bi < s.bodies.len() {
+        let b = s.bodies[bi]
+        let sx = ox + b.x.to_f32() * sx_scale
+        let sy = sea_y - b.y.to_f32() * sy_scale
+        let rw = b.half_w * sx_scale
+        let rh = b.half_h * sy_scale
+        let draw_w = if rw < 2.2 { 2.2 } else { rw }
+        let draw_h = if rh < 1.8 { 1.8 } else { rh }
+        match b.kind {
+            .DiverDebrisBox => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
+                ui.Color.srgb(238u8, 178u8, 86u8, 0.94), ui.Color.srgb(255u8, 232u8, 184u8, 0.6)),
+            .DiverDebrisCap => tri_rot_box(mut out, sx, sy, draw_w * 1.4, draw_h * 0.75, b.angle_z,
+                ui.Color.srgb(228u8, 98u8, 72u8, 0.94), ui.Color.srgb(255u8, 206u8, 188u8, 0.55)),
+            .DiverDebrisFloat => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
+                ui.Color.srgb(96u8, 240u8, 212u8, 0.95), ui.Color.srgb(224u8, 255u8, 248u8, 0.7)),
+            _ => tri_disc(mut out, sx, sy, if rw < 2.1 { 2.1 } else { rw }, ui.Color.srgb(198u8, 212u8, 232u8, 0.95), 6i64),
+        }
+        bi = bi + 1u64
+    }
+
+    // 6. Active high-speed modular Divers + glowing re-entry trails
+    let di: u64 = 0u64
+    while di < s.divers_crafts.len() {
+        if s.divers_crafts[di].alive {
+            let tn2 = s.divers_crafts[di].trail.len()
+            let ti2: u64 = 0u64
+            while ti2 + 1u64 < tn2 {
+                let frac = (ti2 + 1u64).to_f32() / tn2.to_f32()
+                let p0 = s.divers_crafts[di].trail[ti2]
+                let p1 = s.divers_crafts[di].trail[ti2 + 1u64]
+                tri_line(mut out,
+                    ox + p0.x * sx_scale, sea_y - p0.y * sy_scale,
+                    ox + p1.x * sx_scale, sea_y - p1.y * sy_scale,
+                    1.2 + frac * 5.2,
+                    ui.Color.srgb(255u8, 152u8 + (frac * 80.0).to_u8(), 62u8, frac * 0.80))
+                ti2 = ti2 + 1u64
+            }
+            let cx = ox + s.divers_crafts[di].x.to_f32() * sx_scale
+            let cy = sea_y - s.divers_crafts[di].y.to_f32() * sy_scale
+            let ang = s.divers_crafts[di].angle_z
+            let ca = std.f32.cos(-ang)
+            let sa = std.f32.sin(-ang)
+            // Rear booster + main hull + glowing nosecone
+            tri_rot_box(mut out, cx - ca * 7.5, cy - sa * 7.5, 4.2, 3.0, ang,
+                ui.Color.srgb(232u8, 92u8, 56u8, 1.0), ui.Color.srgb(255u8, 206u8, 148u8, 1.0))
+            tri_rot_box(mut out, cx, cy, 6.2, 3.4, ang,
+                ui.Color.srgb(238u8, 244u8, 255u8, 1.0), ui.Color.srgb(72u8, 186u8, 255u8, 1.0))
+            tri_disc(mut out, cx + ca * 7.2, cy + sa * 7.2, 3.4, ui.Color.srgb(255u8, 224u8, 128u8, 1.0), 8i64)
+        }
+        di = di + 1u64
+    }
+
+    // 7. Rolling step_us sparkline (top-left so it never covers the sun or ocean right side)
+    tri_sparkline(mut out, 14.0, 14.0, 214.0, 62.0, s.step_history.view_of())
 }

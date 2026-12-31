@@ -68,6 +68,8 @@ struct alignas(BOIL_SIMD_ALIGN) CachedManifold {
 	math::SimdVec3 local_a[ContactManifold::kMaxPoints] = {};
 	math::SimdVec3 local_b[ContactManifold::kMaxPoints] = {};
 	math::SimdVec3 normal = math::SimdVec3::zero();
+	// World-space accumulated tangent friction impulse in canonical (A <= B) order.
+	math::SimdVec3 total_tangent_impulse = math::SimdVec3::zero();
 	float normal_impulse[ContactManifold::kMaxPoints] = {};
 	float tangent1_impulse[ContactManifold::kMaxPoints] = {};
 	float tangent2_impulse[ContactManifold::kMaxPoints] = {};

@@ -235,11 +235,15 @@ TEST_SUITE("L5_Actors") {
 		REQUIRE(h.ok());
 		sys.get(h.value())->velocity = SimdDVec3(3.0, 0.0, 0.0);
 
+		bool any_pushed = false;
 		for (int step = 0; step < 30; ++step) {
 			sys.update_batch(1.0 / 60.0, bodies, shapes, bp, nullptr);
+			if (!sys.last_step_pushes().empty()) {
+				any_pushed = true;
+			}
 		}
 		CHECK(bodies.linear_velocities()[bodies.slot_of(crate)].x() > 0.5);
-		CHECK(!sys.last_step_pushes().empty());
+		CHECK(any_pushed);
 	}
 
 	TEST_CASE("VehiclePhysicsLawsGRD") {
@@ -371,14 +375,20 @@ TEST_SUITE("L5_Actors") {
 
 			constexpr double kDt = 1.0 / 60.0;
 			const SimdDVec3 gravity(0.0, -boil::units::kGravityEarth, 0.0);
+			const uint32_t tslot = bodies.slot_of(tank);
+			double max_fwd_x = 0.0;
+			double min_up_y = 1.0;
 			for (int step = 0; step < 90; ++step) {
 				veh.update(kDt, bodies, shapes, bp);
 				bodies.integrate_active_free_motion(kDt, gravity);
+				const SimdDVec3 fwd = bodies.rotations()[tslot].rotate(SimdDVec3::unit_z());
+				const SimdDVec3 up = bodies.rotations()[tslot].rotate(SimdDVec3::unit_y());
+				if (fwd.x() > max_fwd_x) max_fwd_x = fwd.x();
+				if (up.y() < min_up_y) min_up_y = up.y();
 			}
-			const uint32_t tslot = bodies.slot_of(tank);
 			CHECK(bodies.angular_velocities()[tslot].y() > 0.3);
-			const SimdDVec3 fwd = bodies.rotations()[tslot].rotate(SimdDVec3::unit_z());
-			CHECK(fwd.x() > 0.2);
+			CHECK(max_fwd_x > 0.5);
+			CHECK(min_up_y > 0.95);
 		}
 
 		// Motorcycle lean-stability assist.

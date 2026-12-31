@@ -69,6 +69,8 @@ pub fn ShowcaseState.fire_cannonball(mut s: ShowcaseState) needs { BoilC } {
     s.cannon_impact_y = 0.0
     s.cannon_burst_age = 0u32
     s.cannon_prev_vx = spd.to_f64()
+    s.cannon_prev_max_disp = s.max_pyramid_disp
+    s.cannon_shot_age = 0u32
     s.bodies.push(SceneBody {
         handle: ball,
         kind: .Cannonball,
@@ -212,12 +214,30 @@ pub fn ShowcaseState.setup_joints(mut s: ShowcaseState) needs { BoilC } {
     s.windmill_angle = 0.0
     s.bridge_anvil_dropped = false
     s.bridge_broken = false
+    s.anvil_drop_count = 0u32
 }
 
 pub fn ShowcaseState.drop_bridge_anvil(mut s: ShowcaseState) needs { BoilC } {
+    let slot = s.anvil_drop_count % 5u32
+    let tier = (s.anvil_drop_count / 5u32).to_f64()
+    // First anvil hits (11.1, 8.8) on the left span; subsequent drops stagger in X and Y so 5x anvils never spawn overlapping.
+    let ax: f64 = match slot {
+        0u32 => 11.1,
+        1u32 => 13.3,
+        2u32 => 9.9,
+        3u32 => 12.2,
+        _ => 14.1,
+    }
+    let ay: f64 = match slot {
+        0u32 => 8.8,
+        1u32 => 9.6,
+        2u32 => 10.6,
+        3u32 => 11.4,
+        _ => 12.4,
+    } + tier * 1.8
     let anvil = s.world.create_box(
         vec3f(0.7, 0.6, 0.55),
-        BoilWorldPos.local(11.1, 8.8, 0.0),
+        BoilWorldPos.local(ax, ay, 0.0),
         320.0,
         .Dynamic,
         0.02,
@@ -225,17 +245,18 @@ pub fn ShowcaseState.drop_bridge_anvil(mut s: ShowcaseState) needs { BoilC } {
     )
     let _ = s.world.set_velocity(anvil, vec3d(0.0, -7.0, 0.0), vec3d(0.0, 0.0, 0.0))
     s.bridge_anvil_dropped = true
+    s.anvil_drop_count = s.anvil_drop_count + 1u32
     s.bodies.push(SceneBody {
         handle: anvil,
         kind: .Anvil,
         half_w: 0.7,
         half_h: 0.6,
-        x: 11.1,
-        y: 8.8,
+        x: ax,
+        y: ay,
         z: 0.0,
         angle_z: 0.0,
-        init_x: 11.1,
-        init_y: 8.8,
+        init_x: ax,
+        init_y: ay,
     })
 }
 

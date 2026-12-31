@@ -26,8 +26,8 @@ struct ContactSolverConfig {
 	uint32_t parallel_threshold = 128u;          ///< Minimum compiled manifold count before graph-coloring dispatch
 	float twist_friction_scale = 1.0f;           ///< Multiplier for optional manifold twist friction (0 disables)
 	float penetration_slop = 0.01f;              ///< Allowed overlap (m) before position correction activates
-	float position_baumgarte = 0.25f;            ///< Fraction of excess overlap resolved per position iteration
-	float max_position_correction = 0.2f;        ///< Clamp (m) on single-point overlap correction per iteration
+	float position_baumgarte = 0.35f;            ///< Fraction of excess overlap resolved per position iteration
+	float max_position_correction = 0.35f;       ///< Clamp (m) on single-point overlap correction per iteration
 };
 
 /// Cold per-manifold data used exclusively during position projection and impulse/impact writeback.
@@ -161,8 +161,8 @@ public:
 		std::span<const CompiledContactConstraint> compiled,
 		uint32_t iterations,
 		float penetration_slop = 0.01f,
-		float baumgarte = 0.25f,
-		float max_corr = 0.2f) const noexcept;
+		float baumgarte = 0.35f,
+		float max_corr = 0.35f) const noexcept;
 
 	/// Parallel overload of solve_position(); reuses color batches built in solve_velocity when valid.
 	void solve_position(
@@ -201,7 +201,19 @@ private:
 		const CompiledContactCold &cold,
 		float slop,
 		float gain,
-		float max_corr) noexcept;
+		float max_corr,
+		std::span<const uint8_t> supported,
+		bool has_gravity,
+		const math::SimdVec3 &up) noexcept;
+
+	void sort_contacts_bottom_up(std::vector<CompiledContactConstraint> &hot) const noexcept;
+	void compute_supported(
+		std::span<const matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled) const noexcept;
+	void undo_shock_propagation(std::span<matter::LocalSolverBody> bodies) const noexcept;
+	void apply_shock_propagation(
+		std::span<matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled) const noexcept;
 
 	void ensure_color_split(
 		std::span<const matter::LocalSolverBody> bodies,
@@ -220,6 +232,20 @@ private:
 
 	mutable std::vector<CompiledContactCold> m_cold_contacts;
 	mutable std::vector<uint8_t> m_valid_flags;
+	mutable std::vector<uint32_t> m_sort_order;
+	mutable std::vector<float> m_sort_heights;
+	mutable std::vector<CompiledContactConstraint> m_sort_hot;
+	mutable std::vector<CompiledContactCold> m_sort_cold;
+	mutable std::vector<uint8_t> m_supported;
+	mutable std::vector<uint8_t> m_sp_eligible;
+	mutable std::vector<float> m_sp_impulses;
+	mutable std::vector<math::SimdVec3> m_sp_dv;
+	mutable std::vector<math::SimdVec3> m_sp_dw;
+	mutable math::SimdVec3 m_up = math::SimdVec3::unit_y();
+	mutable bool m_has_gravity = false;
+	mutable bool m_sp_active = false;
+	mutable const matter::LocalSolverBody *m_sp_bodies_ptr = nullptr;
+	mutable std::size_t m_sp_body_count = 0u;
 
 	std::vector<CompiledContactConstraint> m_ordered_hot;
 	std::vector<CompiledContactCold> m_ordered_cold;

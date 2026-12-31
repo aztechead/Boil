@@ -691,29 +691,83 @@ pub struct World {
 pub fn World.empty() -> World { World { handle: BoilWorld.from_raw(0u64) } }
 pub fn World.abi_version() -> u32 needs { BoilC } { BoilC.c_abi_version() }
 
-pub fn World.create_ex(profile: BoilPowerProfile, gravity: BoilVec3d, enable_gpu: bool, max_bodies: u32) -> Option<World> needs { BoilC } {
+pub fn resolve_metallib_path(exe_path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = Vec.new()
+    if exe_path != "" {
+        let resolved = try { std.sys.Fs.resolve(exe_path)? } catch { _ => exe_path.clone() }
+        let exe_dir = try { std.path.parent_in(flavor, resolved)? } catch { _ => "" }
+        if exe_dir != "" {
+            candidates.push(std.path.join_in(flavor, exe_dir, "vendor/boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "vendor/lib/boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "../vendor/boil.metallib"))
+        }
+    }
+    candidates.push("vendor/boil.metallib")
+    candidates.push("vendor/lib/boil.metallib")
+    candidates.push("examples/blood_showcase/vendor/boil.metallib")
+    candidates.push("examples/blood_showcase/vendor/lib/boil.metallib")
+    candidates.push("boil.metallib")
+
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let p = candidates[i].clone()
+        let ok = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if ok {
+            let abs = try { std.sys.Fs.resolve(p)? } catch { _ => p.clone() }
+            return abs
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+pub fn World.create_ex_at(
+    profile: BoilPowerProfile,
+    gravity: BoilVec3d,
+    enable_gpu: bool,
+    max_bodies: u32,
+    metallib_path: str,
+) -> (Option<World>, bool) needs { BoilC } {
     let desc = BoilC.world_desc_default()
     desc.max_bodies = max_bodies
     desc.max_contacts = max_bodies * 4u32
     desc.power_profile = profile
     desc.enable_metal_gpu = enable_gpu
     desc.gpu_render_active = false
-    desc.metallib_path = if enable_gpu { c"vendor/boil.metallib".as_ptr() } else { 0u64 }
     desc.uniform_gravity = gravity
     let raw = 0u64
-    let st = BoilC.world_create(desc, mut raw)
+    let st = if enable_gpu && metallib_path != "" {
+        provide { std.mem.Arena } {
+            let c_ptr = try { std.ffi.CStr.from_str(metallib_path)?.as_ptr() } catch { _ => 0u64 }
+            desc.metallib_path = c_ptr
+            BoilC.world_create(desc, mut raw)
+        }
+    } else if enable_gpu {
+        desc.metallib_path = c"vendor/boil.metallib".as_ptr()
+        BoilC.world_create(desc, mut raw)
+    } else {
+        desc.metallib_path = 0u64
+        BoilC.world_create(desc, mut raw)
+    }
     if st == .Ok && raw != 0u64 {
-        Option.Some(World { handle: BoilWorld.from_raw(raw) })
+        (Option.Some(World { handle: BoilWorld.from_raw(raw) }), enable_gpu)
     } else if enable_gpu {
         // Clean CPU fallback if Metal is unavailable in a headless/virtualized host.
         desc.enable_metal_gpu = false
         desc.metallib_path = 0u64
         let raw2 = 0u64
         let st2 = BoilC.world_create(desc, mut raw2)
-        if st2 == .Ok && raw2 != 0u64 { Option.Some(World { handle: BoilWorld.from_raw(raw2) }) } else { Option.None }
+        if st2 == .Ok && raw2 != 0u64 { (Option.Some(World { handle: BoilWorld.from_raw(raw2) }), false) } else { (Option.None, false) }
     } else {
-        Option.None
+        (Option.None, false)
     }
+}
+
+pub fn World.create_ex(profile: BoilPowerProfile, gravity: BoilVec3d, enable_gpu: bool, max_bodies: u32) -> Option<World> needs { BoilC } {
+    let (w, _gpu_ok) = World.create_ex_at(profile, gravity, enable_gpu, max_bodies, "")
+    w
 }
 
 pub fn World.create(profile: BoilPowerProfile, gravity: BoilVec3d) -> Option<World> needs { BoilC } {
@@ -911,6 +965,11 @@ pub fn World.create_joint(w: World, desc: BoilJointDesc) -> BoilHandle needs { B
     if BoilC.joint_create(w.handle, desc, mut j) == .Ok { j } else { BoilHandle.invalid() }
 }
 
+pub fn World.destroy_joint(w: World, joint: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return false }
+    BoilC.joint_destroy(w.handle, move joint)
+}
+
 pub fn World.is_joint_broken(w: World, joint: BoilHandle) -> bool needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { false } else { BoilC.joint_is_broken(w.handle, move joint) }
 }
@@ -944,6 +1003,16 @@ pub fn World.terrain_sample_height(w: World, terrain: BoilHandle, pos: BoilWorld
 
 pub fn World.terrain_revision(w: World, terrain: BoilHandle) -> u64 needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { 0u64 } else { BoilC.terrain_revision(w.handle, move terrain) }
+}
+
+pub fn World.apply_terrain_crater(
+    w: World, terrain: BoilHandle, point: BoilWorldPos, kinetic_energy_j: f32, footprint_radius: f32,
+) -> BoilCraterReport needs { BoilC } {
+    let rep = BoilCraterReport {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(terrain) {
+        let _ = BoilC.terrain_apply_crater(w.handle, move terrain, move point, kinetic_energy_j, footprint_radius, mut rep)
+    }
+    rep
 }
 
 pub fn World.create_water(w: World, origin: BoilWorldPos, cell_size: f32, dim_x: u32, dim_y: u32, dim_z: u32, surface_y: f32, density: f32, enable_gpu: bool) -> BoilHandle needs { BoilC } {

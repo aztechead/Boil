@@ -1,12 +1,17 @@
 namespace blood_showcase
 
-pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
+pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metallib_found: bool) -> ShowcaseState needs { BoilC } {
     let s = ShowcaseState {
         world: World.empty(),
         aux_world: World.empty(),
         scene: initial,
         profile: .Balanced,
         enable_metal_gpu: false,
+        metallib_path: metallib_path.clone(),
+        gpu_metallib_found: metallib_found,
+        gpu_init_ok: false,
+        gpu_fell_back: false,
+        water_gpu_active: false,
         running: true,
         frame: 0u64,
         abi_version: World.abi_version(),
@@ -34,6 +39,8 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         cannon_impact_y: 0.0,
         cannon_burst_age: 0u32,
         cannon_prev_vx: 0.0,
+        cannon_prev_max_disp: 0.0,
+        cannon_shot_age: 0u32,
 
         j_pendulum: BoilHandle.invalid(),
         j_windmill: BoilHandle.invalid(),
@@ -44,6 +51,7 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         j_bridge_r: BoilHandle.invalid(),
         bridge_anvil_dropped: false,
         bridge_broken: false,
+        anvil_drop_count: 0u32,
         windmill_angle: 0.0,
         gear_a_angle: 0.0,
         gear_b_angle: 0.0,
@@ -66,6 +74,7 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         vehicle_handbrake: false,
         vehicle_x: 0.0,
         vehicle_y: 0.9,
+        vehicle_z: 0.0,
         vehicle_angle: 0.0,
 
         ch_stairs: BoilHandle.invalid(),
@@ -76,6 +85,7 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         ch_pusher_state: BoilCharacterState {},
         ch_crate: BoilHandle.invalid(),
         ch_stairs_init_y: 0.95,
+        ch_stairs_dir: 3.2,
         ch_crate_init_x: 1.6,
         ch_crate_x: 1.6,
         ch_ramp_saw_steep: false,
@@ -115,6 +125,7 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         rock_trail: Vec.new(),
         glider_vx: 20.0,
         glider_vy: 0.0,
+        aero_flight_frames: 0u32,
 
         cloth_vertical: BoilHandle.invalid(),
         cloth_canopy: BoilHandle.invalid(),
@@ -141,8 +152,10 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         air_sea: BoilAirSample {},
         air_scale_h: BoilAirSample {},
         air_orbit: BoilAirSample {},
+        air_curve: Vec.new(),
         ship_pod_a: BoilHandle.invalid(),
         ship_pod_b: BoilHandle.invalid(),
+        ship_cell_x: CELL_1E15,
         ship_speed_x: 30000.0,
         ship_overlap_cnt: 0u32,
         last_ray: BoilRayHit {},
@@ -151,9 +164,45 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         stress_bodies_spawned: 0u32,
         stress_finite_ok: true,
         stress_peak_us: 0.0,
+
+        divers_base_profile: Vec.new(),
+        divers_terrain_profile: Vec.new(),
+        divers_water_surface: Vec.new(),
+        divers_water_peak_eta: 0.0,
+        divers_crafts: Vec.new(),
+        divers_markers: Vec.new(),
+        divers_rng: 1592647845u64,
+        divers_ticks: 0u64,
+        divers_spawned: 0u32,
+        divers_live: 0u32,
+        divers_crashes: 0u32,
+        divers_splashes: 0u32,
+        divers_craters: 0u32,
+        divers_debris_count: 0u32,
+        divers_total_bodies: 0u32,
+        divers_active_bodies: 0u32,
+        divers_terrain_rev_init: 0u64,
+        divers_terrain_rev_cur: 0u64,
+        divers_max_speed: 0.0,
+        divers_step_ms: 0.0,
+        divers_step_sum_ms: 0.0,
+        divers_peak_step_ms: 0.0,
+        divers_air_rho: 1.225,
+        divers_mat_soil: 0u32,
+        divers_sh_hull: BoilHandle.invalid(),
+        divers_sh_nose: BoilHandle.invalid(),
+        divers_sh_booster: BoilHandle.invalid(),
+        divers_sh_dbox: BoilHandle.invalid(),
+        divers_sh_dcap: BoilHandle.invalid(),
+        divers_sh_dsph: BoilHandle.invalid(),
+        divers_sh_dfloat: BoilHandle.invalid(),
     }
     s.load_scene(initial)
     s
+}
+
+pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
+    create_state_with_metallib(initial, "", true)
 }
 
 pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
@@ -170,11 +219,17 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.cloth_h_verts.clear()
     s.hair_verts.clear()
     s.orbit_trail.clear()
+    s.air_curve.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
     s.cannon_trail.clear()
     s.motorboat_trail.clear()
     s.step_history.clear()
+    s.divers_base_profile.clear()
+    s.divers_terrain_profile.clear()
+    s.divers_water_surface.clear()
+    s.divers_crafts.clear()
+    s.divers_markers.clear()
 }
 
 pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { BoilC } {
@@ -191,11 +246,24 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.cloth_h_verts.clear()
     s.hair_verts.clear()
     s.orbit_trail.clear()
+    s.air_curve.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
     s.cannon_trail.clear()
     s.motorboat_trail.clear()
     s.step_history.clear()
+    s.divers_base_profile.clear()
+    s.divers_terrain_profile.clear()
+    s.divers_water_surface.clear()
+    s.divers_crafts.clear()
+    s.divers_markers.clear()
+
+    // Clear all latched directional keys and handbrake whenever switching scenes or resetting.
+    s.input_left = false
+    s.input_right = false
+    s.input_up = false
+    s.input_down = false
+    s.vehicle_handbrake = false
 
     s.scene = kind
     s.frame = 0u64
@@ -207,6 +275,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.cannon_impact_y = 0.0
     s.cannon_burst_age = 0u32
     s.cannon_prev_vx = 0.0
+    s.cannon_prev_max_disp = 0.0
+    s.cannon_shot_age = 0u32
     s.terrain = BoilHandle.invalid()
     s.sdf_terrain = BoilHandle.invalid()
     s.tunnel_ball = BoilHandle.invalid()
@@ -232,6 +302,11 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.ray_pulse = 0u32
     s.bridge_anvil_dropped = false
     s.bridge_broken = false
+    s.anvil_drop_count = 0u32
+    s.ch_stairs_dir = 3.2
+    s.aero_flight_frames = 0u32
+    s.ship_cell_x = CELL_1E15
+    s.water_gpu_active = false
     s.stress_bodies_spawned = 0u32
     s.stress_finite_ok = true
     s.stress_peak_us = 0.0
@@ -242,12 +317,17 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     }
     let max_b: u32 = match kind {
         .StressBench => 8192u32,
+        .DiversStress => 8192u32,
         _ => 1024u32,
     }
-    match World.create_ex(s.profile, gravity, s.enable_metal_gpu, max_b) {
+    let want_gpu = s.enable_metal_gpu && s.gpu_metallib_found
+    let (w_opt, gpu_ok) = World.create_ex_at(s.profile, gravity, want_gpu, max_b, s.metallib_path)
+    match w_opt {
         .Some(w) => s.world = w,
         .None => return,
     }
+    s.gpu_init_ok = gpu_ok
+    s.gpu_fell_back = s.enable_metal_gpu && !gpu_ok
 
     match kind {
         .Pyramid => s.setup_pyramid(),
@@ -261,6 +341,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
         .SoftHair => s.setup_soft_hair(),
         .SpaceOrbit => s.setup_space_orbit(),
         .StressBench => s.setup_stress_bench(),
+        .DiversStress => s.setup_divers_stress(),
     }
     s.sync_from_boil()
 }
@@ -278,6 +359,7 @@ pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
         .SoftHair => s.toggle_soft_wind(),
         .SpaceOrbit => s.ping_interstellar_ray(),
         .StressBench => s.stress_burst_impulse(),
+        .DiversStress => s.spawn_diver_wave(4u32),
     }
     s.sync_from_boil()
 }
@@ -286,6 +368,14 @@ pub fn ShowcaseState.cycle_power_profile(mut s: ShowcaseState) needs { BoilC } {
     s.profile = next_power_profile(s.profile)
     s.world.set_power_profile(s.profile)
     if s.aux_world.is_valid() { s.aux_world.set_power_profile(s.profile) }
+    if (s.scene == .Buoyancy || s.scene == .DiversStress) && s.enable_metal_gpu {
+        let want_water_gpu = s.profile != .BatterySaver && s.profile != .CpuOnly
+        if want_water_gpu != s.water_gpu_active {
+            let cur = s.scene
+            s.load_scene(cur)
+            return
+        }
+    }
     s.telemetry = s.world.telemetry()
 }
 
@@ -296,6 +386,14 @@ pub fn ShowcaseState.toggle_metal_gpu(mut s: ShowcaseState) needs { BoilC } {
 }
 
 pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
+    if s.scene == .DiversStress {
+        // 120 Hz fixed physics step: 2 ticks per 60 FPS visual frame!
+        s.step_divers_tick()
+        s.step_divers_tick()
+        s.frame = s.frame + 1u64
+        s.sync_from_boil()
+        return
+    }
     if s.scene == .Vehicle { s.update_vehicle_input() }
     if s.scene == .Characters { s.update_character_input() }
 
@@ -383,7 +481,8 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
                     while ti < s.cannon_trail.len() { trimmed.push(s.cannon_trail[ti]); ti = ti + 1u64 }
                     s.cannon_trail = move trimmed
                 }
-                if !s.cannon_impacted && (s.cannon_prev_vx - cv.x > 4.0 || s.max_pyramid_disp > 0.08) {
+                // Per-shot impact burst: ignore stale displacement from prior shots and wait past muzzle frame 0.
+                if s.cannon_shot_age >= 2u32 && !s.cannon_impacted && (s.cannon_prev_vx - cv.x > 4.0 || (s.max_pyramid_disp - s.cannon_prev_max_disp > 0.15 && cx > -6.5)) {
                     s.cannon_impacted = true
                     s.cannon_impact_x = cx
                     s.cannon_impact_y = cy
@@ -393,6 +492,7 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
                     s.cannon_burst_age = s.cannon_burst_age + 1u32
                 }
                 s.cannon_prev_vx = cv.x
+                s.cannon_shot_age = s.cannon_shot_age + 1u32
             }
         }
         .Joints => s.sync_joints(),
@@ -422,13 +522,19 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
             }
         }
         .AeroGlider => {
-            if s.frame % 2u64 == 0u64 && s.glider_trail.len() < 120u64 {
+            s.aero_flight_frames = s.aero_flight_frames + 1u32
+            if s.frame % 2u64 == 0u64 && s.glider_trail.len() < 160u64 {
                 s.glider_trail.push(OrbitPt { x: s.glider_x.to_f32(), y: s.glider_y.to_f32() })
                 s.rock_trail.push(OrbitPt { x: s.rock_x.to_f32(), y: s.rock_y.to_f32() })
+            }
+            // Auto-relaunch smoothly after landing or crossing the range (well after the 100-frame verification window).
+            if s.aero_flight_frames > 240u32 || (s.aero_flight_frames > 120u32 && s.glider_y <= 0.40) || (s.aero_flight_frames > 120u32 && s.glider_x > 85.0) {
+                s.relaunch_glider()
             }
         }
         .SoftHair => s.sync_soft_hair(),
         .SpaceOrbit => s.sync_space_orbit(),
+        .DiversStress => s.sync_divers_visuals(),
         _ => {}
     }
 }
@@ -447,13 +553,13 @@ pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64
     if count == 0u64 { 0.0 } else { sum / count.to_f64() }
 }
 
-pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
+pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: bool) -> u8 needs { BoilC, std.sys.Stdio } {
     let abi = World.abi_version()
-    print_str("Boil Physics Showcase — Blood 0.0.28 (11-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
+    print_str("Boil Physics Showcase — Blood 0.0.28 (12-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
     let sep = "-------------------------------------------------------------------------------------------------------------\n"
     print_str(sep)
 
-    let s = create_state(.Pyramid)
+    let s = create_state_with_metallib(.Pyramid, metallib_path, metallib_found)
     defer s.destroy()
     let all_ok = abi == BOIL_C_ABI_VERSION
 
@@ -847,6 +953,30 @@ pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
     let ok11 = s.stress_bodies_spawned == 1000u32 && st_finite && st_min_y >= -0.1 && avg_us < 1000.0 && (vy1 - vy0) > 5.0
     if !ok11 { all_ok = false }
     print_str("11. Stress   | n=${s.stress_bodies_spawned} min_y=${fmt_fixed(st_min_y, 2)} avg=${fmt_fixed(avg_us, 1)}us burst_dvy=${fmt_fixed(vy1 - vy0, 2)} fin=${st_finite} | ok=${ok11}\n")
+
+    // 12. Divers Stress (Driftfall shipping-divers emulation @ 120 Hz, 240 ticks = 2.0 s sim time)
+    s.load_scene(.DiversStress)
+    let dt_i: u64 = 0u64
+    let d_finite = true
+    while dt_i < 240u64 {
+        s.step_divers_tick()
+        if !s.stress_finite_ok { d_finite = false }
+        dt_i = dt_i + 1u64
+    }
+    s.sync_divers_visuals()
+    let dbi: u64 = 0u64
+    while dbi < s.bodies.len() {
+        let dp = s.world.pose(s.bodies[dbi].handle)
+        if !is_finite_pose(dp) { d_finite = false }
+        dbi = dbi + 1u64
+    }
+    let d_avg_ms = if s.divers_ticks > 0u64 { s.divers_step_sum_ms / s.divers_ticks.to_f64() } else { 0.0 }
+    let d_ticks_s = if d_avg_ms > 0.0001 { 1000.0 / d_avg_ms } else { 0.0 }
+    let ok12 = d_finite && s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0 &&
+        s.divers_crashes >= 2u32 && s.divers_craters >= 1u32 && s.divers_debris_count >= 80u32 &&
+        s.divers_terrain_rev_cur > s.divers_terrain_rev_init
+    if !ok12 { all_ok = false }
+    print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)})\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")

@@ -128,7 +128,15 @@ public:
 	[[nodiscard]] float background_value() const noexcept { return m_background_value; }
 	[[nodiscard]] math::SimdVec3 origin() const noexcept { return m_origin; }
 	[[nodiscard]] MaterialId default_material() const noexcept { return m_default_material; }
-	[[nodiscard]] LocalBounds active_bounds() const noexcept { return m_active_bounds; }
+	void set_domain_bounds(const LocalBounds &bounds) noexcept;
+	void clear_domain_bounds() noexcept { m_has_domain_bounds = false; m_domain_bounds = LocalBounds::empty(); }
+	[[nodiscard]] bool has_domain_bounds() const noexcept { return m_has_domain_bounds; }
+	[[nodiscard]] LocalBounds domain_bounds() const noexcept { return m_domain_bounds; }
+
+	[[nodiscard]] LocalBounds active_bounds() const noexcept {
+		if (m_active_bounds_dirty) const_cast<SdfVolume *>(this)->recompute_active_bounds();
+		return m_active_bounds;
+	}
 
 	[[nodiscard]] size_t mixed_brick_count() const noexcept { return m_mixed_brick_count; }
 	[[nodiscard]] size_t uniform_brick_count() const noexcept { return m_uniform_brick_count; }
@@ -156,7 +164,8 @@ private:
 	};
 
 	[[nodiscard]] BOIL_FORCE_INLINE static int32_t floor_div8(int32_t v) noexcept {
-		return (v >= 0) ? (v >> kBrickShift) : -((-v + kBrickMask) >> kBrickShift);
+		const int64_t v64 = static_cast<int64_t>(v);
+		return static_cast<int32_t>((v64 >= 0) ? (v64 >> kBrickShift) : -(((-v64) + kBrickMask) >> kBrickShift));
 	}
 	[[nodiscard]] BOIL_FORCE_INLINE static uint32_t voxel_index(int32_t lx, int32_t ly, int32_t lz) noexcept {
 		return static_cast<uint32_t>((lz << 6) | (ly << 3) | lx);
@@ -216,7 +225,9 @@ private:
 	size_t m_uniform_brick_count = 0u;
 	size_t m_unloaded_brick_count = 0u;
 	LocalBounds m_active_bounds = LocalBounds::empty();
+	LocalBounds m_domain_bounds = LocalBounds::empty();
 	bool m_active_bounds_dirty = false;
+	bool m_has_domain_bounds = false;
 	std::atomic<uint64_t> m_revision{0u};
 };
 

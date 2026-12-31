@@ -6,6 +6,7 @@
 #include "L2_geometry/primitives.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace boil::actors {
@@ -20,6 +21,15 @@ using matter::BodyCreateDesc;
 using matter::BodyStore;
 using matter::MotionType;
 using matter::SpacePos;
+
+[[nodiscard]] uint32_t allocate_ragdoll_collision_group() noexcept {
+	static std::atomic<uint32_t> s_next_ragdoll_group{1u};
+	uint32_t group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
+	while (group == 0u) {
+		group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
+	}
+	return group;
+}
 
 [[nodiscard]] SimdVec3 compute_capsule_inertia(float half_height, float radius, float mass) noexcept {
 	const ConvexPrimitive prim = ConvexPrimitive::make_capsule(half_height, radius);
@@ -160,18 +170,12 @@ Result<RagdollRig> RagdollRig::create(
 		return ErrorCode::InvalidArgument;
 	}
 
-	CollisionLayer eff_layer = layer;
-	CollisionMask eff_mask = mask;
-	if (!self_collide) {
-		if (eff_layer == kDefaultLayer) {
-			eff_layer = kDefaultRagdollLayer;
-		}
-		if (eff_layer < 64u) {
-			eff_mask &= ~(uint64_t{1} << eff_layer);
-		}
-	}
+	// Preserve caller layer/mask untouched; use a unique per-rig non-zero collision group so
+	// bones within one ragdoll skip self-collision while distinct ragdolls always collide.
+	const uint32_t collision_group = self_collide ? 0u : allocate_ragdoll_collision_group();
 
 	RagdollRig rig;
+	rig.m_collision_group = collision_group;
 	if (const ErrorCode e = rig.m_bones.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_bone_bodies.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_bone_shapes.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
@@ -212,8 +216,9 @@ Result<RagdollRig> RagdollRig::create(
 		bd.position = bone_p;
 		bd.rotation = bone_q;
 		bd.shape = shape_res.value();
-		bd.layer = eff_layer;
-		bd.mask = eff_mask;
+		bd.layer = layer;
+		bd.mask = mask;
+		bd.collision_group = collision_group;
 		bd.motion_type = MotionType::Dynamic;
 		bd.mass = s.mass;
 		bd.inertia_diag = compute_capsule_inertia(half_height, s.bone_radius, s.mass);
@@ -230,7 +235,7 @@ Result<RagdollRig> RagdollRig::create(
 
 		(void)world_pos.try_push_back(bone_p);
 		(void)world_rot.try_push_back(bone_q);
-		(void)rig.m_bones.try_push_back(RagdollBoneState{body_res.value(), shape_res.value(), s.parent_index});
+		(void)rig.m_bones.try_push_back(RagdollBoneState{body_res.value(), shape_res.value(), s.parent_index, collision_group});
 		(void)rig.m_bone_bodies.try_push_back(body_res.value());
 		(void)rig.m_bone_shapes.try_push_back(shape_res.value());
 		(void)rig.m_specs.try_push_back(s);
@@ -343,6 +348,7 @@ void RagdollRig::destroy_ragdoll(BodyStore &bodies, geom::ShapeStore &shapes) no
 	m_bone_shapes.clear();
 	m_specs.clear();
 	m_joints.clear();
+	m_collision_group = 0u;
 }
 
 } // namespace boil::actors

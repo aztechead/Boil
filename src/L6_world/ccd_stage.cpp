@@ -68,8 +68,119 @@ void commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_flag
 	const geom::ShapeRecord *rec_b = core.shapes.find(core.bodies.shapes()[slot_b]);
 	const float ra = (rec_a != nullptr && rec_a->inner_radius > 0.0f) ? rec_a->inner_radius : 0.25f;
 	const float rb = (rec_b != nullptr && rec_b->inner_radius > 0.0f) ? rec_b->inner_radius : 0.25f;
-	const double r_min = std::max(0.05, static_cast<double>(std::min(ra, rb)));
+	const double r_min = std::max(1.0e-4, static_cast<double>(std::min(ra, rb)));
 	return (vel_a - vel_b).length() * dt > 0.35 * r_min;
+}
+
+void emit_ccd_impact_event(
+	WorldCore &core,
+	uint32_t slot_a,
+	uint32_t slot_b,
+	const spatial::CcdHit &hit,
+	const math::SimdDVec3 &va,
+	const math::SimdDVec3 &vb,
+	MaterialId mat_b,
+	float restitution) noexcept {
+	const std::size_t body_count = core.bodies.size();
+	if (slot_a >= body_count) return;
+	const geom::ShapeRecord *rec_a = core.shapes.find(core.bodies.shapes()[slot_a]);
+	if (rec_a == nullptr) return;
+
+	const auto mtypes = core.bodies.motion_types();
+	const auto dofs = core.bodies.dof_masks();
+	const auto inv_masses = core.bodies.inv_masses();
+	const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto positions = core.bodies.positions();
+	const auto rotations = core.bodies.rotations();
+	const auto ang_vels = core.bodies.angular_velocities();
+	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+
+	const bool b_valid = (slot_b < body_count);
+	const bool a_dyn = (mtypes[slot_a] == kDynamic);
+	const bool b_dyn = (b_valid && mtypes[slot_b] == kDynamic);
+	const uint8_t dof_a = dofs[slot_a];
+	const uint8_t dof_b = b_valid ? dofs[slot_b] : uint8_t{0u};
+	const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
+	const math::SimdDVec3 ra = a_dyn ? (hit.contact_point - positions[slot_a]) : math::SimdDVec3::zero();
+	const math::SimdDVec3 rb = b_dyn ? (hit.contact_point - positions[slot_b]) : math::SimdDVec3::zero();
+	const math::SimdDVec3 va_pt = va + (a_dyn ? math::SimdDVec3::cross(ang_vels[slot_a], ra) : math::SimdDVec3::zero());
+	const math::SimdDVec3 vb_pt = vb + (b_dyn ? math::SimdDVec3::cross(ang_vels[slot_b], rb) : math::SimdDVec3::zero());
+	const double v_n = std::max(0.0, math::SimdDVec3::dot(va_pt - vb_pt, n));
+	if (v_n <= 0.0) return;
+
+	const math::SimdDVec3 rna = a_dyn ? mask_angular_dof(math::SimdDVec3::cross(ra, n), dof_a) : math::SimdDVec3::zero();
+	const math::SimdDVec3 rnb = b_dyn ? mask_angular_dof(math::SimdDVec3::cross(rb, n), dof_b) : math::SimdDVec3::zero();
+	const double inv_a = a_dyn ? (static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq() +
+		math::SimdDVec3::dot(rna, apply_world_inv_inertia_f64(rotations[slot_a], inv_inertias[slot_a], rna, dof_a))) : 0.0;
+	const double inv_b = b_dyn ? (static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq() +
+		math::SimdDVec3::dot(rnb, apply_world_inv_inertia_f64(rotations[slot_b], inv_inertias[slot_b], rnb, dof_b))) : 0.0;
+	const double inv_sum = inv_a + inv_b;
+	const double m_eff = (inv_sum > 1.0e-12) ? (1.0 / inv_sum) : 0.0;
+	const float ke = static_cast<float>(0.5 * m_eff * v_n * v_n);
+	if (ke > 0.0f) {
+		matter::ImpactEvent ev{hit.contact_point, -hit.normal,
+			static_cast<float>(m_eff * (1.0 + static_cast<double>(restitution)) * v_n),
+			ke, std::max(0.1f, rec_a->inner_radius), slot_a, slot_b, mat_b};
+		(void)core.scratch_ccd_impacts.try_push_back(ev);
+	}
+}
+
+void resolve_ccd_pair_hit(
+	WorldCore &core,
+	uint32_t slot_a,
+	uint32_t slot_b,
+	const spatial::CcdHit &hit,
+	double dt,
+	float restitution,
+	const math::SimdDVec3 &va,
+	const math::SimdDVec3 &vb,
+	double safe_t) noexcept {
+	const std::size_t body_count = core.bodies.size();
+	const auto mtypes = core.bodies.motion_types();
+	const auto dofs = core.bodies.dof_masks();
+	const auto inv_masses = core.bodies.inv_masses();
+	auto positions = core.bodies.positions();
+	auto lin_vels = core.bodies.linear_velocities();
+	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
+	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
+
+	const bool b_valid = (slot_b < body_count);
+	const bool b_stat = (!b_valid || mtypes[slot_b] == kStatic);
+	const bool a_dyn = (mtypes[slot_a] == kDynamic);
+	const bool a_kin = (mtypes[slot_a] == kKinematic);
+	const bool b_dyn = (b_valid && mtypes[slot_b] == kDynamic);
+	const uint8_t dof_a = dofs[slot_a];
+	const uint8_t dof_b = b_valid ? dofs[slot_b] : uint8_t{0u};
+
+	// Frame-attached moving Static walls or Kinematic pistons carry nonzero velocity; handle directly.
+	if ((b_stat && vb.length_sq() > 0.0) || a_kin) {
+		if (safe_t > 0.0) {
+			positions[slot_a].advance(mask_linear_dof(va * (dt * safe_t), dof_a));
+		}
+		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
+		const double vn = math::SimdDVec3::dot(va - vb, n);
+		const double e = std::clamp(static_cast<double>(restitution), 0.0, 1.0);
+		if (vn > 0.0) {
+			if (a_dyn) {
+				const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
+				if (inv_a > 1.0e-12) {
+					const double j = (1.0 + e) * vn / inv_a;
+					lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+				}
+			} else if (a_kin && b_dyn) {
+				const double inv_b = static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq();
+				if (inv_b > 1.0e-12) {
+					const double j = (1.0 + e) * vn / inv_b;
+					lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
+				}
+			}
+		}
+		return;
+	}
+
+	(void)spatial::SweptCcd::resolve_ccd_time_steal(
+		slot_a, hit, core.bodies, dt, 0.25f, restitution, &va, b_stat ? nullptr : &vb);
 }
 
 void advance_remaining_continuous_ccd(
@@ -79,22 +190,27 @@ void advance_remaining_continuous_ccd(
 	uint32_t max_bounces,
 	std::span<const spatial::SpaceBounds> cached_bounds,
 	bool have_cached_bounds,
-	std::span<uint8_t> ccd_handled) noexcept {
+	std::span<uint8_t> ccd_handled,
+	uint32_t initial_ignore_slot = kInvalidIndex) noexcept {
 	const std::size_t body_count = core.bodies.size();
 	if (slot_a >= body_count || rem_dt <= 1.0e-6) return;
 	const auto mtypes = core.bodies.motion_types();
-	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-	if (mtypes[slot_a] != kDynamic) return;
+	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
+	const bool a_dyn = (mtypes[slot_a] == kDynamic);
+	const bool a_kin = (mtypes[slot_a] == kKinematic);
+	if (!a_dyn && !a_kin) return;
 
 	const auto layers = core.bodies.layers();
 	const auto masks = core.bodies.masks();
 	const auto materials = core.bodies.materials();
 	const auto dofs = core.bodies.dof_masks();
-	const auto lin_vels = core.bodies.linear_velocities();
+	const auto inv_masses = core.bodies.inv_masses();
+	auto lin_vels = core.bodies.linear_velocities();
 	auto positions = core.bodies.positions();
 	const uint8_t dof_a = dofs[slot_a];
 	const CollisionMask bit_a = (layers[slot_a] < 64u) ? (1ull << layers[slot_a]) : 0ull;
+	uint32_t skip_slot = initial_ignore_slot;
 
 	for (uint32_t bounce = 0u; bounce <= max_bounces && rem_dt > 1.0e-6; ++bounce) {
 		const math::SimdDVec3 v_cur = mask_linear_dof(lin_vels[slot_a], dof_a);
@@ -106,19 +222,20 @@ void advance_remaining_continuous_ccd(
 			positions[slot_a].advance(v_cur * rem_dt);
 			break;
 		}
-		spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), true, true, true};
+		spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), !a_kin, true, !a_kin};
 		spatial::CcdHit hit{};
 		double best_t = 1.0, q_max = 1.0;
 
 		core.broadphase.query_swept_aabb(
 			bounds_a, v_cur * rem_dt, filter, q_max,
 			[&](uint32_t slot_b, double &io_max_t) noexcept {
-				if (slot_b == slot_a || slot_b >= body_count) return;
+				if (slot_b == slot_a || slot_b == skip_slot || slot_b >= body_count) return;
+				if (a_kin && mtypes[slot_b] != kDynamic) return;
 				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
-				const bool b_stat = (mtypes[slot_b] == kStatic);
-				const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
+				const math::SimdDVec3 vb = lin_vels[slot_b];
 				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, v_cur, vb, rem_dt)) return;
+				const bool b_stat = (mtypes[slot_b] == static_cast<uint8_t>(matter::MotionType::Static));
 				const spatial::SpaceBounds bounds_b = (b_stat && have_cached_bounds)
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
 				const spatial::CcdHit cand = spatial::SweptCcd::sweep_body_pair(
@@ -134,34 +251,68 @@ void advance_remaining_continuous_ccd(
 			positions[slot_a].advance(v_cur * rem_dt);
 			break;
 		}
-		if (bounce == max_bounces) {
-			const uint32_t slot_b = hit.slot_b;
-			const bool b_stat = (slot_b >= body_count || mtypes[slot_b] == kStatic);
-			const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
-			const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
-			const double safe_t = compute_safe_toi(hit, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
-			if (safe_t > 0.0) positions[slot_a].advance(v_cur * (rem_dt * safe_t));
-			break;
-		}
 
 		const uint32_t slot_b = hit.slot_b;
-		const bool b_stat = (slot_b >= body_count || mtypes[slot_b] == kStatic);
-		const bool b_dyn = (!b_stat && mtypes[slot_b] == kDynamic);
-		const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
+		const bool b_dyn = (slot_b < body_count && mtypes[slot_b] == kDynamic);
+		const math::SimdDVec3 vb = (slot_b < body_count) ? lin_vels[slot_b] : math::SimdDVec3::zero();
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
 		const double safe_t = compute_safe_toi(hit, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
 		const MaterialId mat_b = (slot_b < body_count) ? materials[slot_b] : kDefaultMaterialId;
 		const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
-		(void)spatial::SweptCcd::resolve_ccd_time_steal(
-			slot_a, hit, core.bodies, rem_dt, 0.25f, mat.restitution, &v_cur, b_stat ? nullptr : &vb);
-		if (b_dyn && slot_b < ccd_handled.size() && ccd_handled[slot_b] == 0u) {
-			if (safe_t > 0.0) positions[slot_b].advance(mask_linear_dof(vb * (rem_dt * safe_t), dofs[slot_b]));
-			ccd_handled[slot_b] = 1u;
+
+		if (bounce == max_bounces) {
+			if (safe_t > 0.0) positions[slot_a].advance(mask_linear_dof(v_cur * (rem_dt * safe_t), dof_a));
+			emit_ccd_impact_event(core, slot_a, slot_b, hit, v_cur, vb, mat_b, 0.0f);
+			if (a_dyn) {
+				const double vn_in = math::SimdDVec3::dot(v_cur - vb, n);
+				if (vn_in > 0.0) {
+					const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
+					const double inv_b = b_dyn ? (static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dofs[slot_b]).length_sq()) : 0.0;
+					const double inv_sum = inv_a + inv_b;
+					if (inv_sum > 1.0e-12) {
+						const double j = vn_in / inv_sum;
+						lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+						if (b_dyn) {
+							lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dofs[slot_b]);
+						}
+					}
+				}
+			} else if (a_kin) {
+				// Scripted kinematic pistons always complete their full step displacement.
+				positions[slot_a].advance(mask_linear_dof(v_cur * (rem_dt * (1.0 - safe_t)), dof_a));
+			}
+			break;
 		}
-		if (safe_t <= 1.0e-4) break;
+
+		emit_ccd_impact_event(core, slot_a, slot_b, hit, v_cur, vb, mat_b, mat.restitution);
+		resolve_ccd_pair_hit(core, slot_a, slot_b, hit, rem_dt, mat.restitution, v_cur, vb, safe_t);
+		if (b_dyn && slot_b < ccd_handled.size() && ccd_handled[slot_b] < 2u) {
+			if (safe_t > 0.0) positions[slot_b].advance(mask_linear_dof(vb * (rem_dt * safe_t), dofs[slot_b]));
+			ccd_handled[slot_b] = 2u;
+		}
+		if (safe_t <= 1.0e-4) {
+			// Grazing/touching contact: slide smoothly along tangent plane instead of dead-stopping.
+			if (a_dyn) {
+				const math::SimdDVec3 v_post = mask_linear_dof(lin_vels[slot_a], dof_a);
+				const double vn_rem = math::SimdDVec3::dot(v_post - vb, n);
+				if (vn_rem > 0.0) {
+					lin_vels[slot_a] = mask_linear_dof(v_post - n * vn_rem, dof_a);
+				}
+			}
+			skip_slot = slot_b;
+			continue;
+		}
+		skip_slot = slot_b;
 		rem_dt *= (1.0 - safe_t);
 	}
 }
+
+struct FastOtherEntry {
+	uint32_t slot = kInvalidIndex;
+	double min_x = 0.0;
+	double max_x = 0.0;
+	spatial::SpaceBounds swept = spatial::SpaceBounds::empty();
+};
 
 void refresh_cached_bounds(WorldCore &core) noexcept {
 	const std::size_t body_count = core.bodies.size();
@@ -190,6 +341,9 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		}
 	}
 	if (core.scratch_ccd_slots.empty()) {
+		if (!core.scratch_ccd_handled.empty()) {
+			std::fill(core.scratch_ccd_handled.begin(), core.scratch_ccd_handled.end(), uint8_t{0u});
+		}
 		commit_staged_positions(core, {});
 		return;
 	}
@@ -214,45 +368,54 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 	const auto layers = core.bodies.layers();
 	const auto masks = core.bodies.masks();
 	const auto materials = core.bodies.materials();
-	const auto inv_masses = core.bodies.inv_masses();
-	const auto inv_inertias = core.bodies.inv_inertia_diags();
 	const auto mtypes = core.bodies.motion_types();
 	const auto dofs = core.bodies.dof_masks();
 	auto positions = core.bodies.positions();
-	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
 
-	// Track top-2 non-static speeds so swept rays conservatively catch oncoming targets without 3D bloat.
-	// For small counts of fast bodies (<= 128), also check mutual swept-AABB overlaps to catch
-	// arbitrary-angle crossing trajectories (e.g. perpendicular 90-deg hypervelocity impacts).
-	static constexpr uint32_t kMaxFastOtherSlots = 128u;
-	uint32_t fast_other_slots[kMaxFastOtherSlots];
-	spatial::SpaceBounds fast_other_swept[kMaxFastOtherSlots];
-	uint32_t fast_other_count = 0u;
-	bool use_fast_other_list = true;
+	// Track top-2 moving speeds (including moving frame-attached Static walls) so swept rays
+	// catch oncoming targets, and build an uncapped X-sorted sweep-and-prune list of all fast bodies
+	// to catch arbitrary-angle crossing trajectories (e.g. perpendicular 90-deg hypervelocity hits).
+	core::AlignedBuffer<FastOtherEntry> fast_others;
+	matter::SpacePos fast_origin = matter::SpacePos::origin();
+	bool have_fast_origin = false;
 	double top1_speed = 0.0, top2_speed = 0.0;
 	uint32_t top1_slot = kInvalidIndex;
-	for (const uint32_t s : active_slots) {
-		if (mtypes[s] == kStatic) continue;
+	const auto register_moving = [&](uint32_t s) noexcept {
 		const double spd = lin_vels[s].length();
+		if (spd <= 0.0) return;
 		if (spd > top1_speed) { top2_speed = top1_speed; top1_speed = spd; top1_slot = s; }
 		else if (spd > top2_speed) { top2_speed = spd; }
-		if (use_fast_other_list && spd * dt_sub > 0.25) {
-			if (fast_other_count < kMaxFastOtherSlots) {
-				const spatial::SpaceBounds b0 = have_cached_bounds
-					? cached_bounds[s] : compute_body_space_bounds(core, s);
-				const geom::ShapeRecord *rec = core.shapes.find(shapes[s]);
-				fast_other_slots[fast_other_count] = s;
-				fast_other_swept[fast_other_count] = (b0.is_valid() && rec != nullptr)
-					? spatial::SweptCcd::compute_swept_bounds(
-						positions[s], rotations[s], lin_vels[s], ang_vels[s], dt_sub, rec->local_bounds)
-					: spatial::SpaceBounds::empty();
-				++fast_other_count;
-			} else {
-				use_fast_other_list = false;
+		if (spd * dt_sub > 0.25) {
+			const spatial::SpaceBounds b0 = have_cached_bounds
+				? cached_bounds[s] : compute_body_space_bounds(core, s);
+			const geom::ShapeRecord *rec = core.shapes.find(shapes[s]);
+			const spatial::SpaceBounds sw = (b0.is_valid() && rec != nullptr)
+				? spatial::SweptCcd::compute_swept_bounds(
+					positions[s], rotations[s], lin_vels[s], ang_vels[s], dt_sub, rec->local_bounds)
+				: spatial::SpaceBounds::empty();
+			if (sw.is_valid()) {
+				if (!have_fast_origin) { fast_origin = sw.center; have_fast_origin = true; }
+				const double cx = (sw.center - fast_origin).x(), hx = sw.half_extents.x();
+				(void)fast_others.try_push_back(FastOtherEntry{s, cx - hx, cx + hx, sw});
 			}
 		}
+	};
+	for (const uint32_t s : active_slots) register_moving(s);
+	// Also include moving frame-attached Static bodies (which may be outside active_slots).
+	for (const FrameBodyAttach &att : core.frame_attachments.span()) {
+		const uint32_t s = core.bodies.slot_of(att.body);
+		if (s != kInvalidIndex && mtypes[s] == static_cast<uint8_t>(matter::MotionType::Static) &&
+		    core.bodies.active_flags()[s] == 0u) {
+			register_moving(s);
+		}
 	}
+	std::sort(fast_others.begin(), fast_others.end(), [](const FastOtherEntry &a, const FastOtherEntry &b) noexcept {
+		if (a.min_x != b.min_x) return a.min_x < b.min_x;
+		return a.slot < b.slot;
+	});
+	const auto fast_span = fast_others.span();
 
 	auto sweep_range = [&](uint32_t begin, uint32_t end) noexcept {
 		for (uint32_t idx = begin; idx < end; ++idx) {
@@ -262,20 +425,22 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				? cached_bounds[slot_a] : compute_body_space_bounds(core, slot_a);
 			if (!bounds_a.is_valid()) { core.scratch_ccd_hits[idx] = best; continue; }
 
+			const bool a_kin = (mtypes[slot_a] == kKinematic);
 			const math::SimdDVec3 disp = lin_vels[slot_a] * dt_sub;
 			const double speed_a = lin_vels[slot_a].length();
 			const double max_other_speed = (slot_a == top1_slot) ? top2_speed : top1_speed;
 			const double extend = (max_other_speed > 0.0)
 				? std::min(1.0 + max_other_speed / std::max(speed_a, 1.0), 2.5) : 1.0;
 			const CollisionMask bit_a = (layers[slot_a] < 64u) ? (1ull << layers[slot_a]) : 0ull;
-			spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), true, true, true};
+			spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), !a_kin, true, !a_kin};
 			double best_t = 1.0, query_max_t = 1.0;
 
 			auto test_candidate = [&](uint32_t slot_b, double &io_max_t) noexcept {
 				if (slot_b == slot_a || slot_b >= body_count) return;
+				if (a_kin && mtypes[slot_b] != kDynamic) return;
 				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
-				const math::SimdDVec3 vb = (mtypes[slot_b] == kStatic) ? math::SimdDVec3::zero() : lin_vels[slot_b];
+				const math::SimdDVec3 vb = lin_vels[slot_b];
 				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, lin_vels[slot_a], vb, dt_sub)) return;
 				const spatial::SpaceBounds bounds_b = have_cached_bounds
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
@@ -288,19 +453,20 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				}
 			};
 			core.broadphase.query_swept_aabb(bounds_a, disp * extend, filter, query_max_t, test_candidate);
-			if (use_fast_other_list && fast_other_count > 1u) {
+			if (fast_span.size() > 1u) {
 				const geom::ShapeRecord *rec_a = core.shapes.find(shapes[slot_a]);
 				const spatial::SpaceBounds swept_a = (rec_a != nullptr)
 					? spatial::SweptCcd::compute_swept_bounds(
 						positions[slot_a], rotations[slot_a], lin_vels[slot_a], ang_vels[slot_a], dt_sub, rec_a->local_bounds)
 					: spatial::SpaceBounds::empty();
-				if (swept_a.is_valid()) {
-					for (uint32_t fi = 0u; fi < fast_other_count; ++fi) {
-						const uint32_t slot_b = fast_other_slots[fi];
-						if (slot_b == slot_a) continue;
-						if (fast_other_swept[fi].is_valid() && swept_a.overlaps(fast_other_swept[fi])) {
-							test_candidate(slot_b, query_max_t);
-						}
+				if (swept_a.is_valid() && have_fast_origin) {
+					const double ax = (swept_a.center - fast_origin).x();
+					const double a_min_x = ax - swept_a.half_extents.x();
+					const double a_max_x = ax + swept_a.half_extents.x();
+					for (const FastOtherEntry &fe : fast_span) {
+						if (fe.min_x > a_max_x) break;
+						if (fe.max_x < a_min_x || fe.slot == slot_a) continue;
+						if (swept_a.overlaps(fe.swept)) test_candidate(fe.slot, query_max_t);
 					}
 				}
 			}
@@ -319,88 +485,119 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 	auto swept_vels = core.scratch_ccd_swept_vels.span();
 	auto slot_to_ccd = core.scratch_ccd_candidates.span();
 	std::fill(slot_to_ccd.begin(), slot_to_ccd.end(), kInvalidIndex);
+	core::AlignedBuffer<uint32_t> hit_order;
+	if (hit_order.try_resize(ccd_count) != ErrorCode::Ok) {
+		commit_staged_positions(core, core.scratch_ccd_handled.span());
+		return;
+	}
 	for (uint32_t idx = 0u; idx < ccd_count; ++idx) {
 		const uint32_t slot = core.scratch_ccd_slots[idx];
 		swept_vels[idx] = lin_vels[slot];
 		slot_to_ccd[slot] = idx;
+		hit_order[idx] = idx;
 	}
 
+	// Deterministic earliest-TOI ordering, tie-broken canonically by (min(a,b), max(a,b), a).
+	std::sort(hit_order.begin(), hit_order.end(), [&](uint32_t ia, uint32_t ib) noexcept {
+		const spatial::CcdHit &ha = core.scratch_ccd_hits[ia];
+		const spatial::CcdHit &hb = core.scratch_ccd_hits[ib];
+		if (ha.hit != hb.hit) return ha.hit;
+		if (!ha.hit) return core.scratch_ccd_slots[ia] < core.scratch_ccd_slots[ib];
+		if (ha.toi != hb.toi) return ha.toi < hb.toi;
+		const uint32_t sa = core.scratch_ccd_slots[ia], sb = core.scratch_ccd_slots[ib];
+		const uint32_t min_a = std::min(sa, ha.slot_b), min_b = std::min(sb, hb.slot_b);
+		if (min_a != min_b) return min_a < min_b;
+		const uint32_t max_a = std::max(sa, ha.slot_b), max_b = std::max(sb, hb.slot_b);
+		if (max_a != max_b) return max_a < max_b;
+		return sa < sb;
+	});
+
+	auto handled = core.scratch_ccd_handled.span();
 	const auto has_delta = core.scratch_has_pos_delta.span();
 	const auto pos_deltas = core.scratch_pos_deltas.span();
-	for (uint32_t idx = 0u; idx < ccd_count; ++idx) {
+
+	auto is_frame_attached_kin = [&](uint32_t s) noexcept {
+		if (mtypes[s] != kKinematic || core.frame_attachments.empty()) return false;
+		const BodyHandle h = core.bodies.handle_at_slot(s);
+		for (const FrameBodyAttach &att : core.frame_attachments.span()) {
+			if (att.body == h && core.frames.is_alive(att.frame)) return true;
+		}
+		return false;
+	};
+
+	for (const uint32_t idx : hit_order.span()) {
 		const uint32_t slot_a = core.scratch_ccd_slots[idx];
+		if (handled[slot_a] == 2u) continue;
 		const spatial::CcdHit &best = core.scratch_ccd_hits[idx];
+		const bool a_dyn = (mtypes[slot_a] == kDynamic);
+		const bool a_kin = (mtypes[slot_a] == kKinematic);
+		const bool a_frame_kin = is_frame_attached_kin(slot_a);
+		const uint8_t dof_a = dofs[slot_a];
+
 		const geom::ShapeRecord *rec_a = best.hit ? core.shapes.find(shapes[slot_a]) : nullptr;
 		if (!best.hit || rec_a == nullptr) {
-			const math::SimdDVec3 adv = (slot_a < has_delta.size() && has_delta[slot_a] != 0u)
-				? pos_deltas[slot_a] : mask_linear_dof(swept_vels[idx] * dt_sub, dofs[slot_a]);
-			positions[slot_a].advance(adv);
+			if (!a_frame_kin) {
+				const math::SimdDVec3 adv = (a_dyn && slot_a < has_delta.size() && has_delta[slot_a] != 0u)
+					? pos_deltas[slot_a] : mask_linear_dof(swept_vels[idx] * dt_sub, dof_a);
+				positions[slot_a].advance(adv);
+			}
+			handled[slot_a] = 2u;
 			continue;
 		}
 
 		const uint32_t slot_b = best.slot_b;
-		const bool b_stat = (slot_b >= body_count || mtypes[slot_b] == kStatic);
-		const uint32_t other_ccd = (!b_stat && slot_b < slot_to_ccd.size()) ? slot_to_ccd[slot_b] : kInvalidIndex;
-		const math::SimdDVec3 other_sv = b_stat
-			? math::SimdDVec3::zero()
-			: ((other_ccd != kInvalidIndex) ? swept_vels[other_ccd] : lin_vels[slot_b]);
-		const math::SimdDVec3 *other_sv_ptr = b_stat ? nullptr : &other_sv;
+		const bool b_valid = (slot_b < body_count);
+		// If slot_b already moved/bounced from an earlier TOI hit, re-sweep slot_a against live state.
+		if (b_valid && handled[slot_b] == 2u) {
+			handled[slot_a] = 2u;
+			if (!a_frame_kin) {
+				advance_remaining_continuous_ccd(
+					core, slot_a, dt_sub, 3u, cached_bounds, have_cached_bounds, handled);
+			}
+			continue;
+		}
 
-		const MaterialId mat_b = (slot_b < body_count) ? materials[slot_b] : kDefaultMaterialId;
+		const bool b_dyn = (b_valid && mtypes[slot_b] == kDynamic);
+		const uint32_t other_ccd = (b_valid && slot_b < slot_to_ccd.size()) ? slot_to_ccd[slot_b] : kInvalidIndex;
+		const math::SimdDVec3 v_a = swept_vels[idx];
+		const math::SimdDVec3 v_b = b_valid
+			? ((other_ccd != kInvalidIndex) ? swept_vels[other_ccd] : lin_vels[slot_b])
+			: math::SimdDVec3::zero();
+		const MaterialId mat_b = b_valid ? materials[slot_b] : kDefaultMaterialId;
 		const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(best.normal).normalized_or(math::SimdDVec3::unit_y());
-		const bool a_dyn = (mtypes[slot_a] == kDynamic);
-		const bool b_dyn = (!b_stat && mtypes[slot_b] == kDynamic);
-		const uint8_t dof_a = dofs[slot_a], dof_b = b_stat ? uint8_t{0u} : dofs[slot_b];
-		const math::SimdDVec3 ra = a_dyn ? (best.contact_point - positions[slot_a]) : math::SimdDVec3::zero();
-		const math::SimdDVec3 rb = b_dyn ? (best.contact_point - positions[slot_b]) : math::SimdDVec3::zero();
-		const math::SimdDVec3 va_pt = swept_vels[idx] + (a_dyn ? math::SimdDVec3::cross(ang_vels[slot_a], ra) : math::SimdDVec3::zero());
-		const math::SimdDVec3 vb_pt = b_stat ? math::SimdDVec3::zero()
-			: (other_sv + (b_dyn ? math::SimdDVec3::cross(ang_vels[slot_b], rb) : math::SimdDVec3::zero()));
-		const double v_n = std::max(0.0, math::SimdDVec3::dot(va_pt - vb_pt, n));
-		const math::SimdDVec3 rna = a_dyn ? mask_angular_dof(math::SimdDVec3::cross(ra, n), dof_a) : math::SimdDVec3::zero();
-		const math::SimdDVec3 rnb = b_dyn ? mask_angular_dof(math::SimdDVec3::cross(rb, n), dof_b) : math::SimdDVec3::zero();
-		const double inv_a = a_dyn ? (static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq() +
-			math::SimdDVec3::dot(rna, apply_world_inv_inertia_f64(rotations[slot_a], inv_inertias[slot_a], rna, dof_a))) : 0.0;
-		const double inv_b = b_dyn ? (static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq() +
-			math::SimdDVec3::dot(rnb, apply_world_inv_inertia_f64(rotations[slot_b], inv_inertias[slot_b], rnb, dof_b))) : 0.0;
-		const double inv_sum = inv_a + inv_b;
-		const double m_eff = (inv_sum > 1.0e-12) ? (1.0 / inv_sum) : 0.0;
-		const float ke = static_cast<float>(0.5 * m_eff * v_n * v_n);
+		const double safe_toi_a = compute_safe_toi(best, math::SimdDVec3::dot(v_a - v_b, n), dt_sub, 0.25f);
 
-		if (ke > 0.0f) {
-			matter::ImpactEvent ev{best.contact_point, -best.normal,
-				static_cast<float>(m_eff * (1.0 + static_cast<double>(mat.restitution)) * v_n),
-				ke, std::max(0.1f, rec_a->inner_radius), slot_a, slot_b, mat_b};
-			(void)core.scratch_ccd_impacts.try_push_back(ev);
-		}
-		const double safe_toi_a = compute_safe_toi(
-			best, math::SimdDVec3::dot(swept_vels[idx] - other_sv, n), dt_sub, 0.25f);
-		(void)spatial::SweptCcd::resolve_ccd_time_steal(
-			slot_a, best, core.bodies, dt_sub, 0.25f, mat.restitution, &swept_vels[idx], other_sv_ptr);
-		const bool b_discrete_hit = (b_dyn && other_ccd == kInvalidIndex && core.scratch_ccd_handled[slot_b] == 0u);
-		if (b_discrete_hit) {
+		emit_ccd_impact_event(core, slot_a, slot_b, best, v_a, v_b, mat_b, mat.restitution);
+		resolve_ccd_pair_hit(core, slot_a, slot_b, best, dt_sub, mat.restitution, v_a, v_b, safe_toi_a);
+
+		const bool b_updated = (b_dyn && handled[slot_b] < 2u);
+		if (b_updated) {
 			if (safe_toi_a > 0.0) {
-				positions[slot_b].advance(mask_linear_dof(other_sv * (dt_sub * safe_toi_a), dof_b));
+				positions[slot_b].advance(mask_linear_dof(v_b * (dt_sub * safe_toi_a), dofs[slot_b]));
 			}
-			core.scratch_ccd_handled[slot_b] = 1u;
+			handled[slot_b] = 2u;
 		}
-		// Continuous remaining-time advancement: prevents time-stealing CCD stutter when a heavy
-		// projectile plows through lighter dynamic stacks or bounces off walls at mid-substep.
+		handled[slot_a] = 2u;
+
 		const double rem_dt = (1.0 - safe_toi_a) * dt_sub;
-		if (ccd_count < 256u && rem_dt > 1.0e-6) {
-			if (b_discrete_hit) {
+		if (rem_dt > 1.0e-6) {
+			if (b_updated) {
 				advance_remaining_continuous_ccd(
-					core, slot_b, rem_dt, 1u, cached_bounds, have_cached_bounds, core.scratch_ccd_handled.span());
+					core, slot_b, rem_dt, (other_ccd != kInvalidIndex) ? 3u : 1u,
+					cached_bounds, have_cached_bounds, handled, slot_a);
 			}
 			if (a_dyn) {
 				advance_remaining_continuous_ccd(
-					core, slot_a, rem_dt, 3u, cached_bounds, have_cached_bounds, core.scratch_ccd_handled.span());
+					core, slot_a, rem_dt, 3u, cached_bounds, have_cached_bounds, handled, slot_b);
+			} else if (a_kin && !a_frame_kin) {
+				advance_remaining_continuous_ccd(
+					core, slot_a, rem_dt, 3u, cached_bounds, have_cached_bounds, handled, slot_b);
 			}
 		}
 	}
 
-	commit_staged_positions(core, core.scratch_ccd_handled.span());
+	commit_staged_positions(core, handled);
 }
 
 } // namespace boil::world

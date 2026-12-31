@@ -20,6 +20,20 @@ inline constexpr double kSpaceCellSize = 4096.0;
 inline constexpr double kSpaceHalfCell = 2048.0;
 inline constexpr double kSpaceInvCellSize = 1.0 / 4096.0;
 
+/// Overflow-safe signed 64-bit addition (returns false on overflow without signed UB).
+[[nodiscard]] inline bool checked_add_i64(int64_t a, int64_t b, int64_t &out) noexcept {
+	return !__builtin_add_overflow(a, b, &out);
+}
+
+/// Saturating signed 64-bit addition (clamps to [INT64_MIN, INT64_MAX] without signed UB).
+[[nodiscard]] inline int64_t saturating_add_i64(int64_t a, int64_t b) noexcept {
+	int64_t out = 0;
+	if (__builtin_add_overflow(a, b, &out)) {
+		return (b >= 0) ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min();
+	}
+	return out;
+}
+
 struct alignas(16) SpacePos {
 	int64_t cx = 0;
 	int64_t cy = 0;
@@ -58,11 +72,11 @@ struct alignas(16) SpacePos {
 					return;
 				}
 				const int64_t dc = static_cast<int64_t>(shift);
-				if ((dc > 0 && c > std::numeric_limits<int64_t>::max() - dc) ||
-				    (dc < 0 && c < std::numeric_limits<int64_t>::min() - dc)) {
+				int64_t next_c = 0;
+				if (!checked_add_i64(c, dc, next_c)) {
 					return;
 				}
-				c += dc;
+				c = next_c;
 				l -= static_cast<double>(dc) * kSpaceCellSize;
 			}
 		};

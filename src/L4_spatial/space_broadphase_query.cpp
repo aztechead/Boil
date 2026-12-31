@@ -78,22 +78,22 @@ using bp_detail::to_padded_local_bounds;
 }
 
 [[nodiscard]] inline bool item_matches_filter(
-	uint32_t slot, CollisionLayer layer, uint8_t is_kinematic, const ItemEntry &entry_for_gen,
+	CollisionLayer layer, uint8_t is_kinematic, const ItemEntry &entry,
 	const QueryFilter &f, bool is_static_layer) noexcept {
 	if ((f.layer_mask & layer_bit(layer)) == 0ull) return false;
 	if (!is_static_layer && !(is_kinematic != 0u ? f.include_kinematic : f.include_dynamic)) return false;
-	return !(f.ignore_body.is_valid() && slot == f.ignore_body.index &&
-	         (f.ignore_body.generation == 0u || entry_for_gen.handle_generation == f.ignore_body.generation));
+	return !(f.ignore_body.is_valid() && entry.handle_index == f.ignore_body.index &&
+	         (f.ignore_body.generation == 0u || entry.handle_generation == f.ignore_body.generation));
 }
 
 [[nodiscard]] inline bool meta_matches_filter(
 	const ItemMeta &m, const ItemEntry &e, const QueryFilter &f, bool is_static) noexcept {
-	return item_matches_filter(m.slot, m.layer, m.is_kinematic, e, f, is_static);
+	return item_matches_filter(m.layer, m.is_kinematic, e, f, is_static);
 }
 
 [[nodiscard]] inline bool entry_matches_filter(
 	const ItemEntry &e, const QueryFilter &f, bool is_static) noexcept {
-	return item_matches_filter(e.slot, e.layer, e.is_kinematic, e, f, is_static);
+	return item_matches_filter(e.layer, e.is_kinematic, e, f, is_static);
 }
 
 template <typename BoundsPred, typename LeafFn>
@@ -243,13 +243,18 @@ void SpaceBroadphase::TreeLayer::query_ray_cb(
 						const double cx_d = std::floor(step.x() * matter::kSpaceInvCellSize + 0.5);
 						const double cy_d = std::floor(step.y() * matter::kSpaceInvCellSize + 0.5);
 						const double cz_d = std::floor(step.z() * matter::kSpaceInvCellSize + 0.5);
-						shifted = matter::SpacePos::from_cell_and_local(
-							unit_ray.origin.cx + static_cast<int64_t>(cx_d),
-							unit_ray.origin.cy + static_cast<int64_t>(cy_d),
-							unit_ray.origin.cz + static_cast<int64_t>(cz_d),
-							unit_ray.origin.lx + (step.x() - cx_d * matter::kSpaceCellSize),
-							unit_ray.origin.ly + (step.y() - cy_d * matter::kSpaceCellSize),
-							unit_ray.origin.lz + (step.z() - cz_d * matter::kSpaceCellSize));
+						int64_t shifted_cx = 0, shifted_cy = 0, shifted_cz = 0;
+						if (matter::checked_add_i64(unit_ray.origin.cx, static_cast<int64_t>(cx_d), shifted_cx) &&
+						    matter::checked_add_i64(unit_ray.origin.cy, static_cast<int64_t>(cy_d), shifted_cy) &&
+						    matter::checked_add_i64(unit_ray.origin.cz, static_cast<int64_t>(cz_d), shifted_cz)) {
+							shifted = matter::SpacePos::from_cell_and_local(
+								shifted_cx, shifted_cy, shifted_cz,
+								unit_ray.origin.lx + (step.x() - cx_d * matter::kSpaceCellSize),
+								unit_ray.origin.ly + (step.y() - cy_d * matter::kSpaceCellSize),
+								unit_ray.origin.lz + (step.z() - cz_d * matter::kSpaceCellSize));
+						} else {
+							shifted = unit_ray.origin.translated(step);
+						}
 					} else {
 						shifted = unit_ray.origin.translated(step);
 					}
@@ -349,9 +354,10 @@ void SpaceBroadphase::collect_pairs_for_slot(
 				b_active ? slot_a : std::min(slot_a, slot_b),
 				b_active ? slot_b : std::max(slot_a, slot_b)});
 		};
-		auto allow_meta = [&](const ItemMeta &m, uint32_t) noexcept {
+		auto allow_meta = [&](const ItemMeta &m, const ItemEntry &e) noexcept {
 			if (dynamic_target && m.slot == slot_a) return false;
 			if (!layers_allow_pair(rec_a.layer, rec_a.mask, m.layer, m.mask)) return false;
+			if (rec_a.collision_group != 0u && rec_a.collision_group == e.collision_group) return false;
 			const bool b_active = dynamic_target && (m.slot < active_flags.size() && active_flags[m.slot] != 0u);
 			return !(b_active && slot_a >= m.slot);
 		};
@@ -361,6 +367,7 @@ void SpaceBroadphase::collect_pairs_for_slot(
 			for (const ItemEntry &b : tl->overflow) {
 				if (dynamic_target && b.slot == slot_a) continue;
 				if (!layers_allow_pair(rec_a.layer, rec_a.mask, b.layer, b.mask)) continue;
+				if (rec_a.collision_group != 0u && rec_a.collision_group == b.collision_group) continue;
 				const bool b_active = dynamic_target && (b.slot < active_flags.size() && active_flags[b.slot] != 0u);
 				if (b_active && slot_a >= b.slot) continue;
 				if (unb_a || b.is_unbounded != 0u || overlaps_valid(ba, b.bounds)) emit_slot(b.slot);
@@ -370,7 +377,7 @@ void SpaceBroadphase::collect_pairs_for_slot(
 			for (const Sector &sec : tl->sectors) {
 				if ((sec.layer_bits_or & rec_a.mask) == 0ull) continue;
 				for (uint32_t idx = 0u, n = static_cast<uint32_t>(sec.metas.size()); idx < n; ++idx) {
-					if (allow_meta(sec.metas[idx], idx)) emit_slot(sec.metas[idx].slot);
+					if (allow_meta(sec.metas[idx], sec.entries[idx])) emit_slot(sec.metas[idx].slot);
 				}
 			}
 			return;
@@ -378,7 +385,11 @@ void SpaceBroadphase::collect_pairs_for_slot(
 		const bool tlas_valid = !tl->tlas_needs_rebuild && !tl->tlas_needs_refit;
 		visit_sectors(tl->sectors.span(), tl->tlas_nodes.span(), tlas_valid, rec_a.mask,
 			[&](const SpaceBounds &b, double &, double &) noexcept { return bounds_overlap_conservative(b, ba); },
-			[&](const Sector &sec, double, double) noexcept { query_sector_aabb(sec, ba, allow_meta, emit_slot); });
+			[&](const Sector &sec, double, double) noexcept {
+				query_sector_aabb(sec, ba,
+					[&](const ItemMeta &m, uint32_t idx) noexcept { return allow_meta(m, sec.entries[idx]); },
+					emit_slot);
+			});
 	};
 	scan_layer(m_dynamic, true);
 	scan_layer(m_static, false);

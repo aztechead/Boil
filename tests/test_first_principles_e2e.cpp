@@ -685,7 +685,7 @@ TEST_SUITE("FirstPrinciplesE2E") {
 		run_orbit(0);
 		run_orbit(kCell1e15);
 
-		// ReferenceFrameTree: fictitious accelerations (Coriolis + centrifugal + Euler + linear) & rotating platform carrier.
+		// Decision #3A: unified frame-local creation parity + true inertial dynamics (no fictitious Coriolis/centrifugal kicks).
 		{
 			auto wr = boil::World::create(make_world_desc(boil::Vec3d::zero()));
 			REQUIRE(wr.ok());
@@ -713,11 +713,77 @@ TEST_SUITE("FirstPrinciplesE2E") {
 			auto bh = w->create_body(bd);
 			REQUIRE(bh.ok());
 
-			REQUIRE(w->step(kDt).ok());
+			// Creation converts frame-local (p=(3,0,0), v=(0,2,0)) into world inertial state:
+			// v_w = V_f + Omega x r_w + R * v_local = (0,0,0) + (0,0,1) x (3,0,0) + (0,2,0) = (0,5,0).
+			const boil::WorldPos p0 = w->get_body_pose(bh.value()).value().position;
+			const boil::Vec3d v0 = w->get_body_linear_velocity(bh.value()).value();
+			const boil::Vec3d w0 = w->get_body_angular_velocity(bh.value()).value();
+			CHECK(p0.local_x == doctest::Approx(3.0).epsilon(1e-9));
+			CHECK(p0.local_y == doctest::Approx(0.0).epsilon(1e-9));
+			CHECK(v0.x == doctest::Approx(0.0).epsilon(1e-9));
+			CHECK(v0.y == doctest::Approx(5.0).epsilon(1e-9));
+			CHECK(w0.z == doctest::Approx(1.0).epsilon(1e-9));
+
+			// In zero-g, the Dynamic body travels along an exact inertial straight line (no phantom accelerations).
+			for (int i = 0; i < 60; ++i) {
+				REQUIRE(w->step(kDt).ok());
+			}
+			const boil::WorldPos p1 = w->get_body_pose(bh.value()).value().position;
 			const boil::Vec3d v1 = w->get_body_linear_velocity(bh.value()).value();
-			// a_fict = -a_f - 2(Omega x u) - alpha x r - Omega x (Omega x r) = (-2,0,0) + (4,0,0) + (0,-1.5,0) + (3,0,0) = (5.0, -1.5, 0.0).
-			CHECK((v1.x - 0.0) / kDt == doctest::Approx(5.0).epsilon(0.15));
-			CHECK((v1.y - 2.0) / kDt == doctest::Approx(-1.5).epsilon(0.15));
+			const boil::Vec3d w1 = w->get_body_angular_velocity(bh.value()).value();
+			CHECK(v1.x == doctest::Approx(0.0).epsilon(1e-9));
+			CHECK(v1.y == doctest::Approx(5.0).epsilon(1e-9));
+			CHECK(v1.z == doctest::Approx(0.0).epsilon(1e-9));
+			CHECK(w1.z == doctest::Approx(1.0).epsilon(1e-9));
+			CHECK(p1.local_x == doctest::Approx(3.0).epsilon(1e-6));
+			CHECK(p1.local_y == doctest::Approx(5.0).epsilon(1e-6));
+			CHECK(p1.local_z == doctest::Approx(0.0).epsilon(1e-6));
+			boil::World::destroy(w);
+		}
+
+		// Frame-attached Dynamic body resting on a rotating + translating Static platform stays co-moving with the frame.
+		{
+			auto wr = boil::World::create(make_world_desc());
+			REQUIRE(wr.ok());
+			boil::World *w = wr.value();
+
+			boil::FrameDesc fd{};
+			fd.local_velocity = boil::Vec3d{1.0, 0.0, 0.0};
+			fd.local_angular_velocity = boil::Vec3d{0.0, 2.0, 0.0};
+			auto fh = w->create_frame(fd);
+			REQUIRE(fh.ok());
+
+			auto slab = w->create_box_shape(boil::Vec3f{10.0f, 0.5f, 10.0f}, 0.0f);
+			auto box = w->create_box_shape(boil::Vec3f{0.5f, 0.5f, 0.5f}, 0.0f);
+			REQUIRE(slab.ok());
+			REQUIRE(box.ok());
+			boil::BodyDesc pd{};
+			pd.shape = slab.value();
+			pd.frame = fh.value();
+			pd.motion_type = boil::MotionType::Static;
+			pd.position = boil::WorldPos::from_meters(0.0, -0.5, 0.0);
+			pd.start_active = false;
+			REQUIRE(w->create_body(pd).ok());
+
+			boil::BodyDesc bd{};
+			bd.shape = box.value();
+			bd.frame = fh.value();
+			bd.mass = 2.0f;
+			bd.position = boil::WorldPos::from_meters(0.0, 0.5, 0.0);
+			auto bh = w->create_body(bd);
+			REQUIRE(bh.ok());
+
+			for (int i = 0; i < 60; ++i) {
+				REQUIRE(w->step(kDt).ok());
+			}
+			const auto pose = w->get_body_pose(bh.value()).value();
+			const boil::Vec3d v = w->get_body_linear_velocity(bh.value()).value();
+			const boil::Vec3d omega = w->get_body_angular_velocity(bh.value()).value();
+			CHECK(pose.position.local_x == doctest::Approx(1.0).epsilon(0.02));
+			CHECK(pose.position.local_y == doctest::Approx(0.5).epsilon(0.02));
+			CHECK(v.x == doctest::Approx(1.0).epsilon(0.01));
+			CHECK(v.y == doctest::Approx(0.0).epsilon(0.01));
+			CHECK(omega.y == doctest::Approx(2.0).epsilon(0.01));
 			boil::World::destroy(w);
 		}
 
@@ -1420,7 +1486,7 @@ TEST_SUITE("FirstPrinciplesE2E") {
 
 		// Character
 		BoilCharacterDesc cd = boil_character_desc_default();
-		cd.position = BoilWorldPos{0, 0, 0, 5.0, 1.5, 0.0};
+		cd.position = BoilWorldPos{0, 0, 0, 5.0, 0.96, 0.0};
 		BoilHandle ch{};
 		REQUIRE(boil_character_create(world, &cd, &ch) == BOIL_OK);
 		REQUIRE(boil_character_set_velocity(world, ch, BoilVec3d{1.0, 0.0, 0.0}, true) == BOIL_OK);

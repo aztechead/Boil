@@ -237,6 +237,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L7_c_api.cpp
 		tests/test_collision_matrix_proofs.cpp
 		tests/test_first_principles_e2e.cpp
+		tests/test_audit_regressions.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

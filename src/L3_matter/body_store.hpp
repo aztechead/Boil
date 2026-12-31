@@ -55,6 +55,7 @@ struct BodyCreateDesc {
 	MaterialId material = kDefaultMaterialId;
 	CollisionLayer layer = kDefaultLayer;
 	CollisionMask mask = kAllLayersMask;
+	uint32_t collision_group = 0u; ///< 0 = normal layer/mask filtering; identical non-zero groups skip broadphase collision.
 	MotionType motion_type = MotionType::Dynamic;
 	MotionQuality quality = MotionQuality::Discrete;
 	uint8_t dof_mask = kDofAll;
@@ -186,6 +187,8 @@ public:
 	[[nodiscard]] std::span<const CollisionLayer> layers() const noexcept { return m_layer.span(); }
 	[[nodiscard]] std::span<CollisionMask> masks() noexcept { return m_mask.span(); }
 	[[nodiscard]] std::span<const CollisionMask> masks() const noexcept { return m_mask.span(); }
+	[[nodiscard]] std::span<const uint32_t> collision_groups() const noexcept { return m_collision_group.span(); }
+	bool set_collision_group(BodyHandle handle, uint32_t group) noexcept;
 
 	// Cold SoA columns (16-byte aligned)
 	[[nodiscard]] std::span<uint64_t> user_data() noexcept { return m_user_data.span(); }
@@ -228,6 +231,7 @@ private:
 		fn(m_material);
 		fn(m_layer);
 		fn(m_mask);
+		fn(m_collision_group);
 		fn(m_user_data);
 		fn(m_sleep_timer);
 		fn(m_island_id);
@@ -261,6 +265,7 @@ private:
 	core::AlignedBuffer<MaterialId, kBodyHotColumnAlign> m_material;
 	core::AlignedBuffer<CollisionLayer, kBodyHotColumnAlign> m_layer;
 	core::AlignedBuffer<CollisionMask, kBodyHotColumnAlign> m_mask;
+	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_collision_group;
 
 	// Cold SoA columns
 	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> m_user_data;

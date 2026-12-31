@@ -5,6 +5,7 @@ pub enum Msg {
     Tick
     SelectScene { kind: SceneKind }
     TogglePlay
+    KeyP
     StepOnce
     Reset
     SceneAction
@@ -62,7 +63,7 @@ fn ctrl_btn(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.
 fn register_keys(mut v: ui.View<Msg>) {
     let nom = ui.Mods {}
     v.key(.Space, nom, Msg.SceneAction)
-    v.key(.Char { ch: 112u32 }, nom, Msg.TogglePlay) // p
+    v.key(.Char { ch: 112u32 }, nom, Msg.KeyP) // p: CycleProfile in Scene 12, TogglePlay elsewhere
     v.key(.Char { ch: 114u32 }, nom, Msg.Reset)      // r
     v.key(.Char { ch: 103u32 }, nom, Msg.ToggleMetalGpu) // g
     v.key(.Char { ch: 116u32 }, nom, Msg.CarveExtraTunnel) // t
@@ -85,6 +86,7 @@ fn register_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 57u32 }, nom, Msg.SelectScene { kind: .SoftHair })
     v.key(.Char { ch: 48u32 }, nom, Msg.SelectScene { kind: .SpaceOrbit })
     v.key(.Char { ch: 45u32 }, nom, Msg.SelectScene { kind: .StressBench })
+    v.key(.Char { ch: 61u32 }, nom, Msg.SelectScene { kind: .DiversStress }) // =
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
@@ -123,17 +125,27 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                 v.text("brand", "BOIL × BLOOD 0.0.28", title_st)
                 v.text("stitle", SceneKind.title(s.scene), sub_st)
             }
-            let gpu_tag = if s.enable_metal_gpu { "METAL 4 ON" } else { "CPU" }
-            let run_tag = if s.running { "LIVE 60Hz" } else { "PAUSED" }
+            let gpu_tag = if !s.enable_metal_gpu {
+                "CPU"
+            } else if s.profile == .CpuOnly {
+                "CPU ONLY"
+            } else if !s.gpu_init_ok || s.gpu_fell_back {
+                "CPU FALLBACK"
+            } else if s.telemetry.gpu_dispatches > 0u32 {
+                "METAL 4 ON"
+            } else {
+                "METAL 4 IDLE"
+            }
+            let run_tag = if !s.running { "PAUSED" } else if s.scene == .DiversStress { "LIVE 120Hz" } else { "LIVE 60Hz" }
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (11 scenes + controls) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (12 scenes + controls) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 256.0 }, h: .Fill, gap: 6.0 }) { mut v =>
-                v.text("lbl_sc", "SCENES (Keys 1-9, 0, -)", sub_st)
+            v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+                v.text("lbl_sc", "SCENES (Keys 1-9, 0, -, =)", sub_st)
                 let idx: u32 = 0u32
-                while idx < 11u32 {
+                while idx < 12u32 {
                     let k = scene_at(idx)
                     scene_btn(mut v, "sc_${idx}", SceneKind.short_label(k), s.scene == k, Msg.SelectScene { kind: k })
                     idx = idx + 1u32
@@ -145,13 +157,37 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     ctrl_btn(mut v, "btn_tun", "Carve Branch Tunnel [T]", c_bg_app(), c_accent(), Msg.CarveExtraTunnel)
                 }
                 v.row("play_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    ctrl_btn(mut v, "btn_play", if s.running { "Pause [P]" } else { "Play [P]" }, c_bg_app(), c_border(), Msg.TogglePlay)
+                    let play_lbl = if s.scene == .DiversStress {
+                        if s.running { "Pause" } else { "Play" }
+                    } else {
+                        if s.running { "Pause [P]" } else { "Play [P]" }
+                    }
+                    ctrl_btn(mut v, "btn_play", play_lbl, c_bg_app(), c_border(), Msg.TogglePlay)
                     ctrl_btn(mut v, "btn_step", "Step +1", c_bg_app(), c_border(), Msg.StepOnce)
                 }
                 ctrl_btn(mut v, "btn_reset", "Reset Scene [R]", c_bg_app(), c_border(), Msg.Reset)
-                ctrl_btn(mut v, "btn_prof", "Profile: ${power_profile_name(s.profile)}", c_bg_app(), c_border(), Msg.CycleProfile)
-                let gpu_lbl = if s.enable_metal_gpu { "Metal 4 GPU: ON [G]" } else { "Metal 4 GPU: OFF [G]" }
-                ctrl_btn(mut v, "btn_gpu", gpu_lbl, if s.enable_metal_gpu { c_gpu_on_bg() } else { c_bg_app() }, if s.enable_metal_gpu { ui.Color.srgb(96u8, 255u8, 178u8, 1.0) } else { c_border() }, Msg.ToggleMetalGpu)
+                let prof_lbl = if s.scene == .DiversStress {
+                    "Profile [P]: ${power_profile_name(s.profile)}"
+                } else {
+                    "Profile: ${power_profile_name(s.profile)}"
+                }
+                ctrl_btn(mut v, "btn_prof", prof_lbl, c_bg_app(), c_border(), Msg.CycleProfile)
+                let gpu_lbl = if !s.enable_metal_gpu {
+                    "Metal 4 GPU: OFF [G]"
+                } else if s.profile == .CpuOnly {
+                    "Metal 4 GPU: CPU ONLY [G]"
+                } else if !s.gpu_init_ok || s.gpu_fell_back {
+                    "Metal 4 GPU: FALLBACK [G]"
+                } else if s.telemetry.gpu_dispatches > 0u32 {
+                    "Metal 4 GPU: ON [G]"
+                } else {
+                    "Metal 4 GPU: IDLE [G]"
+                }
+                let gpu_active_col = s.enable_metal_gpu && s.profile != .CpuOnly && s.gpu_init_ok && !s.gpu_fell_back && s.telemetry.gpu_dispatches > 0u32
+                let gpu_warn_col = s.enable_metal_gpu && (!s.gpu_init_ok || s.gpu_fell_back)
+                let gpu_bg = if gpu_active_col { c_gpu_on_bg() } else if gpu_warn_col { ui.Color.srgb(122u8, 72u8, 28u8, 1.0) } else { c_bg_app() }
+                let gpu_bd = if gpu_active_col { ui.Color.srgb(96u8, 255u8, 178u8, 1.0) } else if gpu_warn_col { ui.Color.srgb(255u8, 186u8, 96u8, 1.0) } else { c_border() }
+                ctrl_btn(mut v, "btn_gpu", gpu_lbl, gpu_bg, gpu_bd, Msg.ToggleMetalGpu)
 
                 // Scene-specific sliders & selectors
                 match s.scene {
@@ -238,13 +274,26 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     .SpaceOrbit => {
                         v.text("ro1", "Orbit r: [${fmt_fixed(s.orbit_min_r, 1)}, ${fmt_fixed(s.orbit_max_r, 1)}]", mono_st)
                         v.text("ro2", "Alt: ${fmt_fixed(s.probe_alt_m / 1000.0, 1)}km rho=${fmt_fixed(s.air_probe.density.to_f64(), 3)}", mono_st)
-                        v.text("ro3", "Ship cell_x: ${s.last_ray.point.cell_x}", mono_st)
+                        v.text("ro3", "Ship cell_x: ${s.ship_cell_x}", mono_st)
                         v.text("ro4", "Ray hit: ${s.last_ray.hit} ovlp=${s.ship_overlap_cnt}", mono_st)
                     }
                     .StressBench => {
-                        v.text("ro1", "Spawned: ${s.stress_bodies_spawned} batch", mono_st)
+                        let cap = stress_draw_cap()
+                        let drawn = if s.bodies.len() > cap { cap } else { s.bodies.len() }
+                        v.text("ro1", "Drawn: ${drawn}/${s.stress_bodies_spawned}", mono_st)
                         v.text("ro2", "Peak: ${fmt_fixed(s.stress_peak_us.to_f64(), 1)} us/step", mono_st)
                         v.text("ro3", "Finite poses: ${s.stress_finite_ok}", mono_st)
+                    }
+                    .DiversStress => {
+                        let tps = if s.divers_step_ms > 0.0001 { 1000.0 / s.divers_step_ms } else { 0.0 }
+                        v.text("ro1", "Divers: ${s.divers_live}/${s.divers_spawned}", mono_st)
+                        v.text("ro2", "Crashes: ${s.divers_crashes} | Craters: ${s.divers_craters}", mono_st)
+                        v.text("ro3", "Bodies: ${s.divers_total_bodies} (Act: ${s.divers_active_bodies})", mono_st)
+                        v.text("ro4", "Debris: ${s.divers_debris_count} | Eta: ${fmt_fixed(s.divers_water_peak_eta.to_f64(), 2)}m", mono_st)
+                        v.text("ro5", "Sim: 120 Hz | ${fmt_fixed(s.divers_step_ms, 2)} ms", mono_st)
+                        v.text("ro6", "Rate: ${fmt_fixed(tps, 1)} ticks/s (>=120)", mono_st)
+                        v.text("ro7", "Profile: ${power_profile_name(s.profile)} [P]", mono_st)
+                        v.text("ro8", "[Space]+4 | [R] Reset | [P] Prof", sub_st)
                     }
                 }
             }
@@ -262,10 +311,18 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
         // Bottom Full Telemetry Breakdown Bar
         v.row("telemetry", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
             let t = s.telemetry
-            let left_t = "step:${fmt_fixed(t.step_time_us, 1)}us  bp:${fmt_fixed(t.broadphase_us, 1)}  np:${fmt_fixed(t.narrowphase_us, 1)}  slv:${fmt_fixed(t.solver_us, 1)}  soft:${fmt_fixed(t.soft_us, 1)}  fl:${fmt_fixed(t.fluid_us, 1)}  ter:${fmt_fixed(t.terrain_us, 1)}"
-            v.text("tel_l", left_t, mono_st)
-            let right_t = "act:${t.active_bodies} cnt:${t.contacts} isl:${t.active_islands} gpu:${t.gpu_dispatches} th:${thermal_state_name(t.thermal_state)} f:${s.frame}"
-            v.text("tel_r", right_t, mono_st)
+            if s.scene == .DiversStress {
+                let tps = if s.divers_step_ms > 0.0001 { 1000.0 / s.divers_step_ms } else { 0.0 }
+                let left_d = "Divers: ${s.divers_live}/${s.divers_spawned} | Crashes: ${s.divers_crashes} | Craters: ${s.divers_craters} | Bodies: ${s.divers_total_bodies} (Active: ${s.divers_active_bodies}, Debris: ${s.divers_debris_count})"
+                let right_d = "Sim: 120 Hz | Step: ${fmt_fixed(s.divers_step_ms, 2)} ms | Rate: ${fmt_fixed(tps, 1)} ticks/s (Target >= 120) | Profile: ${power_profile_name(s.profile)}"
+                v.text("tel_l", left_d, mono_st)
+                v.text("tel_r", right_d, mono_st)
+            } else {
+                let left_t = "step:${fmt_fixed(t.step_time_us, 1)}us  bp:${fmt_fixed(t.broadphase_us, 1)}  np:${fmt_fixed(t.narrowphase_us, 1)}  slv:${fmt_fixed(t.solver_us, 1)}  soft:${fmt_fixed(t.soft_us, 1)}  fl:${fmt_fixed(t.fluid_us, 1)}  ter:${fmt_fixed(t.terrain_us, 1)}"
+                v.text("tel_l", left_t, mono_st)
+                let right_t = "act:${t.active_bodies} cnt:${t.contacts} isl:${t.active_islands} gpu:${t.gpu_dispatches} th:${thermal_state_name(t.thermal_state)} f:${s.frame}"
+                v.text("tel_r", right_t, mono_st)
+            }
         }
     }
 }
@@ -275,6 +332,9 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
         .Tick => { if s.running { s.step_frame() } }
         .SelectScene { kind } => s.load_scene(kind),
         .TogglePlay => s.running = !s.running,
+        .KeyP => {
+            if s.scene == .DiversStress { s.cycle_power_profile() } else { s.running = !s.running }
+        }
         .StepOnce => s.step_frame(),
         .Reset => { let cur = s.scene; s.load_scene(cur) }
         .SceneAction => s.trigger_action(),
@@ -302,22 +362,25 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, BoilC } {
         let args = std.os.args()
+        let exe_path = if args.len() > 0u64 { args[0] } else { "" }
+        let metallib_path = resolve_metallib_path(exe_path)
+        let metallib_found = metallib_path != ""
         let headless = false
         let i: u64 = 0u64
         while i < args.len() {
             if args[i] == "--headless" { headless = true }
             i = i + 1u64
         }
-        if headless { return run_headless_showcase() }
+        if headless { return run_headless_showcase_with_metallib(metallib_path, metallib_found) }
 
-        let s = create_state(.Pyramid)
+        let s = create_state_with_metallib(.Pyramid, metallib_path, metallib_found)
         defer s.destroy()
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (11 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (12 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

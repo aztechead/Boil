@@ -284,6 +284,7 @@ TEST_SUITE("L5_AirAerodynamics") {
 		bd.rotation = DQuat::from_axis_angle(SimdDVec3::unit_x(), boil::units::deg_to_rad(-10.0)); // +Z tilts toward +Y
 		bd.linear_velocity = SimdDVec3(0.0, 0.0, 40.0);
 		bd.mass = 50.0f;
+		bd.inertia_diag = SimdVec3(100.0f, 150.0f, 50.0f);
 		const auto body_h = bodies.create(bd);
 		REQUIRE(body_h.ok());
 		wing.body_slot = bodies.slot_of(body_h.value());

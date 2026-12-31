@@ -177,6 +177,9 @@ struct WorldCore {
 	core::AlignedBuffer<math::SimdDVec3> scratch_user_forces;
 	core::AlignedBuffer<math::SimdDVec3> scratch_user_torques;
 	core::AlignedBuffer<math::SimdDVec3> scratch_verlet_grav;
+	core::AlignedBuffer<math::DQuat> scratch_prev_rot;
+	core::AlignedBuffer<float> scratch_submerged;
+	core::AlignedBuffer<uint32_t> scratch_wake_queue;
 	core::AlignedBuffer<uint8_t> scratch_free_body_flags;
 	core::AlignedBuffer<uint8_t> scratch_ground_joint_flags;
 	std::vector<matter::ImpactEvent> scratch_impacts;

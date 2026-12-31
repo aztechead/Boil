@@ -14,6 +14,7 @@ namespace {
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr float kDirEps = 1.0e-30f;
+constexpr float kMaxCoord = 1.0e6f;
 constexpr int32_t kSubShapeBias = 1 << 20;
 constexpr uint32_t kSubShapeMask = (1u << 21u) - 1u;
 
@@ -26,7 +27,15 @@ constexpr uint32_t kSubShapeMask = (1u << 21u) - 1u;
 	return h ^ (h >> 31u);
 }
 
-[[nodiscard]] BOIL_FORCE_INLINE int32_t floor_to_i32(float v) noexcept { return static_cast<int32_t>(std::floor(v)); }
+[[nodiscard]] BOIL_FORCE_INLINE bool in_coord_range(math::SimdVec3 p) noexcept {
+	return p.is_finite() && std::abs(p.x()) <= kMaxCoord && std::abs(p.y()) <= kMaxCoord && std::abs(p.z()) <= kMaxCoord;
+}
+[[nodiscard]] BOIL_FORCE_INLINE int32_t floor_to_i32(float v) noexcept {
+	return std::isfinite(v) ? static_cast<int32_t>(std::floor(std::clamp(v, -kMaxCoord, kMaxCoord))) : 0;
+}
+[[nodiscard]] BOIL_FORCE_INLINE bool point_in_bounds(math::SimdVec3 p, const LocalBounds &b) noexcept {
+	return p.x() >= b.min.x() && p.x() <= b.max.x() && p.y() >= b.min.y() && p.y() <= b.max.y() && p.z() >= b.min.z() && p.z() <= b.max.z();
+}
 
 [[nodiscard]] BOIL_FORCE_INLINE float trilinear(
 	float c000, float c100, float c010, float c110,
@@ -67,17 +76,13 @@ constexpr uint32_t kSubShapeMask = (1u << 21u) - 1u;
 			if (ox[a] < bmin[a] || ox[a] > bmax[a]) return false;
 			continue;
 		}
-		float ta = (bmin[a] - ox[a]) * id[a];
-		float tb = (bmax[a] - ox[a]) * id[a];
+		float ta = (bmin[a] - ox[a]) * id[a], tb = (bmax[a] - ox[a]) * id[a];
 		if (ta > tb) std::swap(ta, tb);
-		t0 = std::max(t0, ta);
-		t1 = std::min(t1, tb);
+		t0 = std::max(t0, ta); t1 = std::min(t1, tb);
 		if (t0 > t1) return false;
 	}
 	if (t0 > ray.max_t) return false;
-	out_t0 = t0;
-	out_raw_t1 = t1;
-	out_t1 = std::min(t1, ray.max_t);
+	out_t0 = t0; out_raw_t1 = t1; out_t1 = std::min(t1, ray.max_t);
 	return true;
 }
 
@@ -103,7 +108,9 @@ SdfVolume &SdfVolume::operator=(SdfVolume &&other) noexcept {
 		m_uniform_brick_count = std::exchange(other.m_uniform_brick_count, 0u);
 		m_unloaded_brick_count = std::exchange(other.m_unloaded_brick_count, 0u);
 		m_active_bounds = std::exchange(other.m_active_bounds, LocalBounds::empty());
+		m_domain_bounds = std::exchange(other.m_domain_bounds, LocalBounds::empty());
 		m_active_bounds_dirty = std::exchange(other.m_active_bounds_dirty, false);
+		m_has_domain_bounds = std::exchange(other.m_has_domain_bounds, false);
 		m_revision.store(other.m_revision.exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
 	}
 	return *this;
@@ -116,47 +123,40 @@ Result<void> SdfVolume::init(
 		return ErrorCode::InvalidArgument;
 	}
 	release();
-	m_voxel_size = voxel_size;
-	m_inv_voxel_size = 1.0f / voxel_size;
-	m_background_value = background_value;
-	m_band = std::abs(background_value);
-	m_origin = origin;
-	m_default_material = default_material;
+	m_voxel_size = voxel_size; m_inv_voxel_size = 1.0f / voxel_size;
+	m_background_value = background_value; m_band = std::abs(background_value);
+	m_origin = origin; m_default_material = default_material;
 	m_revision.store(1u, std::memory_order_release);
 	return Result<void>::success();
 }
-
 Result<SdfVolume> SdfVolume::create(
 	float voxel_size, float background_value, math::SimdVec3 origin, MaterialId default_material) noexcept {
 	SdfVolume vol;
 	if (const Result<void> res = vol.init(voxel_size, background_value, origin, default_material); !res) return res.error();
 	return vol;
 }
-
 void SdfVolume::release() noexcept {
-	m_voxel_size = m_inv_voxel_size = m_band = 0.0f;
-	m_background_value = 1.0f;
-	m_slots.release();
-	m_brick_pool.release();
-	m_free_pool_indices.release();
-	m_dirty_bricks.release();
-	m_occupied_slots = m_tombstone_slots = 0u;
-	m_mixed_brick_count = m_uniform_brick_count = m_unloaded_brick_count = 0u;
-	m_active_bounds = LocalBounds::empty();
-	m_active_bounds_dirty = false;
+	m_voxel_size = m_inv_voxel_size = m_band = 0.0f; m_background_value = 1.0f;
+	m_slots.release(); m_brick_pool.release(); m_free_pool_indices.release(); m_dirty_bricks.release();
+	m_occupied_slots = m_tombstone_slots = m_mixed_brick_count = m_uniform_brick_count = m_unloaded_brick_count = 0u;
+	m_active_bounds = m_domain_bounds = LocalBounds::empty();
+	m_active_bounds_dirty = m_has_domain_bounds = false;
 	m_revision.store(0u, std::memory_order_release);
+}
+void SdfVolume::set_domain_bounds(const LocalBounds &bounds) noexcept {
+	if (bounds.is_valid() && bounds.min.is_finite() && bounds.max.is_finite()) {
+		m_domain_bounds = bounds; m_has_domain_bounds = true;
+	} else { clear_domain_bounds(); }
 }
 
 int64_t SdfVolume::find_slot(const BrickCoord &coord) const noexcept {
 	const size_t cap = m_slots.size();
 	if (cap == 0u || m_occupied_slots == 0u) return -1;
 	const size_t mask = cap - 1u;
-	size_t idx = static_cast<size_t>(hash_brick(coord)) & mask;
-	for (size_t probe = 0u; probe < cap; ++probe) {
+	for (size_t probe = 0u, idx = static_cast<size_t>(hash_brick(coord)) & mask; probe < cap; ++probe, idx = (idx + 1u) & mask) {
 		const HashSlot &slot = m_slots[idx];
 		if (slot.slot_state == kSlotEmpty) return -1;
 		if (slot.slot_state == kSlotOccupied && slot.coord == coord) return static_cast<int64_t>(idx);
-		idx = (idx + 1u) & mask;
 	}
 	return -1;
 }
@@ -331,7 +331,9 @@ OccupancyState SdfVolume::brick_state(const BrickCoord &coord) const noexcept {
 }
 
 OccupancyState SdfVolume::brick_state_at_point(math::SimdVec3 world_pos) const noexcept {
-	return is_initialized() ? brick_state(world_to_brick(world_pos)) : OccupancyState::Empty;
+	if (!is_initialized() || !in_coord_range(world_pos)) return OccupancyState::Empty;
+	if (m_has_domain_bounds && !point_in_bounds(world_pos, m_domain_bounds)) return OccupancyState::Empty;
+	return brick_state(world_to_brick(world_pos));
 }
 
 Result<void> SdfVolume::set_brick_state(const BrickCoord &coord, OccupancyState state) noexcept {
@@ -342,6 +344,7 @@ Result<void> SdfVolume::set_brick_state(const BrickCoord &coord, OccupancyState 
 
 	if (state != OccupancyState::Mixed) {
 		if (!commit_uniform_brick(coord, existing, state)) return ErrorCode::OutOfMemory;
+		if (m_active_bounds_dirty) recompute_active_bounds();
 		(void)m_revision.fetch_add(1u, std::memory_order_release);
 		return Result<void>::success();
 	}
@@ -474,7 +477,10 @@ double SdfVolume::apply_csg_op(const LocalBounds &primitive_bounds, SdfFn &&eval
 		}
 	}
 
-	if (any_changed) (void)m_revision.fetch_add(1u, std::memory_order_release);
+	if (any_changed) {
+		if (m_active_bounds_dirty) recompute_active_bounds();
+		(void)m_revision.fetch_add(1u, std::memory_order_release);
+	}
 	return volume_delta;
 }
 
@@ -536,11 +542,19 @@ float SdfVolume::sample_distance_in_brick(
 
 float SdfVolume::sample_distance(math::SimdVec3 p, bool *out_valid) const noexcept {
 	bool valid = true;
-	if (!is_initialized() || !p.is_finite()) {
+	if (!is_initialized() || !in_coord_range(p)) {
 		if (out_valid != nullptr) *out_valid = false;
-		return m_background_value;
+		return m_has_domain_bounds ? m_band : m_background_value;
+	}
+	if (m_has_domain_bounds && !point_in_bounds(p, m_domain_bounds)) {
+		if (out_valid != nullptr) *out_valid = true;
+		return std::max((p - math::SimdVec3::clamp(p, m_domain_bounds.min, m_domain_bounds.max)).length(), 1.0e-4f);
 	}
 	const math::SimdVec3 u = (p - m_origin) * m_inv_voxel_size - math::SimdVec3::splat(0.5f);
+	if (!in_coord_range(u)) {
+		if (out_valid != nullptr) *out_valid = false;
+		return m_has_domain_bounds ? m_band : m_background_value;
+	}
 	const int32_t vx = floor_to_i32(u.x()), vy = floor_to_i32(u.y()), vz = floor_to_i32(u.z());
 	const float fx = u.x() - static_cast<float>(vx);
 	const float fy = u.y() - static_cast<float>(vy);
@@ -573,49 +587,70 @@ math::SimdVec3 SdfVolume::compute_gradient_normal(math::SimdVec3 p) const noexce
 	const float gx = sample_distance(p + math::SimdVec3(e, 0.0f, 0.0f)) - sample_distance(p - math::SimdVec3(e, 0.0f, 0.0f));
 	const float gy = sample_distance(p + math::SimdVec3(0.0f, e, 0.0f)) - sample_distance(p - math::SimdVec3(0.0f, e, 0.0f));
 	const float gz = sample_distance(p + math::SimdVec3(0.0f, 0.0f, e)) - sample_distance(p - math::SimdVec3(0.0f, 0.0f, e));
-	return math::SimdVec3(gx, gy, gz).normalized_or(math::SimdVec3::unit_y());
+	const math::SimdVec3 g(gx, gy, gz);
+	const float l2 = g.length_sq();
+	return (l2 >= 1.0e-10f) ? (g / std::sqrt(l2)) : math::SimdVec3::zero();
 }
 
 SdfSample SdfVolume::sample_sdf(math::SimdVec3 p) const noexcept {
 	SdfSample out{};
-	if (!is_initialized() || !p.is_finite()) { out.valid = false; return out; }
+	if (!is_initialized() || !in_coord_range(p)) { out.valid = false; out.normal = math::SimdVec3::zero(); return out; }
 	bool valid = true;
 	out.distance = sample_distance(p, &valid);
+	if (m_has_domain_bounds && !point_in_bounds(p, m_domain_bounds)) {
+		out.state = OccupancyState::Empty; out.valid = valid;
+		out.normal = (p - math::SimdVec3::clamp(p, m_domain_bounds.min, m_domain_bounds.max)).normalized_or(math::SimdVec3::zero());
+		return out;
+	}
 	out.state = brick_state_at_point(p);
 	out.valid = valid && (out.state != OccupancyState::Unloaded);
-	out.normal = out.valid ? compute_gradient_normal(p) : math::SimdVec3::unit_y();
+	out.normal = out.valid ? compute_gradient_normal(p) : math::SimdVec3::zero();
 	return out;
 }
 
 RayHit SdfVolume::ray_cast(const Ray3f &ray) const noexcept {
 	RayHit hit{};
-	if (!is_initialized() || !ray.origin.is_finite() || !ray.direction.is_finite() || ray.max_t < 0.0f) return hit;
+	if (!is_initialized() || !in_coord_range(ray.origin) || !ray.direction.is_finite() || ray.max_t < 0.0f) return hit;
 	const float dir_len = ray.direction.length();
 	if (dir_len <= 1.0e-12f) return hit;
 	const math::SimdVec3 dir = ray.direction / dir_len;
 	const float max_t = ray.max_t * dir_len, inv_dir_len = 1.0f / dir_len;
 	if (m_active_bounds_dirty) const_cast<SdfVolume *>(this)->recompute_active_bounds();
 
-	const bool solid_bg = (m_background_value < 0.0f);
-	if (!m_active_bounds.is_valid()) {
-		if (solid_bg) {
-			hit = RayHit{true, 0.0f, -dir, encode_brick_sub_shape_id(world_to_brick(ray.origin)), m_default_material};
-		}
-		return hit;
-	}
-
-	bool start_valid = true;
-	if (sample_distance(ray.origin, &start_valid) <= 0.0f && start_valid) {
-		return RayHit{true, 0.0f, compute_gradient_normal(ray.origin),
-		              encode_brick_sub_shape_id(world_to_brick(ray.origin)), m_default_material};
-	}
-
 	const math::SimdVec3 inv_dir(
 		(std::abs(dir.x()) > kDirEps) ? (1.0f / dir.x()) : 0.0f,
 		(std::abs(dir.y()) > kDirEps) ? (1.0f / dir.y()) : 0.0f,
 		(std::abs(dir.z()) > kDirEps) ? (1.0f / dir.z()) : 0.0f);
+	const bool solid_bg = (m_background_value < 0.0f);
+	float dom_enter = 0.0f, dom_exit = max_t, dom_raw_exit = kInf;
+	if (m_has_domain_bounds && !intersect_ray_bounds(Ray3f{ray.origin, dir, max_t}, inv_dir, m_domain_bounds, dom_enter, dom_exit, dom_raw_exit)) return hit;
+	auto dom_normal = [&](float t_h) noexcept -> math::SimdVec3 {
+		const math::SimdVec3 hp = math::SimdVec3::fma(dir, math::SimdVec3::splat(t_h), ray.origin);
+		const float d[6] = {std::abs(hp.x() - m_domain_bounds.min.x()), std::abs(m_domain_bounds.max.x() - hp.x()),
+		                    std::abs(hp.y() - m_domain_bounds.min.y()), std::abs(m_domain_bounds.max.y() - hp.y()),
+		                    std::abs(hp.z() - m_domain_bounds.min.z()), std::abs(m_domain_bounds.max.z() - hp.z())};
+		static constexpr float kN[6][3] = {{-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}};
+		int bi = 0; for (int i = 1; i < 6; ++i) if (d[i] < d[bi]) bi = i;
+		return math::SimdVec3(kN[bi][0], kN[bi][1], kN[bi][2]);
+	};
+	auto hit_dom = [&](float th) noexcept {
+		return RayHit{true, th * inv_dir_len, dom_normal(th), encode_brick_sub_shape_id(world_to_brick(math::SimdVec3::fma(dir, math::SimdVec3::splat(th), ray.origin))), m_default_material};
+	};
+	if (!m_active_bounds.is_valid()) return solid_bg ? hit_dom(m_has_domain_bounds ? dom_enter : 0.0f) : hit;
+	bool start_valid = true;
+	if (sample_distance(ray.origin, &start_valid) <= 0.0f && start_valid) {
+		const math::SimdVec3 gn = compute_gradient_normal(ray.origin);
+		return RayHit{true, 0.0f, gn.is_near_zero() ? -dir : gn, encode_brick_sub_shape_id(world_to_brick(ray.origin)), m_default_material};
+	}
 	float t_enter = 0.0f, t_exit = 0.0f, t_raw_exit = 0.0f;
-	if (!intersect_ray_bounds(Ray3f{ray.origin, dir, max_t}, inv_dir, m_active_bounds, t_enter, t_exit, t_raw_exit)) return hit;
+	if (!intersect_ray_bounds(Ray3f{ray.origin, dir, max_t}, inv_dir, m_active_bounds, t_enter, t_exit, t_raw_exit)) {
+		return (solid_bg && m_has_domain_bounds) ? hit_dom(dom_enter) : hit;
+	}
+	if (m_has_domain_bounds) {
+		if (solid_bg && dom_enter < t_enter - 1.0e-4f * m_voxel_size) return hit_dom(dom_enter);
+		t_enter = std::max(t_enter, dom_enter); t_exit = std::min(t_exit, dom_exit);
+		if (t_enter > t_exit) return hit;
+	}
 
 	const float bw = static_cast<float>(kBrickSize) * m_voxel_size;
 	const BrickCoord min_bc = world_to_brick(m_active_bounds.min + math::SimdVec3::splat(1.0e-5f * m_voxel_size));
@@ -666,7 +701,8 @@ RayHit SdfVolume::ray_cast(const Ray3f &ray) const noexcept {
 						}
 					}
 					const math::SimdVec3 p_hit = math::SimdVec3::fma(dir, math::SimdVec3::splat(hi), ray.origin);
-					return RayHit{true, hi * inv_dir_len, compute_gradient_normal(p_hit), encode_brick_sub_shape_id(bc), m_default_material};
+					const math::SimdVec3 gn = compute_gradient_normal(p_hit);
+					return RayHit{true, hi * inv_dir_len, gn.is_near_zero() ? last_n : gn, encode_brick_sub_shape_id(bc), m_default_material};
 				}
 				prev_valid = valid; prev_t = t; prev_d = d;
 				if (t >= t_next) break;
@@ -679,15 +715,21 @@ RayHit SdfVolume::ray_cast(const Ray3f &ray) const noexcept {
 		else if (tmy <= tmz) { t_curr = tmy; tmy += tdy; bc.y += sy; last_n = math::SimdVec3(0.0f, sy > 0 ? -1.0f : 1.0f, 0.0f); }
 		else { t_curr = tmz; tmz += tdz; bc.z += sz; last_n = math::SimdVec3(0.0f, 0.0f, sz > 0 ? -1.0f : 1.0f); }
 	}
-	if (solid_bg && t_raw_exit <= max_t) {
+	if (solid_bg && t_raw_exit <= max_t && (!m_has_domain_bounds || t_raw_exit < dom_raw_exit)) {
 		return RayHit{true, t_raw_exit * inv_dir_len, last_n, encode_brick_sub_shape_id(bc), m_default_material};
 	}
 	return hit;
 }
 
-double SdfVolume::compute_solid_volume(const LocalBounds &region) const noexcept {
-	if (!is_initialized() || !region.is_valid()) return 0.0;
-	const double h = static_cast<double>(m_voxel_size), vv = h * h * h, bw = static_cast<double>(kBrickSize) * h;
+double SdfVolume::compute_solid_volume(const LocalBounds &region_in) const noexcept {
+	if (!is_initialized() || !region_in.is_valid()) return 0.0;
+	LocalBounds region = region_in;
+	if (m_has_domain_bounds) {
+		region.min = math::SimdVec3::max(region.min, m_domain_bounds.min);
+		region.max = math::SimdVec3::min(region.max, m_domain_bounds.max);
+		if (!region.is_valid()) return 0.0;
+	}
+	const double h = static_cast<double>(m_voxel_size), bw = static_cast<double>(kBrickSize) * h;
 	const math::SimdVec3 rmin_rel = (region.min - m_origin) * m_inv_voxel_size;
 	const math::SimdVec3 rmax_rel = (region.max - m_origin) * m_inv_voxel_size;
 	const int32_t vx0 = floor_to_i32(rmin_rel.x()), vy0 = floor_to_i32(rmin_rel.y()), vz0 = floor_to_i32(rmin_rel.z());
@@ -724,7 +766,6 @@ double SdfVolume::compute_solid_volume(const LocalBounds &region) const noexcept
 						}
 					}
 				}
-				(void)vv;
 			}
 		}
 	}

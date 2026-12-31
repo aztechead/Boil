@@ -5,26 +5,53 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <type_traits>
 
 using namespace boil::c_api;
 
 namespace {
 
-constexpr bool parse_joint_kind(uint8_t value, boil::JointKind &out) noexcept {
-	if (value > static_cast<uint8_t>(boil::JointKind::Path)) return false;
-	out = static_cast<boil::JointKind>(value);
+constexpr size_t kMaxBatchCount = 1u << 22u;
+constexpr uint32_t kMaxWheels = 1024u;
+constexpr uint32_t kMaxRagdollBones = 256u;
+constexpr uint32_t kMaxVertQuery = 1u << 20u;
+
+template <typename EnumT, typename FieldT>
+[[nodiscard]] bool read_c_enum(const FieldT *src, uint32_t max_valid, EnumT &out) noexcept {
+	using RawT = std::conditional_t<sizeof(FieldT) == 1u, uint8_t,
+		std::conditional_t<sizeof(FieldT) == 2u, uint16_t,
+			std::conditional_t<sizeof(FieldT) == 4u, uint32_t, uint64_t>>>;
+	RawT raw = 0u;
+	std::memcpy(&raw, src, sizeof(raw));
+	if (static_cast<uint64_t>(raw) > max_valid) return false;
+	out = static_cast<EnumT>(static_cast<uint8_t>(raw));
 	return true;
 }
 
-constexpr bool parse_joint_motor_mode(uint8_t value, boil::JointMotorMode &out) noexcept {
-	if (value > static_cast<uint8_t>(boil::JointMotorMode::Position)) return false;
-	out = static_cast<boil::JointMotorMode>(value);
-	return true;
-}
-
-constexpr bool parse_vehicle_kind(uint8_t value, boil::VehicleKind &out) noexcept {
-	if (value > static_cast<uint8_t>(boil::VehicleKind::Motorcycle)) return false;
-	out = static_cast<boil::VehicleKind>(value);
+[[nodiscard]] bool parse_body_desc_safe(const BoilBodyDesc &src, boil::BodyDesc &out) noexcept {
+	boil::MotionType mt = boil::MotionType::Dynamic;
+	boil::MotionQuality mq = boil::MotionQuality::Discrete;
+	if (!read_c_enum(&src.motion_type, static_cast<uint32_t>(boil::MotionType::Dynamic), mt)) return false;
+	if (!read_c_enum(&src.motion_quality, static_cast<uint32_t>(boil::MotionQuality::LinearCast), mq)) return false;
+	out.position = from_c_pos(src.position);
+	out.rotation = from_c_quatd(src.rotation);
+	out.linear_velocity = from_c_vec3d(src.linear_velocity);
+	out.angular_velocity = from_c_vec3d(src.angular_velocity);
+	out.shape = from_c_handle<boil::ShapeTag>(src.shape);
+	out.frame = from_c_handle<boil::FrameTag>(src.frame);
+	out.material = src.material_id;
+	out.layer = src.layer;
+	out.collision_mask = src.collision_mask;
+	out.motion_type = mt;
+	out.motion_quality = mq;
+	out.dof_mask = src.dof_mask;
+	out.mass = src.mass;
+	out.inertia_diag = from_c_vec3f(src.inertia_diag);
+	out.linear_damping = src.linear_damping;
+	out.angular_damping = src.angular_damping;
+	out.start_active = src.start_active;
+	out.user_data = src.user_data;
 	return true;
 }
 
@@ -49,10 +76,12 @@ extern "C" {
 uint32_t boil_query_overlap_sphere(
 	const BoilWorld *world, BoilWorldPos center, double radius, BoilHandle *out_bodies, uint32_t max_bodies) {
 	if (!valid_world(world) || !out_bodies || max_bodies == 0u || !std::isfinite(radius) || radius < 0.0) return 0u;
+	const uint32_t alloc_cap = std::min(max_bodies, std::min(world->world->body_count(), static_cast<uint32_t>(kMaxBatchCount)));
+	if (alloc_cap == 0u) return 0u;
 	TempBuffer<boil::BodyHandle, 128u> buf;
-	if (!buf.init(max_bodies)) return 0u;
+	if (!buf.init(alloc_cap)) return 0u;
 	const uint32_t count = std::min(
-		world->world->overlap_sphere(from_c_pos(center), radius, boil::QueryFilterDesc{}, buf.span()), max_bodies);
+		world->world->overlap_sphere(from_c_pos(center), radius, boil::QueryFilterDesc{}, buf.span()), alloc_cap);
 	for (uint32_t i = 0u; i < count; ++i) out_bodies[i] = to_c_handle(buf.data()[i]);
 	return count;
 }
@@ -132,7 +161,7 @@ BoilStatus boil_shape_create_tapered_cylinder(
 BoilStatus boil_shape_create_convex_hull(
 	BoilWorld *world, const BoilVec3f *points, size_t point_count, float convex_radius, BoilHandle *out_shape) {
 	if (out_shape) *out_shape = invalid_c_handle();
-	if (!valid_world(world) || !points || point_count == 0u || !out_shape) return BOIL_ERR_INVALID_ARGUMENT;
+	if (!valid_world(world) || !points || point_count < 4u || point_count > kMaxBatchCount || !out_shape) return BOIL_ERR_INVALID_ARGUMENT;
 	TempBuffer<boil::Vec3f, 128u> buf;
 	if (!buf.init(point_count)) return BOIL_ERR_OUT_OF_MEMORY;
 	for (size_t i = 0u; i < point_count; ++i) buf.data()[i] = from_c_vec3f(points[i]);
@@ -141,13 +170,13 @@ BoilStatus boil_shape_create_convex_hull(
 
 BoilStatus boil_body_create_batch(
 	BoilWorld *world, const BoilBodyDesc *descs, size_t count, BoilHandle *out_bodies) {
-	if (!valid_world(world) || !descs || !out_bodies || count == 0u) return BOIL_ERR_INVALID_ARGUMENT;
+	if (!valid_world(world) || !descs || !out_bodies || count == 0u || count > kMaxBatchCount) return BOIL_ERR_INVALID_ARGUMENT;
 	for (size_t i = 0u; i < count; ++i) out_bodies[i] = invalid_c_handle();
 	TempBuffer<boil::BodyDesc, 64u> cpp_descs;
 	TempBuffer<boil::BodyHandle, 64u> cpp_handles;
 	if (!cpp_descs.init(count) || !cpp_handles.init(count)) return BOIL_ERR_OUT_OF_MEMORY;
 	for (size_t i = 0u; i < count; ++i) {
-		if (!parse_body_desc(descs[i], cpp_descs.data()[i])) return BOIL_ERR_INVALID_ARGUMENT;
+		if (!parse_body_desc_safe(descs[i], cpp_descs.data()[i])) return BOIL_ERR_INVALID_ARGUMENT;
 	}
 	const auto res = world->world->create_bodies_batch(cpp_descs.span(), cpp_handles.span());
 	if (!res.ok()) return to_status(res.error());
@@ -199,7 +228,8 @@ BoilStatus boil_joint_create(BoilWorld *world, const BoilJointDesc *desc, BoilHa
 	if (!valid_world(world) || !desc || !out_joint) return BOIL_ERR_INVALID_ARGUMENT;
 	boil::JointKind kind = boil::JointKind::Fixed;
 	boil::JointMotorMode motor_mode = boil::JointMotorMode::Off;
-	if (!parse_joint_kind(desc->kind, kind) || !parse_joint_motor_mode(desc->motor_mode, motor_mode)) {
+	if (!read_c_enum(&desc->kind, static_cast<uint32_t>(boil::JointKind::Path), kind) ||
+	    !read_c_enum(&desc->motor_mode, static_cast<uint32_t>(boil::JointMotorMode::Position), motor_mode)) {
 		return BOIL_ERR_INVALID_ARGUMENT;
 	}
 	boil::JointDesc cpp{};
@@ -401,9 +431,9 @@ BoilStatus boil_vehicle_create(
 	BoilWorld *world, uint8_t kind, BoilHandle chassis, const BoilWheelDesc *wheels,
 	uint32_t wheel_count, float max_drive_torque, BoilHandle *out_vehicle) {
 	if (out_vehicle) *out_vehicle = invalid_c_handle();
-	if (!valid_world(world) || !wheels || wheel_count == 0u || !out_vehicle) return BOIL_ERR_INVALID_ARGUMENT;
+	if (!valid_world(world) || !wheels || wheel_count == 0u || wheel_count > kMaxWheels || !out_vehicle) return BOIL_ERR_INVALID_ARGUMENT;
 	boil::VehicleKind vk = boil::VehicleKind::Wheeled;
-	if (!parse_vehicle_kind(kind, vk)) return BOIL_ERR_INVALID_ARGUMENT;
+	if (!read_c_enum(&kind, static_cast<uint32_t>(boil::VehicleKind::Motorcycle), vk)) return BOIL_ERR_INVALID_ARGUMENT;
 	TempBuffer<boil::WheelDesc, 16u> buf;
 	if (!buf.init(wheel_count)) return BOIL_ERR_OUT_OF_MEMORY;
 	for (uint32_t i = 0u; i < wheel_count; ++i) buf.data()[i] = from_c_wheel_desc(wheels[i]);
@@ -424,11 +454,12 @@ BoilStatus boil_vehicle_get_wheels(
 	const BoilWorld *world, BoilHandle vehicle, BoilWheelState *out_states, uint32_t max_wheels, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_states && max_wheels > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const uint32_t alloc_cap = std::min(max_wheels, kMaxWheels);
 	TempBuffer<boil::WheelStateReport, 16u> buf;
-	if (!buf.init(max_wheels)) return BOIL_ERR_OUT_OF_MEMORY;
+	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
 	const auto res = world->world->get_vehicle_wheels(from_c_handle<boil::VehicleTag>(vehicle), buf.span());
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), max_wheels);
+	const uint32_t written = std::min(res.value(), alloc_cap);
 	for (uint32_t i = 0u; i < written; ++i) {
 		const boil::WheelStateReport &s = buf.data()[i];
 		out_states[i] = BoilWheelState{
@@ -457,11 +488,12 @@ BoilStatus boil_ragdoll_get_bones(
 	const BoilWorld *world, BoilHandle ragdoll, BoilHandle *out_bodies, uint32_t max_bones, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_bodies && max_bones > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const uint32_t alloc_cap = std::min(max_bones, kMaxRagdollBones);
 	TempBuffer<boil::BodyHandle, 32u> buf;
-	if (!buf.init(max_bones)) return BOIL_ERR_OUT_OF_MEMORY;
+	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
 	const auto res = world->world->get_ragdoll_bones(from_c_handle<boil::RagdollTag>(ragdoll), buf.span());
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), max_bones);
+	const uint32_t written = std::min(res.value(), alloc_cap);
 	for (uint32_t i = 0u; i < written; ++i) out_bodies[i] = to_c_handle(buf.data()[i]);
 	*out_count = res.value();
 	return BOIL_OK;
@@ -499,11 +531,15 @@ BoilStatus boil_soft_get_vertices(
 	const BoilWorld *world, BoilHandle sb, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_local_pos && max_verts > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto sb_h = from_c_handle<boil::SoftBodyTag>(sb);
+	const auto vcnt = world->world->soft_body_vertex_count(sb_h);
+	if (!vcnt.ok()) return to_status(vcnt.error());
+	const uint32_t alloc_cap = std::min(max_verts, std::min(vcnt.value(), kMaxVertQuery));
 	TempBuffer<boil::Vec3f, 256u> buf;
-	if (!buf.init(max_verts)) return BOIL_ERR_OUT_OF_MEMORY;
-	const auto res = world->world->get_soft_body_vertices(from_c_handle<boil::SoftBodyTag>(sb), buf.span());
+	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
+	const auto res = world->world->get_soft_body_vertices(sb_h, buf.span());
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), max_verts);
+	const uint32_t written = std::min(res.value(), alloc_cap);
 	for (uint32_t i = 0u; i < written; ++i) out_local_pos[i] = to_c_vec3f(buf.data()[i]);
 	*out_count = res.value();
 	return BOIL_OK;
@@ -543,11 +579,12 @@ BoilStatus boil_hair_get_vertices(
 	const BoilWorld *world, BoilHandle hair, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_local_pos && max_verts > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const uint32_t alloc_cap = std::min(max_verts, kMaxVertQuery);
 	TempBuffer<boil::Vec3f, 256u> buf;
-	if (!buf.init(max_verts)) return BOIL_ERR_OUT_OF_MEMORY;
+	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
 	const auto res = world->world->get_hair_vertices(from_c_handle<boil::HairTag>(hair), buf.span());
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), max_verts);
+	const uint32_t written = std::min(res.value(), alloc_cap);
 	for (uint32_t i = 0u; i < written; ++i) out_local_pos[i] = to_c_vec3f(buf.data()[i]);
 	*out_count = res.value();
 	return BOIL_OK;

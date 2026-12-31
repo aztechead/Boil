@@ -127,20 +127,26 @@ public:
 			return;
 		}
 
-		const float inv_sx = 1.0f / m_cell_scale.x();
-		const float inv_sz = 1.0f / m_cell_scale.z();
+		const double inv_sx = 1.0 / static_cast<double>(m_cell_scale.x());
+		const double inv_sz = 1.0 / static_cast<double>(m_cell_scale.z());
 		const int32_t cells_x = static_cast<int32_t>(m_width - 1u);
 		const int32_t cells_z = static_cast<int32_t>(m_height - 1u);
 
-		const float fx_min = (box.min.x() - m_origin.x()) * inv_sx;
-		const float fx_max = (box.max.x() - m_origin.x()) * inv_sx;
-		const float fz_min = (box.min.z() - m_origin.z()) * inv_sz;
-		const float fz_max = (box.max.z() - m_origin.z()) * inv_sz;
-
-		const int32_t gx_min = std::max<int32_t>(0, static_cast<int32_t>(std::floor(fx_min)));
-		const int32_t gx_max = std::min<int32_t>(cells_x - 1, static_cast<int32_t>(std::floor(fx_max)));
-		const int32_t gy_min = std::max<int32_t>(0, static_cast<int32_t>(std::floor(fz_min)));
-		const int32_t gy_max = std::min<int32_t>(cells_z - 1, static_cast<int32_t>(std::floor(fz_max)));
+		const double fx_min = (static_cast<double>(box.min.x()) - static_cast<double>(m_origin.x())) * inv_sx;
+		const double fx_max = (static_cast<double>(box.max.x()) - static_cast<double>(m_origin.x())) * inv_sx;
+		const double fz_min = (static_cast<double>(box.min.z()) - static_cast<double>(m_origin.z())) * inv_sz;
+		const double fz_max = (static_cast<double>(box.max.z()) - static_cast<double>(m_origin.z())) * inv_sz;
+		if (std::isnan(fx_min) || std::isnan(fx_max) || std::isnan(fz_min) || std::isnan(fz_max) ||
+		    fx_max < 0.0 || fx_min >= static_cast<double>(cells_x) || fz_max < 0.0 || fz_min >= static_cast<double>(cells_z)) {
+			return;
+		}
+		auto clamp_cell = [](double v, int32_t max_cell) noexcept -> int32_t {
+			return static_cast<int32_t>(std::max(0.0, std::min(std::floor(v), static_cast<double>(max_cell))));
+		};
+		const int32_t gx_min = clamp_cell(fx_min, cells_x - 1);
+		const int32_t gx_max = clamp_cell(fx_max, cells_x - 1);
+		const int32_t gy_min = clamp_cell(fz_min, cells_z - 1);
+		const int32_t gy_max = clamp_cell(fz_max, cells_z - 1);
 		if (gx_min > gx_max || gy_min > gy_max) {
 			return;
 		}

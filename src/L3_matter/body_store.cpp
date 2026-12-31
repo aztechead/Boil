@@ -10,6 +10,36 @@ namespace boil::matter {
 
 namespace {
 
+inline constexpr float kMinPhysicalMassOrInertia = 1.0e-6f;
+inline constexpr double kMaxPhysicalMagnitude = 1.0e100;
+
+[[nodiscard]] BOIL_FORCE_INLINE bool is_safe_vec3d(math::SimdDVec3 v) noexcept {
+	return v.is_finite() &&
+		std::abs(v.x()) <= kMaxPhysicalMagnitude &&
+		std::abs(v.y()) <= kMaxPhysicalMagnitude &&
+		std::abs(v.z()) <= kMaxPhysicalMagnitude;
+}
+
+[[nodiscard]] bool try_normalize_dquat(const math::DQuat &q, math::DQuat &out) noexcept {
+	if (!q.is_finite()) {
+		return false;
+	}
+	const double max_abs = std::max(
+		std::max(std::abs(q.x()), std::abs(q.y())),
+		std::max(std::abs(q.z()), std::abs(q.w())));
+	if (!std::isfinite(max_abs) || max_abs <= 1.0e-12) {
+		return false;
+	}
+	const math::DQuat scaled(q.x() / max_abs, q.y() / max_abs, q.z() / max_abs, q.w() / max_abs);
+	const double len_sq = scaled.length_sq();
+	if (!std::isfinite(len_sq) || len_sq <= 0.0) {
+		return false;
+	}
+	const double len = std::sqrt(len_sq);
+	out = math::DQuat(scaled.x() / len, scaled.y() / len, scaled.z() / len, scaled.w() / len);
+	return out.is_finite();
+}
+
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdDVec3 mask_linear_dof(
 	math::SimdDVec3 v, uint8_t dof_mask) noexcept {
 	return math::SimdDVec3(
@@ -55,13 +85,15 @@ namespace {
 }
 
 [[nodiscard]] Result<void> validate_body_desc(const BodyCreateDesc &desc) noexcept {
-	if (!desc.position.is_finite()) {
+	if (!desc.position.is_finite() ||
+	    !is_safe_vec3d(math::SimdDVec3(desc.position.lx, desc.position.ly, desc.position.lz))) {
 		return ErrorCode::InvalidArgument;
 	}
-	if (!desc.rotation.is_finite() || desc.rotation.length_sq() <= 1e-24) {
+	math::DQuat norm_rot = math::DQuat::identity();
+	if (!try_normalize_dquat(desc.rotation, norm_rot)) {
 		return ErrorCode::InvalidArgument;
 	}
-	if (!desc.linear_velocity.is_finite() || !desc.angular_velocity.is_finite()) {
+	if (!is_safe_vec3d(desc.linear_velocity) || !is_safe_vec3d(desc.angular_velocity)) {
 		return ErrorCode::InvalidArgument;
 	}
 	if (!std::isfinite(desc.linear_damping) || desc.linear_damping < 0.0f) {
@@ -89,7 +121,7 @@ Result<void> validate_mass_properties(
 		return ErrorCode::InvalidArgument;
 	}
 	if ((masked_dof & kDofTranslationMask) != 0u) {
-		if (mass <= 0.0f) {
+		if (mass < kMinPhysicalMassOrInertia || !std::isfinite(1.0f / mass)) {
 			return ErrorCode::InvalidArgument;
 		}
 	} else if (mass < 0.0f) {
@@ -105,21 +137,24 @@ Result<void> validate_mass_properties(
 	const float iy = inertia_diag.y();
 	const float iz = inertia_diag.z();
 
-	if ((rot_dofs & kDofRx) != 0u && (!std::isfinite(ix) || ix <= 0.0f)) {
+	if ((rot_dofs & kDofRx) != 0u && (!std::isfinite(ix) || ix < kMinPhysicalMassOrInertia || !std::isfinite(1.0f / ix))) {
 		return ErrorCode::InvalidArgument;
 	}
-	if ((rot_dofs & kDofRy) != 0u && (!std::isfinite(iy) || iy <= 0.0f)) {
+	if ((rot_dofs & kDofRy) != 0u && (!std::isfinite(iy) || iy < kMinPhysicalMassOrInertia || !std::isfinite(1.0f / iy))) {
 		return ErrorCode::InvalidArgument;
 	}
-	if ((rot_dofs & kDofRz) != 0u && (!std::isfinite(iz) || iz <= 0.0f)) {
+	if ((rot_dofs & kDofRz) != 0u && (!std::isfinite(iz) || iz < kMinPhysicalMassOrInertia || !std::isfinite(1.0f / iz))) {
 		return ErrorCode::InvalidArgument;
 	}
 
 	// Enforce principal-moment triangle inequality when all three rotational axes are unlocked (MSP-10).
 	if (rot_dofs == kDofRotationMask) {
-		const float max_i = std::max(ix, std::max(iy, iz));
-		const float eps = 1.0e-5f * max_i;
-		if ((ix + iy + eps) < iz || (iy + iz + eps) < ix || (iz + ix + eps) < iy) {
+		const double dix = static_cast<double>(ix);
+		const double diy = static_cast<double>(iy);
+		const double diz = static_cast<double>(iz);
+		const double max_i = std::max(dix, std::max(diy, diz));
+		const double eps = 1.0e-5 * max_i;
+		if ((dix + diy + eps) < diz || (diy + diz + eps) < dix || (diz + dix + eps) < diy) {
 			return ErrorCode::InvalidArgument;
 		}
 	}
@@ -177,7 +212,8 @@ BodyHandle BodyStore::create_unchecked_reserved(const BodyCreateDesc &desc) noex
 
 	SpacePos canonical_pos = desc.position;
 	canonical_pos.canonicalize();
-	const math::DQuat norm_rot = desc.rotation.normalized();
+	math::DQuat norm_rot = math::DQuat::identity();
+	(void)try_normalize_dquat(desc.rotation, norm_rot);
 
 	const math::SimdDVec3 init_lin = is_static ? math::SimdDVec3::zero() : mask_linear_dof(desc.linear_velocity, dof);
 	const math::SimdDVec3 init_ang = is_static ? math::SimdDVec3::zero() : mask_angular_dof(desc.angular_velocity, dof);
@@ -210,6 +246,7 @@ BodyHandle BodyStore::create_unchecked_reserved(const BodyCreateDesc &desc) noex
 	(void)m_material.try_push_back(desc.material);
 	(void)m_layer.try_push_back(desc.layer);
 	(void)m_mask.try_push_back(desc.mask);
+	(void)m_collision_group.try_push_back(desc.collision_group);
 	(void)m_user_data.try_push_back(desc.user_data);
 	(void)m_sleep_timer.try_push_back(0.0f);
 	(void)m_island_id.try_push_back(kInvalidIndex);
@@ -387,16 +424,29 @@ bool BodyStore::is_active(BodyHandle handle) const noexcept {
 	return slot != kInvalidIndex && m_active[slot] != 0u;
 }
 
+bool BodyStore::set_collision_group(BodyHandle handle, uint32_t group) noexcept {
+	const uint32_t slot = slot_of(handle);
+	if (slot == kInvalidIndex) {
+		return false;
+	}
+	m_collision_group[slot] = group;
+	return true;
+}
+
 bool BodyStore::apply_force(BodyHandle handle, math::SimdDVec3 force, bool wake) noexcept {
 	const uint32_t slot = slot_of(handle);
-	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !force.is_finite()) {
+	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !is_safe_vec3d(force)) {
 		return false;
 	}
 	const math::SimdDVec3 masked = mask_linear_dof(force, m_dof_mask[slot]);
 	if (masked.length_sq() == 0.0) {
 		return true;
 	}
-	m_force[slot] += masked;
+	const math::SimdDVec3 next = m_force[slot] + masked;
+	if (!next.is_finite()) {
+		return false;
+	}
+	m_force[slot] = next;
 	if (wake) {
 		(void)activate_slot(slot);
 	}
@@ -405,14 +455,18 @@ bool BodyStore::apply_force(BodyHandle handle, math::SimdDVec3 force, bool wake)
 
 bool BodyStore::apply_torque(BodyHandle handle, math::SimdDVec3 torque, bool wake) noexcept {
 	const uint32_t slot = slot_of(handle);
-	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !torque.is_finite()) {
+	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !is_safe_vec3d(torque)) {
 		return false;
 	}
 	const math::SimdDVec3 masked = mask_angular_dof(torque, m_dof_mask[slot]);
 	if (masked.length_sq() == 0.0) {
 		return true;
 	}
-	m_torque[slot] += masked;
+	const math::SimdDVec3 next = m_torque[slot] + masked;
+	if (!next.is_finite()) {
+		return false;
+	}
+	m_torque[slot] = next;
 	if (wake) {
 		(void)activate_slot(slot);
 	}
@@ -421,15 +475,22 @@ bool BodyStore::apply_torque(BodyHandle handle, math::SimdDVec3 torque, bool wak
 
 bool BodyStore::apply_impulse(BodyHandle handle, math::SimdDVec3 impulse, bool wake) noexcept {
 	const uint32_t slot = slot_of(handle);
-	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !impulse.is_finite()) {
+	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !is_safe_vec3d(impulse)) {
 		return false;
 	}
 	const double inv_m = static_cast<double>(m_inv_mass[slot]);
 	const math::SimdDVec3 dv = mask_linear_dof(impulse * inv_m, m_dof_mask[slot]);
+	if (!dv.is_finite()) {
+		return false;
+	}
 	if (dv.length_sq() == 0.0) {
 		return true;
 	}
-	m_lin_vel[slot] += dv;
+	const math::SimdDVec3 next = m_lin_vel[slot] + dv;
+	if (!next.is_finite()) {
+		return false;
+	}
+	m_lin_vel[slot] = next;
 	if (wake) {
 		(void)activate_slot(slot);
 	}
@@ -443,20 +504,31 @@ bool BodyStore::apply_impulse_at_offset(
 	bool wake) noexcept {
 	const uint32_t slot = slot_of(handle);
 	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) ||
-	    !impulse.is_finite() || !world_offset_from_com.is_finite()) {
+	    !is_safe_vec3d(impulse) || !is_safe_vec3d(world_offset_from_com)) {
 		return false;
 	}
 	const uint8_t dof = m_dof_mask[slot];
 	const double inv_m = static_cast<double>(m_inv_mass[slot]);
 	const math::SimdDVec3 dv = mask_linear_dof(impulse * inv_m, dof);
 	const math::SimdDVec3 ang_impulse = math::SimdDVec3::cross(world_offset_from_com, impulse);
+	if (!dv.is_finite() || !ang_impulse.is_finite()) {
+		return false;
+	}
 	const math::SimdDVec3 domega = apply_world_inv_inertia(m_rot[slot], m_inv_inertia_diag[slot], ang_impulse, dof);
+	if (!domega.is_finite()) {
+		return false;
+	}
 
 	if (dv.length_sq() == 0.0 && domega.length_sq() == 0.0) {
 		return true;
 	}
-	m_lin_vel[slot] += dv;
-	m_ang_vel[slot] += domega;
+	const math::SimdDVec3 next_v = m_lin_vel[slot] + dv;
+	const math::SimdDVec3 next_w = m_ang_vel[slot] + domega;
+	if (!next_v.is_finite() || !next_w.is_finite()) {
+		return false;
+	}
+	m_lin_vel[slot] = next_v;
+	m_ang_vel[slot] = next_w;
 	if (wake) {
 		(void)activate_slot(slot);
 	}

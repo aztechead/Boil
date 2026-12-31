@@ -171,10 +171,75 @@ public:
 		refresh_bounds_impl(h, 0u);
 	}
 
-	bool remove(ShapeHandle h) noexcept { return m_records.erase(h); }
+	[[nodiscard]] bool is_referenced_by_shape(ShapeHandle h) const noexcept {
+		if (!h.is_valid()) {
+			return false;
+		}
+		for (const ShapeRecord &rec : m_records.dense_span()) {
+			if (rec.kind == ShapeKind::Scaled ||
+				rec.kind == ShapeKind::Transformed ||
+				rec.kind == ShapeKind::OffsetCom) {
+				if (rec.decorator.child == h) {
+					return true;
+				}
+			} else if (rec.kind == ShapeKind::Compound && rec.payload_index < m_compounds.size()) {
+				for (const CompoundChild &child : m_compounds[rec.payload_index].children()) {
+					if (child.shape == h) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	bool remove(ShapeHandle h) noexcept {
+		const ShapeRecord *rec = m_records.find(h);
+		if (rec == nullptr || is_referenced_by_shape(h)) {
+			return false;
+		}
+		const ShapeKind kind = rec->kind;
+		const uint32_t payload_idx = rec->payload_index;
+		if (!m_records.erase(h)) {
+			return false;
+		}
+		release_payload(kind, payload_idx);
+		return true;
+	}
 	[[nodiscard]] uint32_t count() const noexcept { return m_records.size(); }
 
 private:
+	void release_payload(ShapeKind kind, uint32_t payload_idx) noexcept {
+		switch (kind) {
+		case ShapeKind::ConvexHull:
+			if (payload_idx < m_hulls.size()) {
+				m_hulls[payload_idx] = ConvexHull{};
+			}
+			break;
+		case ShapeKind::TriangleMesh:
+			if (payload_idx < m_meshes.size()) {
+				m_meshes[payload_idx] = TriangleMesh{};
+			}
+			break;
+		case ShapeKind::Compound:
+			if (payload_idx < m_compounds.size()) {
+				m_compounds[payload_idx] = CompoundLayout{};
+			}
+			break;
+		case ShapeKind::HeightField:
+			if (payload_idx < m_heightfields.size()) {
+				m_heightfields[payload_idx].release();
+			}
+			break;
+		case ShapeKind::SdfVolume:
+			if (payload_idx < m_sdfs.size()) {
+				m_sdfs[payload_idx].release();
+			}
+			break;
+		default:
+			break;
+		}
+	}
 	[[nodiscard]] static LocalBounds compute_decorator_bounds(
 		ShapeKind kind, const DecoratorDesc &desc, const LocalBounds &child_bounds) noexcept {
 		if (!child_bounds.is_valid()) {

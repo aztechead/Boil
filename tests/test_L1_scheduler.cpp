@@ -114,17 +114,17 @@ TEST_SUITE("L1_Scheduler") {
 			live_budget.position_solver_iters);
 
 		CHECK(static_cast<uint8_t>(live_level) <= static_cast<uint8_t>(ThermalLevel::Critical));
-		CHECK(live_budget.velocity_solver_iters >= 4u);
-		CHECK(live_budget.velocity_solver_iters <= 10u);
-		CHECK(live_budget.position_solver_iters >= 1u);
-		CHECK(live_budget.position_solver_iters <= 2u);
+		// Default Balanced mode keeps rigid solver iterations fixed across live thermal states.
+		CHECK(live_budget.velocity_solver_iters == 12u);
+		CHECK(live_budget.position_solver_iters == 3u);
 	}
 
 	TEST_CASE("ThermalGovernorStateMatrix") {
 		ThermalGovernor gov{};
 		OverrideGuard guard(gov);
+		CHECK_FALSE(gov.scale_solver_iters_thermally);
 
-		// Verify key Option C policy points directly.
+		// Verify key Option C policy points directly with default deterministic solver iterations.
 		gov.set_override_for_testing(ThermalLevel::Nominal, false);
 		CHECK(gov.has_override_for_testing());
 		{
@@ -132,8 +132,8 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(b.rigid_gpu_threshold == 10'000u);
 			CHECK(b.soft_gpu_threshold == 5'000u);
 			CHECK(b.fluid_grid_max_dim == 64u);
-			CHECK(b.velocity_solver_iters == 10u);
-			CHECK(b.position_solver_iters == 2u);
+			CHECK(b.velocity_solver_iters == 12u);
+			CHECK(b.position_solver_iters == 3u);
 			CHECK(b.allow_gpu_offload);
 			CHECK(b.allow_sme2);
 			CHECK(b.prefer_ecores_for_light_work);
@@ -146,8 +146,8 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(p.rigid_gpu_threshold == 6'000u);
 			CHECK(p.soft_gpu_threshold == 3'000u);
 			CHECK(p.fluid_grid_max_dim == 128u);
-			CHECK(p.velocity_solver_iters == 10u);
-			CHECK(p.position_solver_iters == 2u);
+			CHECK(p.velocity_solver_iters == 12u);
+			CHECK(p.position_solver_iters == 3u);
 			CHECK(p.allow_gpu_offload);
 			CHECK(p.allow_sme2);
 			CHECK_FALSE(p.prefer_ecores_for_light_work);
@@ -156,8 +156,8 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(s.rigid_gpu_threshold == 20'000u);
 			CHECK(s.soft_gpu_threshold == 12'000u);
 			CHECK(s.fluid_grid_max_dim == 32u);
-			CHECK(s.velocity_solver_iters == 6u);
-			CHECK(s.position_solver_iters == 1u);
+			CHECK(s.velocity_solver_iters == 10u);
+			CHECK(s.position_solver_iters == 2u);
 			CHECK(s.prefer_ecores_for_light_work);
 
 			const AdaptiveBudget c = gov.evaluate_budget(PowerMode::CpuOnly, true);
@@ -165,6 +165,8 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(c.rigid_gpu_threshold == AdaptiveBudget::kDisableOffloadThreshold);
 			CHECK(c.soft_gpu_threshold == AdaptiveBudget::kDisableOffloadThreshold);
 			CHECK(c.fluid_grid_max_dim == 0u);
+			CHECK(c.velocity_solver_iters == 12u);
+			CHECK(c.position_solver_iters == 3u);
 			CHECK_FALSE(c.should_offload_rigid(1'000'000u));
 		}
 
@@ -204,6 +206,24 @@ TEST_SUITE("L1_Scheduler") {
 					prev_pos = active.position_solver_iters;
 					prev_fluid = active.fluid_grid_max_dim;
 
+					// Default deterministic solver iterations in Balanced/Performance/CpuOnly;
+					// BatterySaver scales down with thermal level.
+					if (mode == PowerMode::BatterySaver) {
+						if (level == ThermalLevel::Critical) {
+							CHECK(active.velocity_solver_iters == 6u);
+							CHECK(active.position_solver_iters == 1u);
+						} else if (level == ThermalLevel::Serious || level == ThermalLevel::Fair) {
+							CHECK(active.velocity_solver_iters == 8u);
+							CHECK(active.position_solver_iters == 2u);
+						} else {
+							CHECK(active.velocity_solver_iters == 10u);
+							CHECK(active.position_solver_iters == 2u);
+						}
+					} else {
+						CHECK(active.velocity_solver_iters == 12u);
+						CHECK(active.position_solver_iters == 3u);
+					}
+
 					// Cold GPU wake guard must raise thresholds (or disable offload).
 					CHECK(asleep.rigid_gpu_threshold >= active.rigid_gpu_threshold);
 					CHECK(asleep.soft_gpu_threshold >= active.soft_gpu_threshold);
@@ -216,8 +236,6 @@ TEST_SUITE("L1_Scheduler") {
 						CHECK_FALSE(active.allow_gpu_offload);
 						CHECK_FALSE(active.allow_sme2);
 						CHECK(active.fluid_grid_max_dim == 0u);
-						CHECK(active.velocity_solver_iters == 4u);
-						CHECK(active.position_solver_iters == 1u);
 					} else if (level == ThermalLevel::Nominal || level == ThermalLevel::Fair) {
 						CHECK(active.allow_sme2);
 					}
@@ -228,6 +246,32 @@ TEST_SUITE("L1_Scheduler") {
 					if (mode == PowerMode::CpuOnly) {
 						CHECK_FALSE(active.allow_gpu_offload);
 						CHECK(active.fluid_grid_max_dim == 0u);
+					}
+				}
+			}
+		}
+
+		// Opt-in thermal solver iteration scaling via ThermalGovernor::scale_solver_iters_thermally.
+		ThermalGovernor scaled_gov{};
+		OverrideGuard scaled_guard(scaled_gov);
+		scaled_gov.scale_solver_iters_thermally = true;
+		for (PowerMode mode : modes) {
+			for (bool lpm : {false, true}) {
+				for (ThermalLevel level : levels) {
+					scaled_gov.set_override_for_testing(level, lpm);
+					const AdaptiveBudget b = scaled_gov.evaluate_budget(mode, true);
+					if (level == ThermalLevel::Critical) {
+						CHECK(b.velocity_solver_iters == 4u);
+						CHECK(b.position_solver_iters == 1u);
+					} else if (level == ThermalLevel::Serious || lpm || mode == PowerMode::BatterySaver) {
+						CHECK(b.velocity_solver_iters == 6u);
+						CHECK(b.position_solver_iters == 1u);
+					} else if (level == ThermalLevel::Fair) {
+						CHECK(b.velocity_solver_iters == 8u);
+						CHECK(b.position_solver_iters == 2u);
+					} else {
+						CHECK(b.velocity_solver_iters == 12u);
+						CHECK(b.position_solver_iters == 3u);
 					}
 				}
 			}

@@ -70,8 +70,6 @@ void solve_single_island(
 	const float dt_f = static_cast<float>(dt_sub);
 	const uint32_t dyn_count = core.islands.dynamic_body_count(island_idx);
 
-	work.local_bodies.resize(island.body_count); work.init_pos.resize(island.body_count);
-	work.init_rot.resize(island.body_count); work.pos_deltas.resize(island.body_count);
 	work.local_manifolds.resize(island.contact_count);
 	work.local_constraints.resize(island.constraint_count);
 	work.global_constraint_idx.resize(island.constraint_count);
@@ -81,33 +79,48 @@ void solve_single_island(
 	const auto all_contact_indices = core.islands.contact_indices();
 	const auto all_constraint_indices = core.islands.constraint_indices();
 
-	// Pulley sheaves are fixed in world space, so an island with any Pulley must solve in world velocity frame (origin_vel = 0).
+	// Pulley sheaves are fixed in world space, RackAndPinion couples linear rack velocity to angular pinion velocity,
+	// and ground-anchored joints attach to static world anchors — solve these islands in world velocity frame (origin_vel = 0).
 	matter::IslandSlice proj_island = island;
+	uint32_t ground_joint_count = 0u;
 	for (uint32_t k = 0u; k < island.constraint_count; ++k) {
 		const JointMeta &meta = core.joint_meta[all_constraint_indices[island.constraint_offset + k]];
 		const rigid::ConstraintEntry *src = core.constraints.find(meta.handle);
-		if (src != nullptr && src->desc.kind == rigid::ConstraintKind::Pulley) {
+		if (src == nullptr) continue;
+		const bool is_ground = (src->desc.body_a == kInvalidIndex || src->desc.body_b == kInvalidIndex);
+		if (is_ground) ++ground_joint_count;
+		if (is_ground || src->desc.kind == rigid::ConstraintKind::Pulley ||
+		    src->desc.kind == rigid::ConstraintKind::RackAndPinion) {
 			proj_island.origin_vel = math::SimdDVec3::zero();
-			break;
 		}
 	}
 
+	const uint32_t real_body_count = island.body_count;
+	const uint32_t total_body_count = real_body_count + ground_joint_count;
+	work.local_bodies.resize(total_body_count);
+	work.init_pos.resize(real_body_count);
+	work.init_rot.resize(real_body_count);
+	work.pos_deltas.resize(real_body_count);
+
+	const std::span<matter::LocalSolverBody> real_lb_span(work.local_bodies.data(), real_body_count);
 	if (!RelativeFrameProjector::project_island_to_local(
 			proj_island, all_body_slots, core.bodies, all_contact_indices,
-			core.scratch_manifolds.span(), work.local_bodies).ok()) return;
+			core.scratch_manifolds.span(), real_lb_span,
+			core.scratch_verlet_grav.span(), dt_sub).ok()) return;
 
 	const std::span<matter::LocalSolverBody> lb_span(work.local_bodies);
-	for (uint32_t b = 0u; b < island.body_count; ++b) {
-		work.init_pos[b] = lb_span[b].pos; work.init_rot[b] = lb_span[b].rot;
+	for (uint32_t b = 0u; b < real_body_count; ++b) {
+		work.init_pos[b] = real_lb_span[b].pos; work.init_rot[b] = real_lb_span[b].rot;
 	}
-	build_slot_to_local(work, lb_span);
+	build_slot_to_local(work, real_lb_span);
 
 	for (uint32_t k = 0u; k < island.contact_count; ++k) {
 		spatial::ContactManifold m = core.scratch_manifolds[all_contact_indices[island.contact_offset + k]];
-		m.slot_a = find_local_body_index(work, lb_span, m.slot_a);
-		m.slot_b = find_local_body_index(work, lb_span, m.slot_b);
+		m.slot_a = find_local_body_index(work, real_lb_span, m.slot_a);
+		m.slot_b = find_local_body_index(work, real_lb_span, m.slot_b);
 		work.local_manifolds[k] = m;
 	}
+	uint32_t virtual_cursor = real_body_count;
 	for (uint32_t k = 0u; k < island.constraint_count; ++k) {
 		const uint32_t meta_idx = all_constraint_indices[island.constraint_offset + k];
 		work.global_constraint_idx[k] = meta_idx;
@@ -115,8 +128,34 @@ void solve_single_island(
 		const rigid::ConstraintEntry *src = core.constraints.find(meta.handle);
 		if (src == nullptr) { work.local_constraints[k] = rigid::ConstraintEntry{}; work.local_constraints[k].desc.enabled = false; continue; }
 		rigid::ConstraintEntry local_e = *src;
-		local_e.desc.body_a = find_local_body_index(work, lb_span, src->desc.body_a);
-		local_e.desc.body_b = find_local_body_index(work, lb_span, src->desc.body_b);
+		const bool a_ground = (src->desc.body_a == kInvalidIndex);
+		const bool b_ground = (src->desc.body_b == kInvalidIndex);
+		if (a_ground || b_ground) {
+			const matter::SpacePos ground_world = meta.has_world_anchor ? meta.world_anchor : matter::SpacePos::origin();
+			const uint32_t v_idx = virtual_cursor++;
+			matter::LocalSolverBody g{};
+			g.pos = (ground_world - island.origin_pos).to_vec3f();
+			g.vel = (-proj_island.origin_vel).to_vec3f();
+			g.omega = math::SimdVec3::zero();
+			g.grav_delta_v = math::SimdVec3::zero();
+			g.rot = math::SimdQuat::identity();
+			g.world_inv_inertia = math::SimdMat44::zero();
+			g.inv_inertia_diag = math::SimdVec3::zero();
+			g.inv_mass = 0.0f;
+			g.body_slot = kInvalidIndex;
+			g.motion_type = 0u;
+			g.dof_mask = 63u;
+			work.local_bodies[v_idx] = g;
+			local_e.desc.body_a = a_ground ? v_idx : find_local_body_index(work, real_lb_span, src->desc.body_a);
+			local_e.desc.body_b = b_ground ? v_idx : find_local_body_index(work, real_lb_span, src->desc.body_b);
+			if (meta.has_world_anchor) {
+				if (a_ground) local_e.desc.local_pos_a = math::SimdVec3::zero();
+				if (b_ground) local_e.desc.local_pos_b = math::SimdVec3::zero();
+			}
+		} else {
+			local_e.desc.body_a = find_local_body_index(work, real_lb_span, src->desc.body_a);
+			local_e.desc.body_b = find_local_body_index(work, real_lb_span, src->desc.body_b);
+		}
 		if (local_e.desc.kind == rigid::ConstraintKind::Pulley && meta.has_fixed_points) {
 			local_e.desc.fixed_point_a = (meta.fixed_point_a - island.origin_pos).to_vec3f();
 			local_e.desc.fixed_point_b = (meta.fixed_point_b - island.origin_pos).to_vec3f();
@@ -135,8 +174,8 @@ void solve_single_island(
 	const uint32_t vel_iters = std::max(1u, budget.velocity_solver_iters);
 	const uint32_t pos_iters = budget.position_solver_iters;
 	const bool use_parallel = (work.compiled_contacts.size() >= cs_cfg.parallel_threshold && inner_scheduler != nullptr);
-	if (use_parallel && lc_span.empty()) {
-		work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
+	if (lc_span.empty()) {
+		work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, use_parallel ? inner_scheduler : nullptr, cs_cfg.parallel_threshold);
 	} else {
 		for (uint32_t iter = 0u; iter < vel_iters; ++iter) {
 			work.solver.solve_velocity(lb_span, work.compiled_contacts, 1u, &work.splitter, use_parallel ? inner_scheduler : nullptr, cs_cfg.parallel_threshold);
@@ -196,7 +235,11 @@ void solve_single_island(
 		spatial::ContactManifold &lm = work.local_manifolds[k];
 		lm.slot_a = orig.slot_a; lm.slot_b = orig.slot_b;
 		core.scratch_manifolds[m_idx] = lm;
-		(void)core.manifold_cache.store_impulses_fast(lm);
+		spatial::ContactManifold cache_m = lm;
+		if (cache_m.slot_a < core.bodies.size()) {
+			RelativeFrameProjector::project_manifold_to_origin(cache_m, core.bodies.positions()[cache_m.slot_a]);
+		}
+		(void)core.manifold_cache.store_impulses_fast(cache_m);
 	};
 	if (island.contact_count >= kLargeIslandContactThreshold && inner_scheduler != nullptr) {
 		inner_scheduler->parallel_for(island.contact_count, 64u, [&](uint32_t begin, uint32_t end) noexcept {
@@ -217,75 +260,6 @@ void solve_single_island(
 	}
 }
 
-void solve_ground_anchored_joints(WorldCore &core, double dt_sub, const substrate::AdaptiveBudget &budget) noexcept {
-	if (core.scratch_ground_joints.empty()) return;
-	const float dt_f = static_cast<float>(dt_sub);
-	const uint32_t vel_iters = std::max(1u, budget.velocity_solver_iters);
-	const uint32_t pos_iters = budget.position_solver_iters;
-	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-
-	for (const uint32_t meta_idx : core.scratch_ground_joints.span()) {
-		const JointMeta &meta = core.joint_meta[meta_idx];
-		rigid::ConstraintEntry *entry = core.constraints.find(meta.handle);
-		if (entry == nullptr || !entry->desc.enabled || entry->reaction.broken) continue;
-		const bool a_ground = (entry->desc.body_a == kInvalidIndex);
-		const uint32_t dyn_slot = a_ground ? entry->desc.body_b : entry->desc.body_a;
-		if (dyn_slot >= core.bodies.size() || core.bodies.motion_types()[dyn_slot] != kDynamic ||
-		    core.bodies.active_flags()[dyn_slot] == 0u) continue;
-		const matter::SpacePos origin = core.bodies.positions()[dyn_slot];
-		matter::LocalSolverBody local = RelativeFrameProjector::project_body(dyn_slot, core.bodies, origin, math::SimdDVec3::zero());
-		const math::SimdVec3 init_pos = local.pos;
-		const math::SimdQuat init_rot = local.rot;
-
-		const uint32_t oa = entry->desc.body_a, ob = entry->desc.body_b;
-		const math::SimdVec3 ogp = entry->desc.ground_pos, ofa = entry->desc.fixed_point_a, ofb = entry->desc.fixed_point_b;
-		const math::SimdQuat ogr = entry->desc.ground_rot;
-		const matter::SpacePos ground_world = meta.has_world_anchor ? meta.world_anchor : matter::SpacePos::origin();
-		entry->desc.ground_pos = (ground_world - origin).to_vec3f();
-		entry->desc.ground_rot = math::SimdQuat::identity();
-		if (entry->desc.kind == rigid::ConstraintKind::Pulley && meta.has_fixed_points) {
-			entry->desc.fixed_point_a = (meta.fixed_point_a - origin).to_vec3f();
-			entry->desc.fixed_point_b = (meta.fixed_point_b - origin).to_vec3f();
-		}
-		entry->desc.body_a = a_ground ? kInvalidIndex : 0u;
-		entry->desc.body_b = a_ground ? 0u : kInvalidIndex;
-
-		std::span<matter::LocalSolverBody> b_span(&local, 1u);
-		std::span<rigid::ConstraintEntry> c_span(entry, 1u);
-		rigid::ConstraintSolver::setup_velocity_constraints(b_span, c_span, dt_f);
-		rigid::ConstraintSolver::warm_start(b_span, c_span);
-		rigid::ConstraintSolver::solve_velocity(b_span, c_span, vel_iters);
-		if (pos_iters > 0u) rigid::ConstraintSolver::solve_position(b_span, c_span, pos_iters, 0.35f);
-
-		entry->desc.body_a = oa; entry->desc.body_b = ob;
-		entry->desc.ground_pos = ogp; entry->desc.ground_rot = ogr;
-		entry->desc.fixed_point_a = ofa; entry->desc.fixed_point_b = ofb;
-
-		const uint8_t dof = core.bodies.dof_masks()[dyn_slot];
-		if (dyn_slot < core.scratch_free_body_flags.size()) core.scratch_free_body_flags[dyn_slot] = 0u;
-		const math::SimdDVec3 old_vel = core.bodies.linear_velocities()[dyn_slot];
-		const math::SimdDVec3 old_omega = core.bodies.angular_velocities()[dyn_slot];
-		const math::SimdVec3 dv_f32 = local.vel - old_vel.to_vec3f();
-		const math::SimdVec3 dw_f32 = local.omega - old_omega.to_vec3f();
-		const math::SimdDVec3 new_vel = mask_linear_dof(dv_f32.length_sq() > 0.0f ? (old_vel + math::SimdDVec3::from_vec3f(dv_f32)) : old_vel, dof);
-		const math::SimdDVec3 pos_corr = mask_linear_dof(math::SimdDVec3::from_vec3f(local.pos - init_pos), dof);
-		core.bodies.linear_velocities()[dyn_slot] = new_vel;
-		core.bodies.angular_velocities()[dyn_slot] = mask_angular_dof(dw_f32.length_sq() > 0.0f ? (old_omega + math::SimdDVec3::from_vec3f(dw_f32)) : old_omega, dof);
-		if (dyn_slot < core.scratch_pos_deltas.size() && dyn_slot < core.scratch_has_pos_delta.size()) {
-			const math::SimdDVec3 prev_corr = (core.scratch_has_pos_delta[dyn_slot] != 0u)
-				? (core.scratch_pos_deltas[dyn_slot] - old_vel * dt_sub) : math::SimdDVec3::zero();
-			core.scratch_pos_deltas[dyn_slot] = mask_linear_dof(new_vel * dt_sub + prev_corr + pos_corr, dof);
-			core.scratch_has_pos_delta[dyn_slot] = 1u;
-		} else {
-			core.bodies.positions()[dyn_slot].advance(pos_corr);
-		}
-		const math::SimdQuat drot = local.rot * init_rot.conjugate();
-		if (1.0f - std::abs(drot.w()) > 1.0e-9f) {
-			core.bodies.rotations()[dyn_slot] = (math::DQuat::from_quat_f32(drot) * core.bodies.rotations()[dyn_slot]).normalized();
-		}
-	}
-}
-
 void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 	const IslandBuildConfig &cfg = core.island_config;
 	if (!cfg.allow_sleep || !std::isfinite(dt_sub_f) || dt_sub_f <= 0.0f) return;
@@ -296,9 +270,11 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 	const auto ang_vels = core.bodies.angular_velocities();
 	const auto inv_masses = core.bodies.inv_masses();
 	const auto mtypes = core.bodies.motion_types();
+	const auto body_frames = core.bodies.frames();
 	auto sleep_timers = core.bodies.sleep_timers();
 	auto island_ids = core.bodies.island_ids();
 	const auto all_slots = core.islands.body_slots();
+	const auto gj_flags = core.scratch_ground_joint_flags.span();
 	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
 	bool any_slept = false;
@@ -310,7 +286,6 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 		if (dyn_count == 0u) continue;
 		bool has_ground_joint = false;
 		if (!core.scratch_ground_joints.empty()) {
-			const auto gj_flags = core.scratch_ground_joint_flags.span();
 			for (uint32_t k = 0u; k < dyn_count && !has_ground_joint; ++k) {
 				const uint32_t s = all_slots[isl.body_offset + k];
 				if (s < gj_flags.size() && gj_flags[s] != 0u) has_ground_joint = true;
@@ -330,20 +305,44 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 		}
 		const math::SimdDVec3 post_ov = (sum_m > 0.0) ? (sum_p / sum_m) : (sum_v / static_cast<double>(dyn_count));
 		const uint32_t non_dyn_count = isl.body_count - dyn_count, non_dyn_begin = isl.body_offset + dyn_count;
-		if (non_dyn_count == 0u && post_ov.length_sq() > lin_sq) {
-			for (uint32_t k = 0u; k < dyn_count; ++k) sleep_timers[all_slots[isl.body_offset + k]] = 0.0f;
-			continue;
-		}
 		bool all_quiet = true;
 		for (uint32_t k = 0u; k < dyn_count && all_quiet; ++k) {
 			const uint32_t s = all_slots[isl.body_offset + k];
 			const math::SimdDVec3 v = lin_vels[s], w = ang_vels[s];
-			if ((v - post_ov).length_sq() > lin_sq || w.length_sq() > ang_sq) { all_quiet = false; break; }
+			math::SimdDVec3 v_ref = post_ov, w_ref = math::SimdDVec3::zero();
+			bool has_frame_ref = false;
+			if (const FrameHandle fh = body_frames[s]; fh.is_valid()) {
+				if (const Result<matter::FrameWorldState> ws_res = core.frames.world_state(fh); ws_res.ok()) {
+					const matter::FrameWorldState &ws = ws_res.value();
+					w_ref = ws.orientation.rotate(ws.omega_local);
+					v_ref = ws.vel + math::SimdDVec3::cross(w_ref, positions[s] - ws.origin);
+					has_frame_ref = true;
+				}
+			}
+			if (has_frame_ref) {
+				if ((v - v_ref).length_sq() > lin_sq || (w - w_ref).length_sq() > ang_sq) { all_quiet = false; break; }
+			} else if (has_ground_joint) {
+				if (v.length_sq() > lin_sq || w.length_sq() > ang_sq) { all_quiet = false; break; }
+			} else if (non_dyn_count == 0u && post_ov.length_sq() > lin_sq) {
+				all_quiet = false; break;
+			} else if ((v - post_ov).length_sq() > lin_sq || w.length_sq() > ang_sq) {
+				bool matched_support = false;
+				for (uint32_t j = 0u; j < non_dyn_count; ++j) {
+					const uint32_t nd = all_slots[non_dyn_begin + j];
+					if ((mtypes[nd] == kKinematic || mtypes[nd] == kStatic) &&
+					    (ang_vels[nd].length_sq() > 0.0 || lin_vels[nd].length_sq() > 0.0)) {
+						const math::SimdDVec3 ref_v = lin_vels[nd] + math::SimdDVec3::cross(ang_vels[nd], positions[s] - positions[nd]);
+						if ((v - ref_v).length_sq() <= lin_sq && (w - ang_vels[nd]).length_sq() <= ang_sq) {
+							matched_support = true;
+							break;
+						}
+					}
+				}
+				if (!matched_support) { all_quiet = false; break; }
+			}
 			for (uint32_t j = 0u; j < non_dyn_count; ++j) {
 				const uint32_t nd = all_slots[non_dyn_begin + j];
-				if (mtypes[nd] == kStatic) {
-					if (v.length_sq() > lin_sq || w.length_sq() > ang_sq) { all_quiet = false; break; }
-				} else if (mtypes[nd] == kKinematic) {
+				if (mtypes[nd] == kStatic || mtypes[nd] == kKinematic) {
 					const math::SimdDVec3 ref_v = lin_vels[nd] + math::SimdDVec3::cross(ang_vels[nd], positions[s] - positions[nd]);
 					if ((v - ref_v).length_sq() > lin_sq || (w - ang_vels[nd]).length_sq() > ang_sq) { all_quiet = false; break; }
 				}
@@ -390,9 +389,12 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 		core.telemetry.set_thermal_state(to_thermal_state(last_budget.thermal_level));
 		core.telemetry.set_low_power_mode(last_budget.low_power_mode);
 
-		(void)core.frames.advance_frames(dt_sub);
+		// Keep frame-attached Static/Kinematic bodies at time t during narrowphase, solve, and CCD.
 		sync_frame_attached_bodies(core);
 		pre_integrate_and_kick_verlet(core, dt_sub);
+		(void)propagate_wake_flood_fill(
+			core.bodies, core.shapes, core.broadphase, core.scratch_wake_queue,
+			core.bodies.active_slots(), 0.05);
 
 		{
 			core::ScopedTimer timer(core.telemetry, core::StepPhase::Broadphase);
@@ -421,15 +423,24 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 			const uint32_t sb = meta.body_b.is_valid() ? core.bodies.slot_of(meta.body_b) : kInvalidIndex;
 			if ((meta.body_a.is_valid() && sa == kInvalidIndex) || (meta.body_b.is_valid() && sb == kInvalidIndex)) { e->desc.enabled = false; continue; }
 			e->desc.body_a = sa; e->desc.body_b = sb;
-			if (sa != kInvalidIndex && sb != kInvalidIndex) (void)core.scratch_edges.try_push_back(matter::ConstraintEdge{sa, sb, mi});
-			else (void)core.scratch_ground_joints.try_push_back(mi);
+			if (const ErrorCode err = core.scratch_edges.try_push_back(matter::ConstraintEdge{sa, sb, mi}); err != ErrorCode::Ok) {
+				clear_user_wrenches(core);
+				return err;
+			}
+			if (sa == kInvalidIndex || sb == kInvalidIndex) {
+				if (const ErrorCode err = core.scratch_ground_joints.try_push_back(mi); err != ErrorCode::Ok) {
+					clear_user_wrenches(core);
+					return err;
+				}
+			}
 		}
 
 		{
 			core::ScopedTimer timer(core.telemetry, core::StepPhase::Solver);
 			const std::size_t body_count = core.bodies.size();
 			if (core.scratch_pos_deltas.try_resize(body_count, math::SimdDVec3::zero()) != ErrorCode::Ok ||
-			    core.scratch_has_pos_delta.try_resize(body_count, 0u) != ErrorCode::Ok) {
+			    core.scratch_has_pos_delta.try_resize(body_count, 0u) != ErrorCode::Ok ||
+			    core.scratch_prev_rot.try_resize(body_count, math::DQuat::identity()) != ErrorCode::Ok) {
 				clear_user_wrenches(core);
 				return ErrorCode::OutOfMemory;
 			}
@@ -453,47 +464,33 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 				clear_user_wrenches(core);
 				return err;
 			}
+			if (!core.islands.woken_slots().empty()) {
+				(void)propagate_wake_flood_fill(
+					core.bodies, core.shapes, core.broadphase, core.scratch_wake_queue,
+					core.islands.woken_slots(), 0.05);
+			}
+
+			// Save start-of-step rotations so CCD sweeps from q(t) before committing q(t + dt).
+			{
+				const auto rots = core.bodies.rotations();
+				for (const uint32_t s : core.bodies.active_slots()) {
+					if (s < body_count) core.scratch_prev_rot[s] = rots[s];
+				}
+			}
+
 			const uint32_t island_count = static_cast<uint32_t>(core.islands.islands().size());
-			const auto gj_flags = core.scratch_ground_joint_flags.span();
-			const bool has_any_ground_joint = !core.scratch_ground_joints.empty();
 			core.scratch_large_islands.clear(); core.scratch_small_islands.clear();
 			for (uint32_t ii = 0u; ii < island_count; ++ii) {
 				const matter::IslandSlice &isl = core.islands.islands()[ii];
 				if (isl.contact_count == 0u && isl.constraint_count == 0u) {
-					bool has_gj = false;
-					if (has_any_ground_joint) {
-						const auto all_slots = core.islands.body_slots();
-						const uint32_t dyn_count = core.islands.dynamic_body_count(ii);
-						for (uint32_t k = 0u; k < dyn_count; ++k) {
-							const uint32_t s = all_slots[isl.body_offset + k];
-							if (s < gj_flags.size() && gj_flags[s] != 0u) { has_gj = true; break; }
-						}
-					}
-					if (!has_gj) {
-						integrate_free_island_f64(core, ii, dt_sub);
-					} else {
-						const auto all_slots = core.islands.body_slots();
-						const uint32_t dyn_count = core.islands.dynamic_body_count(ii);
-						auto rotations = core.bodies.rotations();
-						const auto lin_vels = core.bodies.linear_velocities();
-						auto ang_vels = core.bodies.angular_velocities();
-						const auto inv_inertias = core.bodies.inv_inertia_diags();
-						const auto dofs = core.bodies.dof_masks();
-						const auto mtypes = core.bodies.motion_types();
-						const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-						for (uint32_t k = 0u; k < dyn_count; ++k) {
-							const uint32_t s = all_slots[isl.body_offset + k];
-							if (s >= body_count || mtypes[s] != kDynamic) continue;
-							const uint8_t dof = dofs[s];
-							core.scratch_pos_deltas[s] = mask_linear_dof(lin_vels[s] * dt_sub, dof);
-							core.scratch_has_pos_delta[s] = 1u;
-							integrate_rotation_conserving_angular_momentum(rotations[s], ang_vels[s], inv_inertias[s], dof, dt_sub);
-						}
-					}
+					integrate_free_island_f64(core, ii, dt_sub);
 					continue;
 				}
 				auto &dst = (isl.contact_count >= kLargeIslandContactThreshold) ? core.scratch_large_islands : core.scratch_small_islands;
-				(void)dst.try_push_back(ii);
+				if (const ErrorCode err = dst.try_push_back(ii); err != ErrorCode::Ok) {
+					clear_user_wrenches(core);
+					return err;
+				}
 			}
 			const uint32_t large_count = static_cast<uint32_t>(core.scratch_large_islands.size());
 			const uint32_t small_count = static_cast<uint32_t>(core.scratch_small_islands.size());
@@ -515,8 +512,26 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 				solve_single_island(core, ii, core.scratch_island_work[large_count], dt_sub, last_budget, &core.scheduler);
 			}
 
-			solve_ground_anchored_joints(core, dt_sub, last_budget);
+			// Restore start-of-step orientation q(t) during CCD; commit q(t + dt) right after CCD completes.
+			const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+			{
+				auto rots = core.bodies.rotations();
+				const auto mtypes = core.bodies.motion_types();
+				for (const uint32_t s : core.bodies.active_slots()) {
+					if (s < body_count && mtypes[s] == kDynamic) std::swap(rots[s], core.scratch_prev_rot[s]);
+				}
+			}
 			apply_ccd_and_positions(core, dt_sub);
+			{
+				auto rots = core.bodies.rotations();
+				const auto mtypes = core.bodies.motion_types();
+				for (const uint32_t s : core.bodies.active_slots()) {
+					if (s < body_count && mtypes[s] == kDynamic) rots[s] = core.scratch_prev_rot[s];
+				}
+			}
+			advance_unattached_kinematics_post_ccd(core, dt_sub, core.scratch_ccd_handled.span());
+			(void)core.frames.advance_frames(dt_sub);
+			sync_frame_attached_bodies(core);
 			finish_free_body_verlet_kicks(core, dt_sub);
 
 			core.scratch_impacts.clear();

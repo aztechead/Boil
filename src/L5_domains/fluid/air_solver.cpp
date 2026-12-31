@@ -152,7 +152,7 @@ inline void estimate_shape_drag_geometry(const geom::ShapeStore &shapes, ShapeHa
 }
 
 [[nodiscard]] inline bool validate_desc(const AtmosphereDesc &d) noexcept {
-	if (!std::isfinite(d.sea_level_y) || !d.planet_center.is_finite()) return false;
+	if (!std::isfinite(d.sea_level_y) || std::abs(d.sea_level_y) > 1.0e15 || !d.planet_center.is_finite()) return false;
 	if (d.spherical && (!std::isfinite(d.planet_radius) || d.planet_radius <= 0.0)) return false;
 	if (!std::isfinite(d.sea_level_density) || d.sea_level_density < 0.0 ||
 	    !std::isfinite(d.scale_height) || d.scale_height <= 0.0 ||
@@ -161,15 +161,26 @@ inline void estimate_shape_drag_geometry(const geom::ShapeStore &shapes, ShapeHa
 	    !std::isfinite(d.gas_constant_r) || d.gas_constant_r <= 0.0 ||
 	    !std::isfinite(d.temperature_k) || d.temperature_k < 0.0 ||
 	    !std::isfinite(d.adiabatic_index) || d.adiabatic_index <= 0.0 ||
-	    !d.ambient_wind.is_finite() || !std::isfinite(d.cell_size) || d.cell_size <= 0.0f) {
-		return false;
-	}
+	    !d.ambient_wind.is_finite() || !std::isfinite(d.gust_strength) || !std::isfinite(d.gust_frequency) ||
+	    !d.grid_origin.is_finite() || !std::isfinite(d.cell_size) || d.cell_size <= 0.0f ||
+	    !std::isfinite(d.vorticity_confinement) || !std::isfinite(d.wake_damping) ||
+	    !std::isfinite(d.wake_viscosity) || !std::isfinite(d.wake_max_speed)) return false;
 	if (d.grid_nx > 0u || d.grid_ny > 0u || d.grid_nz > 0u) {
 		if (d.grid_nx < 3u || d.grid_ny < 3u || d.grid_nz < 3u) return false;
-		const uint64_t total = static_cast<uint64_t>(d.grid_nx) * d.grid_ny * d.grid_nz;
-		if (total > kMaxWakeCells) return false;
+		if (static_cast<uint64_t>(d.grid_nx) * d.grid_ny * d.grid_nz > kMaxWakeCells) return false;
 	}
 	return true;
+}
+
+inline void clamp_passive_wrench_6dof(
+	math::SimdDVec3 v0, const math::DQuat &rot, math::SimdDVec3 w_world, double inv_m, math::SimdVec3 inv_i,
+	double dt, math::SimdDVec3 &io_f, math::SimdDVec3 &io_tau) noexcept {
+	const math::SimdDVec3 w0 = rot.inv_rotate(w_world), tl = rot.inv_rotate(io_tau), ii(inv_i);
+	const double a = dt * dt * (inv_m * io_f.length_sq() + ii.x() * tl.x() * tl.x() + ii.y() * tl.y() * tl.y() + ii.z() * tl.z() * tl.z());
+	if (!std::isfinite(a) || a <= 0.0) { if (!std::isfinite(a)) { io_f = io_tau = math::SimdDVec3::zero(); } return; }
+	const double b = dt * (math::SimdDVec3::dot(v0, io_f) + math::SimdDVec3::dot(w0, tl));
+	if (!std::isfinite(b) || b >= 0.0) { io_f = io_tau = math::SimdDVec3::zero(); return; }
+	if (2.0 * b + a > 0.0) { const double alpha = std::clamp(-b / a, 0.0, 1.0); io_f *= alpha; io_tau *= alpha; }
 }
 
 } // namespace
@@ -180,6 +191,7 @@ Result<void> AirSolver::init(const AtmosphereDesc &desc, gpu::MetalRuntime *meta
 	if (!validate_desc(desc)) return ErrorCode::InvalidArgument;
 	shutdown();
 	m_desc = desc;
+	m_active_nx = desc.grid_nx; m_active_ny = desc.grid_ny; m_active_nz = desc.grid_nz;
 	m_time_sec = 0.0;
 	m_active_buf = 0u;
 	m_last_step_used_gpu = false;
@@ -243,14 +255,14 @@ void AirSolver::shutdown() noexcept {
 	m_aero_surfaces.clear();
 	m_active_buf = 0u;
 	m_desc.grid_nx = m_desc.grid_ny = m_desc.grid_nz = 0u;
+	m_active_nx = m_active_ny = m_active_nz = 0u;
 }
 
 void AirSolver::set_atmosphere(const AtmosphereDesc &desc) noexcept {
+	if (!validate_desc(desc)) return;
 	const uint32_t nx = m_desc.grid_nx, ny = m_desc.grid_ny, nz = m_desc.grid_nz;
 	m_desc = desc;
-	m_desc.grid_nx = nx;
-	m_desc.grid_ny = ny;
-	m_desc.grid_nz = nz;
+	m_desc.grid_nx = nx; m_desc.grid_ny = ny; m_desc.grid_nz = nz;
 }
 
 void AirSolver::set_ambient_wind(math::SimdVec3 wind) noexcept {
@@ -258,9 +270,8 @@ void AirSolver::set_ambient_wind(math::SimdVec3 wind) noexcept {
 }
 
 Result<uint32_t> AirSolver::add_aero_surface(const AeroSurface &surface) noexcept {
-	if (surface.body_slot == kInvalidIndex || !std::isfinite(surface.area) || surface.area < 0.0f) {
-		return ErrorCode::InvalidArgument;
-	}
+	if (surface.body_slot == kInvalidIndex || !std::isfinite(surface.area) || surface.area < 0.0f ||
+	    !surface.local_cp.is_finite() || !surface.local_normal.is_finite() || !surface.local_chord_axis.is_finite()) return ErrorCode::InvalidArgument;
 	const uint32_t idx = static_cast<uint32_t>(m_aero_surfaces.size());
 	const ErrorCode err = m_aero_surfaces.try_push_back(surface);
 	return (err == ErrorCode::Ok) ? Result<uint32_t>(idx) : Result<uint32_t>(err);
@@ -268,7 +279,8 @@ Result<uint32_t> AirSolver::add_aero_surface(const AeroSurface &surface) noexcep
 
 Result<void> AirSolver::set_aero_surface(uint32_t index, const AeroSurface &surface) noexcept {
 	if (index >= m_aero_surfaces.size()) return ErrorCode::OutOfCapacity;
-	if (!std::isfinite(surface.area) || surface.area < 0.0f) return ErrorCode::InvalidArgument;
+	if (!std::isfinite(surface.area) || surface.area < 0.0f || !surface.local_cp.is_finite() ||
+	    !surface.local_normal.is_finite() || !surface.local_chord_axis.is_finite()) return ErrorCode::InvalidArgument;
 	m_aero_surfaces[index] = surface;
 	if (surface.body_slot == kInvalidIndex) m_aero_surfaces[index].area = 0.0f;
 	return Result<void>::success();
@@ -329,6 +341,27 @@ AirWakeCell *AirSolver::scratch_wake_cells_mut() noexcept {
 	return m_cpu_vel[next_idx].empty() ? nullptr : m_cpu_vel[next_idx].data();
 }
 
+float AirSolver::active_cell_size() const noexcept {
+	return (m_active_nx > 0u) ? (m_desc.cell_size * (static_cast<float>(m_desc.grid_nx) / static_cast<float>(m_active_nx))) : m_desc.cell_size;
+}
+
+void AirSolver::resample_wake_grid(uint32_t nx, uint32_t ny, uint32_t nz) noexcept {
+	if (m_metal != nullptr && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+	const AirWakeCell *src = active_wake_cells();
+	AirWakeCell *dst = scratch_wake_cells_mut();
+	if (src == nullptr || dst == nullptr || m_active_nx == 0u || m_active_ny == 0u || m_active_nz == 0u) {
+		m_active_nx = nx; m_active_ny = ny; m_active_nz = nz; return;
+	}
+	const float sx = static_cast<float>(m_active_nx - 1u) / static_cast<float>(nx - 1u);
+	const float sy = static_cast<float>(m_active_ny - 1u) / static_cast<float>(ny - 1u);
+	const float sz = static_cast<float>(m_active_nz - 1u) / static_cast<float>(nz - 1u);
+	for (uint32_t z = 0u; z < nz; ++z)
+		for (uint32_t y = 0u; y < ny; ++y)
+			for (uint32_t x = 0u; x < nx; ++x)
+				dst[cell_index(x, y, z, nx, ny)] = vec3_to_cell(sample_trilinear_raw(src, x * sx, y * sy, z * sz, m_active_nx, m_active_ny, m_active_nz), 0.0f);
+	m_active_buf ^= 1u; m_active_nx = nx; m_active_ny = ny; m_active_nz = nz;
+}
+
 math::SimdVec3 AirSolver::sample_gust(const matter::SpacePos &world_pos) const noexcept {
 	if (m_desc.gust_strength <= 0.0f || m_desc.gust_frequency <= 0.0f) return math::SimdVec3::zero();
 	const float t = static_cast<float>(m_time_sec) * m_desc.gust_frequency * units::kTwoPiF;
@@ -347,27 +380,27 @@ math::SimdVec3 AirSolver::sample_gust(const matter::SpacePos &world_pos) const n
 
 math::SimdVec3 AirSolver::sample_wake_trilinear(const matter::SpacePos &world_pos) const noexcept {
 	const AirWakeCell *field = active_wake_cells();
-	if (field == nullptr || m_desc.cell_size <= 0.0f) return math::SimdVec3::zero();
+	const float dx = active_cell_size();
+	if (field == nullptr || dx <= 0.0f || m_active_nx == 0u) return math::SimdVec3::zero();
 	const math::SimdDVec3 rel = world_pos - m_desc.grid_origin;
-	const double inv_dx = 1.0 / static_cast<double>(m_desc.cell_size);
+	const double inv_dx = 1.0 / static_cast<double>(dx);
 	const double gx = rel.x() * inv_dx, gy = rel.y() * inv_dx, gz = rel.z() * inv_dx;
 	if (gx < 0.0 || gy < 0.0 || gz < 0.0 ||
-	    gx > static_cast<double>(m_desc.grid_nx - 1u) ||
-	    gy > static_cast<double>(m_desc.grid_ny - 1u) ||
-	    gz > static_cast<double>(m_desc.grid_nz - 1u)) {
-		return math::SimdVec3::zero();
-	}
-	return sample_trilinear_raw(field, static_cast<float>(gx), static_cast<float>(gy), static_cast<float>(gz), m_desc.grid_nx, m_desc.grid_ny, m_desc.grid_nz);
+	    gx > static_cast<double>(m_active_nx - 1u) || gy > static_cast<double>(m_active_ny - 1u) || gz > static_cast<double>(m_active_nz - 1u)) return math::SimdVec3::zero();
+	return sample_trilinear_raw(field, static_cast<float>(gx), static_cast<float>(gy), static_cast<float>(gz), m_active_nx, m_active_ny, m_active_nz);
 }
 
 AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcept {
 	AirSample out{};
+	if (!world_pos.is_finite()) return out;
 	if (m_desc.spherical) {
 		out.altitude = (world_pos - m_desc.planet_center).length() - m_desc.planet_radius;
 	} else {
-		const int64_t sea_cell = static_cast<int64_t>(std::floor((m_desc.sea_level_y + matter::kSpaceHalfCell) * matter::kSpaceInvCellSize));
-		const double sea_local = m_desc.sea_level_y - static_cast<double>(sea_cell) * matter::kSpaceCellSize;
-		out.altitude = static_cast<double>(world_pos.cy - sea_cell) * matter::kSpaceCellSize + (world_pos.ly - sea_local);
+		const double sea_cell_d = std::floor((m_desc.sea_level_y + matter::kSpaceHalfCell) * matter::kSpaceInvCellSize);
+		const double cy_d = static_cast<double>(world_pos.cy);
+		if (!std::isfinite(sea_cell_d) || !std::isfinite(cy_d) || std::abs(m_desc.sea_level_y) > 1.0e18) return out;
+		const double sea_local = m_desc.sea_level_y - sea_cell_d * matter::kSpaceCellSize;
+		out.altitude = (cy_d - sea_cell_d) * matter::kSpaceCellSize + (world_pos.ly - sea_local);
 	}
 
 	if (!std::isfinite(out.altitude) || out.altitude >= m_desc.vacuum_cutoff_altitude ||
@@ -394,38 +427,33 @@ AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcep
 
 void AirSolver::inject_wake_impulse(const matter::SpacePos &world_pos, math::SimdVec3 delta_velocity, float radius_m) noexcept {
 	AirWakeCell *field = active_wake_cells_mut();
-	if (field == nullptr || !delta_velocity.is_finite() || m_desc.cell_size <= 0.0f) return;
+	const float cell_sz = active_cell_size();
+	if (field == nullptr || !delta_velocity.is_finite() || cell_sz <= 0.0f || m_active_nx == 0u) return;
 
 	const math::SimdDVec3 rel = world_pos - m_desc.grid_origin;
-	const float inv_dx = 1.0f / m_desc.cell_size;
+	const float inv_dx = 1.0f / cell_sz;
 	const float gx = static_cast<float>(rel.x()) * inv_dx;
 	const float gy = static_cast<float>(rel.y()) * inv_dx;
 	const float gz = static_cast<float>(rel.z()) * inv_dx;
-	const float r_cells = std::max(radius_m, 0.5f * m_desc.cell_size) * inv_dx;
+	const float r_cells = std::max(radius_m, 0.5f * cell_sz) * inv_dx;
 	const float r_sq = r_cells * r_cells;
 
-	const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor(gx - r_cells)));
-	const int32_t y0 = std::max(0, static_cast<int32_t>(std::floor(gy - r_cells)));
-	const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor(gz - r_cells)));
-	const int32_t x1 = std::min(static_cast<int32_t>(m_desc.grid_nx) - 1, static_cast<int32_t>(std::ceil(gx + r_cells)));
-	const int32_t y1 = std::min(static_cast<int32_t>(m_desc.grid_ny) - 1, static_cast<int32_t>(std::ceil(gy + r_cells)));
-	const int32_t z1 = std::min(static_cast<int32_t>(m_desc.grid_nz) - 1, static_cast<int32_t>(std::ceil(gz + r_cells)));
-	const float max_s = std::max(m_desc.wake_max_speed, 1.0f);
-	const float max_s_sq = max_s * max_s;
+	const int32_t x0 = std::max(0, static_cast<int32_t>(std::floor(gx - r_cells))), x1 = std::min(static_cast<int32_t>(m_active_nx) - 1, static_cast<int32_t>(std::ceil(gx + r_cells)));
+	const int32_t y0 = std::max(0, static_cast<int32_t>(std::floor(gy - r_cells))), y1 = std::min(static_cast<int32_t>(m_active_ny) - 1, static_cast<int32_t>(std::ceil(gy + r_cells)));
+	const int32_t z0 = std::max(0, static_cast<int32_t>(std::floor(gz - r_cells))), z1 = std::min(static_cast<int32_t>(m_active_nz) - 1, static_cast<int32_t>(std::ceil(gz + r_cells)));
+	const float max_s = std::max(m_desc.wake_max_speed, 1.0f), max_s_sq = max_s * max_s;
 
 	for (int32_t z = z0; z <= z1; ++z) {
 		const float dz = static_cast<float>(z) - gz;
 		for (int32_t y = y0; y <= y1; ++y) {
 			const float dy = static_cast<float>(y) - gy;
 			for (int32_t x = x0; x <= x1; ++x) {
-				const float dx = static_cast<float>(x) - gx;
-				const float d2 = dx * dx + dy * dy + dz * dz;
+				const float dx = static_cast<float>(x) - gx, d2 = dx * dx + dy * dy + dz * dz;
 				if (d2 >= r_sq) continue;
 				const float q = 1.0f - d2 / r_sq;
-				const uint64_t idx = cell_index(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), m_desc.grid_nx, m_desc.grid_ny);
+				const uint64_t idx = cell_index(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), m_active_nx, m_active_ny);
 				math::SimdVec3 v = cell_to_vec3(field[idx]) + delta_velocity * (q * q);
-				const float v_sq = v.length_sq();
-				if (v_sq > max_s_sq) v *= (max_s / std::sqrt(v_sq));
+				if (const float v_sq = v.length_sq(); v_sq > max_s_sq) v *= (max_s / std::sqrt(v_sq));
 				field[idx] = vec3_to_cell(v, static_cast<float>(field[idx].w));
 			}
 		}
@@ -449,8 +477,8 @@ void AirSolver::step_wake_cpu(float dt) noexcept {
 	AirWakeCell *dst = scratch_wake_cells_mut();
 	if (src == nullptr || dst == nullptr) return;
 
-	const uint32_t nx = m_desc.grid_nx, ny = m_desc.grid_ny, nz = m_desc.grid_nz;
-	const float inv_dx = 1.0f / std::max(m_desc.cell_size, 1.0e-5f);
+	const uint32_t nx = m_active_nx, ny = m_active_ny, nz = m_active_nz;
+	const float inv_dx = 1.0f / std::max(active_cell_size(), 1.0e-5f);
 	const float half_inv_dx = 0.5f * inv_dx;
 	const float dx = 1.0f / inv_dx;
 	const float lap_scale = (m_desc.wake_viscosity > 0.0f) ? std::clamp(m_desc.wake_viscosity * dt * inv_dx * inv_dx, 0.0f, 0.16f) : 0.0f;
@@ -508,15 +536,14 @@ void AirSolver::step_wake_cpu(float dt) noexcept {
 
 Result<void> AirSolver::step_wake_gpu(float dt, double *out_gpu_ms) noexcept {
 	const BoilAirParams params{
-		m_desc.grid_nx, m_desc.grid_ny, m_desc.grid_nz, 0u,
-		dt, 1.0f / std::max(m_desc.cell_size, 1.0e-5f), std::max(m_desc.vorticity_confinement, 0.0f), std::max(m_desc.wake_damping, 0.0f),
+		m_active_nx, m_active_ny, m_active_nz, 0u,
+		dt, 1.0f / std::max(active_cell_size(), 1.0e-5f), std::max(m_desc.vorticity_confinement, 0.0f), std::max(m_desc.wake_damping, 0.0f),
 		std::max(m_desc.wake_viscosity, 0.0f), std::max(m_desc.wake_max_speed, 1.0f), static_cast<float>(m_time_sec), std::max(m_desc.gust_strength, 0.0f),
 		m_desc.ambient_wind.x(), m_desc.ambient_wind.y(), m_desc.ambient_wind.z(), std::max(m_desc.gust_frequency, 0.0f),
 	};
-	const uint32_t src_idx = m_active_buf;
-	const uint32_t dst_idx = m_active_buf ^ 1u;
+	const uint32_t src_idx = m_active_buf, dst_idx = m_active_buf ^ 1u;
 	const gpu::BufferBinding bindings[2] = {{0u, m_gpu_vel[src_idx], 0u}, {1u, m_gpu_vel[dst_idx], 0u}};
-	const gpu::DispatchDesc dispatch{m_pipeline, m_desc.grid_nx, m_desc.grid_ny, m_desc.grid_nz, 8u, 8u, 4u, bindings, 2u, &params, sizeof(params), 2u};
+	const gpu::DispatchDesc dispatch{m_pipeline, m_active_nx, m_active_ny, m_active_nz, 8u, 8u, 4u, bindings, 2u, &params, sizeof(params), 2u};
 	const Result<void> res = m_metal->dispatch_batch_sync(&dispatch, 1u, out_gpu_ms);
 	if (res.ok()) m_active_buf = dst_idx;
 	return res;
@@ -528,16 +555,20 @@ Result<void> AirSolver::step(double dt, const substrate::AdaptiveBudget &budget,
 	m_last_step_used_gpu = false;
 	if (dt == 0.0) return Result<void>::success();
 	m_time_sec += dt;
-	if (!has_wake_grid() || budget.fluid_grid_max_dim == 0u) return Result<void>::success();
-
+	if (!has_wake_grid() || budget.fluid_grid_max_dim < 3u) return Result<void>::success();
 	const uint32_t max_dim = std::max(m_desc.grid_nx, std::max(m_desc.grid_ny, m_desc.grid_nz));
+	uint32_t ex = m_desc.grid_nx, ey = m_desc.grid_ny, ez = m_desc.grid_nz;
+	if (budget.fluid_grid_max_dim < max_dim) {
+		const double sc = static_cast<double>(budget.fluid_grid_max_dim) / static_cast<double>(max_dim);
+		ex = std::max(3u, std::min(m_desc.grid_nx, static_cast<uint32_t>(std::round(m_desc.grid_nx * sc))));
+		ey = std::max(3u, std::min(m_desc.grid_ny, static_cast<uint32_t>(std::round(m_desc.grid_ny * sc))));
+		ez = std::max(3u, std::min(m_desc.grid_nz, static_cast<uint32_t>(std::round(m_desc.grid_nz * sc))));
+	}
+	if (ex != m_active_nx || ey != m_active_ny || ez != m_active_nz) resample_wake_grid(ex, ey, ez);
 	const float dt_f = static_cast<float>(dt);
-	if (m_gpu_ready && budget.allow_gpu_offload && budget.fluid_grid_max_dim >= max_dim) {
+	if (m_gpu_ready && budget.allow_gpu_offload) {
 		const Result<void> res = step_wake_gpu(dt_f, out_gpu_ms);
-		if (res.ok()) {
-			m_last_step_used_gpu = true;
-			return res;
-		}
+		if (res.ok()) { m_last_step_used_gpu = true; return res; }
 	}
 	step_wake_cpu(dt_f);
 	return Result<void>::success();
@@ -630,11 +661,10 @@ Result<void> AirSolver::compute_body_wrenches(
 			if (w_len > static_cast<double>(kMinFlowSpeed)) {
 				const double r3 = static_cast<double>(char_rad) * char_rad * char_rad;
 				double t_mag = static_cast<double>(air.density) * m_angular_drag_coeff * area * r3 * w_len * w_len;
-				const float max_ii = std::max({inv_inertias[slot].x(), inv_inertias[slot].y(), inv_inertias[slot].z()});
-				if (max_ii > 0.0f) {
-					const double max_t = 0.85 * (1.0 / static_cast<double>(max_ii)) * w_len / safe_dt;
-					if (!std::isfinite(t_mag) || t_mag > max_t) t_mag = max_t;
-				}
+				const math::SimdDVec3 w_hat_l = rotations[slot].inv_rotate(math::SimdDVec3(body_w) / w_len), ii_d(inv_inertias[slot]);
+				const double k_w = w_hat_l.x() * w_hat_l.x() * ii_d.x() + w_hat_l.y() * w_hat_l.y() * ii_d.y() + w_hat_l.z() * w_hat_l.z() * ii_d.z();
+				const double max_t = (k_w > 1.0e-12) ? (0.85 * w_len / (k_w * safe_dt)) : 0.0;
+				if (!std::isfinite(t_mag) || t_mag > max_t) t_mag = max_t;
 				torque = math::SimdDVec3(body_w) * (-t_mag / w_len);
 			}
 		}
@@ -664,7 +694,6 @@ Result<void> AirSolver::compute_body_wrenches(
 		const double speed_d = std::sqrt(speed_sq_d);
 		const math::SimdDVec3 flow_dir_d = v_rel_d / speed_d;
 		const math::SimdVec3 flow_dir = flow_dir_d.to_vec3f();
-
 		const math::SimdVec3 normal_w = rot.rotate(math::SimdDVec3(surf.local_normal)).to_vec3f().normalized_or(math::SimdVec3::unit_y());
 		const math::SimdVec3 chord_raw = rot.rotate(math::SimdDVec3(surf.local_chord_axis)).to_vec3f();
 		const math::SimdVec3 chord_w = (chord_raw - normal_w * math::SimdVec3::dot(chord_raw, normal_w)).normalized_or(normal_w.perpendicular());
@@ -674,37 +703,26 @@ Result<void> AirSolver::compute_body_wrenches(
 		float cl = 0.0f, cd = 0.0f;
 		evaluate_surface_coefficients(surf, alpha_rad, cl, cd);
 
+		const math::SimdDVec3 ii_d(inv_inertias[slot]);
+		auto eff_inv_mass = [&](const math::SimdDVec3 &dir) noexcept {
+			const math::SimdDVec3 rxd_l = rot.inv_rotate(math::SimdDVec3::cross(r_cp_d, dir));
+			return static_cast<double>(inv_masses[slot]) + rxd_l.x() * rxd_l.x() * ii_d.x() + rxd_l.y() * rxd_l.y() * ii_d.y() + rxd_l.z() * rxd_l.z() * ii_d.z();
+		};
+		const math::SimdDVec3 lift_dir_d((normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero()));
+		const double k_drag = eff_inv_mass(flow_dir_d), k_lift = eff_inv_mass(lift_dir_d);
+		const double max_drag_d = (k_drag > 1.0e-12) ? (0.85 * speed_d / (k_drag * safe_dt)) : 0.0;
+		const double max_lift_d = (k_lift > 1.0e-12) ? (0.85 * speed_d / (k_lift * safe_dt)) : 0.0;
 		const double q_dyn_d = 0.5 * static_cast<double>(air.density) * speed_sq_d;
 		const float q_dyn = static_cast<float>(std::min(q_dyn_d, 1.0e30));
-		const double mass = 1.0 / static_cast<double>(inv_masses[slot]);
-		const double max_drag_d = 0.85 * mass * speed_d / safe_dt;
 		double f_drag_mag = q_dyn_d * static_cast<double>(cd) * static_cast<double>(surf.area);
 		if (!std::isfinite(f_drag_mag) || f_drag_mag > max_drag_d) f_drag_mag = max_drag_d;
 		uint32_t w_idx = slot_to_wrench[slot];
-		if (w_idx != kInvalidIndex) {
-			const double used_drag = std::max(0.0, math::SimdDVec3::dot(out_wrenches[w_idx].force, flow_dir_d));
-			f_drag_mag = std::min(f_drag_mag, std::max(0.0, max_drag_d - used_drag));
-		}
+		if (w_idx != kInvalidIndex) f_drag_mag = std::min(f_drag_mag, std::max(0.0, max_drag_d - std::max(0.0, math::SimdDVec3::dot(out_wrenches[w_idx].force, flow_dir_d))));
 		double f_lift_mag = q_dyn_d * static_cast<double>(cl) * static_cast<double>(surf.area);
-		if (!std::isfinite(f_lift_mag)) f_lift_mag = 0.0;
-		f_lift_mag = std::clamp(f_lift_mag, -max_drag_d, max_drag_d);
-		const math::SimdDVec3 lift_dir_d((normal_w - flow_dir * sin_a).normalized_or(math::SimdVec3::zero()));
+		f_lift_mag = std::isfinite(f_lift_mag) ? std::clamp(f_lift_mag, -max_lift_d, max_lift_d) : 0.0;
 		math::SimdDVec3 f_d = flow_dir_d * f_drag_mag + lift_dir_d * f_lift_mag;
-		// Enforce passive work-energy bound so explicit lift integration never amplifies relative speed.
-		const math::SimdDVec3 v_after_d = v_rel_d - f_d * (safe_dt / mass);
-		const double v_after_sq = v_after_d.length_sq();
-		if (v_after_sq > speed_sq_d) {
-			f_d = (v_rel_d - v_after_d * (speed_d / std::sqrt(v_after_sq))) * (mass / safe_dt);
-		}
 		math::SimdDVec3 tau_d = math::SimdDVec3::cross(r_cp_d, f_d);
-		const double max_ii = static_cast<double>(std::max({inv_inertias[slot].x(), inv_inertias[slot].y(), inv_inertias[slot].z()}));
-		if (max_ii > 0.0) {
-			const double i_ref = std::max(1.0 / max_ii, mass * r_cp_d.length_sq());
-			const double max_t = 0.85 * i_ref * 2.0 / safe_dt;
-			const double t_len = tau_d.length();
-			if (!std::isfinite(t_len)) tau_d = math::SimdDVec3::zero();
-			else if (t_len > max_t) tau_d *= (max_t / t_len);
-		}
+		clamp_passive_wrench_6dof(lin_vels[slot] - math::SimdDVec3(air.wind_velocity), rot, ang_vels[slot], inv_masses[slot], inv_inertias[slot], safe_dt, f_d, tau_d);
 
 		if (w_idx == kInvalidIndex) {
 			w_idx = static_cast<uint32_t>(out_wrenches.size());
@@ -716,34 +734,12 @@ Result<void> AirSolver::compute_body_wrenches(
 			out_wrenches[w_idx].torque += tau_d;
 			out_wrenches[w_idx].dynamic_pressure = std::max(out_wrenches[w_idx].dynamic_pressure, q_dyn);
 		}
-		// Body-level passive linear-speed & angular-speed bounds prevent spin/multi-surface energy blow-up.
+	}
+	// Unified body-level 6-DOF passive energy guard (covers multi-surface + wake shear with zero cliffs).
+	for (matter::FluidWrench &w : out_wrenches.span()) {
+		const uint32_t slot = w.body_slot;
 		const math::SimdVec3 air_com_w = sample_air(positions[slot]).wind_velocity;
-		const math::SimdDVec3 v_com_d = math::SimdDVec3(air_com_w) - lin_vels[slot];
-		const double vc_sq = v_com_d.length_sq();
-		if (vc_sq > static_cast<double>(kMinFlowSpeed) * static_cast<double>(kMinFlowSpeed) &&
-		    (air.wind_velocity - air_com_w).length_sq() <= static_cast<float>(0.0625 * vc_sq)) {
-			const math::SimdDVec3 v_tot_after = v_com_d - out_wrenches[w_idx].force * (safe_dt / mass);
-			if (const double vt_sq = v_tot_after.length_sq(); vt_sq > vc_sq) {
-				out_wrenches[w_idx].force = (v_com_d - v_tot_after * (std::sqrt(vc_sq) / std::sqrt(vt_sq))) * (mass / safe_dt);
-			}
-		}
-		if (max_ii > 0.0) {
-			const math::SimdDVec3 w_loc = rot.inv_rotate(ang_vels[slot]);
-			const double w_sq = w_loc.length_sq();
-			if (w_sq > 4.0) {
-				const math::SimdDVec3 ii_d(inv_inertias[slot]);
-				const math::SimdDVec3 t_loc = rot.inv_rotate(out_wrenches[w_idx].torque);
-				const math::SimdDVec3 w_after = w_loc + (t_loc * ii_d) * safe_dt;
-				if (const double wa_sq = w_after.length_sq(); wa_sq > w_sq) {
-					const math::SimdDVec3 dw = w_after * (std::sqrt(w_sq) / std::sqrt(wa_sq)) - w_loc;
-					const math::SimdDVec3 tc(
-						(ii_d.x() > 0.0) ? (dw.x() / (ii_d.x() * safe_dt)) : 0.0,
-						(ii_d.y() > 0.0) ? (dw.y() / (ii_d.y() * safe_dt)) : 0.0,
-						(ii_d.z() > 0.0) ? (dw.z() / (ii_d.z() * safe_dt)) : 0.0);
-					out_wrenches[w_idx].torque = rot.rotate(tc);
-				}
-			}
-		}
+		clamp_passive_wrench_6dof(lin_vels[slot] - math::SimdDVec3(air_com_w), rotations[slot], ang_vels[slot], inv_masses[slot], inv_inertias[slot], safe_dt, w.force, w.torque);
 	}
 	return Result<void>::success();
 }
@@ -751,7 +747,7 @@ Result<void> AirSolver::compute_body_wrenches(
 WakeGridStats AirSolver::wake_grid_stats() const noexcept {
 	WakeGridStats stats{};
 	const AirWakeCell *field = active_wake_cells();
-	stats.cell_count = wake_cell_count();
+	stats.cell_count = static_cast<uint64_t>(m_active_nx) * m_active_ny * m_active_nz;
 	if (field == nullptr || stats.cell_count == 0u) return stats;
 
 	float max_speed_sq = 0.0f;

@@ -29,7 +29,52 @@ namespace {
 	return true;
 }
 
+inline constexpr double kMaxPhysicalMag = 1.0e100;
+
+[[nodiscard]] inline bool is_finite3f(Vec3f v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 [[nodiscard]] inline bool is_finite3d(Vec3d v) noexcept { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+[[nodiscard]] inline bool is_safe_vec3d(math::SimdDVec3 v) noexcept {
+	return v.is_finite() && std::abs(v.x()) <= kMaxPhysicalMag && std::abs(v.y()) <= kMaxPhysicalMag && std::abs(v.z()) <= kMaxPhysicalMag;
+}
+[[nodiscard]] inline bool is_safe_space_pos(const matter::SpacePos &p) noexcept {
+	return p.is_finite() && std::abs(p.lx) <= kMaxPhysicalMag && std::abs(p.ly) <= kMaxPhysicalMag && std::abs(p.lz) <= kMaxPhysicalMag;
+}
+[[nodiscard]] bool try_normalize_dquat(const math::DQuat &q, math::DQuat &out) noexcept {
+	if (!q.is_finite()) return false;
+	const double m = std::max(std::max(std::abs(q.x()), std::abs(q.y())), std::max(std::abs(q.z()), std::abs(q.w())));
+	if (!std::isfinite(m) || m <= 1.0e-12) return false;
+	const math::DQuat s(q.x() / m, q.y() / m, q.z() / m, q.w() / m);
+	const double l2 = s.length_sq();
+	if (!std::isfinite(l2) || l2 <= 0.0) return false;
+	const double inv = 1.0 / std::sqrt(l2);
+	out = math::DQuat(s.x() * inv, s.y() * inv, s.z() * inv, s.w() * inv);
+	return out.is_finite();
+}
+[[nodiscard]] bool is_valid_quatf(Quatf q) noexcept {
+	if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return false;
+	const float m = std::max(std::max(std::abs(q.x), std::abs(q.y)), std::max(std::abs(q.z), std::abs(q.w)));
+	return std::isfinite(m) && m > 1.0e-12f;
+}
+[[nodiscard]] bool validate_joint_desc(const JointDesc &d) noexcept {
+	if (static_cast<uint8_t>(d.kind) > static_cast<uint8_t>(JointKind::Path) ||
+	    static_cast<uint8_t>(d.motor_mode) > static_cast<uint8_t>(JointMotorMode::Position) ||
+	    static_cast<uint8_t>(d.secondary_motor_mode) > static_cast<uint8_t>(JointMotorMode::Position)) return false;
+	if (!is_finite3f(d.local_pos_a) || !is_finite3f(d.local_pos_b) || !is_finite3f(d.local_axis_a) ||
+	    !is_finite3f(d.local_axis_b) || !is_finite3f(d.local_normal_a) || !is_finite3f(d.local_normal_b) ||
+	    !is_finite3f(d.path_p0) || !is_finite3f(d.path_p1) || !is_valid_quatf(d.ref_rel_rot)) return false;
+	const float vals[] = {d.min_limit, d.max_limit, d.twist_min, d.twist_max, d.ratio, d.frequency_hz, d.damping_ratio,
+		d.motor_target, d.motor_kp, d.motor_kd, d.motor_max_effort, d.secondary_motor_target,
+		d.secondary_motor_kp, d.secondary_motor_kd, d.secondary_motor_max_effort, d.break_force, d.break_torque};
+	for (const float v : vals) if (!std::isfinite(v)) return false;
+	for (int i = 0; i < 6; ++i) if (!std::isfinite(d.dof_min[i]) || !std::isfinite(d.dof_max[i])) return false;
+	if (d.frequency_hz < 0.0f || d.damping_ratio < 0.0f || d.motor_kp < 0.0f || d.motor_kd < 0.0f ||
+	    d.motor_max_effort < 0.0f || d.secondary_motor_kp < 0.0f || d.secondary_motor_kd < 0.0f ||
+	    d.secondary_motor_max_effort < 0.0f || d.break_force < 0.0f || d.break_torque < 0.0f) return false;
+	if (d.has_world_anchor && !is_safe_space_pos(to_space_pos(d.world_anchor))) return false;
+	if (d.has_fixed_points && (!is_safe_space_pos(to_space_pos(d.fixed_point_a)) || !is_safe_space_pos(to_space_pos(d.fixed_point_b))))
+		return false;
+	return true;
+}
 
 struct SymMat3d { double xx = 0.0, yy = 0.0, zz = 0.0, xy = 0.0, xz = 0.0, yz = 0.0; };
 
@@ -206,7 +251,21 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	}
 	case geom::ShapeKind::OffsetCom: {
 		geom::MassProperties cp = derive_shape_mass_props(shapes, rec->decorator.child, density, depth + 1u);
-		cp.center_of_mass = cp.center_of_mass - rec->decorator.com_offset;
+		const math::SimdDVec3 d = math::SimdDVec3::from_vec3f(cp.center_of_mass - rec->decorator.com_offset);
+		cp.center_of_mass = d.to_vec3f();
+		if (cp.mass > 0.0f) {
+			const double m = static_cast<double>(cp.mass);
+			const double d2 = d.x() * d.x() + d.y() * d.y() + d.z() * d.z();
+			SymMat3d i_new = mat44_to_sym3d(cp.inertia);
+			i_new.xx += m * (d2 - d.x() * d.x());
+			i_new.yy += m * (d2 - d.y() * d.y());
+			i_new.zz += m * (d2 - d.z() * d.z());
+			i_new.xy -= m * (d.x() * d.y());
+			i_new.xz -= m * (d.x() * d.z());
+			i_new.yz -= m * (d.y() * d.z());
+			clamp_inertia_diag(i_new);
+			cp.inertia = sym3d_to_mat44(i_new);
+		}
 		return cp;
 	}
 	default: return out;
@@ -251,15 +310,31 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 }
 
 [[nodiscard]] Result<matter::BodyCreateDesc> prepare_body_create_desc(const WorldCore &core, const BodyDesc &desc) noexcept {
+	if (static_cast<uint8_t>(desc.motion_type) > static_cast<uint8_t>(MotionType::Dynamic) ||
+	    static_cast<uint8_t>(desc.motion_quality) > static_cast<uint8_t>(MotionQuality::LinearCast)) {
+		return ErrorCode::InvalidArgument;
+	}
 	matter::BodyCreateDesc bcd = make_body_create_desc(core, desc);
-	if (desc.frame.is_valid() && desc.motion_type != MotionType::Dynamic) {
-		auto ws = core.frames.world_state(desc.frame);
-		if (!ws.ok()) return ws.error();
+	if (desc.frame.is_valid()) {
+		auto ws_res = core.frames.world_state(desc.frame);
+		if (!ws_res.ok()) return ws_res.error();
+		const matter::FrameWorldState &ws = ws_res.value();
 		const matter::SpacePos lp = to_space_pos(desc.position);
-		const math::DQuat lq = to_dquat(desc.rotation).normalized_or_identity();
-		if (!lp.is_finite() || !lq.is_finite()) return ErrorCode::InvalidArgument;
-		bcd.position = core.frames.to_world_point(desc.frame, lp.to_dvec3());
-		bcd.rotation = (ws.value().orientation * lq).normalized();
+		const math::SimdDVec3 lv = to_dvec3(desc.linear_velocity);
+		const math::SimdDVec3 lw = to_dvec3(desc.angular_velocity);
+		math::DQuat lq = math::DQuat::identity();
+		if (!is_safe_space_pos(lp) || !is_safe_vec3d(lv) || !is_safe_vec3d(lw) || !try_normalize_dquat(to_dquat(desc.rotation), lq)) {
+			return ErrorCode::InvalidArgument;
+		}
+		const math::SimdDVec3 r_world = ws.orientation.rotate(lp.to_dvec3());
+		const math::SimdDVec3 omega_world = ws.orientation.rotate(ws.omega_local);
+		bcd.position = ws.origin.translated(r_world);
+		bcd.rotation = (ws.orientation * lq).normalized();
+		bcd.linear_velocity = ws.vel + math::SimdDVec3::cross(omega_world, r_world) + ws.orientation.rotate(lv);
+		bcd.angular_velocity = omega_world + ws.orientation.rotate(lw);
+		if (!is_safe_space_pos(bcd.position) || !is_safe_vec3d(bcd.linear_velocity) || !is_safe_vec3d(bcd.angular_velocity)) {
+			return ErrorCode::InvalidArgument;
+		}
 	}
 	return bcd;
 }
@@ -393,10 +468,13 @@ spatial::SpaceBounds compute_body_space_bounds(const WorldCore &core, uint32_t s
 void sync_single_body_bounds(WorldCore &core, uint32_t slot) noexcept {
 	if (slot >= core.bodies.size()) return;
 	const uint8_t mt = core.bodies.motion_types()[slot];
+	const BodyHandle h = core.bodies.handle_at_slot(slot);
+	const auto groups = core.bodies.collision_groups();
+	const uint32_t grp = (slot < groups.size()) ? groups[slot] : 0u;
 	core.broadphase.update_body(slot, compute_body_space_bounds(core, slot),
 		mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[slot],
 		core.bodies.masks()[slot], mt == static_cast<uint8_t>(matter::MotionType::Kinematic),
-		is_body_shape_unbounded(core, slot));
+		is_body_shape_unbounded(core, slot), h.index, grp);
 }
 
 void sync_active_body_bounds(WorldCore &core) noexcept {
@@ -445,6 +523,7 @@ Result<MaterialId> core_register_material(WorldCore &core, const MaterialDesc &d
 
 bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept {
 	if (!shape.is_valid() || !core.shapes.is_alive(shape)) return false;
+	if (core.shapes.is_referenced_by_shape(shape)) return false;
 	for (const ShapeHandle body_shape : core.bodies.shapes()) {
 		if (shape_references_target(core.shapes, body_shape, shape)) return false;
 	}
@@ -466,7 +545,9 @@ Result<BodyHandle> core_create_body(WorldCore &core, const BodyDesc &desc) noexc
 	auto res = core.bodies.create(bcd_res.value());
 	if (!res.ok()) return res.error();
 	if (desc.frame.is_valid() && desc.motion_type != MotionType::Dynamic) {
-		const FrameBodyAttach att{res.value(), desc.frame, to_space_pos(desc.position), to_dquat(desc.rotation).normalized_or_identity()};
+		math::DQuat lq = math::DQuat::identity();
+		(void)try_normalize_dquat(to_dquat(desc.rotation), lq);
+		const FrameBodyAttach att{res.value(), desc.frame, to_space_pos(desc.position), lq};
 		if (const ErrorCode err = core.frame_attachments.try_push_back(att); err != ErrorCode::Ok) {
 			(void)core.bodies.destroy(res.value());
 			return err;
@@ -493,23 +574,60 @@ Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc>
 	const Result<void> res = core.bodies.create_batch(batch.span(), out_handles);
 	if (!res.ok()) return res.error();
 	const std::size_t orig_attach = core.frame_attachments.size();
+	auto rollback = [&]() noexcept {
+		while (core.frame_attachments.size() > orig_attach) core.frame_attachments.pop_back();
+		for (std::size_t k = descs.size(); k > 0u; --k) {
+			(void)core.bodies.destroy(out_handles[k - 1u]);
+			out_handles[k - 1u] = BodyHandle::invalid();
+		}
+		sync_all_body_bounds(core);
+	};
 	for (std::size_t i = 0u; i < descs.size(); ++i) {
 		const BodyDesc &d = descs[i];
 		if (!d.frame.is_valid() || d.motion_type == MotionType::Dynamic) continue;
-		const FrameBodyAttach att{out_handles[i], d.frame, to_space_pos(d.position), to_dquat(d.rotation).normalized_or_identity()};
+		math::DQuat lq = math::DQuat::identity();
+		(void)try_normalize_dquat(to_dquat(d.rotation), lq);
+		const FrameBodyAttach att{out_handles[i], d.frame, to_space_pos(d.position), lq};
 		if (const ErrorCode err = core.frame_attachments.try_push_back(att); err != ErrorCode::Ok) {
-			while (core.frame_attachments.size() > orig_attach) core.frame_attachments.pop_back();
-			for (std::size_t k = 0u; k < descs.size(); ++k) (void)core.bodies.destroy(out_handles[k]);
+			rollback();
 			return err;
 		}
 	}
-	sync_all_body_bounds(core);
+	const std::size_t n = core.bodies.size();
+	if (core.scratch_bounds.try_resize(n) != ErrorCode::Ok) {
+		rollback();
+		return ErrorCode::OutOfMemory;
+	}
+	std::size_t expected_bp = 0u;
+	for (std::size_t i = 0u; i < n; ++i) {
+		const uint32_t s = static_cast<uint32_t>(i);
+		const spatial::SpaceBounds b = compute_body_space_bounds(core, s);
+		core.scratch_bounds[i] = b;
+		if ((b.is_valid() && b.center.is_finite() && b.half_extents.is_finite()) || is_body_shape_unbounded(core, s)) ++expected_bp;
+	}
+	core.broadphase.sync_from_body_store(core.bodies, core.scratch_bounds.span());
+	for (std::size_t i = 0u; i < n; ++i) {
+		const uint32_t s = static_cast<uint32_t>(i);
+		if (!is_body_shape_unbounded(core, s)) continue;
+		const uint8_t mt = core.bodies.motion_types()[s];
+		core.broadphase.update_body(s, core.scratch_bounds[i],
+			mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[s],
+			core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true);
+	}
+	core.broadphase.optimize();
+	if (core.broadphase.body_count() < expected_bp) {
+		rollback();
+		return ErrorCode::OutOfMemory;
+	}
 	return Result<void>::success();
 }
 
 bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	const uint32_t dead_slot = core.bodies.slot_of(handle);
 	if (dead_slot == kInvalidIndex) return false;
+	for (const TerrainEntry &te : core.terrains.dense_span()) {
+		if (te.body == handle || te.sdf_body == handle) return false;
+	}
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, dead_slot);
 	swap_remove_if(core.joint_meta, [&](const JointMeta &jm) noexcept {
 		if (jm.body_a != handle && jm.body_b != handle) return false;
@@ -547,10 +665,10 @@ Result<void> core_set_body_pose(WorldCore &core, BodyHandle body, const WorldPos
 	const uint32_t slot = core.bodies.slot_of(body);
 	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
 	const matter::SpacePos pos = to_space_pos(pose.position);
-	const math::DQuat rot = to_dquat(pose.rotation);
-	if (!pos.is_finite() || !rot.is_finite() || rot.length_sq() <= 1.0e-24) return ErrorCode::InvalidArgument;
+	math::DQuat rot = math::DQuat::identity();
+	if (!is_safe_space_pos(pos) || !try_normalize_dquat(to_dquat(pose.rotation), rot)) return ErrorCode::InvalidArgument;
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, slot);
-	core.bodies.positions()[slot] = pos; core.bodies.rotations()[slot] = rot.normalized();
+	core.bodies.positions()[slot] = pos; core.bodies.rotations()[slot] = rot;
 	if (activate) (void)core.bodies.activate(body);
 	sync_single_body_bounds(core, slot); core.broadphase.optimize();
 	wake_dynamic_in_bounds(core, old_bounds, 0.15);
@@ -559,32 +677,42 @@ Result<void> core_set_body_pose(WorldCore &core, BodyHandle body, const WorldPos
 }
 
 Result<void> core_set_body_velocity(WorldCore &core, BodyHandle body, Vec3d linear, Vec3d angular, bool activate) noexcept {
-	if (!is_finite3d(linear) || !is_finite3d(angular)) return ErrorCode::InvalidArgument;
+	const math::SimdDVec3 lin_in = to_dvec3(linear), ang_in = to_dvec3(angular);
+	if (!is_safe_vec3d(lin_in) || !is_safe_vec3d(ang_in)) return ErrorCode::InvalidArgument;
 	const uint32_t slot = core.bodies.slot_of(body);
 	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
-	if (core.bodies.motion_types()[slot] == static_cast<uint8_t>(matter::MotionType::Static)) return ErrorCode::InvalidState;
+	const uint8_t mt = core.bodies.motion_types()[slot];
+	if (mt == static_cast<uint8_t>(matter::MotionType::Static)) return ErrorCode::InvalidState;
 	const uint8_t dof = core.bodies.dof_masks()[slot];
-	core.bodies.linear_velocities()[slot] = math::SimdDVec3(
-		(dof & matter::kDofTx) ? linear.x : 0.0, (dof & matter::kDofTy) ? linear.y : 0.0, (dof & matter::kDofTz) ? linear.z : 0.0);
-	core.bodies.angular_velocities()[slot] = math::SimdDVec3(
-		(dof & matter::kDofRx) ? angular.x : 0.0, (dof & matter::kDofRy) ? angular.y : 0.0, (dof & matter::kDofRz) ? angular.z : 0.0);
+	const math::SimdDVec3 lv((dof & matter::kDofTx) ? linear.x : 0.0, (dof & matter::kDofTy) ? linear.y : 0.0, (dof & matter::kDofTz) ? linear.z : 0.0);
+	const math::SimdDVec3 av((dof & matter::kDofRx) ? angular.x : 0.0, (dof & matter::kDofRy) ? angular.y : 0.0, (dof & matter::kDofRz) ? angular.z : 0.0);
+	core.bodies.linear_velocities()[slot] = lv;
+	core.bodies.angular_velocities()[slot] = av;
 	if (activate) (void)core.bodies.activate(body);
+	if (mt == static_cast<uint8_t>(matter::MotionType::Kinematic) && (lv.length_sq() > 0.0 || av.length_sq() > 0.0)) {
+		wake_dynamic_in_bounds(core, compute_body_space_bounds(core, slot), 0.15);
+	}
 	return Result<void>::success();
 }
 
 Result<ConstraintHandle> core_create_joint(WorldCore &core, const JointDesc &desc) noexcept {
 	if (!desc.body_a.is_valid() && !desc.body_b.is_valid()) return ErrorCode::InvalidArgument;
+	if (!validate_joint_desc(desc)) return ErrorCode::InvalidArgument;
 	const uint32_t sa = desc.body_a.is_valid() ? core.bodies.slot_of(desc.body_a) : kInvalidIndex;
 	const uint32_t sb = desc.body_b.is_valid() ? core.bodies.slot_of(desc.body_b) : kInvalidIndex;
 	if ((desc.body_a.is_valid() && sa == kInvalidIndex) || (desc.body_b.is_valid() && sb == kInvalidIndex)) return ErrorCode::InvalidHandle;
 	if (desc.body_a.is_valid() && desc.body_a == desc.body_b) return ErrorCode::InvalidArgument;
-	if (desc.has_world_anchor && !to_space_pos(desc.world_anchor).is_finite()) return ErrorCode::InvalidArgument;
-	if (desc.has_fixed_points && (!to_space_pos(desc.fixed_point_a).is_finite() || !to_space_pos(desc.fixed_point_b).is_finite()))
-		return ErrorCode::InvalidArgument;
 	auto res = core.constraints.create(make_constraint_desc(desc, sa, sb));
 	if (!res.ok()) return res.error();
 	JointMeta meta{res.value(), desc.body_a, desc.body_b, {}, desc.has_world_anchor, {}, {}, false};
-	if (desc.has_world_anchor) meta.world_anchor = to_space_pos(desc.world_anchor);
+	if (desc.has_world_anchor) {
+		meta.world_anchor = to_space_pos(desc.world_anchor);
+	} else if ((sa == kInvalidIndex) != (sb == kInvalidIndex) && desc.kind != JointKind::Pulley) {
+		const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
+		const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f(to_vec3((sa != kInvalidIndex) ? desc.local_pos_a : desc.local_pos_b));
+		meta.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
+		meta.has_world_anchor = true;
+	}
 	if (desc.kind == JointKind::Pulley) {
 		meta.has_fixed_points = true;
 		meta.fixed_point_a = desc.has_fixed_points

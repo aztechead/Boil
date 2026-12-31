@@ -3,7 +3,55 @@
 
 #include "boil_c_internal.hpp"
 
+#include <cstring>
+#include <type_traits>
+
 using namespace boil::c_api;
+
+namespace {
+
+constexpr size_t kMaxMeshVerts = 1u << 22u;
+constexpr size_t kMaxMeshIndices = 1u << 24u;
+
+template <typename EnumT, typename FieldT>
+[[nodiscard]] bool read_c_enum(const FieldT *src, uint32_t max_valid, EnumT &out) noexcept {
+	using RawT = std::conditional_t<sizeof(FieldT) == 1u, uint8_t,
+		std::conditional_t<sizeof(FieldT) == 2u, uint16_t,
+			std::conditional_t<sizeof(FieldT) == 4u, uint32_t, uint64_t>>>;
+	RawT raw = 0u;
+	std::memcpy(&raw, src, sizeof(raw));
+	if (static_cast<uint64_t>(raw) > max_valid) return false;
+	out = static_cast<EnumT>(static_cast<uint8_t>(raw));
+	return true;
+}
+
+[[nodiscard]] bool parse_body_desc_safe(const BoilBodyDesc &src, boil::BodyDesc &out) noexcept {
+	boil::MotionType mt = boil::MotionType::Dynamic;
+	boil::MotionQuality mq = boil::MotionQuality::Discrete;
+	if (!read_c_enum(&src.motion_type, static_cast<uint32_t>(boil::MotionType::Dynamic), mt)) return false;
+	if (!read_c_enum(&src.motion_quality, static_cast<uint32_t>(boil::MotionQuality::LinearCast), mq)) return false;
+	out.position = from_c_pos(src.position);
+	out.rotation = from_c_quatd(src.rotation);
+	out.linear_velocity = from_c_vec3d(src.linear_velocity);
+	out.angular_velocity = from_c_vec3d(src.angular_velocity);
+	out.shape = from_c_handle<boil::ShapeTag>(src.shape);
+	out.frame = from_c_handle<boil::FrameTag>(src.frame);
+	out.material = src.material_id;
+	out.layer = src.layer;
+	out.collision_mask = src.collision_mask;
+	out.motion_type = mt;
+	out.motion_quality = mq;
+	out.dof_mask = src.dof_mask;
+	out.mass = src.mass;
+	out.inertia_diag = from_c_vec3f(src.inertia_diag);
+	out.linear_damping = src.linear_damping;
+	out.angular_damping = src.angular_damping;
+	out.start_active = src.start_active;
+	out.user_data = src.user_data;
+	return true;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -56,7 +104,7 @@ BoilStatus boil_world_create(const BoilWorldDesc *desc, BoilWorld **out_world) {
 	boil::WorldDesc cpp_desc{};
 	if (desc) {
 		boil::PowerProfile profile = boil::PowerProfile::Balanced;
-		if (!parse_power_profile(desc->power_profile, profile)) return BOIL_ERR_INVALID_ARGUMENT;
+		if (!read_c_enum(&desc->power_profile, static_cast<uint32_t>(boil::PowerProfile::CpuOnly), profile)) return BOIL_ERR_INVALID_ARGUMENT;
 		cpp_desc.max_bodies = desc->max_bodies;
 		cpp_desc.max_contacts = desc->max_contacts;
 		cpp_desc.worker_threads = desc->worker_threads;
@@ -93,7 +141,7 @@ BoilStatus boil_world_step(BoilWorld *world, double dt, uint32_t substeps) {
 void boil_world_set_power_profile(BoilWorld *world, BoilPowerProfile profile) {
 	if (!world || !world->world) return;
 	boil::PowerProfile cpp_profile = boil::PowerProfile::Balanced;
-	if (!parse_power_profile(profile, cpp_profile)) return;
+	if (!read_c_enum(&profile, static_cast<uint32_t>(boil::PowerProfile::CpuOnly), cpp_profile)) return;
 	world->world->set_power_profile(cpp_profile);
 }
 
@@ -162,7 +210,7 @@ BoilStatus boil_shape_create_mesh(
 	const uint32_t *indices, size_t index_count, uint32_t material_id, BoilHandle *out_shape) {
 	if (out_shape) *out_shape = invalid_c_handle();
 	if (!world || !world->world || !vertices || !indices || !out_shape) return BOIL_ERR_INVALID_ARGUMENT;
-	if (vertex_count == 0u || index_count == 0u) return BOIL_ERR_INVALID_ARGUMENT;
+	if (vertex_count == 0u || index_count == 0u || vertex_count > kMaxMeshVerts || index_count > kMaxMeshIndices || (index_count % 3u) != 0u) return BOIL_ERR_INVALID_ARGUMENT;
 
 	const auto *cpp_verts = reinterpret_cast<const boil::Vec3f *>(vertices);
 	const auto res = world->world->create_triangle_mesh_shape(
@@ -184,7 +232,7 @@ BoilStatus boil_body_create(BoilWorld *world, const BoilBodyDesc *desc, BoilHand
 	if (!world || !world->world || !desc || !out_body) return BOIL_ERR_INVALID_ARGUMENT;
 
 	boil::BodyDesc cpp_desc{};
-	if (!parse_body_desc(*desc, cpp_desc)) return BOIL_ERR_INVALID_ARGUMENT;
+	if (!parse_body_desc_safe(*desc, cpp_desc)) return BOIL_ERR_INVALID_ARGUMENT;
 
 	const auto res = world->world->create_body(cpp_desc);
 	if (!res.ok()) return to_status(res.error());

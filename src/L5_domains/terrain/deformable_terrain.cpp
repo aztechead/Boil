@@ -182,71 +182,93 @@ void DeformableTerrain::relax_patch_buffer(
 	constexpr double kRelaxFactor = 0.5;
 
 	for (uint32_t iter = 0u; iter < iterations; ++iter) {
-		std::fill_n(m_patch_flux.data(), count, 0.0);
+		std::fill_n(m_patch_flux.data(), count, 0.0);     // Pass 1: raw incoming volume per receiver.
+		std::fill_n(m_patch_rim_shape.data(), count, 0.0); // Pass 1: safe inflow cap per receiver (scratch).
 		bool any_flow = false;
+
+		auto emit_vertex = [&](size_t idx, uint32_t px, uint32_t py, bool measure_only) noexcept {
+			const double h_u = m_patch_heights[idx];
+			const double w_u = m_patch_weights[idx];
+			double excess[8] = {};
+			size_t n_idx[8] = {};
+			uint32_t n_count = 0u;
+			double max_excess = 0.0;
+			double sum_excess = 0.0;
+
+			for (uint32_t k = 0u; k < 8u; ++k) {
+				const int32_t nx = static_cast<int32_t>(px) + kNeighbors[k].dx;
+				const int32_t ny = static_cast<int32_t>(py) + kNeighbors[k].dy;
+				if (nx < 0 || ny < 0 ||
+				    nx >= static_cast<int32_t>(patch_w) ||
+				    ny >= static_cast<int32_t>(patch_h)) {
+					continue;
+				}
+				const size_t ni = static_cast<size_t>(ny) * patch_w + static_cast<size_t>(nx);
+				if ((m_patch_flags[ni] & kFlagValid) == 0u) {
+					continue;
+				}
+				const double max_diff = kNeighbors[k].is_diag
+					? max_diff_diag
+					: ((kNeighbors[k].dx != 0) ? max_diff_x : max_diff_z);
+				const double ex = (h_u - m_patch_heights[ni]) * scale_y - max_diff;
+				if (ex > 0.0) {
+					excess[n_count] = ex;
+					n_idx[n_count] = ni;
+					max_excess = std::max(max_excess, ex);
+					sum_excess += ex;
+					++n_count;
+				}
+			}
+
+			if (n_count == 0u || sum_excess <= 0.0) {
+				return;
+			}
+
+			// Symmetric FCT-limited pairwise flux: conserves sum(w_i * h_i * sy) identically and
+			// prevents multi-neighbor Jacobi inflow overshoot (pit -> <= 0.5 * max_in_excess per step).
+			const double total_dv = kRelaxFactor * max_excess * w_u;
+			const double inv_sum = 1.0 / sum_excess;
+			if (measure_only) {
+				for (uint32_t i = 0u; i < n_count; ++i) {
+					const size_t ni = n_idx[i];
+					m_patch_flux[ni] += total_dv * (excess[i] * inv_sum);
+					m_patch_rim_shape[ni] = std::max(m_patch_rim_shape[ni], kRelaxFactor * excess[i] * m_patch_weights[ni]);
+				}
+			} else {
+				double emitted_dv = 0.0;
+				for (uint32_t i = 0u; i < n_count; ++i) {
+					const size_t ni = n_idx[i];
+					const double dv = total_dv * (excess[i] * inv_sum) * m_patch_rim_shape[ni];
+					m_patch_flux[ni] += dv;
+					emitted_dv += dv;
+				}
+				m_patch_flux[idx] -= emitted_dv;
+			}
+			any_flow = true;
+		};
 
 		for (uint32_t py = 0u; py < patch_h; ++py) {
 			const size_t row = static_cast<size_t>(py) * patch_w;
 			for (uint32_t px = 0u; px < patch_w; ++px) {
 				const size_t idx = row + px;
-				if ((m_patch_flags[idx] & kFlagValid) == 0u) {
-					continue;
-				}
-				const double h_u = m_patch_heights[idx];
-				const double w_u = m_patch_weights[idx];
-
-				double excess[8] = {};
-				size_t n_idx[8] = {};
-				uint32_t n_count = 0u;
-				double max_excess = 0.0;
-				double sum_excess = 0.0;
-
-				for (uint32_t k = 0u; k < 8u; ++k) {
-					const int32_t nx = static_cast<int32_t>(px) + kNeighbors[k].dx;
-					const int32_t ny = static_cast<int32_t>(py) + kNeighbors[k].dy;
-					if (nx < 0 || ny < 0 ||
-					    nx >= static_cast<int32_t>(patch_w) ||
-					    ny >= static_cast<int32_t>(patch_h)) {
-						continue;
-					}
-					const size_t ni = static_cast<size_t>(ny) * patch_w + static_cast<size_t>(nx);
-					if ((m_patch_flags[ni] & kFlagValid) == 0u) {
-						continue;
-					}
-					const double max_diff = kNeighbors[k].is_diag
-						? max_diff_diag
-						: ((kNeighbors[k].dx != 0) ? max_diff_x : max_diff_z);
-					const double diff_world = (h_u - m_patch_heights[ni]) * scale_y;
-					const double ex = diff_world - max_diff;
-					if (ex > 0.0) {
-						excess[n_count] = ex;
-						n_idx[n_count] = ni;
-						max_excess = std::max(max_excess, ex);
-						sum_excess += ex;
-						++n_count;
-					}
-				}
-
-				if (n_count == 0u || sum_excess <= 0.0) {
-					continue;
-				}
-
-				// Symmetric pairwise volume flux: conserves sum(w_i * h_i * sy) identically.
-				const double total_dv = kRelaxFactor * max_excess * w_u;
-				const double inv_sum = 1.0 / sum_excess;
-				double emitted_dv = 0.0;
-				for (uint32_t i = 0u; i < n_count; ++i) {
-					const double dv = total_dv * (excess[i] * inv_sum);
-					m_patch_flux[n_idx[i]] += dv;
-					emitted_dv += dv;
-				}
-				m_patch_flux[idx] -= emitted_dv;
-				any_flow = true;
+				if ((m_patch_flags[idx] & kFlagValid) != 0u) emit_vertex(idx, px, py, true);
 			}
 		}
-
 		if (!any_flow) {
 			break;
+		}
+		for (size_t i = 0u; i < count; ++i) {
+			const double raw_in = m_patch_flux[i];
+			const double in_cap = m_patch_rim_shape[i];
+			m_patch_rim_shape[i] = (raw_in > in_cap && raw_in > 0.0) ? (in_cap / raw_in) : 1.0;
+			m_patch_flux[i] = 0.0;
+		}
+		for (uint32_t py = 0u; py < patch_h; ++py) {
+			const size_t row = static_cast<size_t>(py) * patch_w;
+			for (uint32_t px = 0u; px < patch_w; ++px) {
+				const size_t idx = row + px;
+				if ((m_patch_flags[idx] & kFlagValid) != 0u) emit_vertex(idx, px, py, false);
+			}
 		}
 
 		for (size_t i = 0u; i < count; ++i) {

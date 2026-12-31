@@ -160,6 +160,7 @@ private:
 	[[nodiscard]] Result<void> init_gpu(gpu::MetalRuntime *external_runtime, const char *shader_path) noexcept;
 	void release_gpu() noexcept;
 	void clear_3d_buffers() noexcept;
+	void resample_3d_buffers(uint32_t ox, uint32_t oy, uint32_t oz, uint32_t nx, uint32_t ny, uint32_t nz) noexcept;
 	void inject_3d_world_nudge(
 		const math::SimdDVec3 &local_p,
 		const math::SimdVec3 &vel,

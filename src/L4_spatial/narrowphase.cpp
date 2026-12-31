@@ -78,12 +78,16 @@ constexpr float kContactSlopSat = 1.0e-6f;
 [[nodiscard]] BOIL_FORCE_INLINE bool is_composite_kind(ShapeKind k) noexcept {
 	return k == ShapeKind::Compound || k == ShapeKind::Transformed || k == ShapeKind::OffsetCom || k == ShapeKind::Scaled;
 }
-[[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, uint32_t pt_idx) noexcept {
+[[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, SimdVec3 la, SimdVec3 lb) noexcept {
+	auto q = [](float v) noexcept -> uint64_t {
+		return static_cast<uint64_t>(std::llround(std::clamp(static_cast<double>(v) * 100.0, -1.0e9, 1.0e9)));
+	};
 	uint64_t h = sub_a.bits ^ (sub_b.bits * 0x9E3779B97F4A7C15ull);
-	h ^= static_cast<uint64_t>(pt_idx + 1u) * 0xBF58476D1CE4E5B9ull;
-	h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
-	h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
-	return static_cast<uint32_t>(h ^ (h >> 31u));
+	h ^= (q(la.x()) * 0xBF58476D1CE4E5B9ull) ^ (q(la.y()) * 0x94D049BB133111EBull) ^ (q(la.z()) * 0xD6E8FEB86659FD93ull);
+	h ^= (q(lb.x()) * 0xA0761D6478BD642Full) ^ (q(lb.y()) * 0xE7037ED1A0B428DBull) ^ (q(lb.z()) * 0x8EBC6AF09C88C6E3ull);
+	h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull; h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
+	const uint32_t res = static_cast<uint32_t>(h ^ (h >> 31u));
+	return res ? res : 1u;
 }
 [[nodiscard]] BOIL_FORCE_INLINE ContactPatch swap_patch(ContactPatch p) noexcept {
 	p.normal = -p.normal;
@@ -115,56 +119,40 @@ void build_box_face_verts(
 /// Analytic SAT for rounded boxes (`CoreBox ⊕ Sphere(r)`). Returns false only when curved
 /// corner/rim-only geometry requires fallback to GJK+EPA.
 [[nodiscard]] bool collide_box_box_rounded_sat(
-	const geom::BoxDesc &a, const SimdMat44 &tf_a,
-	const geom::BoxDesc &b, const SimdMat44 &tf_b,
-	ContactPatch &out_patch) noexcept {
+	const geom::BoxDesc &a, const SimdMat44 &tf_a, const geom::BoxDesc &b, const SimdMat44 &tf_b,
+	float contact_slop, ContactPatch &out_patch) noexcept {
+	const float slop = std::max(kContactSlopSat, contact_slop);
 	const float min_ha = std::min(a.half_extents.x(), std::min(a.half_extents.y(), a.half_extents.z()));
 	const float min_hb = std::min(b.half_extents.x(), std::min(b.half_extents.y(), b.half_extents.z()));
 	const float ra = clampf(a.convex_radius, 0.0f, std::max(0.0f, min_ha));
 	const float rb = clampf(b.convex_radius, 0.0f, std::max(0.0f, min_hb));
-	if (ra == 0.0f && rb == 0.0f) {
-		out_patch = geom::collide_box_box_sat(a, tf_a, b, tf_b);
-		return true;
-	}
+	if (ra == 0.0f && rb == 0.0f) { out_patch = geom::collide_box_box_sat(a, tf_a, b, tf_b, slop); return true; }
 	const float r_sum = ra + rb;
 	const SimdVec3 ca_v = SimdVec3::max(a.half_extents - SimdVec3::splat(ra), SimdVec3::zero());
 	const SimdVec3 cb_v = SimdVec3::max(b.half_extents - SimdVec3::splat(rb), SimdVec3::zero());
-	const float ca[3] = {ca_v.x(), ca_v.y(), ca_v.z()};
-	const float cb[3] = {cb_v.x(), cb_v.y(), cb_v.z()};
-	const SimdVec3 ua[3] = {SimdVec3(tf_a.c[0]).normalized_or(SimdVec3::unit_x()),
-	                        SimdVec3(tf_a.c[1]).normalized_or(SimdVec3::unit_y()),
-	                        SimdVec3(tf_a.c[2]).normalized_or(SimdVec3::unit_z())};
-	const SimdVec3 ub[3] = {SimdVec3(tf_b.c[0]).normalized_or(SimdVec3::unit_x()),
-	                        SimdVec3(tf_b.c[1]).normalized_or(SimdVec3::unit_y()),
-	                        SimdVec3(tf_b.c[2]).normalized_or(SimdVec3::unit_z())};
+	const float ca[3] = {ca_v.x(), ca_v.y(), ca_v.z()}, cb[3] = {cb_v.x(), cb_v.y(), cb_v.z()};
+	const SimdVec3 ua[3] = {SimdVec3(tf_a.c[0]).normalized_or(SimdVec3::unit_x()), SimdVec3(tf_a.c[1]).normalized_or(SimdVec3::unit_y()), SimdVec3(tf_a.c[2]).normalized_or(SimdVec3::unit_z())};
+	const SimdVec3 ub[3] = {SimdVec3(tf_b.c[0]).normalized_or(SimdVec3::unit_x()), SimdVec3(tf_b.c[1]).normalized_or(SimdVec3::unit_y()), SimdVec3(tf_b.c[2]).normalized_or(SimdVec3::unit_z())};
 	const SimdVec3 ca_pos = tf_a.translation(), cb_pos = tf_b.translation(), d = cb_pos - ca_pos;
 
 	float abs_r[3][3];
-	for (int i = 0; i < 3; ++i)
-		for (int j = 0; j < 3; ++j)
-			abs_r[i][j] = std::abs(SimdVec3::dot(ua[i], ub[j]));
+	for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) abs_r[i][j] = std::abs(SimdVec3::dot(ua[i], ub[j]));
 
-	float best_face_pen = 1.0e30f;
-	int best_face_axis = -1;
-	SimdVec3 best_face_n = SimdVec3::unit_y();
+	float best_face_pen = 1.0e30f; int best_face_axis = -1; SimdVec3 best_face_n = SimdVec3::unit_y();
 	for (int i = 0; i < 3; ++i) {
 		const float rb_ext = cb[0] * abs_r[i][0] + cb[1] * abs_r[i][1] + cb[2] * abs_r[i][2];
-		const float dist = SimdVec3::dot(d, ua[i]);
-		const float pen = ca[i] + rb_ext + r_sum - std::abs(dist);
-		if (pen < -kContactSlopSat) { out_patch = ContactPatch{}; return true; }
+		const float dist = SimdVec3::dot(d, ua[i]), pen = ca[i] + rb_ext + r_sum - std::abs(dist);
+		if (pen < -slop) { out_patch = ContactPatch{}; return true; }
 		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = i; best_face_n = (dist >= 0.0f) ? ua[i] : -ua[i]; }
 	}
 	for (int j = 0; j < 3; ++j) {
 		const float ra_ext = ca[0] * abs_r[0][j] + ca[1] * abs_r[1][j] + ca[2] * abs_r[2][j];
-		const float dist = SimdVec3::dot(d, ub[j]);
-		const float pen = ra_ext + cb[j] + r_sum - std::abs(dist);
-		if (pen < -kContactSlopSat) { out_patch = ContactPatch{}; return true; }
+		const float dist = SimdVec3::dot(d, ub[j]), pen = ra_ext + cb[j] + r_sum - std::abs(dist);
+		if (pen < -slop) { out_patch = ContactPatch{}; return true; }
 		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = 3 + j; best_face_n = (dist >= 0.0f) ? ub[j] : -ub[j]; }
 	}
 
-	float best_edge_pen = 1.0e30f;
-	int best_ei = -1, best_ej = -1;
-	SimdVec3 best_edge_n = SimdVec3::unit_y();
+	float best_edge_pen = 1.0e30f; int best_ei = -1, best_ej = -1; SimdVec3 best_edge_n = SimdVec3::unit_y();
 	for (int i = 0; i < 3; ++i) {
 		for (int j = 0; j < 3; ++j) {
 			const SimdVec3 cx = SimdVec3::cross(ua[i], ub[j]);
@@ -173,9 +161,8 @@ void build_box_face_verts(
 			const SimdVec3 n = cx / std::sqrt(l2);
 			const float ra_ext = ca[0] * std::abs(SimdVec3::dot(ua[0], n)) + ca[1] * std::abs(SimdVec3::dot(ua[1], n)) + ca[2] * std::abs(SimdVec3::dot(ua[2], n));
 			const float rb_ext = cb[0] * std::abs(SimdVec3::dot(ub[0], n)) + cb[1] * std::abs(SimdVec3::dot(ub[1], n)) + cb[2] * std::abs(SimdVec3::dot(ub[2], n));
-			const float dist = SimdVec3::dot(d, n);
-			const float pen = ra_ext + rb_ext + r_sum - std::abs(dist);
-			if (pen < -kContactSlopSat) { out_patch = ContactPatch{}; return true; }
+			const float dist = SimdVec3::dot(d, n), pen = ra_ext + rb_ext + r_sum - std::abs(dist);
+			if (pen < -slop) { out_patch = ContactPatch{}; return true; }
 			if (pen < best_edge_pen) { best_edge_pen = pen; best_ei = i; best_ej = j; best_edge_n = (dist >= 0.0f) ? n : -n; }
 		}
 	}
@@ -186,16 +173,14 @@ void build_box_face_verts(
 			if (k != best_ei) mid_a += ua[k] * ((SimdVec3::dot(ua[k], best_edge_n) >= 0.0f) ? ca[k] : -ca[k]);
 			if (k != best_ej) mid_b += ub[k] * ((SimdVec3::dot(ub[k], -best_edge_n) >= 0.0f) ? cb[k] : -cb[k]);
 		}
-		float s = 0.0f, t = 0.0f;
-		SimdVec3 pa_c, pb_c;
-		geom::closest_points_segment_segment(
-			mid_a - ua[best_ei] * ca[best_ei], mid_a + ua[best_ei] * ca[best_ei],
+		float s = 0.0f, t = 0.0f; SimdVec3 pa_c, pb_c;
+		geom::closest_points_segment_segment(mid_a - ua[best_ei] * ca[best_ei], mid_a + ua[best_ei] * ca[best_ei],
 			mid_b - ub[best_ej] * cb[best_ej], mid_b + ub[best_ej] * cb[best_ej], s, t, pa_c, pb_c);
 		if (s <= 1.0e-4f || s >= 1.0f - 1.0e-4f || t <= 1.0e-4f || t >= 1.0f - 1.0e-4f) return false;
 		if (best_face_pen <= r_sum) {
 			const SimdVec3 diff = pb_c - pa_c;
 			const float dist_sq = diff.length_sq();
-			if (dist_sq > (r_sum + kContactSlopSat) * (r_sum + kContactSlopSat)) { out_patch = ContactPatch{}; return true; }
+			if (dist_sq > (r_sum + slop) * (r_sum + slop)) { out_patch = ContactPatch{}; return true; }
 			const float dist = std::sqrt(dist_sq);
 			const SimdVec3 n = (dist > kEps) ? (diff / dist) : best_edge_n;
 			out_patch = ContactPatch{n, std::max(0.0f, r_sum - dist), 1u, {pa_c + n * ra}, {pb_c - n * rb}};
@@ -213,9 +198,7 @@ void build_box_face_verts(
 	const SimdVec3 ref_n = ref_is_a ? best_face_n : -best_face_n;
 	const float inc_r = ref_is_a ? rb : ra;
 	SimdVec3 ref_poly[4], inc_poly[4], clipped[16], cand_a[16], cand_b[16];
-	float cand_d[16];
-	uint32_t cand_n = 0u;
-	float max_clipped_d = -1.0f;
+	float cand_d[16]; uint32_t cand_n = 0u; float max_clipped_d = -1.0f;
 	build_box_face_verts(ref_c, ref_ax, ref_c_he, ref_idx, (SimdVec3::dot(ref_ax[ref_idx], ref_n) >= 0.0f) ? 1.0f : -1.0f, ref_poly);
 	int inc_idx = 0; float min_dp = 1.0e30f, inc_sign = 1.0f;
 	for (int k = 0; k < 3; ++k) {
@@ -228,24 +211,20 @@ void build_box_face_verts(
 	const SimdVec3 ref_core_pt = ref_c + ref_n * ref_c_he[ref_idx];
 	for (uint32_t i = 0u; i < clip_n && cand_n < 16u; ++i) {
 		const float depth = SimdVec3::dot(ref_core_pt - clipped[i], ref_n) + r_sum;
-		if (depth >= -kContactSlopSat) {
-			const SimdVec3 on_ref = clipped[i] + ref_n * (depth - inc_r);
-			const SimdVec3 on_inc = clipped[i] - ref_n * inc_r;
-			cand_a[cand_n] = ref_is_a ? on_ref : on_inc;
-			cand_b[cand_n] = ref_is_a ? on_inc : on_ref;
-			cand_d[cand_n++] = std::max(0.0f, depth);
-			max_clipped_d = std::max(max_clipped_d, depth);
+		if (depth >= -slop) {
+			const SimdVec3 on_ref = clipped[i] + ref_n * (depth - inc_r), on_inc = clipped[i] - ref_n * inc_r;
+			cand_a[cand_n] = ref_is_a ? on_ref : on_inc; cand_b[cand_n] = ref_is_a ? on_inc : on_ref;
+			cand_d[cand_n++] = std::max(0.0f, depth); max_clipped_d = std::max(max_clipped_d, depth);
 		}
 	}
-	if (cand_n == 0u || (best_face_pen <= r_sum + kContactSlopSat && max_clipped_d < best_face_pen - 1.0e-4f)) return false;
+	if (cand_n == 0u || (best_face_pen <= r_sum + slop && max_clipped_d < best_face_pen - 1.0e-4f)) return false;
 	geom::reduce_manifold_to_4(cand_a, cand_b, cand_d, cand_n, best_face_n, out_patch);
 	return true;
 }
 
 [[nodiscard]] bool try_collide_fast_primitive(
-	const ConvexPrimitive &pa, const SimdMat44 &tf_a,
-	const ConvexPrimitive &pb, const SimdMat44 &tf_b,
-	ContactPatch &out_patch) noexcept {
+	const ConvexPrimitive &pa, const SimdMat44 &tf_a, const ConvexPrimitive &pb, const SimdMat44 &tf_b,
+	float slop, ContactPatch &out_patch) noexcept {
 	const ShapeKind ka = pa.kind, kb = pb.kind;
 	if (ka == ShapeKind::Sphere) {
 		if (kb == ShapeKind::Sphere) { out_patch = geom::collide_sphere_sphere(pa.data.sphere, tf_a, pb.data.sphere, tf_b); return true; }
@@ -255,10 +234,9 @@ void build_box_face_verts(
 		if (ka == ShapeKind::Box) { out_patch = swap_patch(geom::collide_sphere_box(pb.data.sphere, tf_b, pa.data.box, tf_a)); return true; }
 		if (ka == ShapeKind::Capsule) { out_patch = swap_patch(geom::collide_sphere_capsule(pb.data.sphere, tf_b, pa.data.capsule, tf_a)); return true; }
 	} else if (ka == ShapeKind::Capsule && kb == ShapeKind::Capsule) {
-		out_patch = geom::collide_capsule_capsule(pa.data.capsule, tf_a, pb.data.capsule, tf_b);
-		return true;
+		out_patch = geom::collide_capsule_capsule(pa.data.capsule, tf_a, pb.data.capsule, tf_b); return true;
 	} else if (ka == ShapeKind::Box && kb == ShapeKind::Box) {
-		return collide_box_box_rounded_sat(pa.data.box, tf_a, pb.data.box, tf_b, out_patch);
+		return collide_box_box_rounded_sat(pa.data.box, tf_a, pb.data.box, tf_b, slop, out_patch);
 	}
 	return false;
 }
@@ -328,7 +306,8 @@ struct LeafShape {
 	if (!tf.is_diag_scaled) return false;
 	const SimdVec3 sa = tf.scale.abs();
 	if (sa.x() <= kEps || sa.y() <= kEps || sa.z() <= kEps) return false;
-	const float tol = 1.0e-5f * std::max(1.0f, sa.x());
+	const float max_s = std::max(sa.x(), std::max(sa.y(), sa.z()));
+	const float tol = 1.0e-5f * std::max(1.0e-3f, max_s);
 	const bool uniform = std::abs(sa.x() - sa.y()) <= tol && std::abs(sa.x() - sa.z()) <= tol;
 	out_tf = tf.rigid;
 	if (rec.kind == ShapeKind::Box) {
@@ -384,10 +363,11 @@ void collect_leaves(
 			collect_leaves(ch.shape, ctf, cp, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
 			return io_count < max_out;
 		};
-		if (is_unbounded_shape(shapes, handle, static_cast<int>(path.depth))) {
+		if (is_unbounded_shape(shapes, handle, static_cast<int>(path.depth)) ||
+		    comp->child_count() <= 8u || comp->bvh().empty()) {
 			for (uint32_t i = 0u; i < comp->child_count() && visit_child(i); ++i) {}
 		} else {
-			const LocalBounds qlocal = pad_bounds(compute_world_bounds(filter_world, tf.inv_mat()), slop);
+			const LocalBounds qlocal = compute_world_bounds(pad_bounds(filter_world, slop), tf.inv_mat());
 			comp->query_aabb(qlocal, visit_child);
 		}
 		return;
@@ -447,7 +427,18 @@ struct AffineConvexSupport {
 		for (uint32_t i = 0u; i < fc; ++i) add_pt(fv[i]);
 		if (cn > 0u) { ContactPatch patch; geom::reduce_manifold_to_4(ca, cb, cd, cn, patch_n, patch); return patch; }
 	}
-	if (convex.has_baked_prim && plane_lf.tf.is_rigid) return geom::collide_convex_plane(convex.baked_prim, convex.baked_tf, pl, plane_lf.tf.rigid);
+	if (convex.has_baked_prim && plane_lf.tf.is_rigid) return geom::collide_convex_plane(convex.baked_prim, convex.baked_tf, pl, plane_lf.tf.rigid, slop);
+	if (ck == ShapeKind::Capsule || ck == ShapeKind::TaperedCapsule) {
+		const auto &d = convex.record->primitive.data;
+		const float hh = (ck == ShapeKind::Capsule) ? d.capsule.half_height : d.tapered_capsule.half_height;
+		const float rt = (ck == ShapeKind::Capsule) ? d.capsule.radius : d.tapered_capsule.top_radius;
+		const float rb = (ck == ShapeKind::Capsule) ? d.capsule.radius : d.tapered_capsule.bottom_radius;
+		const SimdVec3 mtd = convex.tf.mat.transposed_3x3().transform_dir(patch_n);
+		const SimdVec3 rdir = (mtd.length() > 1.0e-8f) ? convex.tf.mat.transform_dir(mtd / mtd.length()) : patch_n;
+		add_pt(convex.tf.mat.transform_point(SimdVec3(0.0f, hh, 0.0f)) + rdir * rt);
+		add_pt(convex.tf.mat.transform_point(SimdVec3(0.0f, -hh, 0.0f)) + rdir * rb);
+		if (cn > 0u) { ContactPatch patch; geom::reduce_manifold_to_4(ca, cb, cd, cn, patch_n, patch); return patch; }
+	}
 	const SimdVec3 deepest = AffineConvexSupport{&convex, &shapes}.as_support()(patch_n);
 	if (SimdVec3::dot(n_world, deepest - p0) > slop) return ContactPatch{};
 	add_pt(deepest);
@@ -466,7 +457,7 @@ struct AffineConvexSupport {
 	if (a.record->kind == ShapeKind::Plane) return swap_patch(collide_convex_vs_plane(b, shapes, a, slop));
 	if (a.has_baked_prim && b.has_baked_prim) {
 		ContactPatch fast_patch;
-		if (try_collide_fast_primitive(a.baked_prim, a.baked_tf, b.baked_prim, b.baked_tf, fast_patch)) return fast_patch;
+		if (try_collide_fast_primitive(a.baked_prim, a.baked_tf, b.baked_prim, b.baked_tf, slop, fast_patch)) return fast_patch;
 	}
 	const AffineConvexSupport sa{&a, &shapes}, sb{&b, &shapes};
 	const SimdVec3 init_dir = (b.world_bounds.center() - a.world_bounds.center()).normalized_or(SimdVec3::unit_x());
@@ -539,7 +530,7 @@ void emit_patch(
 		m.points[i].local_a = patch.points_a[i];
 		m.points[i].local_b = patch.points_b[i];
 		m.points[i].penetration = std::max(0.0f, SimdVec3::dot(patch.points_a[i] - patch.points_b[i], patch.normal));
-		m.points[i].feature_id = hash_feature(sub_a, sub_b, i);
+		m.points[i].feature_id = hash_feature(sub_a, sub_b, m.points[i].local_a, m.points[i].local_b);
 	}
 	m.friction_static = mat.friction_static; m.friction_kinetic = mat.friction_kinetic; m.restitution = mat.restitution;
 	(void)ctx.out->try_push_back(m);
@@ -566,7 +557,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 			std::swap(m.slot_a, m.slot_b); std::swap(m.sub_a, m.sub_b); m.normal = -m.normal;
 			for (uint32_t k = 0u; k < m.point_count; ++k) {
 				std::swap(m.points[k].local_a, m.points[k].local_b);
-				m.points[k].feature_id = hash_feature(m.sub_a, m.sub_b, k);
+				m.points[k].feature_id = hash_feature(m.sub_a, m.sub_b, m.points[k].local_a, m.points[k].local_b);
 			}
 		}
 	}
@@ -734,7 +725,7 @@ void Narrowphase::collide_pair(
 	if (!is_composite_kind(rec_a->kind) && !is_composite_kind(rec_b->kind)) {
 		if (is_simple_fast_kind(rec_a->kind) && is_simple_fast_kind(rec_b->kind)) {
 			ContactPatch fast_patch;
-			if (try_collide_fast_primitive(rec_a->primitive, root_a, rec_b->primitive, root_b, fast_patch)) {
+			if (try_collide_fast_primitive(rec_a->primitive, root_a, rec_b->primitive, root_b, m_config.contact_slop, fast_patch)) {
 				if (fast_patch.count > 0u) emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
 				return;
 			}

@@ -169,11 +169,13 @@ struct alignas(16) ConvexPrimitive {
 
 [[nodiscard]] ContactPatch collide_box_box_sat(
 	const BoxDesc &a, const math::SimdMat44 &tf_a,
-	const BoxDesc &b, const math::SimdMat44 &tf_b) noexcept;
+	const BoxDesc &b, const math::SimdMat44 &tf_b,
+	float contact_slop = 1.0e-3f) noexcept;
 
 [[nodiscard]] ContactPatch collide_convex_plane(
 	const ConvexPrimitive &convex, const math::SimdMat44 &tf_convex,
-	const PlaneDesc &plane, const math::SimdMat44 &tf_plane) noexcept;
+	const PlaneDesc &plane, const math::SimdMat44 &tf_plane,
+	float contact_slop = 1.0e-3f) noexcept;
 
 /// Closest points between two 3D line segments [a0, a1] and [b0, b1].
 void closest_points_segment_segment(

@@ -113,13 +113,8 @@ void step_domains_and_actors(
 	}
 
 	const bool defer_gpu = (core.metal != nullptr && budget.allow_gpu_offload);
-	const bool gpu_fluid_active = defer_gpu && (budget.fluid_grid_max_dim > 0u) &&
-		(!core.waters.empty() || core.has_atmosphere);
-	const bool gpu_warm = core.gpu_render_active || gpu_fluid_active;
-	const uint32_t soft_thr = (gpu_warm && budget.power_mode != substrate::PowerMode::BatterySaver &&
-		budget.thermal_level != substrate::ThermalLevel::Serious)
-		? std::min(budget.soft_gpu_threshold, 2048u)
-		: budget.soft_gpu_threshold;
+	substrate::AdaptiveBudget fluid_budget = budget;
+	fluid_budget.allow_gpu_offload = defer_gpu;
 	if (defer_gpu) {
 		core.metal->begin_deferred_batch();
 	}
@@ -131,11 +126,16 @@ void step_domains_and_actors(
 				const fluid::AirSample air = core.air.sample_air(sb.origin());
 				sb.set_wind(air.wind_velocity, air.density);
 			}
+			(void)sb.prune_dead_pins(core.bodies);
 			sb.refresh_pin_slots(core.bodies);
 			sb.recenter_origin_if_far();
 			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(sb.origin()).to_vec3f();
 			soft::SoftStepParams sp{dt_sub_f, g_f32};
-			gpu::MetalRuntime *sb_gpu = (defer_gpu && sb.vertex_count() >= soft_thr) ? core.metal : nullptr;
+			const uint32_t sb_thr = std::max(sb.config().gpu_vertex_threshold, budget.soft_gpu_threshold);
+			gpu::MetalRuntime *sb_gpu =
+				(defer_gpu && budget.should_offload_soft(sb.vertex_count()) && sb.vertex_count() >= sb_thr)
+					? core.metal
+					: nullptr;
 			(void)sb.step(sp, &core.scheduler, sb_gpu, &core.bodies);
 			if (sb.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
@@ -148,7 +148,11 @@ void step_domains_and_actors(
 			}
 			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(hair.origin()).to_vec3f();
 			soft::HairStepParams hp{dt_sub_f, g_f32};
-			gpu::MetalRuntime *hair_gpu = (defer_gpu && hair.vertex_count() >= soft_thr) ? core.metal : nullptr;
+			const uint32_t hair_thr = std::max(hair.config().gpu_vertex_threshold, budget.soft_gpu_threshold);
+			gpu::MetalRuntime *hair_gpu =
+				(defer_gpu && budget.should_offload_soft(hair.vertex_count()) && hair.vertex_count() >= hair_thr)
+					? core.metal
+					: nullptr;
 			(void)hair.step(hp, &core.scheduler, hair_gpu);
 			if (hair.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
@@ -159,11 +163,11 @@ void step_domains_and_actors(
 	{
 		core::ScopedTimer timer(core.telemetry, core::StepPhase::Fluid);
 		for (fluid::WaterSolver &ws : core.waters.dense_span()) {
-			(void)ws.step(dt_sub_f, budget);
+			(void)ws.step(dt_sub_f, fluid_budget);
 			core.telemetry.add_gpu_dispatch(ws.last_stats().gpu_dispatches);
 		}
 		if (core.has_atmosphere) {
-			(void)core.air.step(dt_sub, budget);
+			(void)core.air.step(dt_sub, fluid_budget);
 			if (core.air.using_gpu_path()) {
 				core.telemetry.add_gpu_dispatch();
 			}

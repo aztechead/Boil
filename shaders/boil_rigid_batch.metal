@@ -9,7 +9,7 @@ constant uint kBoilRigidEmptyCell = 0xFFFFFFFFu;
 constant uint kBoilRigidMaxSimdGroups = 32u;
 
 struct alignas(16) BoilRigidBatchParams {
-	uint body_count, table_size, block_count, _pad0;
+	uint body_count, table_size, block_count, mode;
 	float dt, gravity, floor_y, cell_size;
 	float bound_xz, restitution, friction, max_corr;
 	float relax, damping, inv_cell_size, _pad2;
@@ -107,7 +107,7 @@ kernel void boil_rigid_integrate_and_hash(
 		float3 v = vm.xyz;
 		const float r = max(pr.w, 1e-4f);
 		r_local = r;
-		if (vm.w > 0.0f) {
+		if (vm.w > 0.0f && params.dt > 0.0f) {
 			v.y += params.gravity * params.dt;
 			v *= max(0.0f, 1.0f - params.damping * params.dt);
 			p += v * params.dt;
@@ -291,8 +291,9 @@ kernel void boil_rigid_count_contacts(
 	contact_counts[gid] = hit_count;
 }
 
-// Executes in sorted spatial order: coalesced reads, packed cell_key exact dedup, deferred vel load,
-// tight AABB neighbor range driven by the GPU-computed global max radius, and symmetric pair weighting.
+// Executes in sorted spatial order with mode=0 (velocity-only Jacobi over immutable hashed positions)
+// and mode=1 (position-only separation + domain bounds). Uses symmetric weight 1 / max(deg_i, deg_j)
+// so total linear momentum is conserved and total KE never increases for restitution <= 1.
 kernel void boil_rigid_jacobi_collide(
 	device const float4 *pos_sorted_in [[buffer(0)]],
 	device const float4 *vel_sorted_in [[buffer(1)]],
@@ -312,8 +313,9 @@ kernel void boil_rigid_jacobi_collide(
 	float3 v_i = vm_i.xyz;
 	const float r_i = max(pr_i.w, 1e-4f);
 	const float inv_m_i = vm_i.w;
+	const bool do_pos = (params.mode != 0u);
 	if (inv_m_i <= 0.0f) {
-		pos_sorted_out[gid] = pr_i;
+		if (do_pos) { pos_sorted_out[gid] = pr_i; }
 		vel_sorted_out[gid] = vm_i;
 		return;
 	}
@@ -351,23 +353,26 @@ kernel void boil_rigid_jacobi_collide(
 						if (inv_m_sum <= 0.0f) { continue; }
 
 						const uint pair_deg = max(my_count, contact_counts[k]);
-						const float pair_scale = 1.0f / max(1.0f, float(pair_deg) * 0.5f);
+						const float pair_scale = 1.0f / float(max(pair_deg, 1u));
 						const float inv_dist = (d2 > 1e-10f) ? rsqrt(d2) : 0.0f;
 						const float dist = d2 * inv_dist;
 						const float3 n = (d2 > 1e-10f) ? (diff * inv_dist) : ((gid < k) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f));
 						const float w_share = inv_m_i / inv_m_sum;
-						pos_corr += n * ((min_d - dist) * w_share * params.relax * pair_scale);
-						const float3 dv = v_i - vm_j.xyz;
-						const float vn = dot(dv, n);
-						if (vn < 0.0f) {
-							const float j_n = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w_share * pair_scale;
-							dv_acc += n * j_n;
-							const float3 vt = dv - n * vn;
-							const float vt_d2 = dot(vt, vt);
-							if (vt_d2 > 1e-12f && params.friction > 0.0f) {
-								const float vt_inv = rsqrt(vt_d2);
-								const float vt_len = vt_d2 * vt_inv;
-								dv_acc -= (vt * vt_inv) * min(vt_len * w_share * pair_scale, params.friction * j_n);
+						if (do_pos) {
+							pos_corr += n * ((min_d - dist) * w_share * params.relax * pair_scale);
+						} else {
+							const float3 dv = v_i - vm_j.xyz;
+							const float vn = dot(dv, n);
+							if (vn < 0.0f) {
+								const float j_n = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w_share * pair_scale;
+								dv_acc += n * j_n;
+								const float3 vt = dv - n * vn;
+								const float vt_d2 = dot(vt, vt);
+								if (vt_d2 > 1e-12f && params.friction > 0.0f) {
+									const float vt_inv = rsqrt(vt_d2);
+									const float vt_len = vt_d2 * vt_inv;
+									dv_acc -= (vt * vt_inv) * min(vt_len * w_share * pair_scale, params.friction * j_n);
+								}
 							}
 						}
 					}
@@ -375,14 +380,19 @@ kernel void boil_rigid_jacobi_collide(
 			}
 		}
 
-		const float corr_len = length(pos_corr);
-		if (corr_len > params.max_corr) { pos_corr *= (params.max_corr / corr_len); }
-		p_i += pos_corr;
-		v_i += dv_acc;
+		if (do_pos) {
+			const float corr_len = length(pos_corr);
+			if (corr_len > params.max_corr) { pos_corr *= (params.max_corr / corr_len); }
+			p_i += pos_corr;
+		} else {
+			v_i += dv_acc;
+		}
 	}
-	boil_apply_domain_bounds(p_i, v_i, r_i, params);
-	boil_sanitize(p_i, v_i, r_i, params.floor_y);
-	pos_sorted_out[gid] = float4(p_i, r_i);
+	if (do_pos) {
+		boil_apply_domain_bounds(p_i, v_i, r_i, params);
+		boil_sanitize(p_i, v_i, r_i, params.floor_y);
+		pos_sorted_out[gid] = float4(p_i, r_i);
+	}
 	vel_sorted_out[gid] = float4(v_i, inv_m_i);
 }
 

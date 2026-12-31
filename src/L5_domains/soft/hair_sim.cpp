@@ -123,7 +123,7 @@ void HairSim::detach_metal() noexcept {
 
 void HairSim::sync_from_gpu_slow() const noexcept {
 	if (!m_gpu.dirty_cpu_from_gpu || m_gpu.runtime == nullptr) return;
-	if (m_gpu.runtime->is_deferred_batch_active()) return;
+	if (m_gpu.runtime->is_deferred_batch_active() && !m_gpu.runtime->flush_deferred_batch().ok()) return;
 	const std::size_t nb = static_cast<std::size_t>(vertex_count()) * sizeof(float);
 	if (nb > 0u) {
 		std::memcpy(m_pos_x.data(), m_gpu.runtime->buffer_contents(m_gpu.pos_x), nb);
@@ -263,6 +263,7 @@ void HairSim::step_strand_cpu(uint32_t sid, float dt, float inv_dt, float dampin
 	const float inv_dt_sq = inv_dt * inv_dt;
 	const float alpha_s = m_config.stretch_compliance * inv_dt_sq, alpha_b = m_config.bend_compliance * inv_dt_sq;
 	const math::SimdVec3 root_p(m_pos_x[base], m_pos_y[base], m_pos_z[base]);
+	const bool root_pinned = (m_inv_mass[base] <= 0.0f);
 	const auto spheres = m_spheres.span();
 
 	for (uint32_t i = 0u; i < count; ++i) {
@@ -274,7 +275,8 @@ void HairSim::step_strand_cpu(uint32_t sid, float dt, float inv_dt, float dampin
 		math::SimdVec3 v = math::SimdVec3(m_vel_x[vi], m_vel_y[vi], m_vel_z[vi]) * damping, a = accel;
 		if (m_config.air_density > 0.0f) {
 			const math::SimdVec3 rel = m_config.wind_vel - v;
-			a += rel * (0.5f * m_config.air_density * 0.02f * rel.length() * w);
+			const float k = 0.5f * m_config.air_density * 0.02f * rel.length() * w;
+			a += rel * (k / (1.0f + k * dt));
 		}
 		v += a * dt;
 		const math::SimdVec3 pn = p + v * dt;
@@ -289,19 +291,19 @@ void HairSim::step_strand_cpu(uint32_t sid, float dt, float inv_dt, float dampin
 			}
 			if (m_inv_mass[i1] > 0.0f) {
 				math::SimdVec3 p1(m_pos_x[i1], m_pos_y[i1], m_pos_z[i1]), n = math::SimdVec3::unit_y();
-				clamp_lra_cpu(p1, root_p, m_lra_rest_len[i1], m_config.lra_slack);
+				if (root_pinned) clamp_lra_cpu(p1, root_p, m_lra_rest_len[i1], m_config.lra_slack);
 				(void)resolve_hair_spheres(p1, spheres, m_config.hair_radius, n);
 				m_pos_x[i1] = p1.x(); m_pos_y[i1] = p1.y(); m_pos_z[i1] = p1.z();
 			}
 		}
-		if (m_inv_mass[base] <= 0.0f) { m_pos_x[base] = root_p.x(); m_pos_y[base] = root_p.y(); m_pos_z[base] = root_p.z(); }
+		if (root_pinned) { m_pos_x[base] = root_p.x(); m_pos_y[base] = root_p.y(); m_pos_z[base] = root_p.z(); }
 	}
 	const float damp_hit = std::max(0.0f, 1.0f - m_config.sphere_friction);
 	for (uint32_t i = 0u; i < count; ++i) {
 		const uint32_t vi = base + i;
 		if (m_inv_mass[vi] <= 0.0f) { m_vel_x[vi] = m_vel_y[vi] = m_vel_z[vi] = 0.0f; continue; }
 		math::SimdVec3 p(m_pos_x[vi], m_pos_y[vi], m_pos_z[vi]), n = math::SimdVec3::unit_y();
-		if (i > 0u) clamp_lra_cpu(p, root_p, m_lra_rest_len[vi], m_config.lra_slack);
+		if (root_pinned && i > 0u) clamp_lra_cpu(p, root_p, m_lra_rest_len[vi], m_config.lra_slack);
 		const bool hit = resolve_hair_spheres(p, spheres, m_config.hair_radius, n);
 		math::SimdVec3 v = (p - math::SimdVec3(m_prev_x[vi], m_prev_y[vi], m_prev_z[vi])) * inv_dt;
 		if (hit) { const float vn = math::SimdVec3::dot(v, n); v = (v - n * vn) * damp_hit + n * std::max(0.0f, vn); }
@@ -322,6 +324,7 @@ Result<void> HairSim::step(const HairStepParams &params, substrate::JobScheduler
 
 Result<void> HairSim::step_cpu(float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler) noexcept {
 	sync_from_gpu();
+	if (m_gpu.dirty_cpu_from_gpu) return ErrorCode::InvalidState;
 	const uint32_t ns = strand_count(), substeps = std::max(1u, m_config.substeps);
 	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub;
 	const float damping = std::exp(-std::max(0.0f, m_config.linear_damping) * dt_sub);

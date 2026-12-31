@@ -1,0 +1,670 @@
+// Boil Physics Engine — Permanent 12-Auditor Swarm Regression Proof Suite
+// SPDX-License-Identifier: MIT
+
+#if !defined(__cpp_exceptions) && !defined(__EXCEPTIONS)
+#define DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+#endif
+#include "doctest.h"
+
+#include <boil/boil.hpp>
+#include <boil/boil_c.h>
+#include "L1_substrate/metal_runtime.hpp"
+#include "L2_geometry/heightfield_tile.hpp"
+#include "L3_matter/body_store.hpp"
+#include "L3_matter/material_table.hpp"
+#include "L3_matter/reference_frame.hpp"
+#include "L5_actors/vehicle/vehicle_controller.hpp"
+#include "L5_domains/rigid/rigid_metal4.hpp"
+#include "L5_domains/soft/hair_sim.hpp"
+#include "L5_domains/soft/soft_body.hpp"
+#include "L5_domains/terrain/deformable_terrain.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <vector>
+
+namespace {
+
+constexpr double kDt = 1.0 / 60.0;
+constexpr double kPi = boil::units::kPi;
+
+struct ScopedWorld {
+	boil::World *w = nullptr;
+	explicit ScopedWorld(boil::Vec3d g = {0.0, -boil::units::kGravityEarth, 0.0}) noexcept {
+		boil::WorldDesc d{}; d.enable_metal_gpu = false; d.power_profile = boil::PowerProfile::CpuOnly;
+		d.worker_threads = 2u; d.uniform_gravity = g;
+		auto r = boil::World::create(d); REQUIRE(r.ok()); w = r.value();
+	}
+	~ScopedWorld() noexcept { boil::World::destroy(w); }
+	ScopedWorld(const ScopedWorld &) = delete;
+	ScopedWorld &operator=(const ScopedWorld &) = delete;
+	boil::World *operator->() const noexcept { return w; }
+	boil::World &operator*() const noexcept { return *w; }
+};
+
+template <typename E> [[nodiscard]] E raw_enum(uint32_t v) noexcept {
+	E o{}; std::memcpy(&o, &v, std::min(sizeof(o), sizeof(v))); return o;
+}
+[[nodiscard]] double vec_len(boil::Vec3d v) noexcept { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+[[nodiscard]] boil::Vec3d wdiff(const boil::WorldPos &a, const boil::WorldPos &b) noexcept {
+	return {boil::matter::SpacePos::diff_cells_to_double(a.cell_x, b.cell_x) * 4096.0 + (a.local_x - b.local_x),
+		boil::matter::SpacePos::diff_cells_to_double(a.cell_y, b.cell_y) * 4096.0 + (a.local_y - b.local_y),
+		boil::matter::SpacePos::diff_cells_to_double(a.cell_z, b.cell_z) * 4096.0 + (a.local_z - b.local_z)};
+}
+[[nodiscard]] boil::Vec3d rot_v(boil::Quatd q, boil::Vec3d v) noexcept {
+	const boil::Vec3d u{q.x, q.y, q.z}, cx{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+	const double uv = u.x * v.x + u.y * v.y + u.z * v.z, s = 2.0 * q.w, uu = u.x * u.x + u.y * u.y + u.z * u.z;
+	return {v.x * (q.w * q.w - uu) + u.x * (2.0 * uv) + cx.x * s,
+		v.y * (q.w * q.w - uu) + u.y * (2.0 * uv) + cx.y * s,
+		v.z * (q.w * q.w - uu) + u.z * (2.0 * uv) + cx.z * s};
+}
+[[nodiscard]] boil::Quatd q_axis(boil::Vec3d a, double r) noexcept {
+	const double s = std::sin(0.5 * r) / vec_len(a);
+	return {a.x * s, a.y * s, a.z * s, std::cos(0.5 * r)};
+}
+[[nodiscard]] boil::Quatf qf_axis(boil::Vec3f a, float r) noexcept {
+	const float s = std::sin(0.5f * r) / std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+	return {a.x * s, a.y * s, a.z * s, std::cos(0.5f * r)};
+}
+[[nodiscard]] double signed_ang(boil::Vec3d a, boil::Vec3d b, boil::Vec3d ax) noexcept {
+	const boil::Vec3d c{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+	return std::atan2(c.x * ax.x + c.y * ax.y + c.z * ax.z, a.x * b.x + a.y * b.y + a.z * b.z);
+}
+[[nodiscard]] boil::MaterialId make_mat(boil::World &w, float ms, float mk, float e, float hard = 1.0e5f) noexcept {
+	boil::MaterialDesc m{}; m.friction_static = ms; m.friction_kinetic = mk; m.restitution = e; m.hardness = hard;
+	auto r = w.register_material(m); REQUIRE(r.ok()); return r.value();
+}
+[[nodiscard]] boil::BodyHandle add_body(
+	boil::World &w, boil::ShapeHandle sh, boil::Vec3d pos, boil::MotionType mt = boil::MotionType::Dynamic,
+	boil::Quatd rot = boil::Quatd::identity(), boil::MaterialId mat = boil::kDefaultMaterialId,
+	float mass = 1.0f, boil::MotionQuality mq = boil::MotionQuality::Discrete, float ldamp = 0.05f) noexcept {
+	boil::BodyDesc bd{}; bd.shape = sh; bd.position = boil::WorldPos::from_vec3d(pos); bd.rotation = rot;
+	bd.material = mat; bd.motion_type = mt; bd.motion_quality = mq; bd.mass = mass; bd.linear_damping = ldamp;
+	bd.start_active = (mt != boil::MotionType::Static);
+	auto r = w.create_body(bd); REQUIRE(r.ok()); return r.value();
+}
+[[nodiscard]] boil::BodyHandle add_sbox(
+	boil::World &w, boil::Vec3f he, boil::Vec3d pos, boil::Quatd rot = boil::Quatd::identity(),
+	boil::MaterialId mat = boil::kDefaultMaterialId) noexcept {
+	return add_body(w, w.create_box_shape(he, 0.0f).value(), pos, boil::MotionType::Static, rot, mat);
+}
+[[nodiscard]] boil::BodyHandle add_floor(boil::World &w, double y = 0.0, float xz = 60.0f, boil::MaterialId m = boil::kDefaultMaterialId) noexcept {
+	return add_sbox(w, {xz, 0.5f, xz}, {0.0, y - 0.5, 0.0}, boil::Quatd::identity(), m);
+}
+[[nodiscard]] double body_ke(boil::World &w, boil::BodyHandle h, double m, boil::Vec3d I) noexcept {
+	const auto q = w.get_body_pose(h).value().rotation;
+	const auto v = w.get_body_linear_velocity(h).value();
+	const auto wl = rot_v({-q.x, -q.y, -q.z, q.w}, w.get_body_angular_velocity(h).value());
+	return 0.5 * m * (v.x * v.x + v.y * v.y + v.z * v.z) + 0.5 * (I.x * wl.x * wl.x + I.y * wl.y * wl.y + I.z * wl.z * wl.z);
+}
+void step_n(boil::World &w, int n, uint32_t sub = 1u) noexcept { for (int i = 0; i < n; ++i) REQUIRE(w.step(kDt, sub).ok()); }
+void sleep_all(boil::World &w) noexcept {
+	for (int i = 0; i < 300; ++i) { REQUIRE(w.step(kDt).ok()); if (w.active_body_count() == 0u) return; }
+	CHECK(w.active_body_count() == 0u);
+}
+[[nodiscard]] boil::WheelDesc make_wheel(boil::Vec3f a, bool st, bool dr) noexcept {
+	boil::WheelDesc w{}; w.local_attach = a; w.min_len = 0.15f; w.max_len = 0.55f; w.spring_k = 28000.0f;
+	w.damper_c = 4200.0f; w.bump_stop_k = 120000.0f; w.wheel_radius = 0.35f; w.wheel_inertia = 1.4f;
+	w.max_steer_rad = 0.55f; w.max_brake_torque = 3500.0f; w.grip_long = 1.2f; w.grip_lat = 1.2f;
+	w.is_driven = dr; w.is_steerable = st; return w;
+}
+[[nodiscard]] std::pair<boil::BodyHandle, boil::VehicleHandle> make_4wd(boil::World &w, boil::Quatd r, boil::Vec3d p) noexcept {
+	boil::BodyDesc bd{}; bd.shape = w.create_box_shape({0.9f, 0.35f, 1.8f}, 0.02f).value();
+	bd.mass = 1200.0f; bd.inertia_diag = {1600.0f, 2000.0f, 600.0f}; bd.position = boil::WorldPos::from_vec3d(p); bd.rotation = r;
+	const auto ch = w.create_body(bd).value();
+	boil::VehicleDesc vd{}; vd.chassis = ch;
+	const std::array<boil::WheelDesc, 4> wh = {{make_wheel({-0.8f, -0.1f, 1.2f}, true, true), make_wheel({0.8f, -0.1f, 1.2f}, true, true),
+		make_wheel({-0.8f, -0.1f, -1.2f}, false, true), make_wheel({0.8f, -0.1f, -1.2f}, false, true)}};
+	return {ch, w.create_vehicle(vd, wh).value()};
+}
+void check_rigid_batch(boil::gpu::MetalRuntime *rt, const char *metallib) noexcept {
+	constexpr uint32_t kN = 3u;
+	const std::array<BoilVec4f, kN> p0 = {{{-0.85f, 0, 0, 0.5f}, {0, 0, 0, 0.5f}, {0.85f, 0, 0, 0.5f}}};
+	const std::array<BoilVec4f, kN> v0 = {{{4.0f, 0.5f, 0, 0.5f}, {-0.5f, -0.5f, 0.5f, 1.0f}, {-3.0f, 0, -0.5f, 2.0f}}};
+	auto mom = [](std::span<const BoilVec4f> v) noexcept {
+		boil::Vec3d p{}; for (uint32_t i = 0; i < kN; ++i) { const double m = 1.0 / v[i].w; p.x += m * v[i].x; p.y += m * v[i].y; p.z += m * v[i].z; } return p;
+	};
+	auto kin = [](std::span<const BoilVec4f> v) noexcept {
+		double k = 0.0; for (uint32_t i = 0; i < kN; ++i) k += 0.5 / v[i].w * (double(v[i].x) * v[i].x + double(v[i].y) * v[i].y + double(v[i].z) * v[i].z); return k;
+	};
+	const boil::Vec3d pb = mom(v0); const double keb = kin(v0);
+	for (uint32_t it : {1u, 2u, 4u}) {
+		boil::rigid::MetalRigidBatchSolver s;
+		boil::rigid::RigidBatchConfig c{}; c.max_bodies = 16u; c.hash_table_size = 256u; c.cell_size = 1.2f;
+		c.bound_xz = 100.0f; c.restitution = 1.0f; c.friction = 0.0f; c.damping = 0.0f; c.jacobi_iters = it; c.metallib_path = metallib;
+		const bool ok = s.init(rt, c).ok();
+		if (rt == nullptr) REQUIRE(ok);
+		else if (!ok) return;
+		REQUIRE(s.upload_bodies(p0, v0).ok());
+		for (int k = 0; k < 4; ++k) REQUIRE(s.step_gpu(kN, float(kDt), 0.0f, -100.0f, 1u).ok());
+		const boil::Vec3d pa = mom(s.velocities());
+		CHECK(vec_len({pa.x - pb.x, pa.y - pb.y, pa.z - pb.z}) < 1.0e-3);
+		CHECK(kin(s.velocities()) <= keb + 1.0e-2);
+		s.release();
+	}
+}
+
+} // namespace
+
+TEST_SUITE("AuditRegressions") {
+
+TEST_CASE("BroadphaseIgnoreBodyAfterDestroyAndBatch") {
+	ScopedWorld w(boil::Vec3d::zero());
+	const auto sph = w->create_sphere_shape(0.25f).value(), wall_sh = w->create_box_shape({0.5f, 5.0f, 5.0f}, 0.0f).value();
+	REQUIRE(w->destroy_body(add_body(*w, sph, {10.0, 1.0, 0.0})));
+	const auto a = add_body(*w, sph, {0.0, 1.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+		boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+	REQUIRE(w->set_body_velocity(a, {240.0, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+	boil::BodyDesc b1[2]{}; b1[0].shape = sph; b1[0].position = boil::WorldPos::from_meters(20.0, 1.0, 0.0);
+	b1[1].shape = wall_sh; b1[1].motion_type = boil::MotionType::Static; b1[1].start_active = false;
+	b1[1].position = boil::WorldPos::from_meters(2.5, 1.0, 0.0);
+	boil::BodyHandle h1[2]{}, sp[1]{};
+	REQUIRE(w->create_bodies_batch(b1, h1).ok());
+	REQUIRE(w->destroy_body(h1[0]));
+	boil::BodyDesc spare{}; spare.shape = sph; spare.position = boil::WorldPos::from_meters(30.0, 1.0, 0.0);
+	REQUIRE(w->create_bodies_batch(std::span(&spare, 1u), sp).ok());
+	boil::QueryFilterDesc qf{}; qf.ignore_body = a;
+	const auto hit = w->ray_cast(boil::WorldPos::from_meters(0.0, 1.0, 0.0), {1.0, 0.0, 0.0}, 10.0, qf);
+	CHECK(hit.hit); CHECK(hit.body == h1[1]);
+	step_n(*w, 3);
+	CHECK(w->get_body_pose(a).value().position.local_x < 2.0);
+	constexpr int64_t kHi = std::numeric_limits<int64_t>::max(), kLo = std::numeric_limits<int64_t>::min();
+	CHECK_FALSE(w->ray_cast(boil::WorldPos::from_cell_local(kHi, 0, kHi, 0, 0, 0), {1, 0, 0}, 50.0).hit);
+	CHECK_FALSE(w->ray_cast(boil::WorldPos::from_cell_local(kLo, 0, kLo, 0, 0, 0), {-1, 0, 0}, 50.0).hit);
+}
+
+TEST_CASE("CcdCapsThinShapesAndFlatFloorSlide") {
+	{ // 1) n = 132 crossing LinearCast sphere pairs (> old 128 cap)
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto sph = w->create_sphere_shape(0.25f).value();
+		constexpr int kP = 132;
+		std::vector<boil::BodyHandle> L(kP), R(kP);
+		for (int i = 0; i < kP; ++i) {
+			L[size_t(i)] = add_body(*w, sph, {-1.5, 0.0, i * 2.0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+			R[size_t(i)] = add_body(*w, sph, {1.5, 0.0, i * 2.0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+			REQUIRE(w->set_body_velocity(L[size_t(i)], {180, 0, 0}, boil::Vec3d::zero()).ok());
+			REQUIRE(w->set_body_velocity(R[size_t(i)], {-180, 0, 0}, boil::Vec3d::zero()).ok());
+		}
+		REQUIRE(w->step(kDt).ok());
+		int passed = 0;
+		for (int i = 0; i < kP; ++i)
+			if (w->get_body_pose(L[size_t(i)]).value().position.local_x >= w->get_body_pose(R[size_t(i)]).value().position.local_x) ++passed;
+		CHECK(passed == 0);
+	}
+	{ // 2) Tiny r = 0.002 m sphere at 6 * r * 60 m/s hits target sphere
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto tiny = w->create_sphere_shape(0.002f).value();
+		(void)add_body(*w, tiny, {0, 0, 0}, boil::MotionType::Static);
+		const auto b = add_body(*w, tiny, {-0.006, 0, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(b, {6.0 * 0.002 * 60.0, 0, 0}, boil::Vec3d::zero()).ok());
+		step_n(*w, 2);
+		CHECK(w->get_body_pose(b).value().position.local_x < 0.0);
+	}
+	{ // 3) 100 m/s LinearCast box & sphere sliding flush on flat Box floor (gap = 0)
+		ScopedWorld w;
+		const auto m = make_mat(*w, 0.0f, 0.0f, 0.0f);
+		(void)add_floor(*w, 0.0, 500.0f, m);
+		const auto bx = add_body(*w, w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value(), {0, 0.5, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), m, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		const auto sp = add_body(*w, w->create_sphere_shape(0.5f).value(), {0, 0.5, 4}, boil::MotionType::Dynamic, boil::Quatd::identity(), m, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(bx, {100, 0, 0}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->set_body_velocity(sp, {100, 0, 0}, boil::Vec3d::zero()).ok());
+		step_n(*w, 3);
+		CHECK(w->get_body_pose(bx).value().position.local_x > 4.0);
+		CHECK(w->get_body_linear_velocity(bx).value().x > 90.0);
+		CHECK(w->get_body_pose(sp).value().position.local_x > 4.0);
+		CHECK(w->get_body_linear_velocity(sp).value().x > 90.0);
+	}
+	{ // 4) Multi-bounce CCD hits on DeformableTerrain emit real craters
+		ScopedWorld w({0.0, -40.0, 0.0});
+		const auto m = make_mat(*w, 0.0f, 0.0f, 0.85f, 1.0e4f);
+		boil::TerrainDesc td{}; td.origin = boil::WorldPos::from_meters(-20, 0, -20);
+		td.width = 41u; td.height = 41u; td.material = m; td.deformable = true; td.crater_energy_threshold_j = 50.0f;
+		const auto th = w->create_terrain(td).value();
+		uint64_t prev = w->terrain_revision(th);
+		const auto bul = add_body(*w, w->create_sphere_shape(0.4f).value(), {-6, 1, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), m, 15.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(bul, {12, -18, 0}, boil::Vec3d::zero()).ok());
+		int bumps = 0;
+		for (int i = 0; i < 80; ++i) { REQUIRE(w->step(kDt).ok()); if (uint64_t r = w->terrain_revision(th); r > prev) { ++bumps; prev = r; } }
+		CHECK(bumps >= 2);
+	}
+}
+
+TEST_CASE("RigidContactKinematicRestitutionStackingAndFriction") {
+	{ // 1) Rotating kinematic turntable carries resting dynamic box in circular orbit
+		ScopedWorld w;
+		const auto m = make_mat(*w, 1.0f, 1.0f, 0.0f);
+		const auto d = add_body(*w, w->create_box_shape({5, 0.5f, 5}, 0.0f).value(), {0, -0.5, 0}, boil::MotionType::Kinematic, boil::Quatd::identity(), m);
+		REQUIRE(w->set_body_velocity(d, boil::Vec3d::zero(), {0, 1, 0}).ok());
+		const auto b = add_body(*w, w->create_box_shape({0.3f, 0.3f, 0.3f}, 0.01f).value(), {2, 0.3, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), m);
+		double max_dr = 0.0;
+		for (int i = 0; i < 120; ++i) { REQUIRE(w->step(kDt).ok()); const auto p = w->get_body_pose(b).value().position; max_dr = std::max(max_dr, std::abs(std::hypot(p.local_x, p.local_z) - 2.0)); }
+		const auto ep = w->get_body_pose(b).value().position;
+		CHECK(std::hypot(ep.local_x - 2.0, ep.local_z) > 1.0); CHECK(max_dr < 0.15);
+	}
+	{ // 2) Rising kinematic seesaw lifts resting box vertically
+		ScopedWorld w;
+		const auto pl = add_body(*w, w->create_box_shape({4, 0.25f, 1}, 0.0f).value(), {0, 0, 0}, boil::MotionType::Kinematic);
+		REQUIRE(w->set_body_velocity(pl, boil::Vec3d::zero(), {0, 0, 1}).ok());
+		const auto b = add_body(*w, w->create_box_shape({0.3f, 0.3f, 0.3f}, 0.01f).value(), {2, 0.55, 0});
+		double mvy = 0.0;
+		for (int i = 0; i < 12; ++i) { REQUIRE(w->step(kDt).ok()); mvy = std::max(mvy, w->get_body_linear_velocity(b).value().y); }
+		CHECK(mvy > 0.5);
+	}
+	{ // 3) Gravity-driven bounce e = 0.90 from h0 = 0.05 m never pumps above h0
+		ScopedWorld w;
+		const auto m = make_mat(*w, 0.0f, 0.0f, 0.90f);
+		(void)add_floor(*w, 0.0, 20.0f, m);
+		const auto b = add_body(*w, w->create_sphere_shape(0.2f).value(), {0, 0.25, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), m, 1.0f, boil::MotionQuality::Discrete, 0.0f);
+		double mgap = 0.0;
+		for (int i = 0; i < 120; ++i) { REQUIRE(w->step(kDt).ok()); mgap = std::max(mgap, w->get_body_pose(b).value().position.local_y - 0.2); }
+		CHECK(mgap <= 0.052);
+	}
+	for (int mode = 0; mode < 2; ++mode) { // 4) 100:1 (4 light) & 1000:1 (1 light) stay above floor
+		ScopedWorld w; (void)add_floor(*w, 0.0, 20.0f);
+		const auto bsh = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value();
+		const int nl = (mode == 0) ? 4 : 1;
+		const auto bot = add_body(*w, bsh, {0, 0.5, 0});
+		for (int i = 1; i < nl; ++i) (void)add_body(*w, bsh, {0, 0.5 + i, 0});
+		const auto hvy = add_body(*w, bsh, {0, 0.5 + nl, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, (mode == 0) ? 100.0f : 1000.0f);
+		step_n(*w, 90);
+		CHECK(w->get_body_pose(bot).value().position.local_y > 0.25);
+		CHECK(w->get_body_pose(hvy).value().position.local_y > nl * 0.6);
+	}
+	{ // 5) 15-box stack at 60 Hz (sub=1) stands tall (top_y > 13.5 m)
+		ScopedWorld w; (void)add_floor(*w, 0.0, 20.0f);
+		const auto bsh = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value();
+		boil::BodyHandle top{}; for (int i = 0; i < 15; ++i) top = add_body(*w, bsh, {0, 0.5 + i, 0});
+		step_n(*w, 120, 1u);
+		CHECK(w->get_body_pose(top).value().position.local_y > 13.5);
+	}
+	{ // 6) Flush box on slope atan(mu_s) - 2 deg holds stationary (mu_s=0.6, mu_k=0.4)
+		ScopedWorld w; const auto m = make_mat(*w, 0.6f, 0.4f, 0.0f);
+		const boil::Quatd q = q_axis({0, 0, 1}, std::atan(0.6) - 2.0 * kPi / 180.0);
+		const boil::Vec3d n = rot_v(q, {0, 1, 0});
+		(void)add_sbox(*w, {20, 0.5f, 10}, {-0.5 * n.x, -0.5 * n.y, 0}, q, m);
+		const auto b = add_body(*w, w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value(), {0.5 * n.x, 0.5 * n.y, 0}, boil::MotionType::Dynamic, q, m);
+		const auto p0 = w->get_body_pose(b).value().position;
+		step_n(*w, 120);
+		CHECK(vec_len(wdiff(w->get_body_pose(b).value().position, p0)) < 0.1);
+	}
+	{ // 7) Sleeping box on kinematic platform wakes immediately when platform vel = (0, -1, 0)
+		ScopedWorld w;
+		const auto pl = add_body(*w, w->create_box_shape({4, 0.25f, 4}, 0.0f).value(), {0, -0.25, 0}, boil::MotionType::Kinematic);
+		const auto b = add_body(*w, w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value(), {0, 0.5, 0});
+		for (int i = 0; i < 300; ++i) { REQUIRE(w->step(kDt).ok()); if (w->active_body_count() <= 1u) break; }
+		CHECK(w->active_body_count() <= 1u); // Kinematic platform stays active; dynamic box b is asleep
+		const double y0 = w->get_body_pose(b).value().position.local_y;
+		REQUIRE(w->set_body_velocity(pl, {0, -1, 0}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->step(kDt).ok()); CHECK(w->active_body_count() >= 2u);
+		step_n(*w, 29); CHECK(w->get_body_pose(b).value().position.local_y < y0 - 0.1);
+	}
+	{ // 8) 10-box sleeping stack wakes all 10 bodies in 1 step on top impulse
+		ScopedWorld w; (void)add_floor(*w, 0.0, 20.0f);
+		const auto bsh = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value();
+		boil::BodyHandle top{}; for (int i = 0; i < 10; ++i) top = add_body(*w, bsh, {0, 0.5 + i, 0});
+		sleep_all(*w); REQUIRE(w->apply_impulse(top, {0.5, 0, 0}).ok());
+		REQUIRE(w->step(kDt).ok()); CHECK(w->active_body_count() == 10u);
+	}
+}
+
+TEST_CASE("ConstraintsRackGroundSwingTwistHingeDofAndRagdollCollision") {
+	for (int dyn = 0; dyn < 2; ++dyn) { // 1) RackAndPinion dynamic & kinematic pinion
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto bsh = w->create_box_shape({0.4f, 0.4f, 0.4f}, 0.0f).value();
+		boil::BodyDesc rd{}; rd.shape = bsh; rd.mass = 1.0f; rd.dof_mask = boil::kDofTx; rd.linear_damping = 0.0f; rd.angular_damping = 0.0f;
+		boil::BodyDesc pd = rd; pd.position = boil::WorldPos::from_meters(0, 1, 0);
+		pd.motion_type = (dyn == 0) ? boil::MotionType::Kinematic : boil::MotionType::Dynamic;
+		pd.mass = 2.0f; pd.inertia_diag = {1, 1, 1}; pd.dof_mask = boil::kDofRz; pd.angular_velocity = {0, 0, 2};
+		const auto rk = w->create_body(rd).value(), pn = w->create_body(pd).value();
+		boil::JointDesc jd{}; jd.kind = boil::JointKind::RackAndPinion; jd.body_a = rk; jd.body_b = pn;
+		jd.local_axis_a = {1, 0, 0}; jd.local_axis_b = {0, 0, 1}; jd.ratio = 0.5f;
+		REQUIRE(w->create_joint(jd).ok()); step_n(*w, 10);
+		const double vr = w->get_body_linear_velocity(rk).value().x, wp = w->get_body_angular_velocity(pn).value().z;
+		CHECK(vr == doctest::Approx(0.5 * wp).epsilon(1.0e-2)); CHECK(std::abs(vr) < 5.0);
+	}
+	{ // 2) Ground-anchored 12-link chain & ground-anchored motor stalling against wall
+		ScopedWorld w; const auto lsh = w->create_box_shape({0.15f, 0.25f, 0.15f}, 0.0f).value();
+		boil::BodyHandle prev = boil::BodyHandle::invalid();
+		for (int i = 0; i < 12; ++i) {
+			const auto cur = add_body(*w, lsh, {0, 12.0 - 0.5 * i - 0.25, 0});
+			boil::JointDesc jd{}; jd.kind = boil::JointKind::Point; jd.body_a = cur; jd.body_b = prev;
+			jd.local_pos_a = {0, 0.25f, 0}; jd.local_pos_b = {0, -0.25f, 0};
+			if (!prev.is_valid()) { jd.has_world_anchor = true; jd.world_anchor = boil::WorldPos::from_meters(0, 12, 0); }
+			REQUIRE(w->create_joint(jd).ok()); prev = cur;
+		}
+		step_n(*w, 90);
+		CHECK(std::abs(6.0 - (w->get_body_pose(prev).value().position.local_y - 0.25)) < 0.5);
+		(void)add_sbox(*w, {0.5f, 3, 3}, {1, 1, 20});
+		const auto mb = add_body(*w, w->create_box_shape({0.25f, 0.25f, 0.25f}, 0.0f).value(), {0, 1, 20});
+		boil::JointDesc sj{}; sj.kind = boil::JointKind::Slider; sj.body_b = mb; sj.has_world_anchor = true;
+		sj.world_anchor = boil::WorldPos::from_meters(0, 1, 20); sj.local_axis_a = {1, 0, 0};
+		sj.motor_mode = boil::JointMotorMode::Velocity; sj.motor_target = 5.0f; sj.motor_max_effort = 200.0f;
+		REQUIRE(w->create_joint(sj).ok()); step_n(*w, 60);
+		CHECK(w->get_body_pose(mb).value().position.local_x > 0.15);
+		CHECK(w->get_body_pose(mb).value().position.local_x < 0.4);
+		CHECK(std::abs(w->get_body_linear_velocity(mb).value().x) < 0.2);
+	}
+	for (int ax = 0; ax < 2; ++ax) { // 3) SwingTwist local_axis_b = X or Y symmetric swing damping
+		ScopedWorld w(boil::Vec3d::zero());
+		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.3f, 0.3f, 0.3f}, 0.0f).value();
+		bd.mass = 1.0f; bd.inertia_diag = {1, 1, 1}; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f; bd.angular_velocity = {1, 1, 1};
+		const auto bh = w->create_body(bd).value();
+		boil::JointDesc jd{}; jd.kind = boil::JointKind::SwingTwist; jd.body_b = bh; jd.has_world_anchor = true;
+		jd.local_axis_a = jd.local_axis_b = (ax == 0) ? boil::Vec3f{1, 0, 0} : boil::Vec3f{0, 1, 0};
+		jd.local_normal_a = jd.local_normal_b = (ax == 0) ? boil::Vec3f{0, 1, 0} : boil::Vec3f{1, 0, 0};
+		jd.secondary_motor_mode = boil::JointMotorMode::Velocity; jd.secondary_motor_max_effort = 2.0f;
+		REQUIRE(w->create_joint(jd).ok()); step_n(*w, 10);
+		const auto om = w->get_body_angular_velocity(bh).value();
+		CHECK(((ax == 0) ? om.x : om.y) == doctest::Approx(1.0).epsilon(1.0e-2));
+		CHECK(((ax == 0) ? om.y : om.x) < 0.8);
+		CHECK(((ax == 0) ? om.y : om.x) == doctest::Approx(om.z).epsilon(1.0e-2));
+	}
+	{ // 4) Hinge local_axis_a=X, local_axis_b=Y, ref_rel_rot=-90 deg Z: 0 rest error & [0, 4] limits
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto anch = add_sbox(*w, {0.2f, 0.2f, 0.2f}, boil::Vec3d::zero());
+		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.25f, 0.5f, 0.25f}, 0.0f).value();
+		bd.mass = 1.0f; bd.inertia_diag = {1, 1, 1}; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f;
+		bd.collision_mask = 0ull;
+		bd.rotation = q_axis({0, 0, 1}, -0.5 * kPi);
+		const auto arm = w->create_body(bd).value();
+		boil::JointDesc jd{}; jd.kind = boil::JointKind::Hinge; jd.body_a = anch; jd.body_b = arm;
+		jd.local_axis_a = {1, 0, 0}; jd.local_axis_b = {0, 1, 0}; jd.local_normal_a = {0, 1, 0}; jd.local_normal_b = {0, 0, 1};
+		jd.ref_rel_rot = qf_axis({0, 0, 1}, -0.5f * boil::units::kPiF); jd.has_limits = true; jd.min_limit = 0.0f; jd.max_limit = 4.0f;
+		const auto jh = w->create_joint(jd).value(); step_n(*w, 10);
+		CHECK(vec_len(w->get_body_angular_velocity(arm).value()) < 1.0e-3);
+		REQUIRE(w->destroy_joint(jh));
+		jd.motor_mode = boil::JointMotorMode::Velocity; jd.motor_target = 6.0f; jd.motor_max_effort = 200.0f;
+		REQUIRE(w->create_joint(jd).ok());
+		boil::Vec3d pn = rot_v(w->get_body_pose(arm).value().rotation, {0, 0, 1}); double acc = 0.0;
+		for (int i = 0; i < 60; ++i) {
+			REQUIRE(w->step(kDt).ok());
+			const boil::Vec3d cn = rot_v(w->get_body_pose(arm).value().rotation, {0, 0, 1});
+			acc += signed_ang(pn, cn, {1, 0, 0}); pn = cn;
+		}
+		CHECK(acc > 3.2); CHECK(acc <= 4.15);
+	}
+	for (boil::JointKind jk : {boil::JointKind::Point, boil::JointKind::Fixed}) { // 5) dof_mask = kDofTy | kDofTz
+		ScopedWorld w(boil::Vec3d::zero()); const auto bsh = w->create_box_shape({0.3f, 0.3f, 0.3f}, 0.0f).value();
+		boil::BodyDesc da{}; da.shape = bsh; da.mass = 1.0f; da.dof_mask = boil::kDofTy | boil::kDofTz;
+		boil::BodyDesc db = da; db.dof_mask = boil::kDofAll;
+		const auto a = w->create_body(da).value(), b = w->create_body(db).value();
+		boil::JointDesc jd{}; jd.kind = jk; jd.body_a = a; jd.body_b = b;
+		REQUIRE(w->create_joint(jd).ok()); REQUIRE(w->apply_impulse(b, {40, 10, 0}).ok()); step_n(*w, 15);
+		CHECK(w->get_body_pose(a).value().position.local_x == doctest::Approx(0.0).epsilon(1.0e-5));
+		CHECK(w->get_body_pose(a).value().position.local_y > 0.1);
+	}
+	{ // 6) Two default-layer ragdolls collide (do not ghost onto identical floor position)
+		ScopedWorld w; (void)add_floor(*w, 0.0, 20.0f);
+		boil::RagdollDesc r1{}, r2{}; r1.root_pose.position = boil::WorldPos::from_meters(0, 1.3, 0);
+		r2.root_pose.position = boil::WorldPos::from_meters(0, 3.2, 0);
+		boil::BodyHandle b1[16]{}, b2[16]{};
+		REQUIRE(w->get_ragdoll_bones(w->create_ragdoll_humanoid_16(r1).value(), b1).value() == 16u);
+		REQUIRE(w->get_ragdoll_bones(w->create_ragdoll_humanoid_16(r2).value(), b2).value() == 16u);
+		step_n(*w, 150);
+		const auto p1 = w->get_body_pose(b1[0]).value().position;
+		const auto p2 = w->get_body_pose(b2[0]).value().position;
+		const double horiz_sep = std::hypot(p2.local_x - p1.local_x, p2.local_z - p1.local_z);
+		CHECK((p2.local_y > p1.local_y + 0.05 || horiz_sep > 0.20));
+	}
+}
+
+TEST_CASE("CharacterAntiTunnelingElevatorsAndStairs") {
+	{ // 1) Corner of steep ramp + vertical wall at x = 1.0
+		ScopedWorld w; (void)add_floor(*w, 0.0, 20.0f);
+		(void)add_sbox(*w, {0.5f, 5, 5}, {1.5, 5, 0});
+		(void)add_sbox(*w, {1.5f, 0.1f, 3}, {0.6, 1.0, 0}, q_axis({0, 0, 1}, 65.0 * kPi / 180.0));
+		boil::CharacterDesc cd{}; cd.position = boil::WorldPos::from_meters(-0.8, 0.96, 0);
+		const auto ch = w->create_character(cd).value();
+		for (int i = 0; i < 120; ++i) { REQUIRE(w->set_character_horizontal_velocity(ch, {10, 0, 0}).ok()); REQUIRE(w->step(kDt).ok()); }
+		CHECK(w->get_character_position(ch).value().local_x < 0.9);
+	}
+	{ // 2) Idle character hit by fast kinematic wall gets pushed cleanly
+		ScopedWorld w; (void)add_floor(*w, 0.0, 30.0f);
+		const auto wall = add_body(*w, w->create_box_shape({0.25f, 2, 4}, 0.0f).value(), {-1.5, 2, 0}, boil::MotionType::Kinematic);
+		REQUIRE(w->set_body_velocity(wall, {12, 0, 0}, boil::Vec3d::zero()).ok());
+		boil::CharacterDesc cd{}; cd.position = boil::WorldPos::from_meters(0, 0.96, 0);
+		const auto ch = w->create_character(cd).value(); step_n(*w, 30);
+		CHECK(w->get_character_position(ch).value().local_x > 4.0);
+	}
+	{ // 3) Ascending elevator jump doesn't double-inherit & turntable radial drift < 0.05 m
+		ScopedWorld w; const auto psh = w->create_box_shape({4, 0.25f, 4}, 0.0f).value();
+		const auto el = add_body(*w, psh, {0, -0.25, 0}, boil::MotionType::Kinematic);
+		REQUIRE(w->set_body_velocity(el, {0, 3, 0}, boil::Vec3d::zero()).ok());
+		boil::CharacterDesc cd{}; cd.position = boil::WorldPos::from_meters(0, 0.96, 0);
+		const auto ch = w->create_character(cd).value(); step_n(*w, 20); REQUIRE(w->jump_character(ch, 5.0).ok());
+		double mrel = 0.0;
+		for (int i = 0; i < 60; ++i) { REQUIRE(w->step(kDt).ok()); mrel = std::max(mrel, w->get_character_position(ch).value().local_y - (w->get_body_pose(el).value().position.local_y + 0.25) - 0.96); }
+		CHECK(mrel > 0.6); CHECK(mrel < 1.6);
+		const auto tu = add_body(*w, psh, {30, -0.25, 0}, boil::MotionType::Kinematic);
+		REQUIRE(w->set_body_velocity(tu, boil::Vec3d::zero(), {0, 1, 0}).ok());
+		cd.position = boil::WorldPos::from_meters(32, 0.96, 0);
+		const auto ct = w->create_character(cd).value(); double mdr = 0.0;
+		for (int i = 0; i < 120; ++i) { REQUIRE(w->step(kDt).ok()); const auto p = w->get_character_position(ct).value(); mdr = std::max(mdr, std::abs(std::hypot(p.local_x - 30.0, p.local_z) - 2.0)); }
+		const auto tp = w->get_character_position(ct).value();
+		CHECK(std::hypot(tp.local_x - 32.0, tp.local_z) > 1.0); CHECK(mdr < 0.05);
+	}
+	{ // 4) Stairs refuse 0.42 m step (max_step_height=0.35) & respect overhanging ceiling
+		ScopedWorld w; (void)add_floor(*w, 0.0, 40.0f);
+		(void)add_sbox(*w, {2, 0.21f, 2}, {3, 0.21, 0});
+		(void)add_sbox(*w, {2, 0.125f, 2}, {3, 0.125, 10});
+		(void)add_sbox(*w, {2, 0.25f, 2}, {3, 2.30, 10});
+		boil::CharacterDesc c1{}; c1.max_step_height = 0.35f; c1.position = boil::WorldPos::from_meters(0, 0.96, 0);
+		boil::CharacterDesc c2 = c1; c2.position = boil::WorldPos::from_meters(0, 0.96, 10);
+		const auto h1 = w->create_character(c1).value(), h2 = w->create_character(c2).value();
+		for (int i = 0; i < 60; ++i) {
+			REQUIRE(w->set_character_horizontal_velocity(h1, {3, 0, 0}).ok());
+			REQUIRE(w->set_character_horizontal_velocity(h2, {3, 0, 0}).ok());
+			REQUIRE(w->step(kDt).ok());
+		}
+		CHECK(w->get_character_position(h1).value().local_x < 1.0); CHECK(w->get_character_position(h1).value().local_y < 1.1);
+		CHECK(w->get_character_position(h2).value().local_x < 1.0); CHECK(w->get_character_position(h2).value().local_y < 1.1);
+	}
+}
+
+TEST_CASE("VehicleMotorcycleLeanHandbrakeAndValidation") {
+	{ // 1) Motorcycle turning leans inward (up.y > 0.7)
+		ScopedWorld w; (void)add_floor(*w, 0.0, 120.0f);
+		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.25f, 0.35f, 0.9f}, 0.02f).value();
+		bd.mass = 180.0f; bd.inertia_diag = {40, 50, 20}; bd.position = boil::WorldPos::from_meters(0, 0.95, 0);
+		const auto ch = w->create_body(bd).value();
+		boil::VehicleDesc vd{}; vd.kind = boil::VehicleKind::Motorcycle; vd.chassis = ch;
+		const std::array<boil::WheelDesc, 2> wh = {{make_wheel({0, -0.2f, 0.75f}, true, false), make_wheel({0, -0.2f, -0.75f}, false, true)}};
+		const auto vh = w->create_vehicle(vd, wh).value();
+		REQUIRE(w->set_vehicle_input(vh, {0.8f, 0, 0, 0}).ok()); step_n(*w, 40);
+		REQUIRE(w->set_vehicle_input(vh, {0.3f, 0, 0.6f, 0}).ok()); step_n(*w, 60);
+		const auto q = w->get_body_pose(ch).value().rotation;
+		const auto up = rot_v(q, {0, 1, 0}), fwd = rot_v(q, {0, 0, 1});
+		// Right-handed +Y yaw with +Z forward turns toward +X (turn center on +X side of fwd -> cross(world_up, fwd) = (+fwd.z, 0, -fwd.x))
+		const double inward_lean = up.x * fwd.z - up.z * fwd.x;
+		CHECK(up.y > 0.7); CHECK(inward_lean > 0.02); CHECK(fwd.x > 0.05);
+	}
+	{ // 2) 4WD on 20-deg slope with handbrake=1.0 holds position (drift < 0.15 m)
+		ScopedWorld w; const boil::Quatd q = q_axis({1, 0, 0}, -20.0 * kPi / 180.0);
+		const auto n = rot_v(q, {0, 1, 0});
+		(void)add_sbox(*w, {20, 0.5f, 40}, {0, -0.5 * n.y, -0.5 * n.z}, q);
+		const auto [ch, vh] = make_4wd(*w, q, {0, 0.85 * n.y, 0.85 * n.z});
+		REQUIRE(w->set_vehicle_input(vh, {0, 0, 0, 1.0f}).ok()); step_n(*w, 20);
+		const auto p0 = w->get_body_pose(ch).value().position; step_n(*w, 120);
+		CHECK(vec_len(wdiff(w->get_body_pose(ch).value().position, p0)) < 0.15);
+	}
+	{ // 3) throttle=1.0 + brake=1.0 does not accelerate forward
+		ScopedWorld w; (void)add_floor(*w, 0.0, 60.0f);
+		const auto [ch, vh] = make_4wd(*w, boil::Quatd::identity(), {0, 0.85, 0}); step_n(*w, 20);
+		REQUIRE(w->set_vehicle_input(vh, {1.0f, 1.0f, 0, 0}).ok()); step_n(*w, 90);
+		CHECK(w->get_body_linear_velocity(ch).value().z < 0.2); CHECK(w->get_body_pose(ch).value().position.local_z < 0.3);
+	}
+	{ // 4) VehicleController::configure rejects NaN and negative damper_c
+		boil::actors::VehicleController ctrl; boil::actors::VehicleConfig vc{}; boil::actors::WheelConfig wc{};
+		wc.damper_c = std::numeric_limits<float>::quiet_NaN();
+		CHECK(ctrl.configure(vc, std::span(&wc, 1u)) != boil::ErrorCode::Ok);
+		wc.damper_c = -100.0f;
+		CHECK(ctrl.configure(vc, std::span(&wc, 1u)) != boil::ErrorCode::Ok);
+	}
+}
+
+TEST_CASE("TerrainSdfSkyAirCraterHeightFieldAndRelaxation") {
+	{ // 1) attach_sdf_layer=true: sky raycast misses & sphere at y=10 falls smoothly
+		ScopedWorld w; boil::TerrainDesc td{}; td.origin = boil::WorldPos::from_meters(-16, 0, -16);
+		td.width = 33u; td.height = 33u; td.attach_sdf_layer = true; td.sdf_voxel_size = 0.5f;
+		REQUIRE(w->create_terrain(td).ok());
+		CHECK_FALSE(w->ray_cast(boil::WorldPos::from_meters(0, 50, 0), {1, 0, 0}, 20.0).hit);
+		const auto b = add_body(*w, w->create_sphere_shape(0.5f).value(), {0, 10, 0}); double my = 0.0;
+		for (int i = 0; i < 60; ++i) { REQUIRE(w->step(kDt).ok()); my = std::max(my, w->get_body_pose(b).value().position.local_y); }
+		CHECK(my <= 10.1);
+		CHECK(w->get_body_pose(b).value().position.local_y < 6.0);
+		CHECK(w->get_body_pose(b).value().position.local_y > 0.0);
+	}
+	{ // 2) Sub-surface sphere center (y = -0.05) on HeightField is pushed up
+		ScopedWorld w; boil::TerrainDesc td{}; td.origin = boil::WorldPos::from_meters(-16, 0, -16); td.width = 33u; td.height = 33u;
+		REQUIRE(w->create_terrain(td).ok());
+		const auto b = add_body(*w, w->create_sphere_shape(0.5f).value(), {0, -0.05, 0}); step_n(*w, 60);
+		CHECK(w->get_body_pose(b).value().position.local_y > 0.4);
+	}
+	{ // 3) DeformableTerrain pit relaxation stays bounded (never overshoots 0 -> 37 m)
+		auto hr = boil::geom::HeightFieldGrid::create(33u, 33u, boil::math::SimdVec3::zero(), {1, 1, 1}, 10.0f);
+		REQUIRE(hr.ok()); boil::geom::HeightFieldGrid hf = std::move(hr.value());
+		hf.set_height(16u, 16u, 0.0f); (void)hf.commit_dirty_tiles();
+		boil::matter::MaterialTable mats; boil::terrain::DeformableTerrain dt(hf, mats);
+		(void)dt.relax_talus_patch(10, 22, 10, 22, 0.5f, 10u);
+		for (uint32_t y = 0; y < 33u; ++y) for (uint32_t x = 0; x < 33u; ++x) {
+			CHECK(hf.height_at(x, y) >= 0.0f); CHECK(hf.height_at(x, y) <= 10.001f);
+		}
+		CHECK(hf.height_at(16u, 16u) > 0.0f);
+	}
+}
+
+TEST_CASE("FluidsSoftHairMetalRigidAndLifetimes") {
+	{ // 1) Slender rod (Ix/Iy = 1000) entering water at 100 m/s: KE_after <= KE_before
+		ScopedWorld w(boil::Vec3d::zero());
+		boil::WaterDesc wd{}; wd.cell_size = 1.0f; wd.dim_x = 32u; wd.dim_y = 16u; wd.dim_z = 32u; wd.rest_depth = 8.0f; wd.enable_3d_gpu = false;
+		REQUIRE(w->create_water_volume(wd).ok());
+		boil::BodyDesc bd{}; bd.shape = w->create_capsule_shape(1.0f, 0.1f).value(); bd.mass = 1.0f;
+		bd.inertia_diag = {100, 0.1f, 100}; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f;
+		bd.position = boil::WorldPos::from_meters(0, -0.5, 0); bd.rotation = q_axis({0, 0, 1}, 0.4); bd.linear_velocity = {100, -10, 0};
+		const auto bh = w->create_body(bd).value(); const double ke0 = body_ke(*w, bh, 1.0, {100, 0.1, 100});
+		step_n(*w, 10); const double ke1 = body_ke(*w, bh, 1.0, {100, 0.1, 100});
+		CHECK(std::isfinite(ke1)); CHECK(ke1 <= ke0 * 1.001);
+	}
+	{ // 2) Off-center AeroSurfaceDesc (arm = 0.5 m) in still air: KE_after <= KE_before
+		ScopedWorld w(boil::Vec3d::zero()); boil::AtmosphereDesc ad{}; ad.sea_level_density = 1.225; REQUIRE(w->set_atmosphere(ad).ok());
+		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.5f, 0.1f, 0.5f}, 0.0f).value(); bd.mass = 1.0f;
+		bd.inertia_diag = {0.1f, 0.1f, 0.1f}; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f; bd.linear_velocity = {40, 0, 0};
+		const auto bh = w->create_body(bd).value();
+		boil::AeroSurfaceDesc sf{}; sf.body = bh; sf.local_cp = {0, 0.5f, 0}; sf.area = 2.0f; REQUIRE(w->add_aero_surface(sf).ok());
+		const double ke0 = body_ke(*w, bh, 1.0, {0.1, 0.1, 0.1}); step_n(*w, 10); const double ke1 = body_ke(*w, bh, 1.0, {0.1, 0.1, 0.1});
+		CHECK(std::isfinite(ke1)); CHECK(ke1 <= ke0 * 1.001);
+	}
+	{ // 3) Underwater body at y = -5 m under 20 m/s wind undisturbed & INT64_MAX air is vacuum
+		ScopedWorld w(boil::Vec3d::zero());
+		boil::AtmosphereDesc ad{}; ad.ambient_wind = {20, 0, 0}; REQUIRE(w->set_atmosphere(ad).ok());
+		boil::WaterDesc wd{}; wd.cell_size = 1.0f; wd.dim_x = 32u; wd.dim_y = 16u; wd.dim_z = 32u; wd.rest_depth = 10.0f; wd.enable_3d_gpu = false;
+		REQUIRE(w->create_water_volume(wd).ok());
+		const auto bh = add_body(*w, w->create_sphere_shape(0.5f).value(), {0, -5, 0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, 500.0f);
+		step_n(*w, 30); CHECK(std::abs(w->get_body_linear_velocity(bh).value().x) < 0.05);
+		CHECK(w->sample_air(boil::WorldPos::from_cell_local(0, std::numeric_limits<int64_t>::max(), 0, 0, 0, 0)).density == 0.0f);
+	}
+	{ // 4) SoftBodySim: multi-pin to 1 dynamic body, recenter preserves floor, 50 m/s wind finite
+		boil::matter::BodyStore bodies; boil::matter::BodyCreateDesc bcd{};
+		bcd.motion_type = boil::matter::MotionType::Dynamic; bcd.mass = 2.0f; bcd.inertia_diag = {1, 1, 1};
+		const auto bh = bodies.create(bcd).value(); const uint32_t slot = bodies.slot_of(bh);
+		boil::soft::SoftBodySim sb; boil::soft::SoftBodyConfig cfg{}; cfg.substeps = 4u; cfg.iterations = 4u; sb.set_config(cfg);
+		for (int i = 0; i < 4; ++i) {
+			const boil::math::SimdVec3 p((i & 1) ? 0.5f : -0.5f, 0.5f, (i & 2) ? 0.5f : -0.5f);
+			REQUIRE(sb.add_pin({sb.add_vertex(p, 0.25f).value(), slot, p, 0.0f, bh}).ok());
+		}
+		REQUIRE(sb.add_edge_auto_len(0u, 1u).ok()); REQUIRE(sb.add_edge_auto_len(2u, 3u).ok());
+		for (int s = 0; s < 30; ++s) REQUIRE(sb.step({float(kDt), {0, -9.81f, 0}}, nullptr, nullptr, &bodies).ok());
+		CHECK(sb.all_finite()); CHECK(bodies.linear_velocities()[slot].is_finite());
+
+		boil::soft::SoftBodySim rf; rf.set_floor(true, 0.0f);
+		REQUIRE(rf.add_vertex({0, 400.0f, 0}, 1.0f).ok()); rf.recenter_origin_if_far(256.0f);
+		CHECK(rf.origin().to_dvec3().y() + double(rf.config().floor_y) == doctest::Approx(0.0).epsilon(1.0e-4));
+
+		boil::soft::SoftBodySim ws; boil::soft::SoftBodyConfig wc{}; wc.air_density = 1.225f;
+		wc.wind_vel = {0, 50, 0}; wc.drag_coeff = 1.2f; wc.substeps = 2u; wc.iterations = 2u; ws.set_config(wc);
+		for (boil::math::SimdVec3 p : {boil::math::SimdVec3(0,0,0), boil::math::SimdVec3(0,0,1), boil::math::SimdVec3(1,0,1), boil::math::SimdVec3(1,0,0)})
+			REQUIRE(ws.add_vertex(p, 0.01f).ok());
+		REQUIRE(ws.add_triangle(0, 1, 2).ok()); REQUIRE(ws.add_triangle(0, 2, 3).ok());
+		for (int s = 0; s < 30; ++s) REQUIRE(ws.step({float(kDt), boil::math::SimdVec3::zero()}).ok());
+		CHECK(ws.all_finite());
+	}
+#ifdef BOIL_TEST_METALLIB_PATH
+	if (auto rt_res = boil::gpu::MetalRuntime::create(); rt_res.ok()) { // 5) HairSim GPU->CPU parity
+		boil::gpu::MetalRuntime *rt = rt_res.value();
+		if (rt->load_library_from_file(BOIL_TEST_METALLIB_PATH).ok()) {
+			auto mk = []() {
+				boil::soft::HairSim h; boil::soft::HairConfig hc{}; hc.gpu_vertex_threshold = 4u; hc.substeps = 2u; hc.iterations = 4u; h.set_config(hc);
+				std::array<boil::math::SimdVec3, 8> pts{};
+				for (uint32_t s = 0; s < 8u; ++s) {
+					for (uint32_t v = 0; v < 8u; ++v) pts[v] = {float(s) * 0.05f, -float(v) * 0.05f, 0.02f * float(v)};
+					REQUIRE(h.add_strand(pts, 0.01f, true).ok());
+				}
+				return h;
+			};
+			boil::soft::HairSim hr = mk(), hs = mk();
+			const boil::soft::HairStepParams hp{float(kDt), {0, -9.81f, 0}};
+			REQUIRE(hr.step(hp, nullptr, rt).ok()); REQUIRE(hs.step(hp, nullptr, rt).ok());
+			CHECK(hr.last_used_gpu()); CHECK(hs.last_used_gpu());
+			(void)hr.vertex_pos(0u);
+			REQUIRE(hr.step(hp, nullptr, nullptr).ok()); REQUIRE(hs.step(hp, nullptr, nullptr).ok());
+			for (uint32_t v = 0; v < hr.vertex_count(); ++v) CHECK((hr.vertex_pos(v) - hs.vertex_pos(v)).length() < 1.0e-5f);
+			hr.detach_metal(); hs.detach_metal();
+		}
+		boil::gpu::MetalRuntime::destroy(rt);
+	}
+#endif
+	check_rigid_batch(nullptr, nullptr); // 6) MetalRigidBatchSolver CPU & GPU conservation
+#ifdef BOIL_TEST_METALLIB_PATH
+	if (auto rt_res = boil::gpu::MetalRuntime::create(); rt_res.ok()) {
+		check_rigid_batch(rt_res.value(), BOIL_TEST_METALLIB_PATH);
+		boil::gpu::MetalRuntime::destroy(rt_res.value());
+	}
+#endif
+	{ // 7) Lifetimes, ReferenceFrameTree extremes, and C11 ABI enum bounds
+		ScopedWorld w;
+		const auto child = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.0f).value();
+		const auto scaled = w->create_scaled_shape(child, {2, 2, 2}).value();
+		CHECK_FALSE(w->destroy_shape(child)); CHECK(w->destroy_shape(scaled)); CHECK(w->destroy_shape(child));
+		boil::TerrainDesc td{}; td.origin = boil::WorldPos::from_meters(-8, 0, -8); td.width = 17u; td.height = 17u;
+		REQUIRE(w->create_terrain(td).ok());
+		const auto th = w->ray_cast(boil::WorldPos::from_meters(0, 5, 0), {0, -1, 0}, 10.0);
+		REQUIRE(th.hit); CHECK_FALSE(w->destroy_body(th.body));
+
+		boil::matter::ReferenceFrameTree tree;
+		boil::matter::FrameDesc pd{}; pd.local_origin = boil::matter::SpacePos::from_cell_and_local(24'414'062'500'000'000LL, 0, 0, 0, 0, 0);
+		pd.local_orientation = boil::math::DQuat::from_axis_angle(boil::math::SimdDVec3::unit_z(), 0.5 * kPi);
+		boil::matter::FrameDesc cd{}; cd.parent = tree.create_frame(pd).value();
+		cd.local_origin = boil::matter::SpacePos::from_dvec3({100, 0, 0});
+		const auto cws = tree.world_state(tree.create_frame(cd).value());
+		REQUIRE(cws.ok()); CHECK(cws.value().origin.is_finite());
+		CHECK(cws.value().origin.cx == 24'414'062'500'000'000LL);
+		CHECK(cws.value().origin.lx == doctest::Approx(0.0).epsilon(1.0e-5));
+		CHECK(cws.value().origin.ly == doctest::Approx(100.0).epsilon(1.0e-5));
+		boil::matter::FrameDesc md{}; md.local_origin = boil::matter::SpacePos::from_cell_and_local(std::numeric_limits<int64_t>::max(), 0, 0, 0, 0, 0);
+		boil::matter::FrameDesc mc{}; mc.parent = tree.create_frame(md).value(); mc.local_origin = boil::matter::SpacePos::from_dvec3({50, 0, 0});
+		if (auto mcf = tree.create_frame(mc); mcf.ok()) { const auto mws = tree.world_state(mcf.value()); CHECK((!mws.ok() || mws.value().origin.is_finite())); }
+
+		BoilWorldDesc cwd = boil_world_desc_default(); cwd.enable_metal_gpu = false; cwd.power_profile = raw_enum<BoilPowerProfile>(99u);
+		BoilWorld *cw = nullptr; CHECK(boil_world_create(&cwd, &cw) == BOIL_ERR_INVALID_ARGUMENT);
+		cwd.power_profile = BOIL_POWER_CPU_ONLY; REQUIRE(boil_world_create(&cwd, &cw) == BOIL_OK);
+		BoilHandle cs{}, cb{}, cj{}, cv{}; REQUIRE(boil_shape_create_sphere(cw, 0.5f, &cs) == BOIL_OK);
+		BoilBodyDesc cbd = boil_body_desc_default(); cbd.shape = cs; cbd.motion_type = raw_enum<BoilMotionType>(99u);
+		CHECK(boil_body_create(cw, &cbd, &cb) == BOIL_ERR_INVALID_ARGUMENT);
+		cbd.motion_type = BOIL_MOTION_DYNAMIC; cbd.motion_quality = raw_enum<BoilMotionQuality>(99u);
+		CHECK(boil_body_create(cw, &cbd, &cb) == BOIL_ERR_INVALID_ARGUMENT);
+		cbd.motion_quality = BOIL_QUALITY_DISCRETE; REQUIRE(boil_body_create(cw, &cbd, &cb) == BOIL_OK);
+		BoilJointDesc cjd = boil_joint_desc_default(); cjd.body_a = cb; cjd.kind = 99u;
+		CHECK(boil_joint_create(cw, &cjd, &cj) == BOIL_ERR_INVALID_ARGUMENT);
+		cjd.kind = 0u; cjd.motor_mode = 99u; CHECK(boil_joint_create(cw, &cjd, &cj) == BOIL_ERR_INVALID_ARGUMENT);
+		BoilWheelDesc cwh = boil_wheel_desc_default();
+		CHECK(boil_vehicle_create(cw, 99u, cb, &cwh, 1u, 1000.0f, &cv) == BOIL_ERR_INVALID_ARGUMENT);
+		boil_world_destroy(cw);
+	}
+}
+
+} // TEST_SUITE("AuditRegressions")

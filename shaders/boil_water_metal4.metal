@@ -136,10 +136,10 @@ kernel void boil_water3d_divergence_fp16(
 	if (lid.z + 1u == tg_dim.z) { tile[tz + 1u][ty][tx] = sample_vel_clamped(vel_in, ix, iy, iz + 1, params); }
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 	if (gid.x >= params.dim_x || gid.y >= params.dim_y || gid.z >= params.dim_z) { return; }
-	const half du = tile[tz][ty][tx + 1u].x - tile[tz][ty][tx - 1u].x;
-	const half dv = tile[tz][ty + 1u][tx].y - tile[tz][ty - 1u][tx].y;
-	const half dw = tile[tz + 1u][ty][tx].z - tile[tz - 1u][ty][tx].z;
-	div_out[water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y)] = half(0.5h) * (du + dv + dw);
+	const half du = tile[tz][ty][tx + 1u].x - tile[tz][ty][tx].x;
+	const half dv = tile[tz][ty + 1u][tx].y - tile[tz][ty][tx].y;
+	const half dw = tile[tz + 1u][ty][tx].z - tile[tz][ty][tx].z;
+	div_out[water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y)] = du + dv + dw;
 }
 
 // Kernel 3: Ping-pong FP16 Jacobi Poisson pressure solve (nabla^2 p = div)
@@ -233,10 +233,10 @@ kernel void boil_water3d_project_fp16(
 
 	const uint idx = water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y);
 	half4 v = vel_in[idx];
-	const half3 grad_p = half(0.5h) * half3(
-		p_tile[tz][ty][tx + 1u] - p_tile[tz][ty][tx - 1u],
-		p_tile[tz][ty + 1u][tx] - p_tile[tz][ty - 1u][tx],
-		p_tile[tz + 1u][ty][tx] - p_tile[tz - 1u][ty][tx]);
+	const half3 grad_p = half3(
+		p_tile[tz][ty][tx] - p_tile[tz][ty][tx - 1u],
+		p_tile[tz][ty][tx] - p_tile[tz][ty - 1u][tx],
+		p_tile[tz][ty][tx] - p_tile[tz - 1u][ty][tx]);
 	v.xyz -= grad_p;
 	v = clamp_vel(v);
 
