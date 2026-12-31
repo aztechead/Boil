@@ -205,7 +205,13 @@ void record_bilateral_push(
 	}
 	const SimdDVec3 push_dir = -surf_normal;
 	const SimdDVec3 target_vel = body_point_velocity(hit.slot_b, hit.contact_point, bodies, frames);
-	const double rel_speed = SimdDVec3::dot(move_vel - target_vel, push_dir);
+	SimdDVec3 eff_move_vel = move_vel;
+	if (character.frame.attached && !character.frame.seated && bodies.is_alive(character.frame.ref_body)) {
+		const uint32_t rslot = bodies.slot_of(character.frame.ref_body);
+		eff_move_vel += bodies.linear_velocities()[rslot] +
+			SimdDVec3::cross(bodies.angular_velocities()[rslot], hit.contact_point - bodies.positions()[rslot]);
+	}
+	const double rel_speed = SimdDVec3::dot(eff_move_vel - target_vel, push_dir);
 	if (rel_speed > 0.0) {
 		character.hardest_impact_speed = std::max(character.hardest_impact_speed, static_cast<float>(rel_speed));
 	}
@@ -510,6 +516,9 @@ void CharacterSystem::sync_framed_characters(double dt, const BodyStore &bodies)
 			}
 			ch.position = ref_pos.translated(r_w);
 			ch.velocity = ref_rot.rotate(v_local);
+			if (!ch.up_override) {
+				ch.config.up = (ref_rot * DQuat::from_quat_f32(ch.frame.local_rot)).rotate(SimdDVec3::unit_y()).to_vec3f();
+			}
 		}
 		ch.last_ref_rot = ref_rot;
 		ch.prev_ref_lin_vel = ref_vel;

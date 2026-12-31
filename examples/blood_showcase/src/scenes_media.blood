@@ -68,7 +68,7 @@ pub fn ShowcaseState.setup_terrain_tunnel(mut s: ShowcaseState) needs { BoilC } 
         let sh = BoilHandle.invalid()
         if BoilC.shape_create_sphere(s.aux_world.handle, 0.4, mut sh) == .Ok {
             s.tunnel_ball = s.aux_world.create_body_from_shape(
-                sh, BoilWorldPos.local(0.0, 4.0, 0.0), BoilQuatd {}, vec3d(3.2, 4.4, 0.0),
+                sh, BoilWorldPos.local(0.0, 4.0, 0.0), BoilQuatd {}, vec3d(3.2, 6.2, 0.0),
                 2.0, .Dynamic, .Discrete, 0.0, 0.0, mid,
             )
         }
@@ -81,7 +81,7 @@ pub fn ShowcaseState.drop_heavy_boulder(mut s: ShowcaseState) needs { BoilC } {
     let x = match (s.boulder_drops % 3u32) {
         0u32 => 16.0,
         1u32 => 21.0,
-        _ => 12.5,
+        _ => 24.5,
     }
     s.last_impact_x = x
     let bh = s.world.create_sphere(
@@ -106,6 +106,11 @@ pub fn ShowcaseState.carve_extra_tunnel(mut s: ShowcaseState) needs { BoilC } {
         )
         s.tunnel_excavated_vol = s.tunnel_excavated_vol + extra
         s.tunnel_extra_carved = true
+        if BoilHandle.is_valid(s.tunnel_ball) {
+            let tp = s.aux_world.pose(s.tunnel_ball).position
+            let vx_aim = (1.6 - tp.local_x) * 1.4
+            let _ = s.aux_world.set_velocity(s.tunnel_ball, vec3d(vx_aim, 7.2, 0.0), vec3d(0.0, 0.0, 0.0))
+        }
     }
 }
 
@@ -124,8 +129,11 @@ pub fn ShowcaseState.sample_terrain_heights(mut s: ShowcaseState) needs { BoilC 
 
 pub fn ShowcaseState.setup_buoyancy(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 4.0)
-    // Align 3D GPU water passes with the active power profile (never waste GPU passes in BatterySaver/CpuOnly).
-    let use_water_gpu = s.enable_metal_gpu && s.profile != .BatterySaver && s.profile != .CpuOnly
+    // Static tank side walls matching rendered tank edges at x = +-16.0 m.
+    let _ = s.world.create_box(vec3f(0.25, 4.0, 8.0), BoilWorldPos.local(-16.25, 0.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.25, 4.0, 8.0), BoilWorldPos.local(16.25, 0.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    // Align 3D GPU water passes with the active power profile and Metal init readiness.
+    let use_water_gpu = s.enable_metal_gpu && s.gpu_init_ok && s.gpu_metallib_found && s.profile != .BatterySaver && s.profile != .CpuOnly
     s.water_gpu_active = use_water_gpu
     // 64x16x24 shallow+3D tank spanning x in [-16, +16] m, surface_y = 0 m
     s.water = s.world.create_water(
@@ -243,14 +251,14 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     }
     let _ = s.world.set_atmosphere_ex(atmo)
 
-    let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.14) // ~8 deg nose-up AoA
-    let gl = s.world.create_box_rot(vec3f(0.85, 0.10, 0.65), BoilWorldPos.local(-14.0, 10.0, 0.0), pitch, 2.0, .Dynamic, 0.0, 0.05, 0u32)
-    let _ = s.world.set_velocity(gl, vec3d(24.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
-    let _ = s.world.add_aero_surface(gl, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), 2.2, 6.2831853, 0.30, 0.02, 7.0)
+    let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.06) // ~3.4 deg nose-up AoA
+    let gl = s.world.create_box_rot(vec3f(0.85, 0.10, 0.65), BoilWorldPos.local(-14.0, 10.0, 0.0), pitch, 8.0, .Dynamic, 0.0, 1.5, 0u32)
+    let _ = s.world.set_velocity(gl, vec3d(20.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+    let _ = s.world.add_aero_surface(gl, vec3f(-0.008, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), 0.60, 5.2, 0.28, 0.095, 8.0)
     s.glider_handle = gl
-    s.bodies.push(SceneBody { handle: gl, kind: .Glider, half_w: 0.85, half_h: 0.10, x: -14.0, y: 10.0, z: 0.0, angle_z: 0.14, init_x: -14.0, init_y: 10.0 })
+    s.bodies.push(SceneBody { handle: gl, kind: .Glider, half_w: 0.85, half_h: 0.10, x: -14.0, y: 10.0, z: 0.0, angle_z: 0.06, init_x: -14.0, init_y: 10.0 })
 
-    let rk = s.world.create_sphere(0.32, BoilWorldPos.local(-14.0, 10.0, 2.0), vec3d(24.0, 0.0, 0.0), 2.0, .Dynamic, .Discrete)
+    let rk = s.world.create_sphere(0.32, BoilWorldPos.local(-14.0, 10.0, 2.0), vec3d(20.0, 0.0, 0.0), 2.0, .Dynamic, .Discrete)
     s.rock_handle = rk
     s.bodies.push(SceneBody { handle: rk, kind: .RockControl, half_w: 0.32, half_h: 0.32, x: -14.0, y: 10.0, z: 2.0, angle_z: 0.0, init_x: -14.0, init_y: 10.0 })
 
@@ -258,13 +266,14 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     s.glider_y = 10.0
     s.rock_x = -14.0
     s.rock_y = 10.0
-    s.glider_vx = 24.0
+    s.glider_vx = 20.0
     s.glider_vy = 0.0
     s.aero_flight_frames = 0u32
 }
 
 pub fn ShowcaseState.setup_soft_hair(mut s: ShowcaseState) needs { BoilC } {
     s.wind_enabled = true
+    let w_comp: f32 = s.wind_speed * 0.70710678
     let atmo = BoilAtmosphereDesc {
         spherical: false,
         planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
@@ -273,7 +282,7 @@ pub fn ShowcaseState.setup_soft_hair(mut s: ShowcaseState) needs { BoilC } {
         sea_level_density: 1.225,
         scale_height: 8500.0,
         vacuum_cutoff_altitude: 120000.0,
-        ambient_wind: vec3f(s.wind_speed, 0.0, s.wind_speed),
+        ambient_wind: vec3f(w_comp, 0.0, w_comp),
         enable_3d_wake_grid: false,
         wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
         wake_cell_size: 2.0,
@@ -328,6 +337,7 @@ pub fn ShowcaseState.toggle_soft_wind(mut s: ShowcaseState) needs { BoilC } {
     s.wind_enabled = !s.wind_enabled
     let dens: f64 = if s.wind_enabled { 1.225 } else { 0.0 }
     let w_val: f32 = if s.wind_enabled { s.wind_speed } else { 0.0 }
+    let w_comp: f32 = w_val * 0.70710678
     let atmo = BoilAtmosphereDesc {
         spherical: false,
         planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
@@ -336,7 +346,7 @@ pub fn ShowcaseState.toggle_soft_wind(mut s: ShowcaseState) needs { BoilC } {
         sea_level_density: dens,
         scale_height: 8500.0,
         vacuum_cutoff_altitude: 120000.0,
-        ambient_wind: vec3f(w_val, 0.0, w_val),
+        ambient_wind: vec3f(w_comp, 0.0, w_comp),
         enable_3d_wake_grid: false,
         wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
         wake_cell_size: 2.0,

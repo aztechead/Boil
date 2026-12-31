@@ -122,12 +122,25 @@ void route_terrain_impacts(
 		}
 		const terrain::CraterResult res = entry.terrain.apply_impact(routed, &core.scratch_dirty_terrain);
 		if (res.deformed) {
+			(void)entry.edit_log.record_crater(routed);
 			core.shapes.refresh_bounds(entry.shape);
 			sync_single_body_bounds(core, pending.terrain_slot);
 			core.manifold_cache.invalidate_slot(pending.terrain_slot);
+			if (entry.sdf_shape.is_valid() && entry.sdf_payload != kInvalidIndex) {
+				const float sdf_r = std::max(res.radius, routed.footprint_radius);
+				const terrain::SdfCarveResult sdf_res = entry.terrain.carve_crater_sdf_world(routed.world_point, sdf_r);
+				if (sdf_res.carved) {
+					core.shapes.refresh_bounds(entry.sdf_shape);
+					if (entry.sdf_body.is_valid()) {
+						const uint32_t sdf_slot = core.bodies.slot_of(entry.sdf_body);
+						core.manifold_cache.invalidate_slot(sdf_slot);
+						sync_single_body_bounds(core, sdf_slot);
+					}
+				}
+			}
 
-			const double rx = static_cast<double>(res.radius) + 0.5;
-			const double ry = static_cast<double>(std::max(res.depth, 1.0f)) + 1.0;
+			const double rx = static_cast<double>(std::max(res.radius, routed.footprint_radius)) * 1.55 + 4.0;
+			const double ry = static_cast<double>(std::max(res.depth, 2.0f)) + 3.0;
 			const spatial::SpaceBounds crater_bounds{
 				routed.world_point,
 				math::SimdDVec3(rx, ry, rx)};
@@ -205,6 +218,24 @@ void step_domains_and_actors(
 			if (sb.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
 			}
+		}
+		bool any_pinned_synced = false;
+		const auto motion_types = core.bodies.motion_types();
+		for (const soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+			if (sb.pins().empty()) continue;
+			for (const soft::PinConstraint &pin : sb.pins()) {
+				const uint32_t pin_slot = pin.body_handle.is_valid()
+					? core.bodies.slot_of(pin.body_handle)
+					: pin.body_slot;
+				if (pin_slot < core.bodies.size() &&
+				    motion_types[pin_slot] == static_cast<uint8_t>(matter::MotionType::Dynamic)) {
+					sync_single_body_bounds(core, pin_slot);
+					any_pinned_synced = true;
+				}
+			}
+		}
+		if (any_pinned_synced) {
+			core.broadphase.optimize();
 		}
 		const std::size_t soft_count = core.soft_bodies.size();
 		if (soft_count > 0u) {

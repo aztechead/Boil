@@ -152,8 +152,9 @@ fn draw_joints(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>
                 g_idx = g_idx + 1u32
             }
             .BridgeSpan => {
-                let fill = if s.bridge_broken { ui.Color.srgb(218u8, 72u8, 66u8, 0.95) } else { ui.Color.srgb(168u8, 128u8, 78u8, 0.95) }
-                let rim = if s.bridge_broken { ui.Color.srgb(255u8, 180u8, 160u8, 1.0) } else { ui.Color.srgb(236u8, 198u8, 142u8, 1.0) }
+                let broken = if b.init_x < 12.0 { s.bridge_l_broken } else { s.bridge_r_broken }
+                let fill = if broken { ui.Color.srgb(218u8, 72u8, 66u8, 0.95) } else { ui.Color.srgb(168u8, 128u8, 78u8, 0.95) }
+                let rim = if broken { ui.Color.srgb(255u8, 180u8, 160u8, 1.0) } else { ui.Color.srgb(236u8, 198u8, 142u8, 1.0) }
                 tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z, fill, rim)
             }
             .Anvil => {
@@ -186,9 +187,31 @@ fn draw_ragdoll(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst
         st = st + 1i64
     }
 
+    // Depth-sort 16-bone capsules back-to-front by world Z so closer limbs always draw in front!
+    let rn = s.ragdoll_poses.len()
+    let order: Vec<u64> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < rn {
+        order.push(oi)
+        oi = oi + 1u64
+    }
+    let si: u64 = 1u64
+    while si < rn {
+        let key_idx = order[si]
+        let key_z = s.ragdoll_poses[key_idx].z
+        let j = si
+        while j > 0u64 && s.ragdoll_poses[order[j - 1u64]].z > key_z {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key_idx
+        si = si + 1u64
+    }
+
     // Draw all 16-bone capsules with true 3D-projected endpoints (foreshortens cleanly along Z!)
-    let i: u64 = 0u64
-    while i < s.ragdoll_poses.len() {
+    let k: u64 = 0u64
+    while k < rn {
+        let i = order[k]
         let bp = s.ragdoll_poses[i]
         let rag_idx = (i / 16u64).to_u8()
         let fill = if bp.idx == 3u32 {
@@ -205,23 +228,23 @@ fn draw_ragdoll(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst
         let sx1 = ox + bp.x1 * scale
         let sy1 = gy - bp.y1 * scale
         tri_capsule_segment(mut out, sx0, sy0, sx1, sy1, bp.radius * scale, fill, ui.Color.srgb(235u8, 244u8, 255u8, 0.85))
-        // Small joint socket dots at capsule ends for crisp limb articulation
-        if bp.idx != 0u32 && bp.idx != 3u32 {
+        // Skip joint socket dots on pelvis/head and terminal hands/feet (6, 9, 12, 15)
+        let is_terminal = bp.idx == 6u32 || bp.idx == 9u32 || bp.idx == 12u32 || bp.idx == 15u32
+        if bp.idx != 0u32 && bp.idx != 3u32 && !is_terminal {
             tri_disc(mut out, sx0, sy0, 2.2, ui.Color.srgb(255u8, 246u8, 212u8, 0.90), 6i64)
             tri_disc(mut out, sx1, sy1, 2.2, ui.Color.srgb(255u8, 246u8, 212u8, 0.90), 6i64)
         }
-        i = i + 1u64
+        k = k + 1u64
     }
 }
 
 fn draw_vehicle(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
-    let scale_x: f32 = 24.0
-    let scale_y: f32 = 34.0
+    let scale: f32 = 28.0
     let cam_x = (s.vehicle_x - 4.0).to_f32()
     let ox = w * 0.34
     let gy = h * 0.66
 
-    // Bumpy terrain cross-section from live boil_terrain_sample_height
+    // Bumpy terrain cross-section from live boil_terrain_sample_height (1:1 isotropic scale)
     let fill = ui.Color.srgb(64u8, 78u8, 56u8, 0.95)
     let rim = ui.Color.srgb(156u8, 214u8, 122u8, 1.0)
     let n = s.vehicle_profile.len()
@@ -229,27 +252,39 @@ fn draw_vehicle(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst
     while i + 1u64 < n {
         let wx0 = -12.0 + i.to_f32()
         let wx1 = -12.0 + (i + 1u64).to_f32()
-        let sx0 = ox + (wx0 - cam_x) * scale_x
-        let sx1 = ox + (wx1 - cam_x) * scale_x
-        let sy0 = gy - s.vehicle_profile[i] * scale_y
-        let sy1 = gy - s.vehicle_profile[i + 1u64] * scale_y
+        let sx0 = ox + (wx0 - cam_x) * scale
+        let sx1 = ox + (wx1 - cam_x) * scale
+        let sy0 = gy - s.vehicle_profile[i] * scale
+        let sy1 = gy - s.vehicle_profile[i + 1u64] * scale
         tri_solid(mut out, sx0, sy0, sx1, sy1, sx1, h, fill)
         tri_solid(mut out, sx0, sy0, sx1, h, sx0, h, fill)
         tri_line(mut out, sx0, sy0, sx1, sy1, 2.4, rim)
         i = i + 1u64
     }
 
+    // Track guardrails matching physics static boxes at x = -12.4 and x = +51.4 (hw=0.4, hh=2.5, y=1.5)
+    let gr_fill = ui.Color.srgb(88u8, 104u8, 130u8, 0.92)
+    let gr_edge = ui.Color.srgb(232u8, 186u8, 96u8, 0.95)
+    let gl_x = ox + (-12.4 - cam_x) * scale
+    let gr_x = ox + (51.4 - cam_x) * scale
+    let gr_top = gy - 4.0 * scale
+    let gr_bot = gy + 1.0 * scale
+    tri_quad(mut out, gl_x - 0.4 * scale, gr_top, gl_x + 0.4 * scale, gr_bot, gr_fill)
+    tri_rect_outline(mut out, gl_x - 0.4 * scale, gr_top, gl_x + 0.4 * scale, gr_bot, 1.5, gr_edge)
+    tri_quad(mut out, gr_x - 0.4 * scale, gr_top, gr_x + 0.4 * scale, gr_bot, gr_fill)
+    tri_rect_outline(mut out, gr_x - 0.4 * scale, gr_top, gr_x + 0.4 * scale, gr_bot, 1.5, gr_edge)
+
     // Chassis + compressed suspension struts + spinning wheel spokes
-    let cx = ox + (s.vehicle_x.to_f32() - cam_x) * scale_x
-    let cy = gy - s.vehicle_y.to_f32() * scale_y
+    let cx = ox + (s.vehicle_x.to_f32() - cam_x) * scale
+    let cy = gy - s.vehicle_y.to_f32() * scale
     let ang = s.vehicle_angle
     let ca = std.f32.cos(-ang)
     let sa = std.f32.sin(-ang)
-    tri_rot_box(mut out, cx, cy, 2.0 * scale_x, 0.30 * scale_y, ang,
+    tri_rot_box(mut out, cx, cy, 2.0 * scale, 0.30 * scale, ang,
         ui.Color.srgb(228u8, 92u8, 58u8, 0.96), ui.Color.srgb(255u8, 206u8, 168u8, 1.0))
     // Cabin silhouette sitting ON TOP of chassis (local up in screen space = (+sa, -ca))
-    tri_rot_box(mut out, cx - ca * 0.2 * scale_x + sa * 0.52 * scale_y, cy - sa * 0.2 * scale_x - ca * 0.52 * scale_y,
-        0.95 * scale_x, 0.24 * scale_y, ang, ui.Color.srgb(92u8, 178u8, 240u8, 0.88), ui.Color.srgb(210u8, 242u8, 255u8, 1.0))
+    tri_rot_box(mut out, cx - ca * 0.2 * scale + sa * 0.52 * scale, cy - sa * 0.2 * scale - ca * 0.52 * scale,
+        0.95 * scale, 0.24 * scale, ang, ui.Color.srgb(92u8, 178u8, 240u8, 0.88), ui.Color.srgb(210u8, 242u8, 255u8, 1.0))
 
     // Draw front (index 0) and rear (index 2) wheels from live BoilWheelState (local_attach.y = -0.10)
     let pairs = [0u64, 2u64]
@@ -257,14 +292,14 @@ fn draw_vehicle(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst
     let pi: u64 = 0u64
     while pi < 2u64 {
         let ws = if pairs[pi] < s.vehicle_wheels.len() { s.vehicle_wheels[pairs[pi]] } else { BoilWheelState {} }
-        let att_x = cx + ca * offs_x[pi] * scale_x - sa * 0.10 * scale_y
-        let att_y = cy + sa * offs_x[pi] * scale_x + ca * 0.10 * scale_y
-        let len = if ws.suspension_len > 0.05 { ws.suspension_len } else { 0.45 }
-        let wh_x = att_x - sa * len * scale_y
-        let wh_y = att_y + ca * len * scale_y
+        let att_x = cx + ca * offs_x[pi] * scale - sa * 0.10 * scale
+        let att_y = cy + sa * offs_x[pi] * scale + ca * 0.10 * scale
+        let len = std.f32.max(0.05, ws.suspension_len)
+        let wh_x = att_x - sa * len * scale
+        let wh_y = att_y + ca * len * scale
         let strut_c = if ws.grounded { ui.Color.srgb(112u8, 255u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 186u8, 86u8, 1.0) }
         tri_line(mut out, att_x, att_y, wh_x, wh_y, 3.6, strut_c)
-        let wr = 0.38 * scale_y
+        let wr = 0.38 * scale
         tri_disc(mut out, wh_x, wh_y, wr, ui.Color.srgb(36u8, 42u8, 54u8, 1.0), 16i64)
         tri_ring(mut out, wh_x, wh_y, wr, 2.2, ui.Color.srgb(208u8, 218u8, 236u8, 1.0), 16i64)
         // Rotating wheel spoke from live spin_angle_rad
@@ -297,10 +332,10 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     let gy0 = lane_h - 32.0
     tri_quad(mut out, 0.0, gy0, w, lane_h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy0, w, gy0, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
-    tri_quad(mut out, wl0, gy0 - 5.2 * scale, wl1, gy0, wall_fill)
-    tri_rect_outline(mut out, wl0, gy0 - 5.2 * scale, wl1, gy0, 1.4, wall_edge)
-    tri_quad(mut out, wr0, gy0 - 5.2 * scale, wr1, gy0, wall_fill)
-    tri_rect_outline(mut out, wr0, gy0 - 5.2 * scale, wr1, gy0, 1.4, wall_edge)
+    tri_quad(mut out, wl0, gy0 - 6.0 * scale, wl1, gy0, wall_fill)
+    tri_rect_outline(mut out, wl0, gy0 - 6.0 * scale, wl1, gy0, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy0 - 6.0 * scale, wr1, gy0, wall_fill)
+    tri_rect_outline(mut out, wr0, gy0 - 6.0 * scale, wr1, gy0, 1.4, wall_edge)
     let st: i64 = 0i64
     while st < 4i64 {
         let sh = (st + 1i64).to_f32() * 0.25
@@ -313,16 +348,55 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     tri_capsule(mut out, ox + s.ch_stairs_state.position.local_x.to_f32() * scale, gy0 - s.ch_stairs_state.position.local_y.to_f32() * scale,
         0.6 * scale, 0.35 * scale, 0.0, ui.Color.srgb(88u8, 224u8, 168u8, 1.0), ui.Color.srgb(228u8, 255u8, 240u8, 1.0))
 
-    // Lane 1: Steep 65 deg Ramp
+    // Lane 1: Steep 65 deg Ramp (clipped cleanly at gy1 so it never protrudes below the floor)
     let gy1 = lane_h * 2.0 - 32.0
     tri_quad(mut out, 0.0, gy1, w, lane_h * 2.0, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy1, w, gy1, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
-    tri_quad(mut out, wl0, gy1 - 5.2 * scale, wl1, gy1, wall_fill)
-    tri_rect_outline(mut out, wl0, gy1 - 5.2 * scale, wl1, gy1, 1.4, wall_edge)
-    tri_quad(mut out, wr0, gy1 - 5.2 * scale, wr1, gy1, wall_fill)
-    tri_rect_outline(mut out, wr0, gy1 - 5.2 * scale, wr1, gy1, 1.4, wall_edge)
-    tri_rot_box(mut out, ox + 2.2 * scale, gy1 - 1.9 * scale, 2.6 * scale, 0.2 * scale, 1.134464,
-        ui.Color.srgb(192u8, 76u8, 76u8, 0.95), ui.Color.srgb(255u8, 168u8, 168u8, 1.0))
+    tri_quad(mut out, wl0, gy1 - 6.0 * scale, wl1, gy1, wall_fill)
+    tri_rect_outline(mut out, wl0, gy1 - 6.0 * scale, wl1, gy1, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy1 - 6.0 * scale, wr1, gy1, wall_fill)
+    tri_rect_outline(mut out, wr0, gy1 - 6.0 * scale, wr1, gy1, 1.4, wall_edge)
+    let rcx = ox + 2.2 * scale
+    let rcy = gy1 - 1.9 * scale
+    let rhw = 2.6 * scale
+    let rhh = 0.2 * scale
+    let r_c = std.f32.cos(-1.134464)
+    let r_s = std.f32.sin(-1.134464)
+    let rux = r_c * rhw; let ruy = r_s * rhw
+    let rvx = -r_s * rhh; let rvy = r_c * rhh
+    let px = [rcx - rux - rvx, rcx + rux - rvx, rcx + rux + rvx, rcx - rux + rvx]
+    let py = [rcy - ruy - rvy, rcy + ruy - rvy, rcy + ruy + rvy, rcy - ruy + rvy]
+    let clip_x: Vec<f32> = Vec.new()
+    let clip_y: Vec<f32> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let ni = (ei + 1u64) % 4u64
+        let ax = px[ei]; let ay = py[ei]
+        let bx = px[ni]; let by = py[ni]
+        let a_in = ay <= gy1
+        let b_in = by <= gy1
+        if a_in { clip_x.push(ax); clip_y.push(ay) }
+        if a_in != b_in {
+            let t = (gy1 - ay) / (by - ay)
+            clip_x.push(ax + (bx - ax) * t)
+            clip_y.push(gy1)
+        }
+        ei = ei + 1u64
+    }
+    let r_fill = ui.Color.srgb(192u8, 76u8, 76u8, 0.95)
+    let r_edge = ui.Color.srgb(255u8, 168u8, 168u8, 1.0)
+    let cn = clip_x.len()
+    let ti: u64 = 1u64
+    while ti + 1u64 < cn {
+        tri_solid(mut out, clip_x[0u64], clip_y[0u64], clip_x[ti], clip_y[ti], clip_x[ti + 1u64], clip_y[ti + 1u64], r_fill)
+        ti = ti + 1u64
+    }
+    let li: u64 = 0u64
+    while li < cn {
+        let ni = (li + 1u64) % cn
+        tri_line(mut out, clip_x[li], clip_y[li], clip_x[ni], clip_y[ni], 1.3, r_edge)
+        li = li + 1u64
+    }
     let rc = if s.ch_ramp_saw_steep { ui.Color.srgb(255u8, 108u8, 92u8, 1.0) } else { ui.Color.srgb(255u8, 198u8, 86u8, 1.0) }
     tri_capsule(mut out, ox + s.ch_ramp_state.position.local_x.to_f32() * scale, gy1 - s.ch_ramp_state.position.local_y.to_f32() * scale,
         0.6 * scale, 0.35 * scale, 0.0, rc, ui.Color.srgb(255u8, 240u8, 220u8, 1.0))
@@ -331,10 +405,10 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
     let gy2 = h - 32.0
     tri_quad(mut out, 0.0, gy2, w, h, ui.Color.srgb(24u8, 32u8, 46u8, 1.0))
     tri_line(mut out, 0.0, gy2, w, gy2, 2.0, ui.Color.srgb(96u8, 148u8, 206u8, 1.0))
-    tri_quad(mut out, wl0, gy2 - 5.2 * scale, wl1, gy2, wall_fill)
-    tri_rect_outline(mut out, wl0, gy2 - 5.2 * scale, wl1, gy2, 1.4, wall_edge)
-    tri_quad(mut out, wr0, gy2 - 5.2 * scale, wr1, gy2, wall_fill)
-    tri_rect_outline(mut out, wr0, gy2 - 5.2 * scale, wr1, gy2, 1.4, wall_edge)
+    tri_quad(mut out, wl0, gy2 - 6.0 * scale, wl1, gy2, wall_fill)
+    tri_rect_outline(mut out, wl0, gy2 - 6.0 * scale, wl1, gy2, 1.4, wall_edge)
+    tri_quad(mut out, wr0, gy2 - 6.0 * scale, wr1, gy2, wall_fill)
+    tri_rect_outline(mut out, wr0, gy2 - 6.0 * scale, wr1, gy2, 1.4, wall_edge)
     let cr_x = s.ch_crate_x.to_f32()
     let cr_y: f32 = 0.5
     let cr_ang: f32 = 0.0
@@ -354,13 +428,12 @@ fn draw_characters(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriI
 }
 
 fn draw_terrain_tunnel(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
-    // Upper 62%: Real-impact deformable heightfield (matching 1:1 Y scale for boulders & crater!)
-    let margin_x: f32 = 40.0
-    let span_x = w - margin_x * 2.0
+    // Upper 62%: Real-impact deformable heightfield (uniform 1:1 scale so boulders sit flush in craters!)
+    let scale: f32 = 22.0
+    let span_x = 31.0 * scale
+    let margin_x = (w - span_x) * 0.5
     let base_y = h * 0.49
     let split_y = h * 0.62
-    let scale_x = span_x / 31.0
-    let scale_y: f32 = 22.0
 
     tri_line(mut out, margin_x, base_y, margin_x + span_x, base_y, 1.0, ui.Color.srgb(96u8, 118u8, 152u8, 0.6))
     let fill = ui.Color.srgb(104u8, 72u8, 48u8, 0.95)
@@ -368,10 +441,10 @@ fn draw_terrain_tunnel(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.
     let n = s.terrain_profile.len()
     let i: u64 = 0u64
     while i + 1u64 < n {
-        let x0 = margin_x + i.to_f32() * scale_x
-        let x1 = margin_x + (i + 1u64).to_f32() * scale_x
-        let y0 = base_y - s.terrain_profile[i] * scale_y
-        let y1 = base_y - s.terrain_profile[i + 1u64] * scale_y
+        let x0 = margin_x + i.to_f32() * scale
+        let x1 = margin_x + (i + 1u64).to_f32() * scale
+        let y0 = base_y - s.terrain_profile[i] * scale
+        let y1 = base_y - s.terrain_profile[i + 1u64] * scale
         tri_solid(mut out, x0, y0, x1, y1, x1, split_y, fill)
         tri_solid(mut out, x0, y0, x1, split_y, x0, split_y, fill)
         tri_line(mut out, x0, y0, x1, y1, 2.4, rim)
@@ -381,10 +454,10 @@ fn draw_terrain_tunnel(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
-        let sx = margin_x + b.x.to_f32() * scale_x
-        let sy = base_y - b.y.to_f32() * scale_y
-        tri_disc(mut out, sx, sy, b.half_w * scale_y, ui.Color.srgb(156u8, 162u8, 176u8, 1.0), 14i64)
-        tri_ring(mut out, sx, sy, b.half_w * scale_y, 1.6, ui.Color.srgb(232u8, 238u8, 248u8, 1.0), 14i64)
+        let sx = margin_x + b.x.to_f32() * scale
+        let sy = base_y - b.y.to_f32() * scale
+        tri_disc(mut out, sx, sy, b.half_w * scale, ui.Color.srgb(156u8, 162u8, 176u8, 1.0), 14i64)
+        tri_ring(mut out, sx, sy, b.half_w * scale, 1.6, ui.Color.srgb(232u8, 238u8, 248u8, 1.0), 14i64)
         bi = bi + 1u64
     }
 
@@ -394,11 +467,20 @@ fn draw_terrain_tunnel(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.
     let tx = w * 0.5
     let ty = split_y + (h - split_y) * 0.58
     let ts: f32 = 34.0
-    // Main carved horizontal SDF bore (-6..+6, y=4, r=1.6)
-    tri_capsule(mut out, tx, ty, 6.0 * ts, 1.6 * ts, 1.5707963, ui.Color.srgb(10u8, 14u8, 22u8, 1.0), ui.Color.srgb(142u8, 210u8, 255u8, 0.9))
+    // Main carved horizontal SDF bore (-6..+6, y=4, r=1.6) + optional [T] branch bore
+    let bore_bg = ui.Color.srgb(10u8, 14u8, 22u8, 1.0)
+    let bore_rim = ui.Color.srgb(142u8, 210u8, 255u8, 0.9)
     if s.tunnel_extra_carved {
-        tri_line(mut out, tx, ty, tx + 3.5 * ts, ty - 2.2 * ts, 2.7 * ts, ui.Color.srgb(10u8, 14u8, 22u8, 1.0))
-        tri_disc(mut out, tx + 3.5 * ts, ty - 2.2 * ts, 1.35 * ts, ui.Color.srgb(10u8, 14u8, 22u8, 1.0), 12i64)
+        let bx1 = tx + 3.5 * ts
+        let by1 = ty - 2.2 * ts
+        let br = 1.35 * ts
+        // Outer rims first, then dark interiors so Y-junction merges cleanly with a continuous cyan outline
+        tri_capsule_segment(mut out, tx, ty, bx1, by1, br, bore_rim, bore_rim)
+        tri_capsule_segment(mut out, tx - 6.0 * ts, ty, tx + 6.0 * ts, ty, 1.6 * ts, bore_rim, bore_rim)
+        tri_capsule_segment(mut out, tx, ty, bx1, by1, br - 1.25, bore_bg, bore_bg)
+        tri_capsule_segment(mut out, tx - 6.0 * ts, ty, tx + 6.0 * ts, ty, 1.6 * ts - 1.25, bore_bg, bore_bg)
+    } else {
+        tri_capsule(mut out, tx, ty, 6.0 * ts, 1.6 * ts, 1.5707963, bore_bg, bore_rim)
     }
     let bx = tx + s.tunnel_ball_x.to_f32() * ts
     let by = ty - (s.tunnel_ball_y.to_f32() - 4.0) * ts
@@ -409,11 +491,10 @@ fn draw_terrain_tunnel(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.
 fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     let ox = w * 0.5
     let wy = h * 0.50
-    let scale_x: f32 = (w - 90.0) / 31.0
-    let scale_y: f32 = 42.0
-    let left = ox - 15.5 * scale_x
-    let right = ox + 15.5 * scale_x
-    let floor_y = wy + 4.0 * scale_y
+    let scale: f32 = (w - 90.0) / 32.0
+    let left = ox - 16.0 * scale
+    let right = ox + 16.0 * scale
+    let floor_y = wy + 4.0 * scale
 
     // Real 64-sample shallow-water surface fill (ZERO fake sine waves!)
     let n = s.water_surface.len()
@@ -421,10 +502,10 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
     while i + 1u64 < n {
         let wx0 = -15.5 + i.to_f32() * (31.0 / 63.0)
         let wx1 = -15.5 + (i + 1u64).to_f32() * (31.0 / 63.0)
-        let sx0 = ox + wx0 * scale_x
-        let sx1 = ox + wx1 * scale_x
-        let sy0 = wy - s.water_surface[i] * scale_y
-        let sy1 = wy - s.water_surface[i + 1u64] * scale_y
+        let sx0 = ox + wx0 * scale
+        let sx1 = ox + wx1 * scale
+        let sy0 = wy - s.water_surface[i] * scale
+        let sy1 = wy - s.water_surface[i + 1u64] * scale
         let top = ui.Color.srgb(36u8, 138u8, 224u8, 0.62)
         let bot = ui.Color.srgb(12u8, 46u8, 96u8, 0.85)
         tri_grad(mut out, sx0, sy0, sx1, sy1, sx1, floor_y, top, top, bot)
@@ -433,25 +514,25 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
         i = i + 1u64
     }
 
-    // Tank walls & floor
+    // Tank walls & floor at exact physical bounds x = +/-16.0, y = -4.0
     let wc = ui.Color.srgb(112u8, 148u8, 198u8, 0.95)
     tri_line(mut out, left, wy - 96.0, left, floor_y, 2.5, wc)
     tri_line(mut out, right, wy - 96.0, right, floor_y, 2.5, wc)
     tri_line(mut out, left, floor_y, right, floor_y, 2.5, wc)
 
     // Initial target boat X reference tick
-    let tx0 = ox + s.boat_target_init_x.to_f32() * scale_x
+    let tx0 = ox + s.boat_target_init_x.to_f32() * scale
     tri_line(mut out, tx0, wy - 50.0, tx0, wy + 18.0, 1.4, ui.Color.srgb(255u8, 232u8, 128u8, 0.5))
 
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
-        let sx = ox + b.x.to_f32() * scale_x
-        let sy = wy - b.y.to_f32() * scale_y
+        let sx = ox + b.x.to_f32() * scale
+        let sy = wy - b.y.to_f32() * scale
         match b.kind {
-            .BoatWood => tri_rot_box(mut out, sx, sy, b.half_w * scale_x, b.half_h * scale_y, b.angle_z,
+            .BoatWood => tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
                 ui.Color.srgb(212u8, 148u8, 72u8, 0.98), ui.Color.srgb(255u8, 218u8, 152u8, 1.0)),
-            .BoatTarget => tri_rot_box(mut out, sx, sy, b.half_w * scale_x, b.half_h * scale_y, b.angle_z,
+            .BoatTarget => tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
                 ui.Color.srgb(96u8, 224u8, 168u8, 0.98), ui.Color.srgb(212u8, 255u8, 236u8, 1.0)),
             .Motorboat => {
                 let tn = s.motorboat_trail.len()
@@ -460,14 +541,14 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
                     let tf = (ti + 1u64).to_f32() / tn.to_f32()
                     let p0 = s.motorboat_trail[ti]
                     let p1 = s.motorboat_trail[ti + 1u64]
-                    tri_line(mut out, ox + p0.x * scale_x, wy - p0.y * scale_y, ox + p1.x * scale_x, wy - p1.y * scale_y,
+                    tri_line(mut out, ox + p0.x * scale, wy - p0.y * scale, ox + p1.x * scale, wy - p1.y * scale,
                         1.5 + tf * 4.5, ui.Color.srgb(255u8, 184u8, 112u8, tf * 0.55))
                     ti = ti + 1u64
                 }
-                tri_rot_box(mut out, sx, sy, b.half_w * scale_x, b.half_h * scale_y, b.angle_z,
+                tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
                     ui.Color.srgb(242u8, 92u8, 62u8, 0.98), ui.Color.srgb(255u8, 212u8, 180u8, 1.0))
             }
-            .SteelBlock => tri_rot_box(mut out, sx, sy, b.half_w * scale_x, b.half_h * scale_y, b.angle_z,
+            .SteelBlock => tri_rot_box(mut out, sx, sy, b.half_w * scale, b.half_h * scale, b.angle_z,
                 ui.Color.srgb(108u8, 122u8, 148u8, 0.98), ui.Color.srgb(206u8, 220u8, 240u8, 1.0)),
             _ => {}
         }
@@ -478,19 +559,22 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
 fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     let sx_scale: f32 = 16.0
     let sy_scale: f32 = 16.0
-    // Gently track glider X so it remains cleanly framed across the flight range.
-    let cam_x: f32 = if s.glider_x.to_f32() - 6.0 > -2.0 { s.glider_x.to_f32() - 6.0 } else { -2.0 }
+    // Smoothly track glider X everywhere across the flight range.
+    let cam_x: f32 = s.glider_x.to_f32() - 6.0
     let ox = w * 0.36
     let gy = h - 72.0
 
-    // Live wind tunnel streamlines blowing left (-wind_speed)
-    let shift = ((s.frame.to_f32() * s.wind_speed * 0.4 + cam_x * sx_scale) % 110.0)
+    // Live wind tunnel streamlines blowing left (-wind_speed) with positive-wrapped modulo
+    let raw_shift = s.frame.to_f32() * s.wind_speed * 0.4 + cam_x * sx_scale
+    let shift = ((raw_shift % 110.0) + 110.0) % 110.0
+    let period = w + 110.0
     let row: i64 = 0i64
     while row < 8i64 {
         let ly = 48.0 + row.to_f32() * ((gy - 80.0) / 7.0)
         let col: i64 = 0i64
         while col < 10i64 {
-            let lx = w - ((col.to_f32() * 110.0 + shift) % (w + 110.0)) + 20.0
+            let lx_mod = (((col.to_f32() * 110.0 + shift) % period) + period) % period
+            let lx = w - lx_mod + 20.0
             tri_line(mut out, lx, ly, lx + 42.0, ly, 1.2, ui.Color.srgb(88u8, 178u8, 248u8, 0.25))
             col = col + 1i64
         }
@@ -550,8 +634,25 @@ fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     // Exact 1:1 physical dimensions for glider (0.85 x 0.10) and rock (r = 0.32)
     tri_rot_box(mut out, gx, gy_p, g_hw * sx_scale, g_hh * sy_scale, g_ang,
         ui.Color.srgb(88u8, 224u8, 255u8, 1.0), ui.Color.srgb(228u8, 250u8, 255u8, 1.0))
+    let speed = std.f64.sqrt(s.glider_vx * s.glider_vx + s.glider_vy * s.glider_vy).to_f32()
+    let lift_raw = speed * 1.4
+    let lift_len = if lift_raw < 8.0 { 8.0 } else if lift_raw > 40.0 { 40.0 } else { lift_raw }
     let la = g_ang + 1.5707963
-    tri_line(mut out, gx, gy_p, gx + std.f32.cos(la) * 34.0, gy_p - std.f32.sin(la) * 34.0, 2.0, ui.Color.srgb(112u8, 255u8, 168u8, 0.9))
+    let lx_dir = std.f32.cos(la)
+    let ly_dir = -std.f32.sin(la)
+    let tip_x = gx + lx_dir * lift_len
+    let tip_y = gy_p + ly_dir * lift_len
+    let lift_c = ui.Color.srgb(112u8, 255u8, 168u8, 0.92)
+    tri_line(mut out, gx, gy_p, tip_x, tip_y, 2.2, lift_c)
+    let px_dir = -ly_dir
+    let py_dir = lx_dir
+    tri_solid(
+        mut out,
+        tip_x + lx_dir * 2.0, tip_y + ly_dir * 2.0,
+        tip_x - lx_dir * 8.0 + px_dir * 4.5, tip_y - ly_dir * 8.0 + py_dir * 4.5,
+        tip_x - lx_dir * 8.0 - px_dir * 4.5, tip_y - ly_dir * 8.0 - py_dir * 4.5,
+        lift_c,
+    )
     tri_disc(mut out, rx, ry_p, r_rad * sy_scale, ui.Color.srgb(255u8, 108u8, 86u8, 1.0), 12i64)
     tri_ring(mut out, rx, ry_p, r_rad * sy_scale, 1.4, ui.Color.srgb(255u8, 224u8, 210u8, 0.95), 12i64)
 }
@@ -591,22 +692,70 @@ fn draw_cloth_mesh(verts: [BoilVec3f], nx: u32, nz: u32, ox: f32, oy: f32, scale
     }
 }
 
+fn soft_face(mut out: Vec<ui.engine.TriInst>, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32, fill: ui.Color, edge: ui.Color) {
+    tri_solid(mut out, ax, ay, bx, by, cx, cy, fill)
+    tri_solid(mut out, ax, ay, cx, cy, dx, dy, fill)
+    tri_line(mut out, ax, ay, bx, by, 1.2, edge)
+    tri_line(mut out, bx, by, cx, cy, 1.2, edge)
+    tri_line(mut out, cx, cy, dx, dy, 1.2, edge)
+    tri_line(mut out, dx, dy, ax, ay, 1.2, edge)
+}
+
+fn draw_soft_box_3d(mut out: Vec<ui.engine.TriInst>, ox: f32, oy: f32, scale: f32, bx: f32, by: f32, bz: f32, hw: f32, hh: f32, hd: f32, ang_z: f32) {
+    let c = std.f32.cos(ang_z)
+    let sn = std.f32.sin(ang_z)
+    let ux = c * hw; let uy = sn * hw
+    let vx = -sn * hh; let vy = c * hh
+
+    let f0x = soft_proj_x(ox, scale, bx - ux - vx, bz + hd); let f0y = soft_proj_y(oy, scale, by - uy - vy, bz + hd)
+    let f1x = soft_proj_x(ox, scale, bx + ux - vx, bz + hd); let f1y = soft_proj_y(oy, scale, by + uy - vy, bz + hd)
+    let f2x = soft_proj_x(ox, scale, bx + ux + vx, bz + hd); let f2y = soft_proj_y(oy, scale, by + uy + vy, bz + hd)
+    let f3x = soft_proj_x(ox, scale, bx - ux + vx, bz + hd); let f3y = soft_proj_y(oy, scale, by - uy + vy, bz + hd)
+    let b0x = soft_proj_x(ox, scale, bx - ux - vx, bz - hd); let b0y = soft_proj_y(oy, scale, by - uy - vy, bz - hd)
+    let b1x = soft_proj_x(ox, scale, bx + ux - vx, bz - hd); let b1y = soft_proj_y(oy, scale, by + uy - vy, bz - hd)
+    let b2x = soft_proj_x(ox, scale, bx + ux + vx, bz - hd); let b2y = soft_proj_y(oy, scale, by + uy + vy, bz - hd)
+    let b3x = soft_proj_x(ox, scale, bx - ux + vx, bz - hd); let b3y = soft_proj_y(oy, scale, by - uy + vy, bz - hd)
+
+    let edge = ui.Color.srgb(255u8, 240u8, 196u8, 0.95)
+    // Eye direction for oblique soft_proj (x + 0.30z, y - 0.18z) is (-0.30, +0.18, +1.0)
+    let dot_nx = -0.30 * c + 0.18 * sn
+    let dot_ny = 0.30 * sn + 0.18 * c
+    if dot_nx > 0.0 {
+        soft_face(mut out, f1x, f1y, b1x, b1y, b2x, b2y, f2x, f2y, ui.Color.srgb(204u8, 146u8, 46u8, 1.0), edge)
+    } else {
+        soft_face(mut out, b0x, b0y, f0x, f0y, f3x, f3y, b3x, b3y, ui.Color.srgb(222u8, 162u8, 54u8, 1.0), edge)
+    }
+    if dot_ny > 0.0 {
+        soft_face(mut out, f3x, f3y, f2x, f2y, b2x, b2y, b3x, b3y, ui.Color.srgb(255u8, 224u8, 128u8, 1.0), edge)
+    } else {
+        soft_face(mut out, b0x, b0y, b1x, b1y, f1x, f1y, f0x, f0y, ui.Color.srgb(148u8, 102u8, 34u8, 1.0), edge)
+    }
+    soft_face(mut out, f0x, f0y, f1x, f1y, f2x, f2y, f3x, f3y, ui.Color.srgb(252u8, 194u8, 70u8, 1.0), edge)
+}
+
 fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
     let scale: f32 = 58.0
     let oy = h * 0.25
     let span_x = (s.cloth_nx - 1u32).to_f32() * 0.36
     let half_span = span_x * 0.5
 
-    // Left: Vertical billowing banner cloth + top crossbar (unified 3D projection)
+    // Left: Vertical billowing banner cloth + top crossbar + 2 corner hangers (unified 3D projection)
     let lx = w * 0.20 - half_span * scale
     let bar_x0 = soft_proj_x(lx, scale, -0.18, 0.0)
     let bar_x1 = soft_proj_x(lx, scale, span_x + 0.18, 0.0)
     let bar_y = soft_proj_y(oy, scale, 0.10, 0.0)
+    let top_l_x = soft_proj_x(lx, scale, 0.0, 0.0)
+    let top_l_y = soft_proj_y(oy, scale, 0.0, 0.0)
+    let top_r_x = soft_proj_x(lx, scale, span_x, 0.0)
+    let top_r_y = soft_proj_y(oy, scale, 0.0, 0.0)
+    let hanger_c = ui.Color.srgb(192u8, 212u8, 240u8, 0.90)
+    tri_line(mut out, top_l_x, bar_y, top_l_x, top_l_y, 2.0, hanger_c)
+    tri_line(mut out, top_r_x, bar_y, top_r_x, top_r_y, 2.0, hanger_c)
     tri_line(mut out, bar_x0, bar_y, bar_x1, bar_y, 3.0, ui.Color.srgb(156u8, 178u8, 212u8, 0.85))
     draw_cloth_mesh(s.cloth_v_verts.view_of(), s.cloth_nx, s.cloth_nz, lx, oy, scale,
         ui.Color.srgb(72u8, 178u8, 255u8, 0.90), ui.Color.srgb(38u8, 112u8, 198u8, 0.90), mut out)
 
-    // Center: Horizontal canopy cloth + pin tether + hanging payload (payload hangs BELOW canopy -> draw payload first!)
+    // Center: Horizontal canopy cloth + pin tether + hanging 3D shaded payload (drawn beneath canopy)
     let cx = w * 0.50 - half_span * scale
     let cy = oy + 18.0
     let cvi = ((s.cloth_nz / 2u32) * s.cloth_nx + (s.cloth_nx / 2u32)).to_u64()
@@ -614,10 +763,7 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
         if b.kind == .ClothPayload {
-            let px = soft_proj_x(cx, scale, b.x.to_f32(), b.z.to_f32())
-            let py = soft_proj_y(cy, scale, b.y.to_f32() - 3.8, b.z.to_f32())
-            tri_rot_box(mut out, px, py, b.half_w * scale, b.half_h * scale, b.angle_z,
-                ui.Color.srgb(255u8, 196u8, 72u8, 1.0), ui.Color.srgb(255u8, 240u8, 196u8, 1.0))
+            draw_soft_box_3d(mut out, cx, cy, scale, b.x.to_f32(), b.y.to_f32() - 3.8, b.z.to_f32(), b.half_w, b.half_h, b.half_w, b.angle_z)
         }
         bi = bi + 1u64
     }
@@ -630,16 +776,12 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
         tri_disc(mut out, vx, vy, 3.6, ui.Color.srgb(255u8, 236u8, 148u8, 1.0), 8i64)
     }
 
-    // Right: Head collider + 12x10 billowing strand hair (exact same unified 3D projection!)
+    // Right: Head collider + 12x10 billowing strand hair depth-sorted around head Z = 0
     let hx = w * 0.78
     let hy = oy + 36.0
-    let head_x = soft_proj_x(hx, scale, 0.0, 0.0)
-    let head_y = soft_proj_y(hy, scale, -0.45, 0.0)
-    tri_disc(mut out, head_x, head_y, 0.40 * scale, ui.Color.srgb(72u8, 82u8, 104u8, 0.95), 18i64)
-    tri_ring(mut out, head_x, head_y, 0.40 * scale, 1.8, ui.Color.srgb(188u8, 206u8, 232u8, 0.9), 18i64)
-    let st: u32 = 0u32
-    while st < s.hair_strands {
-        let base = st * s.hair_v_per_strand
+    let st_b: u32 = 0u32
+    while st_b < s.hair_strands {
+        let base = st_b * s.hair_v_per_strand
         let v: u32 = 0u32
         while v + 1u32 < s.hair_v_per_strand {
             let i0 = (base + v).to_u64()
@@ -647,15 +789,43 @@ fn draw_soft_hair(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIn
             if i1 < s.hair_verts.len() {
                 let p0 = s.hair_verts[i0]
                 let p1 = s.hair_verts[i1]
-                let x0 = soft_proj_x(hx, scale, p0.x, p0.z)
-                let y0 = soft_proj_y(hy, scale, p0.y, p0.z)
-                let x1 = soft_proj_x(hx, scale, p1.x, p1.z)
-                let y1 = soft_proj_y(hy, scale, p1.y, p1.z)
-                tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(246u8, 188u8, 92u8, 0.95))
+                if p0.z + p1.z < 0.0 {
+                    let x0 = soft_proj_x(hx, scale, p0.x, p0.z)
+                    let y0 = soft_proj_y(hy, scale, p0.y, p0.z)
+                    let x1 = soft_proj_x(hx, scale, p1.x, p1.z)
+                    let y1 = soft_proj_y(hy, scale, p1.y, p1.z)
+                    tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(198u8, 144u8, 66u8, 0.92))
+                }
             }
             v = v + 1u32
         }
-        st = st + 1u32
+        st_b = st_b + 1u32
+    }
+    let head_x = soft_proj_x(hx, scale, 0.0, 0.0)
+    let head_y = soft_proj_y(hy, scale, -0.45, 0.0)
+    tri_disc(mut out, head_x, head_y, 0.40 * scale, ui.Color.srgb(72u8, 82u8, 104u8, 0.95), 18i64)
+    tri_ring(mut out, head_x, head_y, 0.40 * scale, 1.8, ui.Color.srgb(188u8, 206u8, 232u8, 0.9), 18i64)
+    let st_f: u32 = 0u32
+    while st_f < s.hair_strands {
+        let base = st_f * s.hair_v_per_strand
+        let v: u32 = 0u32
+        while v + 1u32 < s.hair_v_per_strand {
+            let i0 = (base + v).to_u64()
+            let i1 = (base + v + 1u32).to_u64()
+            if i1 < s.hair_verts.len() {
+                let p0 = s.hair_verts[i0]
+                let p1 = s.hair_verts[i1]
+                if p0.z + p1.z >= 0.0 {
+                    let x0 = soft_proj_x(hx, scale, p0.x, p0.z)
+                    let y0 = soft_proj_y(hy, scale, p0.y, p0.z)
+                    let x1 = soft_proj_x(hx, scale, p1.x, p1.z)
+                    let y1 = soft_proj_y(hy, scale, p1.y, p1.z)
+                    tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(246u8, 188u8, 92u8, 0.95))
+                }
+            }
+            v = v + 1u32
+        }
+        st_f = st_f + 1u32
     }
 }
 
@@ -710,16 +880,16 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     tri_rect_outline(mut out, ix0, iy0, ix1, iy1, 1.6, ui.Color.srgb(72u8, 196u8, 255u8, 0.92))
     tri_quad(mut out, ix0, iy0, ix1, iy0 + 18.0, ui.Color.srgb(20u8, 38u8, 62u8, 0.92))
     tri_line(mut out, ix0, iy0 + 18.0, ix1, iy0 + 18.0, 1.0, ui.Color.srgb(72u8, 196u8, 255u8, 0.65))
-    // Top-left status bar pill inside inset header reflecting current polarity (+Y cyan / -Y magenta)
-    let hdr_c = if s.dzhan_stem_y_sign >= 0i32 { ui.Color.srgb(72u8, 232u8, 255u8, 1.0) } else { ui.Color.srgb(255u8, 86u8, 214u8, 1.0) }
+    // Top-left status bar pill inside inset header reflecting current polarity (sy >= 0 cyan / sy < 0 magenta)
+    let (sx, sy, sz) = s.dzhan_stem_dir
+    let (bx, by, bz) = s.dzhan_bar_dir
+    let hdr_c = if sy >= 0.0 { ui.Color.srgb(72u8, 232u8, 255u8, 1.0) } else { ui.Color.srgb(255u8, 86u8, 214u8, 1.0) }
     tri_disc(mut out, ix0 + 12.0, iy0 + 9.0, 4.2, hdr_c, 10i64)
 
     // 3D-projected rotating T-handle from live Boil quaternion axes
     let tcx = ix0 + iw * 0.31
     let tcy = iy0 + 18.0 + (ih - 22.0) * 0.50
     let tscale = if ih < 260.0 { 52.0 } else { 62.0 }
-    let (sx, sy, sz) = s.dzhan_stem_dir
-    let (bx, by, bz) = s.dzhan_bar_dir
 
     // Reference sweep sphere & conserved angular momentum vector +Y guide
     tri_ring(mut out, tcx, tcy, tscale * 1.12, 1.0, ui.Color.srgb(52u8, 76u8, 112u8, 0.65), 28i64)
@@ -735,17 +905,20 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     let (spx, spy, spz) = dzhan_proj(sx * 1.06, sy * 1.06, sz * 1.06, tcx, tcy, tscale)
     let (snx, sny, snz) = dzhan_proj(-sx * 0.38, -sy * 0.38, -sz * 0.38, tcx, tcy, tscale)
 
-    let draw_crossbar = true
-    if spz < 0.0 && draw_crossbar {
-        // Stem is behind origin: draw stem first so crossbar sits in front.
-        tri_line(mut out, snx, sny, spx, spy, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
-        tri_line(mut out, snx, sny, spx, spy, 4.8, ui.Color.srgb(196u8, 224u8, 248u8, 0.98))
+    // Back stem halves (behind crossbar based on each half's own Z depth)
+    if snz < 0.0 {
+        tri_line(mut out, ox, oy, snx, sny, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
+        tri_line(mut out, ox, oy, snx, sny, 4.8, ui.Color.srgb(196u8, 224u8, 248u8, 0.98))
+        tri_disc(mut out, snx, sny, 5.4 + snz * 1.0, ui.Color.srgb(255u8, 82u8, 208u8, 0.96), 12i64)
+        tri_ring(mut out, snx, sny, 5.4 + snz * 1.0, 1.3, ui.Color.srgb(255u8, 206u8, 246u8, 0.9), 12i64)
+    }
+    if spz < 0.0 {
+        tri_line(mut out, ox, oy, spx, spy, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
+        tri_line(mut out, ox, oy, spx, spy, 4.8, ui.Color.srgb(196u8, 224u8, 248u8, 0.98))
         let tip_r = 8.6 + spz * 1.8
         tri_disc(mut out, spx, spy, tip_r + 3.8, ui.Color.srgb(255u8, 198u8, 72u8, 0.36), 14i64)
         tri_disc(mut out, spx, spy, tip_r, ui.Color.srgb(72u8, 238u8, 255u8, 1.0), 14i64)
         tri_ring(mut out, spx, spy, tip_r, 1.8, ui.Color.srgb(255u8, 218u8, 108u8, 1.0), 14i64)
-        tri_disc(mut out, snx, sny, 5.4 + snz * 1.0, ui.Color.srgb(255u8, 82u8, 208u8, 0.96), 12i64)
-        tri_ring(mut out, snx, sny, 5.4 + snz * 1.0, 1.3, ui.Color.srgb(255u8, 206u8, 246u8, 0.9), 12i64)
     }
 
     // Metallic crossbar along rotated +/-X with magenta end caps
@@ -760,16 +933,20 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     tri_disc(mut out, bpx, bpy, r_bp, ui.Color.srgb(238u8, 76u8, 204u8, 1.0), 12i64)
     tri_ring(mut out, bpx, bpy, r_bp, 1.2, ui.Color.srgb(255u8, 198u8, 244u8, 0.9), 12i64)
 
+    // Front stem halves (in front of crossbar based on each half's own Z depth)
+    if snz >= 0.0 {
+        tri_line(mut out, ox, oy, snx, sny, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
+        tri_line(mut out, ox, oy, snx, sny, 4.8, ui.Color.srgb(206u8, 232u8, 255u8, 1.0))
+        tri_disc(mut out, snx, sny, 5.4 + snz * 1.0, ui.Color.srgb(255u8, 82u8, 208u8, 0.96), 12i64)
+        tri_ring(mut out, snx, sny, 5.4 + snz * 1.0, 1.3, ui.Color.srgb(255u8, 206u8, 246u8, 0.9), 12i64)
+    }
     if spz >= 0.0 {
-        // Stem is in front of origin: draw stem over crossbar.
-        tri_line(mut out, snx, sny, spx, spy, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
-        tri_line(mut out, snx, sny, spx, spy, 4.8, ui.Color.srgb(206u8, 232u8, 255u8, 1.0))
+        tri_line(mut out, ox, oy, spx, spy, 8.2, ui.Color.srgb(38u8, 52u8, 72u8, 0.95))
+        tri_line(mut out, ox, oy, spx, spy, 4.8, ui.Color.srgb(206u8, 232u8, 255u8, 1.0))
         let tip_r = 8.8 + spz * 1.8
         tri_disc(mut out, spx, spy, tip_r + 4.2, ui.Color.srgb(255u8, 198u8, 72u8, 0.42), 14i64)
         tri_disc(mut out, spx, spy, tip_r, ui.Color.srgb(72u8, 242u8, 255u8, 1.0), 14i64)
         tri_ring(mut out, spx, spy, tip_r, 1.8, ui.Color.srgb(255u8, 224u8, 118u8, 1.0), 14i64)
-        tri_disc(mut out, snx, sny, 5.4 + snz * 1.0, ui.Color.srgb(255u8, 82u8, 208u8, 0.96), 12i64)
-        tri_ring(mut out, snx, sny, 5.4 + snz * 1.0, 1.3, ui.Color.srgb(255u8, 206u8, 246u8, 0.9), 12i64)
     }
     tri_disc(mut out, ox, oy, 3.6, ui.Color.srgb(255u8, 236u8, 178u8, 1.0), 10i64)
 
@@ -859,18 +1036,75 @@ fn draw_space_orbit(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     let pry = gy1 - (s.air_probe.density.to_f64() / 1.3).to_f32() * gh
     tri_disc(mut out, prx, pry, 7.0, ui.Color.srgb(255u8, 196u8, 72u8, 1.0), 12i64)
 
-    // Lower right: 10^15 m interstellar laser + 2-body ship
+    // Lower right: 10^15 m interstellar laser + 2-body ship (live separation from s.bodies)
     let by = h * 0.77
     let bx0 = w * 0.54
     let bx1 = w - 58.0
+    let pod_a_x: f64 = 1.0e15
+    let pod_a_y: f64 = 0.0
+    let pod_b_x: f64 = 1.0e15 + 8.0
+    let pod_b_y: f64 = 0.0
+    let pod_b_ang: f32 = 0.0
+    let found_a = false
+    let found_b = false
+    let si: u64 = 0u64
+    while si < s.bodies.len() {
+        let sb = s.bodies[si]
+        if sb.kind == .ShipPod {
+            if !found_a {
+                pod_a_x = sb.x
+                pod_a_y = sb.y
+                found_a = true
+            } else if !found_b {
+                pod_b_x = sb.x
+                pod_b_y = sb.y
+                pod_b_ang = sb.angle_z
+                found_b = true
+            }
+        }
+        si = si + 1u64
+    }
+    let pod_sc: f32 = 3.5
+    let pa_x = bx1 - 16.0
+    let pa_y = by
+    let rel_x = (pod_b_x - pod_a_x).to_f32()
+    let rel_y = (pod_b_y - pod_a_y).to_f32()
+    let pb_x = pa_x + rel_x * pod_sc
+    let pb_y = pa_y - rel_y * pod_sc
+    let cap_hh = 2.2 * pod_sc
+    let cap_top_r = 2.0 * pod_sc
+    let cap_bot_r = 3.2 * pod_sc
+    let cap_mid_r = (cap_top_r + cap_bot_r) * 0.5
+
+    // Laser emitter & beam (stops cleanly at pod_a on hit, shoots straight past in red on miss)
     tri_disc(mut out, bx0, by, 8.0, ui.Color.srgb(72u8, 186u8, 255u8, 1.0), 10i64)
     let beam_w = 2.5 + (s.ray_pulse.to_f32() / 45.0) * 3.5
-    let beam_c = if s.last_ray.hit { ui.Color.srgb(96u8, 255u8, 168u8, 0.95) } else { ui.Color.srgb(255u8, 86u8, 86u8, 0.9) }
-    tri_line(mut out, bx0 + 8.0, by, bx1 - 24.0, by, beam_w, beam_c)
-    // 2-body constrained relativistic ship silhouette at cell_x = 244,140,625,000
-    tri_rot_box(mut out, bx1 - 16.0, by, 12.0, 9.0, 0.0, ui.Color.srgb(198u8, 108u8, 255u8, 0.95), ui.Color.srgb(244u8, 214u8, 255u8, 1.0))
-    tri_rot_box(mut out, bx1 + 12.0, by, 10.0, 8.0, 0.0, ui.Color.srgb(122u8, 186u8, 255u8, 0.95), ui.Color.srgb(228u8, 244u8, 255u8, 1.0))
-    tri_line(mut out, bx1 - 4.0, by, bx1 + 2.0, by, 3.0, ui.Color.srgb(255u8, 232u8, 152u8, 1.0))
+    if s.last_ray.hit {
+        let hit_x = pa_x - cap_mid_r
+        tri_line(mut out, bx0 + 8.0, by, hit_x, by, beam_w, ui.Color.srgb(96u8, 255u8, 168u8, 0.95))
+        tri_disc(mut out, hit_x, by, 4.5 + (s.ray_pulse.to_f32() / 45.0) * 3.0, ui.Color.srgb(192u8, 255u8, 224u8, 0.95), 10i64)
+    } else {
+        tri_line(mut out, bx0 + 8.0, by, w - 14.0, by, beam_w, ui.Color.srgb(255u8, 86u8, 86u8, 0.92))
+    }
+
+    // Tether strut joining pod_a and pod_b
+    tri_line(mut out, pa_x + cap_mid_r * 0.7, pa_y, pb_x - 2.5 * pod_sc, pb_y, 3.0, ui.Color.srgb(255u8, 232u8, 152u8, 1.0))
+
+    // pod_a: tapered capsule silhouette (wide bottom r=3.2, tapered nose r=2.0, half_height=2.2)
+    let pa_fill = ui.Color.srgb(198u8, 108u8, 255u8, 0.95)
+    let pa_rim = ui.Color.srgb(244u8, 214u8, 255u8, 1.0)
+    tri_disc(mut out, pa_x, pa_y + cap_hh, cap_bot_r, pa_fill, 14i64)
+    tri_disc(mut out, pa_x, pa_y - cap_hh, cap_top_r, pa_fill, 14i64)
+    tri_solid(mut out, pa_x - cap_top_r, pa_y - cap_hh, pa_x + cap_top_r, pa_y - cap_hh, pa_x + cap_bot_r, pa_y + cap_hh, pa_fill)
+    tri_solid(mut out, pa_x - cap_top_r, pa_y - cap_hh, pa_x + cap_bot_r, pa_y + cap_hh, pa_x - cap_bot_r, pa_y + cap_hh, pa_fill)
+    tri_ring(mut out, pa_x, pa_y + cap_hh, cap_bot_r, 1.3, pa_rim, 14i64)
+    tri_ring(mut out, pa_x, pa_y - cap_hh, cap_top_r, 1.3, pa_rim, 14i64)
+    tri_line(mut out, pa_x - cap_top_r, pa_y - cap_hh, pa_x - cap_bot_r, pa_y + cap_hh, 1.3, pa_rim)
+    tri_line(mut out, pa_x + cap_top_r, pa_y - cap_hh, pa_x + cap_bot_r, pa_y + cap_hh, 1.3, pa_rim)
+
+    // pod_b: convex hull silhouette at actual relative offset from pod_a
+    tri_rot_box(mut out, pb_x, pb_y, 2.5 * pod_sc, 1.8 * pod_sc, pod_b_ang,
+        ui.Color.srgb(122u8, 186u8, 255u8, 0.95), ui.Color.srgb(228u8, 244u8, 255u8, 1.0))
 }
 
 fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
@@ -901,7 +1135,25 @@ fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tr
             .StressSphere => tri_disc(mut out, sx, sy, rw, ui.Color.srgb(72u8, 198u8, 255u8, 0.90), 8i64),
             .StressBox => tri_rot_box(mut out, sx, sy, rw, rh, b.angle_z,
                 ui.Color.srgb(246u8, 178u8, 72u8, 0.90), ui.Color.srgb(255u8, 224u8, 168u8, 0.45)),
-            _ => tri_solid(mut out, sx, sy - rh, sx + rw, sy + rh, sx - rw, sy + rh, ui.Color.srgb(112u8, 238u8, 162u8, 0.90)),
+            .StressCyl => {
+                let top_r = 0.24 * scale
+                let bot_r = rw
+                let c = std.f32.cos(-b.angle_z)
+                let sn = std.f32.sin(-b.angle_z)
+                let tx = sx + sn * rh
+                let ty = sy - c * rh
+                let bx = sx - sn * rh
+                let by = sy + c * rh
+                let tl_x = tx - c * top_r; let tl_y = ty - sn * top_r
+                let tr_x = tx + c * top_r; let tr_y = ty + sn * top_r
+                let br_x = bx + c * bot_r; let br_y = by + sn * bot_r
+                let bl_x = bx - c * bot_r; let bl_y = by - sn * bot_r
+                let cyl_fill = ui.Color.srgb(112u8, 238u8, 162u8, 0.90)
+                tri_solid(mut out, tl_x, tl_y, tr_x, tr_y, br_x, br_y, cyl_fill)
+                tri_solid(mut out, tl_x, tl_y, br_x, br_y, bl_x, bl_y, cyl_fill)
+            }
+            _ => tri_rot_box(mut out, sx, sy, rw, rh, b.angle_z,
+                ui.Color.srgb(246u8, 178u8, 72u8, 0.90), ui.Color.srgb(255u8, 224u8, 168u8, 0.45)),
         }
         idx = idx + step
         i = i + 1u64
@@ -1532,9 +1784,12 @@ fn draw_parachute_cluster(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engi
                 if dist_m >= rest_m - 0.45 {
                     tri_line(mut out, ax, ay, bx, by, 1.15, ui.Color.srgb(246u8, 224u8, 174u8, 0.78))
                 } else {
-                    let slack = std.f64.min(18.0, (rest_m - dist_m) * 1.4).to_f32()
-                    let mx = (ax + bx) * 0.5
-                    let my = (ay + by) * 0.5 + slack
+                    let sag_m = std.f64.min(2.0, (rest_m - dist_m) * 0.15)
+                    let mwx = (awx + vwx) * 0.5
+                    let mwy_raw = (awy + vwy) * 0.5 - sag_m
+                    let mwy = if mwy_raw < 0.05 { 0.05 } else { mwy_raw }
+                    let mwz = (awz + vwz) * 0.5
+                    let (mx, my, _mz) = chute_proj(mwx, mwy, mwz, ox, oy, scale)
                     let sc = ui.Color.srgb(198u8, 186u8, 168u8, 0.42)
                     tri_line(mut out, ax, ay, mx, my, 0.9, sc)
                     tri_line(mut out, mx, my, bx, by, 0.9, sc)

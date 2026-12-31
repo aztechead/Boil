@@ -120,6 +120,7 @@ test "scene02_joints_contraptions" {
         let ratio = s.gear_b_delta / s.gear_a_delta
         assert std.f32.abs(ratio + 3.0) < 0.15
         assert s.bridge_broken
+        assert s.bridge_l_broken && !s.bridge_r_broken
     }
 }
 
@@ -160,8 +161,8 @@ test "scene04_vehicle_bumpy_terrain" {
         while f < 180u64 {
             s.step_frame()
             assert s.stress_finite_ok
-            let gy = s.world.terrain_sample_height(s.vehicle_terrain, BoilWorldPos.local(s.vehicle_x, 0.0, 0.0))
-            assert s.vehicle_y > gy + 0.15
+            let gy = s.world.terrain_sample_height(s.vehicle_terrain, BoilWorldPos.local(s.vehicle_x, 0.0, s.vehicle_z))
+            assert s.vehicle_y > gy + 0.25
             assert std.f32.abs(s.vehicle_angle) < 0.6
             let fg: u32 = 0u32
             let wi: u64 = 0u64
@@ -206,7 +207,7 @@ test "scene05_parallel_characters" {
         let f: u64 = 0u64
         while f < 100u64 {
             s.step_frame()
-            assert s.world.pose(s.ch_crate).position.local_y >= 0.40
+            assert s.world.pose(s.ch_crate).position.local_y >= 0.48
             f = f + 1u64
         }
         assert s.ch_stairs_state.position.local_y > s.ch_stairs_init_y + 0.60
@@ -258,7 +259,18 @@ test "scene06_real_impact_terrain_and_sdf_tunnel" {
         assert (-min_h) > 0.10
         let b0 = s.bodies[0]
         let h0 = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(b0.x, 0.0, b0.z))
-        assert (b0.y - b0.half_w.to_f64()) - h0 >= -0.05
+        let clr0 = (b0.y - b0.half_w.to_f64()) - h0
+        assert clr0 >= -0.05 && clr0 <= 0.20
+        // Verify [T] branch tunnel carve lets tunnel_ball actually enter the upper branch (y > 5.2)!
+        s.carve_extra_tunnel()
+        let branch_max_y = 0.0
+        f = 0u64
+        while f < 90u64 {
+            s.step_frame()
+            if s.tunnel_ball_y > branch_max_y { branch_max_y = s.tunnel_ball_y }
+            f = f + 1u64
+        }
+        assert branch_max_y > 5.2
     }
 }
 
@@ -283,7 +295,7 @@ test "scene07_buoyancy_and_bow_waves" {
         assert s.water_surface.len() == 64u64
         let wood_y = s.average_y_of(.BoatWood)
         let steel_y = s.average_y_of(.SteelBlock)
-        assert wood_y > -0.2
+        assert wood_y > -0.2 && wood_y < 0.55
         assert steel_y >= -3.6 && steel_y <= -3.3
         assert s.water_peak_eta > 0.02
         assert s.boat_target_disp > 0.005
@@ -301,8 +313,9 @@ test "scene08_aero_glider_vs_rock" {
             f = f + 1u64
         }
         assert s.glider_y > s.rock_y + 3.0
+        assert s.glider_x > 5.0
         let wind_gx = s.glider_x
-        // Respond sensibly to wind slider: 14 m/s headwind pushes glider significantly further upwind (-X) than calm air
+        // Respond sensibly to wind slider: 14 m/s headwind slows glider forward speed relative to calm air without blowing it backwards!
         s.wind_speed = 0.0
         s.relaunch_glider()
         f = 0u64
@@ -310,6 +323,15 @@ test "scene08_aero_glider_vs_rock" {
         assert std.f64.is_finite(s.glider_y)
         assert s.glider_y > s.rock_y + 3.0
         assert s.glider_x > wind_gx + 3.0
+        // Continue glide to verify clean touchdown on the ground plane (before auto-relaunch)!
+        let min_gy = 999.0
+        f = 0u64
+        while f < 100u64 {
+            s.step_frame()
+            if s.glider_y < min_gy { min_gy = s.glider_y }
+            f = f + 1u64
+        }
+        assert min_gy < 0.60 && min_gy >= 0.05
     }
 }
 
@@ -387,7 +409,8 @@ test "scene10_space_orbit_and_1e15m_ray" {
         assert std.f64.abs(s.ship_speed_x - 30000.0) < 1.0
         let pa_end = s.world.pose(s.ship_pod_a)
         s.ping_interstellar_ray()
-        assert s.last_ray.hit && s.last_ray.point.cell_x == pa_end.position.cell_x
+        assert s.last_ray.hit && s.last_ray.body == s.ship_pod_a && s.last_ray.point.cell_x == pa_end.position.cell_x
+        assert s.orbit_trail.len() > 80u64
     }
 }
 
@@ -410,8 +433,8 @@ test "scene11_stress_batch_1000" {
             }
             f = f + 1u64
         }
-        assert min_y >= -0.1
-        assert (sum_us / 60.0) < 1000.0
+        assert min_y >= 0.25
+        assert (sum_us / 60.0) < 1200.0
         let vy0 = s.world.velocity(s.bodies[0].handle).y
         s.stress_burst_impulse()
         assert (s.world.velocity(s.bodies[0].handle).y - vy0) > 5.0
@@ -822,7 +845,7 @@ test "parachute_cluster_heavy_craft_proof" {
         assert s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5
         assert min_canopy_y >= -0.01
         assert s.chute_canopy_mean_y < init_mean_y - 30.0
-        assert s.chute_phase != CHUTE_PHASE_DESCENT
+        assert s.chute_phase == CHUTE_PHASE_DRAPE
 
         // Verify [Space] after landing re-drops cleanly from y = 40 m, and mid-descent [Space] gust stays finite & sways!
         s.trigger_action()

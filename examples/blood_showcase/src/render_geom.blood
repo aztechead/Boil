@@ -136,20 +136,25 @@ pub fn tri_grid(mut out: Vec<ui.engine.TriInst>, w: f32, h: f32, step: f32) {
 }
 
 pub fn tri_gear(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, ang: f32, teeth: i64, fill: ui.Color, rim: ui.Color) {
-    tri_disc(mut out, cx, cy, r * 0.90, fill, 20i64)
+    let mod_m = (2.0 * r) / teeth.to_f32()
+    let r_root = r - 0.85 * mod_m
+    let th_r = 0.72 * mod_m
+    let th_w = 0.62 * mod_m
+    let tooth_c = r - 0.05 * mod_m
+    tri_disc(mut out, cx, cy, r_root, fill, 24i64)
     let step = TWO_PI_F / teeth.to_f32()
     let i: i64 = 0i64
     while i < teeth {
         let a = i.to_f32() * step - ang
-        let tx = cx + std.f32.cos(a) * r
-        let ty = cy + std.f32.sin(a) * r
-        tri_rot_box(mut out, tx, ty, r * 0.14, r * 0.10, -a, rim, rim)
+        let tx = cx + std.f32.cos(a) * tooth_c
+        let ty = cy + std.f32.sin(a) * tooth_c
+        tri_rot_box(mut out, tx, ty, th_r, th_w, -a, rim, rim)
         i = i + 1i64
     }
-    tri_ring(mut out, cx, cy, r * 0.90, 1.6, rim, 20i64)
+    tri_ring(mut out, cx, cy, r_root, 1.6, rim, 24i64)
     // Spoke line so spin & counter-rotation are unmistakable!
-    let spx = cx + std.f32.cos(-ang) * (r * 0.78)
-    let spy = cy + std.f32.sin(-ang) * (r * 0.78)
+    let spx = cx + std.f32.cos(-ang) * (r * 0.76)
+    let spy = cy + std.f32.sin(-ang) * (r * 0.76)
     tri_line(mut out, cx, cy, spx, spy, 2.8, ui.Color.srgb(255u8, 240u8, 175u8, 1.0))
     tri_disc(mut out, cx, cy, r * 0.18, ui.Color.srgb(16u8, 22u8, 32u8, 1.0), 10i64)
 }

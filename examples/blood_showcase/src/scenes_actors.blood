@@ -22,8 +22,13 @@ pub fn ragdoll_bone_radius(idx: u32) -> f32 {
 
 pub fn ShowcaseState.spawn_ragdoll_at(mut s: ShowcaseState, x: f64, y: f64, z: f64, tilt: f64) needs { BoilC } {
     if s.ragdoll_count >= 5u32 { return }
+    let spawn_z = if s.ragdoll_count >= 2u32 && z == 0.0 {
+        -0.25 + (s.ragdoll_count % 3u32).to_f64() * 0.25
+    } else {
+        z
+    }
     let pose = BoilWorldPose {
-        position: BoilWorldPos.local(x, y, z),
+        position: BoilWorldPos.local(x, y, spawn_z),
         rotation: quat_from_axis_angle_d(0.0, 0.0, 1.0, tilt),
     }
     let rh = s.world.create_ragdoll_16(pose)
@@ -262,7 +267,8 @@ pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
         s.vehicle_z = world_pos_z(p.position)
         // Chassis is rotated +90 deg around Y, so local +Z is vehicle forward along world +X.
         let fwd = quat_rotate_vec3d(p.rotation, 0.0, 0.0, 1.0)
-        s.vehicle_angle = std.f64.atan2(fwd.y, fwd.x).to_f32()
+        let horiz = std.f64.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        s.vehicle_angle = std.f64.atan2(fwd.y, horiz).to_f32()
         // Loop/respawn safely onto the track if the vehicle ever crosses terrain borders or drops below ground.
         if s.vehicle_x > 44.0 || s.vehicle_x < -11.5 || s.vehicle_z < -3.6 || s.vehicle_z > 3.1 || s.vehicle_y < -2.0 {
             let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
@@ -272,6 +278,7 @@ pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
             s.vehicle_y = 0.95
             s.vehicle_z = 0.0
             s.vehicle_angle = 0.0
+            s.vehicle_handbrake = false
         }
     }
     if BoilHandle.is_valid(s.vehicle) && s.vehicle_wheels.len() == 4u64 {

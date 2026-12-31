@@ -93,17 +93,15 @@ pub fn ShowcaseState.setup_divers_stress(mut s: ShowcaseState) needs { BoilC } {
     s.divers_mat_soil = s.world.register_material(soil)
 
     // 1. Coastal headland deformable terrain (72x17 grid, 4m spacing -> x in [-140, +144], z in [-32, +32])
+    // Uniform height along Z (z_mod = 0.0) so the z = 0 side-view cross-section matches debris across all Z.
     let heights: Vec<f32> = Vec.new()
     let gz: u32 = 0u32
     while gz < DIVERS_TERRAIN_H {
-        let wz = DIVERS_TERRAIN_OZ.to_f32() + gz.to_f32() * DIVERS_CELL_XZ
-        let ridge_z = 1.6 * std.f32.sin(wz * 0.14)
         let gx: u32 = 0u32
         while gx < DIVERS_TERRAIN_W {
             let wx = DIVERS_TERRAIN_OX.to_f32() + gx.to_f32() * DIVERS_CELL_XZ
             let h = divers_headland_height(wx)
-            let z_mod = if wx < 28.0 { ridge_z * 0.45 } else { 0.0 }
-            heights.push(h + z_mod)
+            heights.push(h)
             gx = gx + 1u32
         }
         gz = gz + 1u32
@@ -430,24 +428,20 @@ pub fn ShowcaseState.step_divers_tick(mut s: ShowcaseState) needs { BoilC } {
     if ms > s.divers_peak_step_ms { s.divers_peak_step_ms = ms }
     s.divers_step_ms = if s.divers_ticks == 1u64 { ms } else { s.divers_step_ms * 0.85 + ms * 0.15 }
     let us_f = t.step_time_us.to_f32()
-    s.step_history.push(us_f)
     if us_f > s.stress_peak_us { s.stress_peak_us = us_f }
-    if s.step_history.len() > 80u64 {
-        let trimmed: Vec<f32> = Vec.new()
-        let hi: u64 = 1u64
-        while hi < s.step_history.len() { trimmed.push(s.step_history[hi]); hi = hi + 1u64 }
-        s.step_history = move trimmed
-    }
 
-    // Age crater/splash visual flashes
+    // Age and prune expired crater/splash visual flashes (drop age >= 240 ticks)
+    let live_markers: Vec<CraterMarker> = Vec.new()
     let mi: u64 = 0u64
     while mi < s.divers_markers.len() {
         let m = s.divers_markers[mi]
-        if m.age < 240u32 {
-            s.divers_markers[mi] = CraterMarker { x: m.x, y: m.y, radius: m.radius, age: m.age + 1u32, is_water: m.is_water }
+        let next_age = m.age + 1u32
+        if next_age < 240u32 {
+            live_markers.push(CraterMarker { x: m.x, y: m.y, radius: m.radius, age: next_age, is_water: m.is_water })
         }
         mi = mi + 1u64
     }
+    s.divers_markers = move live_markers
 
     // Update each active modular diver & detect high-speed headland craters / sea splashes
     let live_now: u32 = 0u32
@@ -489,7 +483,7 @@ pub fn ShowcaseState.step_divers_tick(mut s: ShowcaseState) needs { BoilC } {
 
                 let in_terrain = wx >= DIVERS_TERRAIN_OX && wx <= DIVERS_TERRAIN_OX + (DIVERS_TERRAIN_W - 1u32).to_f64() * DIVERS_CELL_XZ.to_f64()
                 let gh = if in_terrain { s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(wx, 0.0, wz)) } else { -20.0 }
-                let over_sea = !in_terrain || gh <= 0.1 || wx >= 31.5
+                let over_sea = !in_terrain || wx >= 32.0
                 let hit_land = !over_sea && ((wy <= gh + 3.2) || (wy <= gh + 9.0 && prev_spd - spd > 40.0) || (prev_y > gh && wy <= gh + 4.0))
                 let hit_sea = over_sea && ((wy <= 1.2) || (prev_y > 0.0 && wy <= 2.0))
                 let out_of_bounds = wx < -190.0 || wx > 190.0 || wy < -40.0
@@ -545,6 +539,42 @@ pub fn ShowcaseState.step_divers_tick(mut s: ShowcaseState) needs { BoilC } {
             }
         }
         ci = ci + 1u64
+    }
+    if live_now.to_u64() < s.divers_crafts.len() {
+        let live_crafts: Vec<DiverCraft> = Vec.new()
+        let ki: u64 = 0u64
+        while ki < s.divers_crafts.len() {
+            if s.divers_crafts[ki].alive {
+                let tr_kept: Vec<OrbitPt> = Vec.new()
+                let ti2: u64 = 0u64
+                while ti2 < s.divers_crafts[ki].trail.len() {
+                    tr_kept.push(s.divers_crafts[ki].trail[ti2])
+                    ti2 = ti2 + 1u64
+                }
+                live_crafts.push(DiverCraft {
+                    core: s.divers_crafts[ki].core,
+                    nose: s.divers_crafts[ki].nose,
+                    booster: s.divers_crafts[ki].booster,
+                    j_nose: s.divers_crafts[ki].j_nose,
+                    j_booster: s.divers_crafts[ki].j_booster,
+                    alive: true,
+                    x: s.divers_crafts[ki].x,
+                    y: s.divers_crafts[ki].y,
+                    z: s.divers_crafts[ki].z,
+                    vx: s.divers_crafts[ki].vx,
+                    vy: s.divers_crafts[ki].vy,
+                    angle_z: s.divers_crafts[ki].angle_z,
+                    prev_y: s.divers_crafts[ki].prev_y,
+                    prev_spd: s.divers_crafts[ki].prev_spd,
+                    launch_spd: s.divers_crafts[ki].launch_spd,
+                    aim_x: s.divers_crafts[ki].aim_x,
+                    age_ticks: s.divers_crafts[ki].age_ticks,
+                    trail: move tr_kept,
+                })
+            }
+            ki = ki + 1u64
+        }
+        s.divers_crafts = move live_crafts
     }
     s.divers_live = live_now
 

@@ -13,7 +13,7 @@ namespace blood_showcase
 pub const CHUTE_NX: u32 = 11u32
 pub const CHUTE_NZ: u32 = 11u32
 pub const CHUTE_SPACING: f32 = 1.40
-pub const CHUTE_CONE_H: f32 = 18.2
+pub const CHUTE_CONE_H: f32 = 18.7
 pub const CHUTE_CRAFT_MASS_KG: f32 = 5000.0
 pub const CHUTE_DROP_ALT_M: f64 = 40.0
 pub const CHUTE_INIT_VY: f64 = -6.0
@@ -242,10 +242,11 @@ pub fn ShowcaseState.setup_parachute_cluster(mut s: ShowcaseState) needs { BoilC
     // 2. 3 Massive Interacting XPBD Soft-Body Parachutes (11x11 each = 363 verts)
     // -------------------------------------------------------------------------
     let half_span = ((CHUTE_NX - 1u32).to_f32() * CHUTE_SPACING) * 0.5
-    // Non-overlapping 3-chute Apollo triangle at y ~ 50.5..50.8 m with 0/36 initially overstretched shroud lines!
-    s.chute_orig_0 = vec3f(-8.0 - half_span, 50.5, 2.8 - half_span)
-    s.chute_orig_1 = vec3f(0.0 - half_span, 50.8, -11.3 - half_span)
-    s.chute_orig_2 = vec3f(8.0 - half_span, 50.5, 2.8 - half_span)
+    // Non-overlapping 3-chute Apollo triangle at y ~ 50.5..50.8 m (edge gap >= 1.14 m > 1.008 m pair-thickness,
+    // vertex gap >= 1.21 m) with 0/36 initially overstretched shroud lines!
+    s.chute_orig_0 = vec3f(-8.0 - half_span, 50.5, 3.3 - half_span)
+    s.chute_orig_1 = vec3f(0.0 - half_span, 50.8, -11.8 - half_span)
+    s.chute_orig_2 = vec3f(8.0 - half_span, 50.5, 3.3 - half_span)
     s.chute_init_y = 50.6
 
     // pin_top_corners MUST be false so all skirt vertices stay dynamic and pull two-way via unilateral shroud lines!
@@ -305,8 +306,8 @@ pub fn ShowcaseState.setup_parachute_cluster(mut s: ShowcaseState) needs { BoilC
 }
 
 pub fn ShowcaseState.trigger_chute_action(mut s: ShowcaseState) needs { BoilC } {
-    // Airborne -> crosswind gust pulse distributed across inner 5x5 canopy domes; landed -> clean re-drop from y = 40 m!
-    if s.chute_craft_y > 5.0 && s.chute_phase == CHUTE_PHASE_DESCENT {
+    // Descent -> crosswind gust pulse distributed across inner 5x5 canopy domes; post-touchdown -> clean re-drop from y = 40 m!
+    if s.chute_phase == CHUTE_PHASE_DESCENT {
         s.chute_gust_dir = -s.chute_gust_dir
         s.chute_wind_x = 14.0 * s.chute_gust_dir
         s.chute_gust_timer = 90u32
@@ -443,7 +444,7 @@ pub fn ShowcaseState.sync_parachute_cluster(mut s: ShowcaseState) needs { BoilC 
     }
 
     // Track flight phase: DESCENT -> TOUCHDOWN -> DRAPE
-    if s.chute_phase == CHUTE_PHASE_DESCENT && s.chute_craft_y < 2.6 && std.f64.abs(s.chute_craft_vy) < 4.5 {
+    if s.chute_phase == CHUTE_PHASE_DESCENT && s.chute_craft_y < 2.10 && std.f64.abs(s.chute_craft_vy) < 4.5 {
         s.chute_phase = CHUTE_PHASE_TOUCHDOWN
         s.chute_touchdown_frame = s.frame
     } else if s.chute_phase == CHUTE_PHASE_TOUCHDOWN && (s.frame > s.chute_touchdown_frame + 36u64 || s.chute_canopy_mean_y < 7.0) {

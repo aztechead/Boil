@@ -14,8 +14,8 @@ pub const RVR_PAD_X: f64 = 20.0
 pub const RVR_PAD_R: f32 = 5.0
 pub const RVR_PAD_Y: f32 = 0.6
 pub const RVR_WATER_SURFACE_Y: f32 = -0.3
-pub const RVR_PLUME_Y: f64 = 4.6
-pub const RVR_PLUME_THRUST_N: f32 = 55000.0
+pub const RVR_PLUME_Y: f64 = 6.0
+pub const RVR_PLUME_THRUST_N: f32 = 95000.0
 pub const RVR_PLUME_EXIT_R: f32 = 0.45
 pub const RVR_PLUME_DT: f32 = 0.12
 pub const RVR_BEKKER_CRR: f32 = 0.08 // Dimensionless Bekker compaction rolling resistance coeff
@@ -62,20 +62,20 @@ fn rvr_sample_profile_row(mut s: ShowcaseState, wz: f64, mut out: Vec<f32>) need
 
 fn rvr_plume_cycle_x(cf: u32) -> (f64, bool, u32) {
     // Smooth continuous cosine glide across all 3 zones (ZERO teleporting!):
-    // Zone 0: soft regolith (x=7.0), Zone 1: hardened pad (x=20.0), Zone 2: coastal water (x=34.5).
+    // Zone 0: soft regolith (x=7.0), Zone 1: hardened pad edge clear of parked rover (x=22.8), Zone 2: coastal water (x=34.5).
     if cf < 48u32 {
         return (7.0, true, 0u32)
     }
     if cf < 66u32 {
         let u = rvr_smoothstep((cf - 48u32).to_f64() / 18.0)
-        return (7.0 + 13.0 * u, false, 1u32)
+        return (7.0 + 15.8 * u, false, 1u32)
     }
     if cf < 104u32 {
-        return (20.0, true, 1u32)
+        return (22.8, true, 1u32)
     }
     if cf < 122u32 {
         let u = rvr_smoothstep((cf - 104u32).to_f64() / 18.0)
-        return (20.0 + 14.5 * u, false, 2u32)
+        return (22.8 + 11.7 * u, false, 2u32)
     }
     if cf < 160u32 {
         return (34.5, true, 2u32)
@@ -93,6 +93,7 @@ pub fn ShowcaseState.setup_rover_soil_plume(mut s: ShowcaseState) needs { BoilC 
     s.rvr_wheels.clear()
     s.rvr_base_profile.clear()
     s.rvr_cur_profile.clear()
+    s.rvr_rut_profile.clear()
     s.rvr_water_surface.clear()
     s.rvr_x = -10.5
     s.rvr_y = 1.45
@@ -110,22 +111,18 @@ pub fn ShowcaseState.setup_rover_soil_plume(mut s: ShowcaseState) needs { BoilC 
     s.rvr_plume_last_report = BoilPlumeScourReport {}
     s.rvr_ckpt_bytes.clear()
     s.rvr_ckpt_hash = 0u64
+    s.rvr_ckpt_frame = 0u64
+    s.rvr_ckpt_soil_vol = 0.0
+    s.rvr_ckpt_pad_vol = 0.0
+    s.rvr_ckpt_rut_depth = 0.0
+    s.rvr_ckpt_talus = 0u32
+    s.rvr_ckpt_ack = 0.0
     s.rvr_cur_hash = 0u64
     s.rvr_rewind_count = 0u32
     s.rvr_rewind_exact = false
 
-    let regolith = BoilMaterialDesc {
-        friction_static: 0.9,
-        friction_kinetic: 0.85,
-        restitution: 0.05,
-        density: 1650.0,
-        hardness: 35000.0,
-        compaction: 0.35,
-        angle_of_repose_rad: 0.58,
-        drag_coeff: 0.47,
-    }
-    let _ = s.world.register_material(regolith)
-
+    // Note: create_terrain uses Boil's default terrain material 0 because BoilTerrainDesc.initial_heights
+    // takes a raw u64 pointer (which would require an unsafe pointer cast in Blood).
     // Deformable heightfield spanning x in [-18, 45], z in [-12, 12].
     let heights: Vec<f32> = Vec.new()
     let gz: u32 = 0u32
@@ -261,36 +258,75 @@ pub fn ShowcaseState.step_rover_soil_plume(mut s: ShowcaseState) needs { BoilC }
             if st_ex == .Ok {
                 s.rvr_ckpt_bytes = move buf
                 s.rvr_ckpt_hash = s.world.state_hash()
+                s.rvr_ckpt_frame = s.frame
+                s.rvr_ckpt_soil_vol = s.rvr_plume_soil_vol
+                s.rvr_ckpt_pad_vol = s.rvr_plume_pad_vol
+                s.rvr_ckpt_rut_depth = s.rvr_rut_depth
+                s.rvr_ckpt_talus = s.rvr_talus_cells
+                s.rvr_ckpt_ack = s.rvr_ackermann_diff
             }
         }
     }
 
-    // 2. Drive rover cleanly onto the center of the sintered landing pad (x = 18.5 m) and park level!
+    // 2. Drive rover smoothly onto the hardened landing pad (target x ~ 18.0-19.0) or unlock full manual WASD.
     if BoilHandle.is_valid(s.rvr_vehicle) {
         let vx_cur = s.world.velocity(s.rvr_chassis).x
-        let near_pad_center = s.rvr_x >= 16.5 || (s.rvr_x >= 13.0 && vx_cur > 4.2)
-        let brake: f32 = if s.input_down { 1.0 } else if s.auto_cruise && near_pad_center { 1.0 } else { 0.0 }
-        let hb: f32 = if s.auto_cruise && s.rvr_x >= 17.5 { 1.0 } else { 0.0 }
-        let throttle: f32 = if s.input_down {
-            0.0
-        } else if s.input_up {
-            1.0
-        } else if s.auto_cruise && !near_pad_center {
-            if vx_cur < 5.5 { 0.58 } else { 0.15 }
+        let manual_active = s.input_up || s.input_down || s.input_left || s.input_right
+        if manual_active {
+            s.auto_cruise = false
+        }
+        let auto_on = s.auto_cruise && !manual_active
+        let speed_lim: f32 = if s.rvr_x < 15.5 {
+            4.8
+        } else if s.rvr_x < 18.5 {
+            4.8 * (1.0 - (s.rvr_x - 15.5).to_f32() / 3.0)
         } else {
             0.0
         }
+        let throttle: f32 = if s.input_down {
+            if vx_cur < 0.2 { -0.6 } else { 0.0 }
+        } else if s.input_up {
+            1.0
+        } else if auto_on {
+            if s.rvr_x >= 18.5 || vx_cur > 4.8 {
+                0.0
+            } else if s.rvr_x < 15.5 {
+                let target_err = 4.8 - vx_cur.to_f32()
+                let t_cmd = 0.35 + target_err * 0.22
+                if t_cmd > 0.72 { 0.72 } else if t_cmd < 0.0 { 0.0 } else { t_cmd }
+            } else if vx_cur.to_f32() < speed_lim - 0.15 && s.rvr_x < 18.0 {
+                0.25
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+        let brake: f32 = if s.input_down {
+            if vx_cur >= 0.2 { 1.0 } else { 0.0 }
+        } else if auto_on && s.rvr_x >= 18.5 {
+            1.0
+        } else if auto_on && s.rvr_x >= 15.5 && vx_cur.to_f32() > speed_lim + 0.15 {
+            let b_cmd = (vx_cur.to_f32() - speed_lim) * 0.45
+            if b_cmd > 1.0 { 1.0 } else if b_cmd < 0.15 { 0.15 } else { b_cmd }
+        } else {
+            0.0
+        }
+        let hb: f32 = if auto_on && s.rvr_x >= 17.0 && vx_cur < 0.4 { 1.0 } else { 0.0 }
         let steer_wave = 0.42 * std.f32.sin(s.frame.to_f32() * 0.065)
         let steer: f32 = if s.input_left {
             0.65
         } else if s.input_right {
             -0.65
+        } else if hb > 0.5 {
+            0.0
+        } else if s.rvr_x >= 11.0 {
+            let z_corr = s.rvr_z.to_f32() * 0.25
+            if z_corr > 0.45 { 0.45 } else if z_corr < -0.45 { -0.45 } else { z_corr }
         } else if s.rvr_z > 2.0 {
             0.35
         } else if s.rvr_z < -2.0 {
             -0.35
-        } else if s.rvr_x >= 15.0 {
-            0.0
         } else {
             steer_wave
         }
@@ -381,6 +417,10 @@ pub fn ShowcaseState.sync_rover_soil_plume(mut s: ShowcaseState) needs { BoilC }
     rvr_sample_profile_row(mut s, 0.0, mut cur_buf)
     s.rvr_cur_profile = move cur_buf
 
+    let rut_buf: Vec<f32> = Vec.new()
+    rvr_sample_profile_row(mut s, 1.15, mut rut_buf)
+    s.rvr_rut_profile = move rut_buf
+
     // Sample live coastal water heights across x in [27, 40].
     s.rvr_water_surface.clear()
     if BoilHandle.is_valid(s.rvr_water) {
@@ -393,21 +433,12 @@ pub fn ShowcaseState.sync_rover_soil_plume(mut s: ShowcaseState) needs { BoilC }
         }
     }
 
-    // Measure real rut depth from height drop on centerline AND along wheel-track lanes z = +-1.15.
+    // Measure real rut depth strictly along the wheel-track lanes (z = +-1.15)
+    // so centerline plume scour at z = 0 never falsely inflates rvr_rut_depth.
     let max_drop: f32 = s.rvr_rut_depth
-    let n = s.rvr_base_profile.len()
-    let i: u64 = 0u64
-    while i < n && i < s.rvr_cur_profile.len() {
-        let wx = RVR_PROFILE_X0 + i.to_f64()
-        if wx >= -14.0 && wx < 14.0 {
-            let d0 = s.rvr_base_profile[i] - s.rvr_cur_profile[i]
-            if d0 > max_drop { max_drop = d0 }
-        }
-        i = i + 1u64
-    }
     if BoilHandle.is_valid(s.rvr_terrain) {
-        let sx: i64 = -12i64
-        while sx <= 12i64 {
+        let sx: i64 = -14i64
+        while sx <= 14i64 {
             let fx = sx.to_f64()
             let base_l = rvr_terrain_height(sx.to_f32()) + 0.04 * std.f32.sin(1.15 * 0.35)
             let base_r = rvr_terrain_height(sx.to_f32()) + 0.04 * std.f32.sin(-1.15 * 0.35)
@@ -415,7 +446,7 @@ pub fn ShowcaseState.sync_rover_soil_plume(mut s: ShowcaseState) needs { BoilC }
             let hr = s.world.terrain_sample_height(s.rvr_terrain, BoilWorldPos.local(fx, 0.0, -1.15)).to_f32()
             if base_l - hl > max_drop { max_drop = base_l - hl }
             if base_r - hr > max_drop { max_drop = base_r - hr }
-            sx = sx + 2i64
+            sx = sx + 1i64
         }
     }
     s.rvr_rut_depth = max_drop
@@ -430,6 +461,17 @@ pub fn ShowcaseState.trigger_rover_soil_action(mut s: ShowcaseState) needs { Boi
         s.rvr_cur_hash = h_after
         s.rvr_rewind_exact = (h_after == s.rvr_ckpt_hash)
         s.rvr_rewind_count = s.rvr_rewind_count + 1u32
+        s.frame = s.rvr_ckpt_frame
+        s.rvr_plume_soil_vol = s.rvr_ckpt_soil_vol
+        s.rvr_plume_pad_vol = s.rvr_ckpt_pad_vol
+        s.rvr_rut_depth = s.rvr_ckpt_rut_depth
+        s.rvr_talus_cells = s.rvr_ckpt_talus
+        s.rvr_ackermann_diff = s.rvr_ckpt_ack
+        s.rvr_plume_water_hit = false
+        s.rvr_plume_spray_flux = 0.0
+        s.rvr_plume_last_report = BoilPlumeScourReport {}
+        let (px_ckpt, _firing_ckpt, _zone_ckpt) = rvr_plume_cycle_x((s.rvr_ckpt_frame % 180u64).to_u32())
+        s.rvr_plume_x = px_ckpt
         s.sync_rover_soil_plume()
     }
 }
@@ -507,6 +549,33 @@ pub fn draw_rover_soil_plume(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.e
         i = i + 1u64
     }
 
+    // Real carved wheel-rut lane (z = +1.15 m) highlighted in glowing amber-orange so ruts stand out clearly!
+    let rn = s.rvr_rut_profile.len()
+    let ri: u64 = 0u64
+    while ri + 1u64 < rn {
+        let wx0 = x_min + ri.to_f32()
+        let wx1 = wx0 + 1.0
+        if wx0 < 15.0 {
+            let sx0 = margin_x + ri.to_f32() * scale
+            let sx1 = margin_x + (ri + 1u64).to_f32() * scale
+            let base0 = rvr_terrain_height(wx0) + 0.04 * std.f32.sin(1.15 * 0.35)
+            let base1 = rvr_terrain_height(wx1) + 0.04 * std.f32.sin(1.15 * 0.35)
+            let r0 = s.rvr_rut_profile[ri]
+            let r1 = s.rvr_rut_profile[ri + 1u64]
+            let by0 = gy - base0 * scale
+            let by1 = gy - base1 * scale
+            let ry0 = gy - r0 * scale
+            let ry1 = gy - r1 * scale
+            if (base0 - r0 > 0.008) || (base1 - r1 > 0.008) {
+                let rut_fill = ui.Color.srgb(255u8, 148u8, 36u8, 0.58)
+                tri_solid(mut out, sx0, by0, sx1, by1, sx1, ry1, rut_fill)
+                tri_solid(mut out, sx0, by0, sx1, ry1, sx0, ry0, rut_fill)
+            }
+            tri_line(mut out, sx0, ry0, sx1, ry1, 2.2, ui.Color.srgb(255u8, 174u8, 52u8, 0.92))
+        }
+        ri = ri + 1u64
+    }
+
     // Sintered metallic hardened landing pad deck flush with terrain surface (x in [15, 25], y = 0.6 m)
     let pad_l = margin_x + (15.0 - x_min) * scale
     let pad_r = margin_x + (25.0 - x_min) * scale
@@ -567,7 +636,8 @@ pub fn draw_rover_soil_plume(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.e
     // Smoothly gliding hovering descent lander & continuous rocket plume (hover throttle during transit, full thrust over zone!)
     let lx = margin_x + (s.rvr_plume_x.to_f32() - x_min) * scale
     let ly = gy - RVR_PLUME_Y.to_f32() * scale
-    let hit_y = if zone == 2u32 { gy - RVR_WATER_SURFACE_Y * scale } else if zone == 1u32 { pad_top } else { gy - 0.35 * scale }
+    let soil_hit_h = if 23u64 < s.rvr_cur_profile.len() { s.rvr_cur_profile[23u64] } else { 0.35f32 }
+    let hit_y = if zone == 2u32 { gy - RVR_WATER_SURFACE_Y * scale } else if zone == 1u32 { pad_top } else { gy - soil_hit_h * scale }
     if firing {
         let cone_w = RVR_PLUME_EXIT_R * scale * 3.0 + 18.0
         let tip_c = if zone == 2u32 { ui.Color.srgb(122u8, 236u8, 255u8, 0.85) } else if zone == 1u32 { ui.Color.srgb(168u8, 212u8, 255u8, 0.85) } else { ui.Color.srgb(255u8, 232u8, 132u8, 0.90) }

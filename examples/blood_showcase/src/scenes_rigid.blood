@@ -214,12 +214,14 @@ pub fn ShowcaseState.setup_joints(mut s: ShowcaseState) needs { BoilC } {
     s.windmill_angle = 0.0
     s.bridge_anvil_dropped = false
     s.bridge_broken = false
+    s.bridge_l_broken = false
+    s.bridge_r_broken = false
     s.anvil_drop_count = 0u32
 }
 
 pub fn ShowcaseState.drop_bridge_anvil(mut s: ShowcaseState) needs { BoilC } {
     let slot = s.anvil_drop_count % 5u32
-    let tier = (s.anvil_drop_count / 5u32).to_f64()
+    let tier = ((s.anvil_drop_count / 5u32) % 3u32).to_f64()
     // First anvil hits (11.1, 8.8) on the left span; subsequent drops stagger in X and Y so 5x anvils never spawn overlapping.
     let ax: f64 = match slot {
         0u32 => 11.1,
@@ -291,5 +293,7 @@ pub fn ShowcaseState.sync_joints(mut s: ShowcaseState) needs { BoilC } {
         s.gear_b_delta = s.gear_b_delta + unwrap_delta(ang_b, s.gear_b_angle)
         s.gear_b_angle = ang_b
     }
-    s.bridge_broken = s.world.is_joint_broken(s.j_bridge_l) || s.world.is_joint_broken(s.j_bridge_r)
+    s.bridge_l_broken = s.world.is_joint_broken(s.j_bridge_l)
+    s.bridge_r_broken = s.world.is_joint_broken(s.j_bridge_r)
+    s.bridge_broken = s.bridge_l_broken || s.bridge_r_broken
 }

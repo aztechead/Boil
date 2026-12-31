@@ -275,6 +275,8 @@ pub struct ShowcaseState {
     pub j_bridge_r: BoilHandle
     pub bridge_anvil_dropped: bool
     pub bridge_broken: bool
+    pub bridge_l_broken: bool
+    pub bridge_r_broken: bool
     pub anvil_drop_count: u32
     pub windmill_angle: f32
     pub gear_a_angle: f32
@@ -486,6 +488,7 @@ pub struct ShowcaseState {
     pub rkt_split_b: BoilHandle
     pub rkt_reentry_pod: BoilHandle
     pub rkt_wake_shield: BoilHandle
+    pub rkt_wake_exposed_probe: BoilHandle
     pub rkt_sh_booster: BoilHandle
     pub rkt_sh_upper: BoilHandle
     pub rkt_phase: u32
@@ -501,6 +504,7 @@ pub struct ShowcaseState {
     pub rkt_contact_count: u32
     pub rkt_contact_energy_j: f32
     pub rkt_impact_flash_age: u32
+    pub rkt_impact_flash_x: f32
     pub rkt_trail_a: Vec<OrbitPt>
     pub rkt_trail_b: Vec<OrbitPt>
     pub rkt_reentry_trail: Vec<OrbitPt>
@@ -513,6 +517,7 @@ pub struct ShowcaseState {
     pub rvr_wheels: Vec<BoilWheelState>
     pub rvr_base_profile: Vec<f32>
     pub rvr_cur_profile: Vec<f32>
+    pub rvr_rut_profile: Vec<f32>
     pub rvr_water_surface: Vec<f32>
     pub rvr_x: f64
     pub rvr_y: f64
@@ -530,6 +535,12 @@ pub struct ShowcaseState {
     pub rvr_plume_last_report: BoilPlumeScourReport
     pub rvr_ckpt_bytes: Vec<u8>
     pub rvr_ckpt_hash: u64
+    pub rvr_ckpt_frame: u64
+    pub rvr_ckpt_soil_vol: f32
+    pub rvr_ckpt_pad_vol: f32
+    pub rvr_ckpt_rut_depth: f32
+    pub rvr_ckpt_talus: u32
+    pub rvr_ckpt_ack: f32
     pub rvr_cur_hash: u64
     pub rvr_rewind_count: u32
     pub rvr_rewind_exact: bool
@@ -539,6 +550,8 @@ pub struct ShowcaseState {
     pub eva_dock_module: BoilHandle
     pub eva_dock_joint: BoilHandle
     pub eva_dock_locked: bool
+    pub eva_dock_anchor_x: f32
+    pub eva_backpack_anchor: BoilHandle
     pub eva_rail_ship: BoilHandle
     pub eva_rail_warps: u32
     pub eva_rail_r0: f64

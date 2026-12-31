@@ -478,6 +478,7 @@ void collide_convex_with_mesh(const NonConvexCtx &ctx) noexcept {
 void collide_convex_with_heightfield(const NonConvexCtx &ctx) noexcept {
 	const HeightFieldGrid *hf = ctx.shapes->heightfield(ctx.rec_b->payload_index);
 	if (!hf || !hf->is_initialized()) return;
+	const bool solid_halfspace = !hf->has_sdf_layer();
 	const LocalBounds qbox = pad_bounds(compute_world_bounds_arvo(ctx.bounds_a, *ctx.tf_b_inv_mat), ctx.cfg->contact_slop);
 	ClusterSet clusters;
 	clusters.max_clusters = std::min(ctx.cfg->max_manifolds_per_pair, kMaxClusters);
@@ -491,15 +492,15 @@ void collide_convex_with_heightfield(const NonConvexCtx &ctx) noexcept {
 			ctx.tf_b_mat->transform_point(lv0),
 			ctx.tf_b_mat->transform_point(lv1),
 			ctx.tf_b_mat->transform_point(lv2),
-			active_edges, sub, tri_mat, true, true, clusters);
+			active_edges, sub, tri_mat, true, solid_halfspace, clusters);
 	});
-	// Solid top-crust capture: if crater rim uplift or fast discrete impact leaves a body just below
-	// the thin triangle shell (without colliding with deeper SDF tunnels), restore it upward onto the surface.
-	constexpr float kSolidCrustDepthM = 2.5f;
-	if (clusters.count == 0u) {
+	// Solid half-space restoring contact on non-SDF terrain: if crater rim uplift or fast discrete impact
+	// leaves a body beneath the thin triangle shell, restore it upward regardless of burial depth.
+	// Skipped when an SDF layer is attached so underground tunnels never eject bodies.
+	if (clusters.count == 0u && solid_halfspace) {
 		const SimdVec3 c_hf = qbox.center();
 		const geom::HeightSample hs = hf->sample_height(c_hf.x(), c_hf.z());
-		if (hs.valid && c_hf.y() < hs.height && (hs.height - qbox.max.y()) <= kSolidCrustDepthM) {
+		if (hs.valid && c_hf.y() < hs.height) {
 			const SimdVec3 surf_n = ctx.tf_b_normal_mat->transform_dir(hs.normal).normalized_or(SimdVec3::unit_y());
 			const SimdVec3 n_ab = -surf_n;
 			const SimdVec3 surf_pt = ctx.tf_b_mat->transform_point(SimdVec3(c_hf.x(), hs.height, c_hf.z()));

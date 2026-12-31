@@ -181,10 +181,13 @@ struct ByteReader {
 	}
 	for (const TerrainEntry &te : terrain_span) {
 		const geom::HeightFieldGrid *hf = te.terrain.heightfield();
-		if (hf == nullptr || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
+		if (hf == nullptr || !hf->is_initialized() || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
 		if (hf->sample_count() > kMaxU32) return ErrorCode::OutOfCapacity;
+		const uint64_t cell_count = static_cast<uint64_t>(hf->width() - 1u) * static_cast<uint64_t>(hf->height() - 1u);
 		if (!checked_add_u64(total, kTerrainHeaderBytes, total) ||
 		    !checked_mul_u64(hf->sample_count(), sizeof(float), prod) ||
+		    !checked_add_u64(total, prod, total) ||
+		    !checked_mul_u64(cell_count, sizeof(uint32_t), prod) ||
 		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
 	if (total > kMaxU32 - kHeaderBytes) return ErrorCode::OutOfCapacity;
@@ -268,6 +271,10 @@ void write_payload(const WorldCore &core, ByteWriter &w) noexcept {
 		const uint32_t sc = static_cast<uint32_t>(hf->sample_count());
 		w.put_h(core.terrains.handle_at(i)); w.put_u64(hf->revision()); w.put_u32(sc);
 		w.put_raw(hf->heights_data(), static_cast<std::size_t>(sc) * sizeof(float));
+		const uint32_t cw = hf->width() - 1u, ch = hf->height() - 1u;
+		for (uint32_t gy = 0u; gy < ch; ++gy) {
+			for (uint32_t gx = 0u; gx < cw; ++gx) w.put_u32(hf->material_at(gx, gy));
+		}
 	}
 }
 
@@ -408,20 +415,38 @@ template <bool Apply>
 		geom::HeightFieldGrid *hf = te.terrain.heightfield();
 		TerrainHandle h{}; uint64_t rev = 0u; uint32_t sc = 0u;
 		if (!r.get_h(h) || !r.get_u64(rev) || !r.get_u32(sc)) return ErrorCode::InvalidArgument;
-		if (hf == nullptr || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
+		if (hf == nullptr || !hf->is_initialized() || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
+		const uint32_t cw = hf->width() - 1u, ch = hf->height() - 1u;
+		const uint64_t cell_count = static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
 		if constexpr (!Apply) {
 			if (h != core.terrains.handle_at(i) || static_cast<std::size_t>(sc) != hf->sample_count()) {
 				return ErrorCode::InvalidState;
 			}
-			const std::size_t byte_len = static_cast<std::size_t>(sc) * sizeof(float);
-			if (byte_len > r.size - r.pos) return ErrorCode::InvalidArgument;
-			r.pos += byte_len;
+			for (uint32_t s_idx = 0u; s_idx < sc; ++s_idx) {
+				float val = 0.0f;
+				if (!r.get_f32(val)) return ErrorCode::InvalidArgument;
+				if (!std::isnan(val) && (!std::isfinite(val) || std::abs(val) > 1.0e7f)) {
+					return ErrorCode::InvalidArgument;
+				}
+			}
+			uint64_t mat_bytes = 0u;
+			if (!checked_mul_u64(cell_count, sizeof(uint32_t), mat_bytes) || mat_bytes > r.size - r.pos) {
+				return ErrorCode::InvalidArgument;
+			}
+			r.pos += static_cast<std::size_t>(mat_bytes);
 		} else {
 			for (uint32_t gy = 0u, ht = hf->height(); gy < ht; ++gy) {
 				for (uint32_t gx = 0u, w = hf->width(); gx < w; ++gx) {
 					float val = 0.0f;
 					if (!r.get_f32(val)) return ErrorCode::InvalidArgument;
 					hf->set_height(gx, gy, val);
+				}
+			}
+			for (uint32_t gy = 0u; gy < ch; ++gy) {
+				for (uint32_t gx = 0u; gx < cw; ++gx) {
+					MaterialId mat = kDefaultMaterialId;
+					if (!r.get_u32(mat)) return ErrorCode::InvalidArgument;
+					hf->set_material(gx, gy, mat);
 				}
 			}
 			(void)hf->commit_dirty_tiles();

@@ -534,6 +534,9 @@ Result<TerrainHandle> core_create_terrain(WorldCore &core, const TerrainDesc &de
 		auto sr = core.shapes.add_sdf_volume(std::move(sdf_res.value()));
 		if (!sr.ok()) { (void)core.shapes.remove(hf_shape); return sr.error(); }
 		sdf_shape = sr.value(); sdf_payload = core.shapes.find(sdf_shape)->payload_index;
+		if (geom::HeightFieldGrid *stored_hf = core.shapes.heightfield_mut(core.shapes.find(hf_shape)->payload_index)) {
+			stored_hf->set_has_sdf_layer(true);
+		}
 	}
 	auto cleanup = [&]() noexcept { if (sdf_shape.is_valid()) (void)core.shapes.remove(sdf_shape); (void)core.shapes.remove(hf_shape); };
 	BodyDesc bd{}; bd.position = desc.origin; bd.shape = hf_shape; bd.material = desc.material;
@@ -578,7 +581,7 @@ Result<CraterReport> core_apply_terrain_crater(
 		(void)entry->edit_log.record_crater(ev);
 		core.manifold_cache.invalidate_slot(t_slot);
 		core.shapes.refresh_bounds(entry->shape); sync_single_body_bounds(core, t_slot);
-		const double r = std::max(res.radius, footprint_radius), d = std::max(res.depth, res.radius);
+		const double r = std::max(res.radius, footprint_radius);
 		if (entry->sdf_shape.is_valid() && entry->sdf_payload != kInvalidIndex) {
 			const terrain::SdfCarveResult sdf_res = entry->terrain.carve_crater_sdf_world(wp, static_cast<float>(r));
 			if (sdf_res.carved) {
@@ -590,7 +593,9 @@ Result<CraterReport> core_apply_terrain_crater(
 			}
 		}
 		core.broadphase.optimize();
-		wake_dynamic_in_bounds(core, spatial::SpaceBounds{wp, math::SimdDVec3(r, d, r)}, 0.25);
+		const double wake_rx = r * 1.55 + 4.0;
+		const double wake_ry = static_cast<double>(std::max(res.depth, 2.0f)) + 3.0;
+		wake_dynamic_in_bounds(core, spatial::SpaceBounds{wp, math::SimdDVec3(wake_rx, wake_ry, wake_rx)}, 0.25);
 	}
 	return CraterReport{res.deformed, res.radius, res.depth, res.excavated_volume, res.rim_deposited_volume, res.dirty_tiles, res.new_revision};
 }

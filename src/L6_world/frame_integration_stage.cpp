@@ -235,11 +235,28 @@ void integrate_rotation_with_rotor(
 					const math::SimdDVec3 wm = solve_omega(qm);
 					const math::DQuat qcand = q_next.integrate_angular_velocity(wm, hf);
 					const math::SimdDVec3 wcand = solve_omega(qcand);
-					if (body_ke(qcand, wcand) <= ke0 * 1.05) {
+					const double ke_cand = body_ke(qcand, wcand);
+					if (ke_cand <= ke0 * 1.05) {
 						q_next = qcand;
 						w_next = wcand;
 					} else {
-						break;
+						// Subdivide this fine step further rather than truncating dt_sub.
+						constexpr uint32_t kMicro = 8u;
+						const double hm = hf / static_cast<double>(kMicro);
+						for (uint32_t m = 0u; m < kMicro; ++m) {
+							const math::DQuat qmm = q_next.integrate_angular_velocity(w_next, 0.5 * hm);
+							math::SimdDVec3 wmm = solve_omega(qmm);
+							const double ke_mm = body_ke(qmm, wmm);
+							if (ke_mm > ke0 * 1.05) {
+								wmm = std::isfinite(ke_mm) ? (wmm * std::sqrt(ke0 / ke_mm)) : math::SimdDVec3::zero();
+							}
+							q_next = q_next.integrate_angular_velocity(wmm, hm);
+							w_next = solve_omega(q_next);
+							const double ke_end = body_ke(q_next, w_next);
+							if (ke_end > ke0 * 1.05) {
+								w_next = std::isfinite(ke_end) ? (w_next * std::sqrt(ke0 / ke_end)) : math::SimdDVec3::zero();
+							}
+						}
 					}
 				}
 			}

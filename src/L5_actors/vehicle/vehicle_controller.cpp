@@ -453,7 +453,7 @@ void VehicleController::update(
 					const double dz = SimdDVec3::dot(la, fwd_local) - z_icr;
 					if (std::abs(dz) <= 1.0e-6) continue;
 					const double eff_max = std::clamp(static_cast<double>(wc.max_steer_rad), 1.0e-5, max_delta);
-					const double req_dx = std::abs(dz) / std::tan(eff_max);
+					const double req_dx = std::abs(dz) * std::abs(static_cast<double>(wc.steer_scale)) / std::tan(eff_max);
 					if (x_icr > 0.0) x_icr = std::max(x_icr, x_i + req_dx);
 					else x_icr = std::min(x_icr, x_i - req_dx);
 				}
@@ -629,7 +629,7 @@ void VehicleController::update(
 		const double v_ref = std::max({std::abs(v_long), std::abs(rolling_linear_speed(omega_0, wheel_r)), min_slip_v});
 
 		// ABS slip-release service brake modulation prevents wheel lockup while preserving steerability.
-		const bool abs_active = m_config.enable_abs && (brake_in > 0.0) && (brake_torque > 0.0) && (std::abs(v_long) > min_slip_v);
+		const bool abs_active = m_config.enable_abs && (brake_in > 0.0) && (wheel_handbrake <= 0.0) && (brake_torque > 0.0) && (std::abs(v_long) > min_slip_v);
 		if (abs_active) {
 			const double curr_slip = std::abs(rolling_linear_speed(omega_0, wheel_r) - v_long) / std::max(std::abs(v_long), min_slip_v);
 			if (curr_slip > abs_thresh) {
@@ -668,7 +668,8 @@ void VehicleController::update(
 					const double target_speed = v_long * (1.0 - abs_thresh);
 					const double omega_target = (wheel_r > kEps) ? (target_speed / wheel_r) : 0.0;
 					const double t_req = (numer_free - omega_target * denom) / dt_over_I;
-					brake_torque = std::clamp(std::abs(t_req), 0.0, brake_torque);
+					const bool opposes_spin = (omega_free > 0.0 && t_req > 0.0) || (omega_free < 0.0 && t_req < 0.0);
+					brake_torque = opposes_spin ? std::clamp(std::abs(t_req), 0.0, brake_torque) : 0.0;
 					omega_eq = (numer_free + dt_over_I * ((omega_free > 0.0) ? -brake_torque : brake_torque)) / denom;
 					wheel_locked = false;
 				}
@@ -705,13 +706,13 @@ void VehicleController::update(
 
 		// Bekker soil compaction rolling resistance force & axle torque (passive, never reverses motion).
 		double f_bekker = 0.0;
-		const double t_bekker = (bekker_crr > 0.0) ? (bekker_crr * f_normal * wheel_r) : 0.0;
 		if (bekker_crr > 0.0 && std::abs(v_long) > 1.0e-4) {
 			const double f_cap = (k_eff_long > kEps)
 				? (std::abs(v_long) / (k_eff_long * dt * eff_grounded))
 				: (bekker_crr * f_normal);
 			f_bekker = std::copysign(std::min(bekker_crr * f_normal, f_cap), v_long);
 		}
+		const double t_bekker = (f_bekker != 0.0) ? (bekker_crr * f_normal * wheel_r) : 0.0;
 
 		ws.long_slip = static_cast<float>(std::clamp((rolling_linear_speed(omega_eq, wheel_r) - v_long) / v_ref, -2.0, 2.0));
 		ws.lat_slip_rad = static_cast<float>(slip_angle);

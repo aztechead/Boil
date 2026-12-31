@@ -25,11 +25,13 @@ const RKT_CLAMP_RELEASE_FRAME: u64 = 25u64
 const RKT_SPLIT_FRAME: u64 = 95u64
 const RKT_SPLIT_FRAC_A: f64 = 0.72
 const RKT_SPLIT_OFF_A_Y: f64 = -0.55
-const RKT_SEP_IMPULSE_MAG: f64 = -9500.0
+const RKT_SEP_IMPULSE_MAG: f64 = -14000.0
+const RKT_GIMBAL_SIN: f64 = 0.20791169 // sin(12 deg) nozzle gimbal for authentic gravity-turn pitch-over
+const RKT_GIMBAL_COS: f64 = 0.97814760 // cos(12 deg)
 const RKT_BOOSTER_HX: f32 = 0.90
 const RKT_BOOSTER_HY: f32 = 1.15
 const RKT_UPPER_HX: f32 = 0.75
-const RKT_UPPER_HY: f32 = 0.65
+const RKT_UPPER_HY: f32 = 0.50
 
 // Wind-tunnel wake-occlusion rig isolated at z = -18 m so rising rocket never crosses its rays.
 const RKT_WAKE_Z: f64 = -18.0
@@ -175,6 +177,21 @@ fn rkt_do_split(mut s: ShowcaseState) needs { BoilC } {
     let l1z = la_orb.z + lb_orb.z + la_spin.z + lb_spin.z
     s.rkt_split_l_err = rkt_len3(l1x - l0.x, l1y - l0.y, l1z - l0.z)
 
+    // Keep high-mass-ratio solver overrides on separated stages and rebind upper stage cleanly to payload fairing.
+    let _ = s.world.body_set_solver_overrides(child_a, 16u8, 8u8, 4u8)
+    let _ = s.world.body_set_solver_overrides(child_b, 16u8, 8u8, 4u8)
+    if BoilHandle.is_valid(s.rkt_payload) {
+        let pj = BoilC.joint_desc_default()
+        pj.kind = JOINT_FIXED
+        pj.body_a = child_b
+        pj.body_b = s.rkt_payload
+        pj.local_pos_a = vec3f(0.0, RKT_UPPER_HY, 0.0)
+        pj.local_pos_b = vec3f(0.0, -RKT_PAYLOAD_HY, 0.0)
+        pj.break_force = 1.0e30
+        pj.break_torque = 1.0e30
+        s.rkt_interstage_joint = s.world.create_joint(pj)
+    }
+
     // Replace destroyed parent visual entry with the two live separated child stages.
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
@@ -218,6 +235,7 @@ pub fn ShowcaseState.setup_rocket_fracture(mut s: ShowcaseState) needs { BoilC }
     s.rkt_split_b = BoilHandle.invalid()
     s.rkt_reentry_pod = BoilHandle.invalid()
     s.rkt_wake_shield = BoilHandle.invalid()
+    s.rkt_wake_exposed_probe = BoilHandle.invalid()
     s.rkt_sh_booster = BoilHandle.invalid()
     s.rkt_sh_upper = BoilHandle.invalid()
     s.rkt_phase = 0u32
@@ -233,6 +251,7 @@ pub fn ShowcaseState.setup_rocket_fracture(mut s: ShowcaseState) needs { BoilC }
     s.rkt_contact_count = 0u32
     s.rkt_contact_energy_j = 0.0
     s.rkt_impact_flash_age = 999u32
+    s.rkt_impact_flash_x = RKT_PAD_X.to_f32()
 
     // Standard Earth exponential atmosphere on both main launch world and re-entry corridor world.
     let atmo = BoilAtmosphereDesc {
@@ -310,9 +329,10 @@ pub fn ShowcaseState.setup_rocket_fracture(mut s: ShowcaseState) needs { BoilC }
     // Small steel umbilical test mass dropped beside pad edge so drain_contacts captures early impact energy too.
     let drop_blk = s.world.create_box(vec3f(0.32, 0.32, 0.32), BoilWorldPos.local(RKT_PAD_X + 4.8, 3.8, 0.0), 80.0, .Dynamic, 0.0, 0.05)
 
-    // Wind-tunnel wake-occlusion pair: flow_dir = (+1, 0, 0) -> upwind rays cast toward -X hit rkt_wake_shield.
+    // Wind-tunnel wake-occlusion pair plus an isolated exposed reference probe well above the shield wake.
     s.rkt_wake_shield = s.world.create_box(vec3f(0.4, 2.8, 2.8), BoilWorldPos.local(RKT_WAKE_SHIELD_X, RKT_WAKE_Y, RKT_WAKE_Z), 0.0, .Static, 0.0, 0.0)
     let wake_probe = s.world.create_box(vec3f(0.5, 0.9, 0.9), BoilWorldPos.local(RKT_WAKE_PROBE_X, RKT_WAKE_Y, RKT_WAKE_Z), 0.0, .Static, 0.0, 0.0)
+    s.rkt_wake_exposed_probe = s.world.create_box(vec3f(0.5, 0.9, 0.9), BoilWorldPos.local(RKT_WAKE_PROBE_X, RKT_WAKE_Y + 6.0, RKT_WAKE_Z), 0.0, .Static, 0.0, 0.0)
     s.world.optimize_broadphase()
 
     s.bodies.push(SceneBody { handle: s.rkt_stage_main, kind: .RocketBooster, half_w: RKT_MAIN_HX, half_h: RKT_MAIN_HY, x: RKT_PAD_X, y: RKT_MAIN_Y0, z: 0.0, angle_z: 0.0, init_x: RKT_PAD_X, init_y: RKT_MAIN_Y0 })
@@ -369,20 +389,22 @@ pub fn ShowcaseState.step_rocket_fracture(mut s: ShowcaseState) needs { BoilC } 
         rkt_do_split(mut s)
     }
 
-    // 3. Real Tsiolkovsky propellant burn with authentic gravity-turn nozzle gimbal (frames 35..44 -> ~10 deg pitch)!
+    // 3. Real Tsiolkovsky propellant burn with authentic 12-deg nozzle-gimbal gravity turn (pitches ~12 deg downrange +X)!
     if (s.rkt_phase == 0u32 || s.rkt_phase == 1u32) && BoilHandle.is_valid(s.rkt_stage_main) {
         let p = s.world.pose(s.rkt_stage_main)
         let v = s.world.velocity(s.rkt_stage_main)
-        let gimbal_x: f64 = if s.rkt_phase == 1u32 && s.frame >= 35u64 && s.frame < 45u64 {
-            -0.020
-        } else if s.rkt_phase == 1u32 && s.frame >= 45u64 && s.frame < 55u64 {
-            0.020
+        // Exhaust deflected +X at tail (y=-2) pushes tail -X -> clockwise (-Z) pitch so nose tilts right (+X);
+        // frames 46..55 counter-gimbal -X for a symmetric 10-frame arrest of pitch rate at ~12 deg downrange!
+        let (ex_lx, ex_ly) = if s.rkt_phase == 1u32 && s.frame >= 36u64 && s.frame < 46u64 {
+            (RKT_GIMBAL_SIN * RKT_EXHAUST_SPEED, -RKT_GIMBAL_COS * RKT_EXHAUST_SPEED)
+        } else if s.rkt_phase == 1u32 && s.frame >= 46u64 && s.frame < 56u64 {
+            (-RKT_GIMBAL_SIN * RKT_EXHAUST_SPEED, -RKT_GIMBAL_COS * RKT_EXHAUST_SPEED)
         } else {
-            0.0
+            (0.0f64, -RKT_EXHAUST_SPEED)
         }
-        let ex_rel = quat_rotate_vec3d(p.rotation, 0.0, -RKT_EXHAUST_SPEED, 0.0)
+        let ex_rel = quat_rotate_vec3d(p.rotation, ex_lx, ex_ly, 0.0)
         let ex_world = vec3d(v.x + ex_rel.x, v.y + ex_rel.y, v.z + ex_rel.z)
-        if s.world.body_eject_mass(s.rkt_stage_main, RKT_BURN_DM_KG, vec3d(gimbal_x, -2.0, 0.0), ex_world) == .Ok {
+        if s.world.body_eject_mass(s.rkt_stage_main, RKT_BURN_DM_KG, vec3d(0.0, -2.0, 0.0), ex_world) == .Ok {
             s.rkt_prop_burned_kg = s.rkt_prop_burned_kg + RKT_BURN_DM_KG
         }
     }
@@ -398,17 +420,28 @@ pub fn ShowcaseState.step_rocket_fracture(mut s: ShowcaseState) needs { BoilC } 
     let n_ev = s.world.drain_contacts(mut ev_buf.view_of_mut())
     s.rkt_contact_count = s.rkt_contact_count + n_ev
     let step_e: f32 = 0.0
+    let best_e: f32 = 0.0
+    let best_x: f32 = s.rkt_impact_flash_x
     let ei: u32 = 0u32
     while ei < n_ev {
-        let e = ev_buf[ei.to_u64()].dissipated_energy_j
+        let ev = ev_buf[ei.to_u64()]
+        let e = ev.dissipated_energy_j
         if std.f32.is_finite(e) && e > 0.0 {
             s.rkt_contact_energy_j = s.rkt_contact_energy_j + e
             step_e = step_e + e
+            if e > best_e {
+                let ex = world_pos_x(ev.world_point).to_f32()
+                if std.f32.is_finite(ex) {
+                    best_e = e
+                    best_x = ex
+                }
+            }
         }
         ei = ei + 1u32
     }
     if step_e > 5.0 {
         s.rkt_impact_flash_age = 0u32
+        s.rkt_impact_flash_x = best_x
     } else if s.rkt_impact_flash_age < 999u32 {
         s.rkt_impact_flash_age = s.rkt_impact_flash_age + 1u32
     }
@@ -462,8 +495,8 @@ pub fn ShowcaseState.sync_rocket_fracture(mut s: ShowcaseState) needs { BoilC } 
     if BoilHandle.is_valid(probe) {
         s.rkt_wake_occl = s.world.aero_evaluate_wake_occlusion(probe, flow_dir)
     }
-    if BoilHandle.is_valid(s.rkt_wake_shield) {
-        s.rkt_wake_exposed = s.world.aero_evaluate_wake_occlusion(s.rkt_wake_shield, flow_dir)
+    if BoilHandle.is_valid(s.rkt_wake_exposed_probe) {
+        s.rkt_wake_exposed = s.world.aero_evaluate_wake_occlusion(s.rkt_wake_exposed_probe, flow_dir)
     }
 
     // Live hypersonic stagnation heating & ablation state from aux_world.
@@ -519,24 +552,42 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
         si = si + 1i64
     }
 
-    // Smooth camera scale keeping launch pad, peak stage, and downrange separation arc 100% framed!
-    let max_y_live: f32 = 16.0
-    let max_abs_dx: f32 = 10.0
+    // Smooth camera scale keeping launch pad (left) and rightward gravity-turn separation arcs 100% framed!
+    let max_y_live: f32 = 18.0
+    let max_dx_pos: f32 = 14.0
     let ci_cam: u64 = 0u64
     while ci_cam < s.bodies.len() {
         let bc = s.bodies[ci_cam]
         if BoilHandle.is_valid(bc.handle) && (bc.kind == .RocketBooster || bc.kind == .RocketUpper) {
-            let top_y = bc.y.to_f32() + bc.half_h + 4.5
+            let top_y = bc.y.to_f32() + bc.half_h + 8.5
             if top_y > max_y_live { max_y_live = top_y }
-            let dx_c = std.f32.abs((bc.x - RKT_PAD_X).to_f32()) + 6.0
-            if dx_c > max_abs_dx { max_abs_dx = dx_c }
+            let dx_c = (bc.x - RKT_PAD_X).to_f32() + 8.0
+            if dx_c > max_dx_pos { max_dx_pos = dx_c }
         }
         ci_cam = ci_cam + 1u64
     }
-    let ppm_y = (h * 0.78) / std.f32.max(22.0, max_y_live)
-    let ppm_x = (lw * 0.44) / max_abs_dx
+    let cti: u64 = 0u64
+    while cti < s.rkt_trail_a.len() {
+        let pt = s.rkt_trail_a[cti]
+        let ty = pt.y + 8.5
+        if ty > max_y_live { max_y_live = ty }
+        let dx = pt.x - RKT_PAD_X.to_f32() + 8.0
+        if dx > max_dx_pos { max_dx_pos = dx }
+        cti = cti + 1u64
+    }
+    cti = 0u64
+    while cti < s.rkt_trail_b.len() {
+        let pt = s.rkt_trail_b[cti]
+        let ty = pt.y + 8.5
+        if ty > max_y_live { max_y_live = ty }
+        let dx = pt.x - RKT_PAD_X.to_f32() + 8.0
+        if dx > max_dx_pos { max_dx_pos = dx }
+        cti = cti + 1u64
+    }
+    let ppm_y = (h * 0.78) / std.f32.max(24.0, max_y_live)
+    let ppm_x = (lw * 0.68) / max_dx_pos
     let ppm = std.f32.min(18.0, std.f32.min(ppm_y, ppm_x))
-    let pad_cx = lw * 0.46
+    let pad_cx = lw * 0.24
     let ground_sy = h * 0.88
 
     // Ground deck + wide recovery apron + concrete pad slab (y in [0.0, 0.50])
@@ -575,12 +626,13 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
     tri_line(mut out, gx1, ground_sy - 1.0 * ppm, clamp_reach, ground_sy - 1.0 * ppm, 3.0, clamp_col)
     tri_line(mut out, gx1, ground_sy - 4.4 * ppm, clamp_reach, ground_sy - 4.4 * ppm, 2.2, clamp_col)
 
-    // Fading impact shockwave ring ONLY when fresh contacts arrive (zero permanent static rings!)
+    // Fading impact shockwave ring at the real highest-energy contact X (zero permanent static rings!)
     if s.rkt_impact_flash_age < 32u32 {
         let ft = s.rkt_impact_flash_age.to_f32() / 32.0
         let alpha = (1.0 - ft) * 0.82
         let fr = (1.2 + ft * 4.2) * ppm
-        tri_ring(mut out, pad_cx, pad_top_sy, fr, 2.6 * (1.0 - ft * 0.5), ui.Color.srgb(255u8, 186u8, 86u8, alpha), 20i64)
+        let flash_sx = pad_cx + (s.rkt_impact_flash_x - RKT_PAD_X.to_f32()) * ppm
+        tri_ring(mut out, flash_sx, pad_top_sy, fr, 2.6 * (1.0 - ft * 0.5), ui.Color.srgb(255u8, 186u8, 86u8, alpha), 20i64)
     }
 
     // Trajectory trails for booster (amber) & separated upper stage (cyan)
@@ -621,10 +673,25 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
             if b.kind == .RocketBooster {
                 if s.rkt_phase < 2u32 {
                     let flicker = 1.0 + 0.16 * std.f32.sin(s.frame.to_f32() * 1.9)
-                    let plen = (if s.rkt_phase == 0u32 { 1.6 } else { 3.2 }) * ppm * flicker
-                    let ny = sy + hh
-                    tri_solid(mut out, sx - hw * 0.68, ny, sx + hw * 0.68, ny, sx, ny + plen, ui.Color.srgb(255u8, 122u8, 28u8, 0.86))
-                    tri_solid(mut out, sx - hw * 0.38, ny, sx + hw * 0.38, ny, sx, ny + plen * 0.65, ui.Color.srgb(255u8, 238u8, 148u8, 0.96))
+                    let plen = (if s.rkt_phase == 0u32 { 1.6 } else { 3.4 }) * ppm * flicker
+                    // Align burn plume with the rocket's tail axis and visible ±12 deg gimbal deflection during f in [36, 56).
+                    let tail_x = sx - sa * hh
+                    let tail_y = sy + ca * hh
+                    let (g_sin, g_cos) = if s.rkt_phase == 1u32 && s.frame >= 36u64 && s.frame < 46u64 {
+                        (RKT_GIMBAL_SIN.to_f32(), RKT_GIMBAL_COS.to_f32())
+                    } else if s.rkt_phase == 1u32 && s.frame >= 46u64 && s.frame < 56u64 {
+                        (-RKT_GIMBAL_SIN.to_f32(), RKT_GIMBAL_COS.to_f32())
+                    } else {
+                        (0.0f32, 1.0f32)
+                    }
+                    let pdx = ca * g_sin - sa * g_cos
+                    let pdy = sa * g_sin + ca * g_cos
+                    let tip_x = tail_x + pdx * plen
+                    let tip_y = tail_y + pdy * plen
+                    let tip_in_x = tail_x + pdx * (plen * 0.65)
+                    let tip_in_y = tail_y + pdy * (plen * 0.65)
+                    tri_solid(mut out, tail_x - ca * hw * 0.68, tail_y - sa * hw * 0.68, tail_x + ca * hw * 0.68, tail_y + sa * hw * 0.68, tip_x, tip_y, ui.Color.srgb(255u8, 122u8, 28u8, 0.86))
+                    tri_solid(mut out, tail_x - ca * hw * 0.38, tail_y - sa * hw * 0.38, tail_x + ca * hw * 0.38, tail_y + sa * hw * 0.38, tip_in_x, tip_in_y, ui.Color.srgb(255u8, 238u8, 148u8, 0.96))
                 }
                 tri_rot_box(mut out, sx, sy, hw, hh, b.angle_z, ui.Color.srgb(232u8, 236u8, 244u8, 1.0), ui.Color.srgb(38u8, 46u8, 62u8, 1.0))
                 tri_rot_box(mut out, sx + sa * hh * 0.35, sy - ca * hh * 0.35, hw * 0.92, hh * 0.15, b.angle_z, ui.Color.srgb(232u8, 76u8, 48u8, 1.0), ui.Color.srgb(232u8, 76u8, 48u8, 1.0))
@@ -681,7 +748,7 @@ pub fn draw_rocket_fracture(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.en
     let temp_k = s.rkt_thermal.surface_temp_k
     let heat_t = rkt_clamp01((temp_k - 280.0) / 1900.0)
     let q_t = rkt_clamp01(s.rkt_thermal.dynamic_pressure_pa / 750000.0)
-    let ablated_frac = rkt_clamp01(s.rkt_thermal.total_ablated_kg / 60.0)
+    let ablated_frac = rkt_clamp01(s.rkt_thermal.total_ablated_kg / 160.0)
 
     // Streaming Mach plasma wake streaks flowing right-to-left past the capsule
     let ms: i64 = 0i64

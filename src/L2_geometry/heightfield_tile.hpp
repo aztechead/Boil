@@ -98,6 +98,7 @@ public:
 	void add_height_delta(uint32_t gx, uint32_t gy, float dh) noexcept;
 	void set_hole(uint32_t gx, uint32_t gy) noexcept;
 	void set_material(uint32_t gx, uint32_t gy, MaterialId mat) noexcept;
+	void set_has_sdf_layer(bool v) noexcept { m_has_sdf_layer = v; }
 
 	/// Refits ONLY dirty tile min/max quadtrees in O(dirty tiles), updates global bounds, and
 	/// bumps `revision()` atomically if any tile was dirty. Returns count of refitted tiles.
@@ -199,6 +200,7 @@ public:
 	[[nodiscard]] MaterialId material_at(uint32_t gx, uint32_t gy) const noexcept;
 	[[nodiscard]] bool is_hole_sample(uint32_t gx, uint32_t gy) const noexcept;
 	[[nodiscard]] bool is_hole_cell(uint32_t gx, uint32_t gy) const noexcept;
+	[[nodiscard]] bool has_sdf_layer() const noexcept { return m_has_sdf_layer; }
 
 private:
 	struct alignas(BOIL_SIMD_ALIGN) TileData {
@@ -353,6 +355,7 @@ private:
 	core::AlignedBuffer<MaterialId> m_materials;
 	core::AlignedBuffer<TileData> m_tiles;
 	std::atomic<uint64_t> m_revision{0u};
+	bool m_has_sdf_layer = false;
 };
 
 } // namespace boil::geom

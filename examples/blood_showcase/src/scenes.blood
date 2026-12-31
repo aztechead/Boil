@@ -51,6 +51,8 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         j_bridge_r: BoilHandle.invalid(),
         bridge_anvil_dropped: false,
         bridge_broken: false,
+        bridge_l_broken: false,
+        bridge_r_broken: false,
         anvil_drop_count: 0u32,
         windmill_angle: 0.0,
         gear_a_angle: 0.0,
@@ -250,6 +252,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rkt_split_b: BoilHandle.invalid(),
         rkt_reentry_pod: BoilHandle.invalid(),
         rkt_wake_shield: BoilHandle.invalid(),
+        rkt_wake_exposed_probe: BoilHandle.invalid(),
         rkt_sh_booster: BoilHandle.invalid(),
         rkt_sh_upper: BoilHandle.invalid(),
         rkt_phase: 0u32,
@@ -265,6 +268,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rkt_contact_count: 0u32,
         rkt_contact_energy_j: 0.0,
         rkt_impact_flash_age: 999u32,
+        rkt_impact_flash_x: -12.0,
         rkt_trail_a: Vec.new(),
         rkt_trail_b: Vec.new(),
         rkt_reentry_trail: Vec.new(),
@@ -276,6 +280,7 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rvr_wheels: Vec.new(),
         rvr_base_profile: Vec.new(),
         rvr_cur_profile: Vec.new(),
+        rvr_rut_profile: Vec.new(),
         rvr_water_surface: Vec.new(),
         rvr_x: 0.0,
         rvr_y: 0.0,
@@ -293,6 +298,12 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         rvr_plume_last_report: BoilPlumeScourReport {},
         rvr_ckpt_bytes: Vec.new(),
         rvr_ckpt_hash: 0u64,
+        rvr_ckpt_frame: 0u64,
+        rvr_ckpt_soil_vol: 0.0,
+        rvr_ckpt_pad_vol: 0.0,
+        rvr_ckpt_rut_depth: 0.0,
+        rvr_ckpt_talus: 0u32,
+        rvr_ckpt_ack: 0.0,
         rvr_cur_hash: 0u64,
         rvr_rewind_count: 0u32,
         rvr_rewind_exact: false,
@@ -301,6 +312,8 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         eva_dock_module: BoilHandle.invalid(),
         eva_dock_joint: BoilHandle.invalid(),
         eva_dock_locked: false,
+        eva_dock_anchor_x: 5.30,
+        eva_backpack_anchor: BoilHandle.invalid(),
         eva_rail_ship: BoilHandle.invalid(),
         eva_rail_warps: 0u32,
         eva_rail_r0: 10.0,
@@ -370,6 +383,7 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.rvr_wheels.clear()
     s.rvr_base_profile.clear()
     s.rvr_cur_profile.clear()
+    s.rvr_rut_profile.clear()
     s.rvr_water_surface.clear()
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
@@ -413,6 +427,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rvr_wheels.clear()
     s.rvr_base_profile.clear()
     s.rvr_cur_profile.clear()
+    s.rvr_rut_profile.clear()
     s.rvr_water_surface.clear()
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
@@ -472,6 +487,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.ray_pulse = 0u32
     s.bridge_anvil_dropped = false
     s.bridge_broken = false
+    s.bridge_l_broken = false
+    s.bridge_r_broken = false
     s.anvil_drop_count = 0u32
     s.ch_stairs_dir = 3.2
     s.aero_flight_frames = 0u32
@@ -497,6 +514,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rkt_split_b = BoilHandle.invalid()
     s.rkt_reentry_pod = BoilHandle.invalid()
     s.rkt_wake_shield = BoilHandle.invalid()
+    s.rkt_wake_exposed_probe = BoilHandle.invalid()
     s.rkt_sh_booster = BoilHandle.invalid()
     s.rkt_sh_upper = BoilHandle.invalid()
     s.rkt_phase = 0u32
@@ -512,6 +530,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rkt_contact_count = 0u32
     s.rkt_contact_energy_j = 0.0
     s.rkt_impact_flash_age = 999u32
+    s.rkt_impact_flash_x = -12.0
 
     s.rvr_terrain = BoilHandle.invalid()
     s.rvr_water = BoilHandle.invalid()
@@ -532,6 +551,12 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rvr_plume_spray_flux = 0.0
     s.rvr_plume_last_report = BoilPlumeScourReport {}
     s.rvr_ckpt_hash = 0u64
+    s.rvr_ckpt_frame = 0u64
+    s.rvr_ckpt_soil_vol = 0.0
+    s.rvr_ckpt_pad_vol = 0.0
+    s.rvr_ckpt_rut_depth = 0.0
+    s.rvr_ckpt_talus = 0u32
+    s.rvr_ckpt_ack = 0.0
     s.rvr_cur_hash = 0u64
     s.rvr_rewind_count = 0u32
     s.rvr_rewind_exact = false
@@ -540,6 +565,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.eva_dock_module = BoilHandle.invalid()
     s.eva_dock_joint = BoilHandle.invalid()
     s.eva_dock_locked = false
+    s.eva_dock_anchor_x = 5.30
+    s.eva_backpack_anchor = BoilHandle.invalid()
     s.eva_rail_ship = BoilHandle.invalid()
     s.eva_rail_warps = 0u32
     s.eva_rail_r0 = 10.0
@@ -765,11 +792,28 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
                     while ti < s.cannon_trail.len() { trimmed.push(s.cannon_trail[ti]); ti = ti + 1u64 }
                     s.cannon_trail = move trimmed
                 }
-                // Per-shot impact burst: ignore stale displacement from prior shots and wait past muzzle frame 0.
-                if s.cannon_shot_age >= 2u32 && !s.cannon_impacted && (s.cannon_prev_vx - cv.x > 4.0 || (s.max_pyramid_disp - s.cannon_prev_max_disp > 0.15 && cx > -6.5)) {
+                // Per-shot impact burst: detect real cannonball contacts via drain_contacts (zero false air-bursts!)
+                let ev_buf: Vec<BoilContactEvent> = Vec.new()
+                let ek: u32 = 0u32
+                while ek < 32u32 { ev_buf.push(BoilContactEvent {}); ek = ek + 1u32 }
+                let n_ev = s.world.drain_contacts(mut ev_buf.view_of_mut())
+                let hit_now = false
+                let hit_x = cx
+                let hit_y = cy
+                let ei: u32 = 0u32
+                while ei < n_ev {
+                    let ev = ev_buf[ei.to_u64()]
+                    if (ev.body_a == s.cannonball || ev.body_b == s.cannonball) && ev.normal_impulse > 1.0 {
+                        hit_now = true
+                        hit_x = world_pos_x(ev.world_point).to_f32()
+                        hit_y = world_pos_y(ev.world_point).to_f32()
+                    }
+                    ei = ei + 1u32
+                }
+                if s.cannon_shot_age >= 1u32 && !s.cannon_impacted && (hit_now || s.cannon_prev_vx - cv.x > 4.0) {
                     s.cannon_impacted = true
-                    s.cannon_impact_x = cx
-                    s.cannon_impact_y = cy
+                    s.cannon_impact_x = hit_x
+                    s.cannon_impact_y = hit_y
                     s.cannon_burst_age = 0u32
                 }
                 if s.cannon_impacted && s.cannon_burst_age < 40u32 {
@@ -812,7 +856,7 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
                 s.rock_trail.push(OrbitPt { x: s.rock_x.to_f32(), y: s.rock_y.to_f32() })
             }
             // Auto-relaunch smoothly after landing or crossing the range (well after the 100-frame verification window).
-            if s.aero_flight_frames > 240u32 || (s.aero_flight_frames > 120u32 && s.glider_y <= 0.40) || (s.aero_flight_frames > 120u32 && s.glider_x > 85.0) {
+            if s.aero_flight_frames > 240u32 || (s.aero_flight_frames > 120u32 && s.glider_y <= 0.40) || (s.aero_flight_frames > 120u32 && (s.glider_x > 85.0 || s.glider_x < -45.0)) {
                 s.relaunch_glider()
             }
         }

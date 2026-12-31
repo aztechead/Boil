@@ -616,13 +616,20 @@ Result<void> AirSolver::compute_body_wrenches(
 	const uint8_t dynamic_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
 
 	core::AlignedBuffer<uint32_t, 64> slot_to_wrench;
+	core::AlignedBuffer<uint8_t, 64> has_aero_surface;
 	const bool has_surfaces = !m_aero_surfaces.empty();
 	if (has_surfaces) {
 		if (const ErrorCode err = slot_to_wrench.try_resize(bodies.size(), kInvalidIndex); err != ErrorCode::Ok) return err;
+		if (const ErrorCode err = has_aero_surface.try_resize(bodies.size(), uint8_t{0u}); err != ErrorCode::Ok) return err;
+		for (const AeroSurface &surf : m_aero_surfaces) {
+			if (surf.body_slot < bodies.size() && surf.area > 0.0f) has_aero_surface[surf.body_slot] = uint8_t{1u};
+		}
 	}
 
 	for (const uint32_t slot : active_slots) {
 		if (slot >= bodies.size() || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
+		// Bodies with active AeroSurfaces use them as their sole aerodynamic model (avoid double-counted bluff drag).
+		if (has_surfaces && has_aero_surface[slot] != 0u) continue;
 		const AirSample air = sample_air(positions[slot]);
 		if (air.density <= 0.0f) continue;
 

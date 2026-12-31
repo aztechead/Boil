@@ -5,7 +5,6 @@ pub enum Msg {
     Tick
     SelectScene { kind: SceneKind }
     TogglePlay
-    KeyP
     StepOnce
     Reset
     SceneAction
@@ -63,7 +62,8 @@ fn ctrl_btn(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.
 fn register_keys(mut v: ui.View<Msg>) {
     let nom = ui.Mods {}
     v.key(.Space, nom, Msg.SceneAction)
-    v.key(.Char { ch: 112u32 }, nom, Msg.KeyP) // p: CycleProfile in Scene 12, TogglePlay elsewhere
+    v.key(.Char { ch: 112u32 }, nom, Msg.TogglePlay)       // p
+    v.key(.Char { ch: 107u32 }, nom, Msg.CycleProfile)     // k
     v.key(.Char { ch: 114u32 }, nom, Msg.Reset)      // r
     v.key(.Char { ch: 103u32 }, nom, Msg.ToggleMetalGpu) // g
     v.key(.Char { ch: 116u32 }, nom, Msg.CarveExtraTunnel) // t
@@ -133,6 +133,8 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                 "CPU"
             } else if s.profile == .CpuOnly {
                 "CPU ONLY"
+            } else if s.profile == .BatterySaver {
+                "BATTERY SAVER"
             } else if !s.gpu_init_ok || s.gpu_fell_back {
                 "CPU FALLBACK"
             } else if s.telemetry.gpu_dispatches > 0u32 {
@@ -167,25 +169,19 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     ctrl_btn(mut v, "btn_tun", "Carve Branch Tunnel [T]", c_bg_app(), c_accent(), Msg.CarveExtraTunnel)
                 }
                 v.row("play_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    let play_lbl = if s.scene == .DiversStress {
-                        if s.running { "Pause" } else { "Play" }
-                    } else {
-                        if s.running { "Pause [P]" } else { "Play [P]" }
-                    }
+                    let play_lbl = if s.running { "Pause [P]" } else { "Play [P]" }
                     ctrl_btn(mut v, "btn_play", play_lbl, c_bg_app(), c_border(), Msg.TogglePlay)
                     ctrl_btn(mut v, "btn_step", "Step +1", c_bg_app(), c_border(), Msg.StepOnce)
                 }
                 ctrl_btn(mut v, "btn_reset", "Reset Scene [R]", c_bg_app(), c_border(), Msg.Reset)
-                let prof_lbl = if s.scene == .DiversStress {
-                    "Profile [P]: ${power_profile_name(s.profile)}"
-                } else {
-                    "Profile: ${power_profile_name(s.profile)}"
-                }
+                let prof_lbl = "Profile [K]: ${power_profile_name(s.profile)}"
                 ctrl_btn(mut v, "btn_prof", prof_lbl, c_bg_app(), c_border(), Msg.CycleProfile)
                 let gpu_lbl = if !s.enable_metal_gpu {
                     "Metal 4 GPU: OFF [G]"
                 } else if s.profile == .CpuOnly {
                     "Metal 4 GPU: CPU ONLY [G]"
+                } else if s.profile == .BatterySaver {
+                    "Metal 4 GPU: BATT SAVER [G]"
                 } else if !s.gpu_init_ok || s.gpu_fell_back {
                     "Metal 4 GPU: FALLBACK [G]"
                 } else if s.telemetry.gpu_dispatches > 0u32 {
@@ -193,7 +189,7 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                 } else {
                     "Metal 4 GPU: IDLE [G]"
                 }
-                let gpu_active_col = s.enable_metal_gpu && s.profile != .CpuOnly && s.gpu_init_ok && !s.gpu_fell_back && s.telemetry.gpu_dispatches > 0u32
+                let gpu_active_col = s.enable_metal_gpu && s.profile != .CpuOnly && s.profile != .BatterySaver && s.gpu_init_ok && !s.gpu_fell_back && s.telemetry.gpu_dispatches > 0u32
                 let gpu_warn_col = s.enable_metal_gpu && (!s.gpu_init_ok || s.gpu_fell_back)
                 let gpu_bg = if gpu_active_col { c_gpu_on_bg() } else if gpu_warn_col { ui.Color.srgb(122u8, 72u8, 28u8, 1.0) } else { c_bg_app() }
                 let gpu_bd = if gpu_active_col { ui.Color.srgb(96u8, 255u8, 178u8, 1.0) } else if gpu_warn_col { ui.Color.srgb(255u8, 186u8, 96u8, 1.0) } else { c_border() }
@@ -210,6 +206,9 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         }
                     }
                     .Vehicle => {
+                        ctrl_btn(mut v, "btn_cruise", if s.auto_cruise { "Auto-Cruise: ON" } else { "Auto-Cruise: OFF" }, if s.auto_cruise { c_accent_bg() } else { c_bg_app() }, c_border(), Msg.ToggleAutoCruise)
+                    }
+                    .RoverSoilPlume => {
                         ctrl_btn(mut v, "btn_cruise", if s.auto_cruise { "Auto-Cruise: ON" } else { "Auto-Cruise: OFF" }, if s.auto_cruise { c_accent_bg() } else { c_bg_app() }, c_border(), Msg.ToggleAutoCruise)
                     }
                     .AeroGlider => {
@@ -305,8 +304,8 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro4", "Debris: ${s.divers_debris_count} | Eta: ${fmt_fixed(s.divers_water_peak_eta.to_f64(), 2)}m", mono_st)
                         v.text("ro5", "Sim: 120 Hz | ${fmt_fixed(s.divers_step_ms, 2)} ms", mono_st)
                         v.text("ro6", "Rate: ${fmt_fixed(tps, 1)} ticks/s (>=120)", mono_st)
-                        v.text("ro7", "Profile: ${power_profile_name(s.profile)} [P]", mono_st)
-                        v.text("ro8", "[Space]+4 | [R] Reset | [P] Prof", sub_st)
+                        v.text("ro7", "Profile: ${power_profile_name(s.profile)} [K]", mono_st)
+                        v.text("ro8", "[Space]+4 | [R] Reset | [K] Prof", sub_st)
                     }
                     .ParachuteCluster => {
                         let nv_tot = s.chute_nx * s.chute_nz * 3u32
@@ -322,7 +321,7 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     .RocketFracture => {
                         v.text("ro1", "Phase: ${rocket_phase_name(s.rkt_phase)} | Alt: ${fmt_fixed(s.rkt_alt_m, 1)} m", mono_st)
                         v.text("ro2", "Vy: ${fmt_fixed(s.rkt_vy_mps, 1)} m/s | Prop: ${fmt_fixed(s.rkt_prop_burned_kg, 0)} kg", mono_st)
-                        v.text("ro3", "Clamp F: ${fmt_fixed(s.rkt_clamp_reaction_n.to_f64(), 0)} N", mono_st)
+                        v.text("ro3", "Clamp J: ${fmt_fixed(s.rkt_clamp_reaction_n.to_f64(), 0)} N·s", mono_st)
                         v.text("ro4", "Split dP/dL: ${fmt_fixed(s.rkt_split_p_err, 3)} / ${fmt_fixed(s.rkt_split_l_err, 3)}", mono_st)
                         v.text("ro5", "Wake: ${fmt_fixed(s.rkt_wake_occl.to_f64(), 2)} vs ${fmt_fixed(s.rkt_wake_exposed.to_f64(), 2)}", mono_st)
                         v.text("ro6", "Re-entry T: ${fmt_fixed(s.rkt_thermal.surface_temp_k.to_f64(), 0)} K | Abl: ${fmt_fixed(s.rkt_thermal.total_ablated_kg.to_f64(), 3)} kg", mono_st)
@@ -331,8 +330,8 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     }
                     .RoverSoilPlume => {
                         v.text("ro1", "Rover X: ${fmt_fixed(s.rvr_x, 2)} m | Ack dA: ${fmt_fixed(s.rvr_ackermann_diff.to_f64(), 3)}", mono_st)
-                        v.text("ro2", "Rut depth: ${fmt_fixed(s.rvr_rut_depth.to_f64(), 3)} m | Talus: ${s.rvr_talus_cells}", mono_st)
-                        v.text("ro3", "Pad cells: ${s.rvr_pad_cells} | Plume X: ${fmt_fixed(s.rvr_plume_x, 1)} m", mono_st)
+                        v.text("ro2", "Rut depth: ${fmt_fixed(s.rvr_rut_depth.to_f64(), 3)} m | Plume X: ${fmt_fixed(s.rvr_plume_x, 1)} m", mono_st)
+                        v.text("ro3", "Pad tiles: ${s.rvr_pad_cells} | Talus: ${s.rvr_talus_cells}", mono_st)
                         v.text("ro4", "Scour Soil/Pad: ${fmt_fixed(s.rvr_plume_soil_vol.to_f64(), 2)} / ${fmt_fixed(s.rvr_plume_pad_vol.to_f64(), 2)}", mono_st)
                         v.text("ro5", "Water Hit: ${s.rvr_plume_water_hit} | Spray: ${fmt_fixed(s.rvr_plume_spray_flux.to_f64(), 1)}", mono_st)
                         v.text("ro6", "Ckpt bytes: ${s.rvr_ckpt_bytes.len()} | Rewinds: ${s.rvr_rewind_count}", mono_st)
@@ -354,7 +353,7 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
 
             // Right Live Viewport rendered 100% via uncapped ui.View.tris (ZERO dropped tris!)
             v.col("viewport", ui.Box { style: vp_st, w: .Fill, h: .Fill }) { mut v =>
-                let cw: f32 = 988.0
+                let cw: f32 = 972.0
                 let ch: f32 = if s.scene == .SpaceOrbit { 640.0 } else { 668.0 }
                 let tris: Vec<ui.engine.TriInst> = Vec.new()
                 build_scene_tris(s, cw, ch, mut tris)
@@ -404,9 +403,6 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
         .Tick => { if s.running { s.step_frame() } }
         .SelectScene { kind } => s.load_scene(kind),
         .TogglePlay => s.running = !s.running,
-        .KeyP => {
-            if s.scene == .DiversStress { s.cycle_power_profile() } else { s.running = !s.running }
-        }
         .StepOnce => s.step_frame(),
         .Reset => { let cur = s.scene; s.load_scene(cur) }
         .SceneAction => s.trigger_action(),
@@ -422,12 +418,30 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
             if s.scene == .SoftHair && s.wind_enabled { let _ = s.world.set_wind(vec3f(speed, 0.0, speed)) }
         }
         .SetStressTarget { count } => { s.stress_target = count; if s.scene == .StressBench { s.load_scene(.StressBench) } }
-        .ToggleLeft => { s.input_left = !s.input_left; s.input_right = false }
-        .ToggleRight => { s.input_right = !s.input_right; s.input_left = false }
-        .ToggleUp => {
-            if s.scene == .Characters { s.jump_characters() } else { s.input_up = !s.input_up; s.input_down = false }
+        .ToggleLeft => {
+            if s.scene == .RoverSoilPlume { s.auto_cruise = false }
+            s.input_left = !s.input_left
+            s.input_right = false
         }
-        .ToggleDown => { s.input_down = !s.input_down; s.input_up = false }
+        .ToggleRight => {
+            if s.scene == .RoverSoilPlume { s.auto_cruise = false }
+            s.input_right = !s.input_right
+            s.input_left = false
+        }
+        .ToggleUp => {
+            if s.scene == .Characters {
+                s.jump_characters()
+            } else {
+                if s.scene == .RoverSoilPlume { s.auto_cruise = false }
+                s.input_up = !s.input_up
+                s.input_down = false
+            }
+        }
+        .ToggleDown => {
+            if s.scene == .RoverSoilPlume { s.auto_cruise = false }
+            s.input_down = !s.input_down
+            s.input_up = false
+        }
     }
 }
 

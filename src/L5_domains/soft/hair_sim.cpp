@@ -220,10 +220,37 @@ Result<void> HairSim::set_single_head_collider(math::SimdVec3 local_center, floa
 	if (m_spheres.size() == 1u) {
 		m_spheres[0] = HairSphereCollider{local_center, radius};
 		m_gpu.dirty_spheres = true;
-		return Result<void>::success();
+	} else {
+		if (m_spheres.size() > 1u) m_spheres.clear();
+		if (const Result<void> r = add_sphere_collider(local_center, radius); !r.ok()) return r;
 	}
-	if (m_spheres.size() > 1u) m_spheres.clear();
-	return add_sphere_collider(local_center, radius);
+	const uint32_t nv = vertex_count();
+	if (nv > 0u && radius > 0.0f) {
+		sync_from_gpu();
+		const float eff_r = radius + 0.015f;
+		const float eff_r_sq = eff_r * eff_r;
+		bool projected = false;
+		for (uint32_t i = 0u; i < nv; ++i) {
+			if (m_inv_mass[i] <= 0.0f) continue;
+			const math::SimdVec3 p(m_pos_x[i], m_pos_y[i], m_pos_z[i]);
+			const math::SimdVec3 d = p - local_center;
+			const float dsq = d.length_sq();
+			if (dsq < eff_r_sq) {
+				const float dist = std::sqrt(dsq);
+				const math::SimdVec3 n = (dist > 1e-6f) ? (d / dist) : math::SimdVec3::unit_y();
+				const math::SimdVec3 np = local_center + n * eff_r;
+				m_pos_x[i] = m_prev_x[i] = np.x();
+				m_pos_y[i] = m_prev_y[i] = np.y();
+				m_pos_z[i] = m_prev_z[i] = np.z();
+				m_vel_x[i] = m_vel_y[i] = m_vel_z[i] = 0.0f;
+				projected = true;
+			}
+		}
+		if (projected) {
+			m_gpu.dirty_verts = m_gpu.dirty_gpu_from_cpu = true;
+		}
+	}
+	return Result<void>::success();
 }
 
 void HairSim::set_vertex_position(uint32_t v, math::SimdVec3 p) noexcept {

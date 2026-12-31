@@ -24,7 +24,7 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
     s.air_curve.clear()
     let ai: i64 = 0i64
     while ai <= 28i64 {
-        let alt = (ai.to_f64() / 28.0) * 200000.0
+        let alt = (ai.to_f64() / 28.0) * 140000.0
         s.air_curve.push(s.world.sample_air(BoilWorldPos.local(0.0, alt, 0.0)).density)
         ai = ai + 1i64
     }

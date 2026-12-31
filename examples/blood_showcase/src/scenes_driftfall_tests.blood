@@ -32,21 +32,31 @@ test "scene14_rocket_fracture_wake_and_ablation" {
         assert BoilHandle.is_valid(s.rkt_payload)
         assert BoilHandle.is_valid(s.rkt_clamp_joint)
         assert BoilHandle.is_valid(s.rkt_reentry_pod)
+        assert BoilHandle.is_valid(s.rkt_wake_exposed_probe)
         assert s.rkt_phase == 0u32
 
+        let max_pitch = 0.0
         let f: u64 = 0u64
         while f < 220u64 {
             s.step_frame()
             assert s.stress_finite_ok
+            if s.rkt_phase == 1u32 && BoilHandle.is_valid(s.rkt_stage_main) {
+                let ang = std.f32.abs(quat_z_angle(s.world.pose(s.rkt_stage_main).rotation)).to_f64()
+                if ang > max_pitch { max_pitch = ang }
+            }
             f = f + 1u64
         }
 
         assert s.rkt_phase == 2u32
+        assert max_pitch > 0.14
         assert s.rkt_clamp_reaction_n > 100.0
         assert s.rkt_prop_burned_kg > 50.0
         assert s.rkt_alt_m > 10.0
         assert s.rkt_split_p_err < 1.0e-3
         assert s.rkt_split_l_err < 1.0e-3
+        let xa = world_pos_x(s.world.pose(s.rkt_split_a).position)
+        let xb = world_pos_x(s.world.pose(s.rkt_split_b).position)
+        assert std.f64.abs(xb - xa) > 2.5
         assert s.rkt_wake_occl < s.rkt_wake_exposed
         assert s.rkt_wake_occl < 0.75
         assert s.rkt_wake_exposed > 0.95
@@ -87,11 +97,13 @@ test "scene15_rover_soil_plume_and_checkpoint_rewind" {
         assert s.rvr_plume_spray_flux > 0.0
         assert s.rvr_ckpt_bytes.len() > 32u64
 
-        // Atomic rewind via [Space] must restore exact world state_hash!
+        // Atomic rewind via [Space] must restore exact world state_hash and cycle frame!
         s.trigger_rover_soil_action()
         assert s.rvr_rewind_count == 1u32
         assert s.rvr_rewind_exact
         assert s.world.state_hash() == s.rvr_ckpt_hash
+        assert s.frame == s.rvr_ckpt_frame
+        assert s.rvr_rut_profile.len() == RVR_PROFILE_LEN.to_u64()
     }
 }
 
@@ -104,23 +116,40 @@ test "scene16_orbital_rails_dock_cabin_eva_and_moon" {
         assert BoilHandle.is_valid(s.eva_rail_ship)
         assert BoilHandle.is_valid(s.eva_cabin_ch)
         assert BoilHandle.is_valid(s.eva_astronaut)
+        assert BoilHandle.is_valid(s.eva_backpack_anchor)
         assert BoilHandle.is_valid(s.eva_moon_terrain)
 
+        // Run 300 frames (past 90 deg station inversion at f=209) proving rotating cabin NEVER escapes walls!
         let f: u64 = 0u64
-        while f < 120u64 {
+        while f < 300u64 {
             s.step_frame()
             assert s.stress_finite_ok
+            let st_p = s.world.pose(s.eva_station)
+            let cab_w = vec3d(
+                world_pos_x(s.eva_cabin_state.position) - world_pos_x(st_p.position),
+                world_pos_y(s.eva_cabin_state.position) - world_pos_y(st_p.position),
+                world_pos_z(s.eva_cabin_state.position) - world_pos_z(st_p.position),
+            )
+            let cab_loc = quat_inv_rotate_vec3d(st_p.rotation, cab_w.x, cab_w.y, cab_w.z)
+            assert std.f64.abs(cab_loc.x) < 2.35
+            assert cab_loc.y > -1.15 && cab_loc.y < 1.05
             f = f + 1u64
         }
 
         assert s.eva_rail_warps >= 1u32
         assert s.eva_rail_r_err < 0.05
         assert s.eva_dock_locked
+        assert s.eva_dock_anchor_x <= 2.86
         assert s.eva_crouch_ok
         assert s.eva_headroom_blocked
-        assert s.eva_tether_max_dist > 1.0 && s.eva_tether_max_dist < 5.5
-        assert (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.05
-        assert s.eva_moon_jump_peak > 0.2
+        assert s.eva_tether_max_dist > 1.0 && s.eva_tether_max_dist <= 4.80
+        // Verify real 1D XPBD umbilical cable endpoint tracks EVA astronaut!
+        let c_last = s.eva_cable_verts[(EVA_CABLE_VERTS - 1u32).to_u64()]
+        let adx = c_last.x.to_f64() - world_pos_x(s.eva_astro_state.position)
+        let ady = c_last.y.to_f64() - world_pos_y(s.eva_astro_state.position)
+        assert std.f64.sqrt(adx * adx + ady * ady) < 0.55
+        assert (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.5
+        assert s.eva_moon_jump_peak > 2.4 && s.eva_moon_jump_peak < 4.0
     }
 }
 
@@ -188,18 +217,36 @@ test "driftfall_scenario_b_crash_mass_and_momentum_conservation" {
         assert BoilC.shape_create_box(w.handle, vec3f(0.6, 0.6, 0.6), 0.02, mut sh_a) == .Ok
         assert BoilC.shape_create_box(w.handle, vec3f(0.6, 0.6, 0.6), 0.02, mut sh_b) == .Ok
 
-        // 1. Off-diagonal 3x3 inertia tensor torque-free rotation conserves |L| and KE_rot!
+        // 1. Off-diagonal 3x3 inertia tensor torque-free rotation conserves world L vector and KE_rot!
         let rot_body = w.create_body_from_shape(
             sh_p, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
             12.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32,
         )
         assert w.body_set_inertia_tensor_3x3(rot_body, 6.0, 8.0, 10.0, 1.5, -0.8, 1.1) == .Ok
-        assert w.set_velocity(rot_body, vec3d(0.0, 0.0, 0.0), vec3d(1.2, 0.9, -0.7)) == .Ok
+        let w0_r = vec3d(1.2, 0.9, -0.7)
+        assert w.set_velocity(rot_body, vec3d(0.0, 0.0, 0.0), w0_r) == .Ok
+        let l0_r = vec3d(
+            6.0 * w0_r.x + 1.5 * w0_r.y - 0.8 * w0_r.z,
+            1.5 * w0_r.x + 8.0 * w0_r.y + 1.1 * w0_r.z,
+            -0.8 * w0_r.x + 1.1 * w0_r.y + 10.0 * w0_r.z,
+        )
+        let l0_mag = std.f64.sqrt(l0_r.x * l0_r.x + l0_r.y * l0_r.y + l0_r.z * l0_r.z)
+        let ke0_r = 0.5 * (w0_r.x * l0_r.x + w0_r.y * l0_r.y + w0_r.z * l0_r.z)
         let step_i: u64 = 0u64
         while step_i < 120u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; step_i = step_i + 1u64 }
+        let q_end = w.pose(rot_body).rotation
         let w_end = w.angular_velocity(rot_body)
-        assert std.f64.is_finite(w_end.x) && std.f64.is_finite(w_end.y) && std.f64.is_finite(w_end.z)
-        assert std.f64.sqrt(w_end.x * w_end.x + w_end.y * w_end.y + w_end.z * w_end.z) > 0.5
+        let wl = quat_inv_rotate_vec3d(q_end, w_end.x, w_end.y, w_end.z)
+        let ll = vec3d(
+            6.0 * wl.x + 1.5 * wl.y - 0.8 * wl.z,
+            1.5 * wl.x + 8.0 * wl.y + 1.1 * wl.z,
+            -0.8 * wl.x + 1.1 * wl.y + 10.0 * wl.z,
+        )
+        let lw = quat_rotate_vec3d(q_end, ll.x, ll.y, ll.z)
+        let l_err = std.f64.sqrt((lw.x - l0_r.x) * (lw.x - l0_r.x) + (lw.y - l0_r.y) * (lw.y - l0_r.y) + (lw.z - l0_r.z) * (lw.z - l0_r.z))
+        let ke_end = 0.5 * (wl.x * ll.x + wl.y * ll.y + wl.z * ll.z)
+        assert l_err / l0_mag < 0.01
+        assert std.f64.abs(ke_end - ke0_r) / ke0_r < 0.01
 
         // 2. Atomic split + weld momentum conservation ledger + propellant mass outflow!
         let craft = w.create_body_from_shape(
@@ -636,9 +683,9 @@ test "regression_soft_hair_payload_calm" {
             if above > max_above_28 { max_above_28 = above }
             f = f + 1u64
         }
-        assert max_above_28 < 0.0
+        assert max_above_28 < -0.05
         assert max_omega_28 < 9.0
-        assert settled_omega_28 < 3.0
+        assert settled_omega_28 < 2.5
     }
 }
 
@@ -659,9 +706,9 @@ test "regression_divers_zero_underground_debris" {
             let bx = world_pos_x(p.position)
             let by = world_pos_y(p.position)
             let bz = world_pos_z(p.position)
-            if bx >= -138.0 && bx <= 140.0 && bz >= -30.0 && bz <= 30.0 {
+            if bx >= -140.0 && bx <= 144.0 && bz >= -31.0 && bz <= 31.0 {
                 let gh = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(bx, 0.0, bz))
-                if by < gh - 1.2 {
+                if by < gh - 0.50 {
                     below_cnt = below_cnt + 1u32
                 }
             }
