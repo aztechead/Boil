@@ -4,6 +4,7 @@
 #include "L2_geometry/heightfield_tile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -16,6 +17,27 @@ constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr float kDirEps = 1.0e-30f;
 constexpr float kBoxPad = 1.0e-5f;
 constexpr float kTriEdgeEps = 1.0e-6f;
+
+constexpr auto make_morton6_lut() noexcept {
+	std::array<uint16_t, 4096u> lut{};
+	for (uint32_t y = 0u; y < 64u; ++y) {
+		uint32_t my = y;
+		my = (my | (my << 4u)) & 0x0F0Fu;
+		my = (my | (my << 2u)) & 0x3333u;
+		my = (my | (my << 1u)) & 0x5555u;
+		const uint32_t my_shifted = my << 1u;
+		for (uint32_t x = 0u; x < 64u; ++x) {
+			uint32_t mx = x;
+			mx = (mx | (mx << 4u)) & 0x0F0Fu;
+			mx = (mx | (mx << 2u)) & 0x3333u;
+			mx = (mx | (mx << 1u)) & 0x5555u;
+			lut[(y << 6u) | x] = static_cast<uint16_t>(mx | my_shifted);
+		}
+	}
+	return lut;
+}
+
+inline constexpr std::array<uint16_t, 4096u> kMortonLut = make_morton6_lut();
 
 [[nodiscard]] bool intersect_ray_aabb_slab(
 	const Ray3f &ray, math::SimdVec3 inv_dir,
@@ -266,8 +288,9 @@ void HeightFieldGrid::refit_tile(uint32_t tx, uint32_t ty) noexcept {
 				alignas(16) float mn4[4], mx4[4];
 				math::SimdVec4::select(fin, mn, pos_inf).store4(mn4);
 				math::SimdVec4::select(fin, mx, neg_inf).store4(mx4);
+				const uint32_t lut_row = ly << kTileShift;
 				for (uint32_t i = 0u; i < 4u; ++i) {
-					const uint32_t m = morton6(lx + i, ly);
+					const uint32_t m = kMortonLut[lut_row | (lx + i)];
 					leaf_min[m] = mn4[i];
 					leaf_max[m] = mx4[i];
 				}
@@ -276,9 +299,10 @@ void HeightFieldGrid::refit_tile(uint32_t tx, uint32_t ty) noexcept {
 	} else {
 		for (uint32_t ly = 0u; ly < kTileSize; ++ly) {
 			const uint32_t gy = base_gy + ly;
+			const uint32_t lut_row = ly << kTileShift;
 			for (uint32_t lx = 0u; lx < kTileSize; ++lx) {
 				const uint32_t gx = base_gx + lx;
-				const uint32_t m = morton6(lx, ly);
+				const uint32_t m = kMortonLut[lut_row | lx];
 				if (gx >= cells_x || gy >= cells_z) { leaf_min[m] = kInf; leaf_max[m] = -kInf; continue; }
 				const uint32_t row0 = gy * m_width + gx;
 				const uint32_t row1 = row0 + m_width;
@@ -351,6 +375,17 @@ size_t HeightFieldGrid::commit_dirty_tiles(core::AlignedBuffer<TileCoord> &out_d
 	}
 	if (count > 0u) { recompute_global_bounds(); (void)m_revision.fetch_add(1u, std::memory_order_release); }
 	return count;
+}
+
+void HeightFieldGrid::refit_tile_unchecked(uint32_t tx, uint32_t ty) noexcept {
+	refit_tile(tx, ty);
+}
+
+size_t HeightFieldGrid::finish_dirty_commit(std::span<const TileCoord> dirty_tiles) noexcept {
+	if (!is_initialized() || dirty_tiles.empty()) return 0u;
+	recompute_global_bounds();
+	(void)m_revision.fetch_add(1u, std::memory_order_release);
+	return dirty_tiles.size();
 }
 
 HeightSample HeightFieldGrid::sample_height(float world_x, float world_z) const noexcept {

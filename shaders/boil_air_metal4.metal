@@ -28,6 +28,15 @@ inline half3 boil_air_load(device const half4 *field, int x, int y, int z, uint 
 	return (isfinite(v.x) && isfinite(v.y) && isfinite(v.z)) ? v : half3(0.0h);
 }
 
+inline half4 boil_air_load4(device const half4 *field, int x, int y, int z, uint nx, uint ny, uint nz) {
+	const uint cx = uint(clamp(x, 0, int(nx) - 1));
+	const uint cy = uint(clamp(y, 0, int(ny) - 1));
+	const uint cz = uint(clamp(z, 0, int(nz) - 1));
+	const half4 v = field[boil_air_idx(cx, cy, cz, nx, ny)];
+	const half3 vel = (isfinite(v.x) && isfinite(v.y) && isfinite(v.z)) ? v.xyz : half3(0.0h);
+	return half4(vel, isfinite(v.w) ? v.w : 0.0h);
+}
+
 inline half3 boil_air_sample_trilinear(device const half4 *field, float3 pos, uint nx, uint ny, uint nz) {
 	const float3 hi = float3(float(nx - 1u), float(ny - 1u), float(nz - 1u));
 	const float3 p = clamp(pos, float3(0.0f), hi);
@@ -49,22 +58,8 @@ inline half3 boil_air_sample_trilinear(device const half4 *field, float3 pos, ui
 	return mix(y0, y1, t.z);
 }
 
-inline float boil_air_curl_mag(device const half4 *field, int3 c, uint nx, uint ny, uint nz, float half_inv_dx) {
-	const float3 vx_p = float3(boil_air_load(field, c.x + 1, c.y, c.z, nx, ny, nz));
-	const float3 vx_m = float3(boil_air_load(field, c.x - 1, c.y, c.z, nx, ny, nz));
-	const float3 vy_p = float3(boil_air_load(field, c.x, c.y + 1, c.z, nx, ny, nz));
-	const float3 vy_m = float3(boil_air_load(field, c.x, c.y - 1, c.z, nx, ny, nz));
-	const float3 vz_p = float3(boil_air_load(field, c.x, c.y, c.z + 1, nx, ny, nz));
-	const float3 vz_m = float3(boil_air_load(field, c.x, c.y, c.z - 1, nx, ny, nz));
-	const float3 w = float3(
-		(vy_p.z - vy_m.z) - (vz_p.y - vz_m.y),
-		(vz_p.x - vz_m.x) - (vx_p.z - vx_m.z),
-		(vx_p.y - vx_m.y) - (vy_p.x - vy_m.x)) * half_inv_dx;
-	return length(w);
-}
-
 // 3D FP16 atmospheric wake semi-Lagrangian advection + viscosity + vorticity confinement.
-// half4 stores perturbation velocity (xyz, m/s) and vorticity magnitude (w, 1/s); 64^3 = 2 MiB in SLC.
+// half4 stores perturbation velocity (xyz, m/s) and cached vorticity magnitude (w, 1/s); 64^3 = 2 MiB in SLC.
 kernel void boil_air3d_vorticity_advect_fp16(
 	device const half4 *vel_in [[buffer(0)]],
 	device half4 *vel_out [[buffer(1)]],
@@ -82,13 +77,20 @@ kernel void boil_air3d_vorticity_advect_fp16(
 	const float3 back_pos = float3(gid) - transport * (params.dt * params.inv_dx);
 	float3 v_next = float3(boil_air_sample_trilinear(vel_in, back_pos, params.nx, params.ny, params.nz));
 
-	// 6-neighbor stencil reused for viscosity diffusion and central-difference curl.
-	const float3 vx_p = float3(boil_air_load(vel_in, c.x + 1, c.y, c.z, params.nx, params.ny, params.nz));
-	const float3 vx_m = float3(boil_air_load(vel_in, c.x - 1, c.y, c.z, params.nx, params.ny, params.nz));
-	const float3 vy_p = float3(boil_air_load(vel_in, c.x, c.y + 1, c.z, params.nx, params.ny, params.nz));
-	const float3 vy_m = float3(boil_air_load(vel_in, c.x, c.y - 1, c.z, params.nx, params.ny, params.nz));
-	const float3 vz_p = float3(boil_air_load(vel_in, c.x, c.y, c.z + 1, params.nx, params.ny, params.nz));
-	const float3 vz_m = float3(boil_air_load(vel_in, c.x, c.y, c.z - 1, params.nx, params.ny, params.nz));
+	// Load the 6 cardinal neighbors once as half4 (xyz=vel, w=cached omega_mag): 15 global loads/voxel total.
+	const half4 xp = boil_air_load4(vel_in, c.x + 1, c.y, c.z, params.nx, params.ny, params.nz);
+	const half4 xm = boil_air_load4(vel_in, c.x - 1, c.y, c.z, params.nx, params.ny, params.nz);
+	const half4 yp = boil_air_load4(vel_in, c.x, c.y + 1, c.z, params.nx, params.ny, params.nz);
+	const half4 ym = boil_air_load4(vel_in, c.x, c.y - 1, c.z, params.nx, params.ny, params.nz);
+	const half4 zp = boil_air_load4(vel_in, c.x, c.y, c.z + 1, params.nx, params.ny, params.nz);
+	const half4 zm = boil_air_load4(vel_in, c.x, c.y, c.z - 1, params.nx, params.ny, params.nz);
+
+	const float3 vx_p = float3(xp.xyz);
+	const float3 vx_m = float3(xm.xyz);
+	const float3 vy_p = float3(yp.xyz);
+	const float3 vy_m = float3(ym.xyz);
+	const float3 vz_p = float3(zp.xyz);
+	const float3 vz_m = float3(zm.xyz);
 
 	if (params.viscosity > 0.0f) {
 		const float lap_scale = clamp(params.viscosity * params.dt * params.inv_dx * params.inv_dx, 0.0f, 0.16f);
@@ -102,15 +104,9 @@ kernel void boil_air3d_vorticity_advect_fp16(
 		(vx_p.y - vx_m.y) - (vy_p.x - vy_m.x)) * half_inv_dx;
 	const float omega_mag = length(omega);
 
-	// Fedkiw vorticity confinement preserves fine-scale rotor and hull wake swirl.
+	// Fedkiw vorticity confinement reads cached neighbor omega_mag from .w (avoids 36 extra loads/voxel).
 	if (params.vorticity_eps > 0.0f && omega_mag > 1.0e-4f) {
-		const float gx = boil_air_curl_mag(vel_in, c + int3(1, 0, 0), params.nx, params.ny, params.nz, half_inv_dx)
-		               - boil_air_curl_mag(vel_in, c - int3(1, 0, 0), params.nx, params.ny, params.nz, half_inv_dx);
-		const float gy = boil_air_curl_mag(vel_in, c + int3(0, 1, 0), params.nx, params.ny, params.nz, half_inv_dx)
-		               - boil_air_curl_mag(vel_in, c - int3(0, 1, 0), params.nx, params.ny, params.nz, half_inv_dx);
-		const float gz = boil_air_curl_mag(vel_in, c + int3(0, 0, 1), params.nx, params.ny, params.nz, half_inv_dx)
-		               - boil_air_curl_mag(vel_in, c - int3(0, 0, 1), params.nx, params.ny, params.nz, half_inv_dx);
-		const float3 grad = float3(gx, gy, gz);
+		const float3 grad = float3(float(xp.w) - float(xm.w), float(yp.w) - float(ym.w), float(zp.w) - float(zm.w));
 		const float grad_len = length(grad);
 		if (grad_len > 1.0e-5f) {
 			const float dx = 1.0f / max(params.inv_dx, 1.0e-5f);

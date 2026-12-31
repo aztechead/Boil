@@ -166,7 +166,7 @@ private:
 		float local_x,
 		float local_y,
 		float local_z,
-		float &out_pressure_scaled) const noexcept;
+		float *out_pressure_scaled) const noexcept;
 
 	WaterVolumeDesc m_desc{};
 	WaterStepStats m_last_stats{};

@@ -5,6 +5,7 @@
 
 #include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/job_scheduler.hpp"
+#include "L2_geometry/bvh4.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L4_spatial/spatial_types.hpp"
 
@@ -12,6 +13,8 @@
 #include <boil/platform.hpp>
 #include <boil/types.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,15 +23,131 @@
 
 namespace boil::spatial {
 
+namespace bp_detail {
+
+inline constexpr float kBvhLocalMinPad = 0.02f;
+inline constexpr float kBvhLocalRelPad = 1.0e-5f;
+inline constexpr float kDynamicSahBloatThreshold = 1.5f;
+inline constexpr double kMaxLocalQueryRange = 1.0e5;
+inline constexpr double kMaxRayShiftDistance = 1.0e9;
+inline constexpr uint32_t kParallelGrainSize = 64u;
+inline constexpr uint32_t kTlasMaxStack = 128u;
+
+[[nodiscard]] inline CollisionMask layer_bit(CollisionLayer layer) noexcept {
+	return (layer < 64u) ? (1ull << layer) : 0ull;
+}
+
+[[nodiscard]] inline bool is_valid_finite_bounds(const SpaceBounds &b) noexcept {
+	return b.is_valid() && b.center.is_finite() && b.half_extents.is_finite();
+}
+
+[[nodiscard]] inline double max_abs3(const math::SimdDVec3 &v) noexcept {
+	const math::SimdDVec3 a = v.abs();
+	return std::max({a.x(), a.y(), a.z()});
+}
+
+[[nodiscard]] inline geom::LocalBounds pad_local_box(math::SimdVec3 lo, math::SimdVec3 hi) noexcept {
+	const math::SimdVec3 min_pad = math::SimdVec3::splat(kBvhLocalMinPad);
+	const math::SimdVec3 rel_pad = math::SimdVec3::splat(kBvhLocalRelPad);
+	return geom::LocalBounds{
+		lo - math::SimdVec3::fma(lo.abs(), rel_pad, min_pad),
+		hi + math::SimdVec3::fma(hi.abs(), rel_pad, min_pad),
+	};
+}
+
+[[nodiscard]] inline geom::LocalBounds to_padded_local_bounds(
+	const SpaceBounds &b, const matter::SpacePos &origin_ref) noexcept {
+	const math::SimdDVec3 rel = b.center - origin_ref;
+	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
+}
+
+[[nodiscard]] inline bool overlaps_valid(const SpaceBounds &a, const SpaceBounds &b) noexcept {
+	if (!b.is_valid()) return false;
+	const math::SimdDVec3 d = (a.center - b.center).abs();
+	const math::SimdDVec3 sum = a.half_extents + b.half_extents;
+	return d.x() <= sum.x() && d.y() <= sum.y() && d.z() <= sum.z();
+}
+
+[[nodiscard]] inline bool bounds_overlap_conservative(const SpaceBounds &a, const SpaceBounds &b) noexcept {
+	if (!a.is_valid() || !b.is_valid()) return false;
+	const math::SimdDVec3 d = (a.center - b.center).abs();
+	const math::SimdDVec3 sum = a.half_extents + b.half_extents;
+	const double eps = std::max(1.0e-9, std::max(max_abs3(d), max_abs3(sum)) * 1.0e-12);
+	return d.x() <= sum.x() + eps && d.y() <= sum.y() + eps && d.z() <= sum.z() + eps;
+}
+
+[[nodiscard]] inline bool layers_allow_pair(
+	CollisionLayer la, CollisionMask ma, CollisionLayer lb, CollisionMask mb) noexcept {
+	return (ma & layer_bit(lb)) != 0ull && (mb & layer_bit(la)) != 0ull;
+}
+
+struct ItemMeta {
+	CollisionMask mask = 0ull;
+	uint32_t slot = kInvalidIndex;
+	CollisionLayer layer = 0u;
+	uint8_t is_kinematic = 0u;
+	uint8_t pad = 0u;
+};
+static_assert(sizeof(ItemMeta) == 16u, "ItemMeta must stay compact at 16 bytes for SoA leaf filtering");
+
+struct ItemEntry {
+	SpaceBounds bounds = SpaceBounds::empty();
+	CollisionMask mask = 0ull;
+	uint32_t slot = kInvalidIndex;
+	uint32_t handle_generation = 0u;
+	CollisionLayer layer = 0u;
+	uint8_t is_kinematic = 0u;
+};
+
+struct Sector {
+	int64_t sx = 0, sy = 0, sz = 0;
+	matter::SpacePos origin = matter::SpacePos::origin();
+	SpaceBounds bounds = SpaceBounds::empty();
+	CollisionMask layer_bits_or = 0ull;
+	core::AlignedBuffer<ItemEntry, BOIL_SIMD_ALIGN> entries;
+	core::AlignedBuffer<ItemMeta, BOIL_SIMD_ALIGN> metas;
+	core::AlignedBuffer<geom::LocalBounds, BOIL_SIMD_ALIGN> local_bounds;
+	geom::Bvh4Tree bvh;
+	bool needs_rebuild = false, needs_refit = false, layer_dirty = false, bounds_dirty = false;
+};
+
+struct TlasNode {
+	SpaceBounds bounds = SpaceBounds::empty();
+	CollisionMask layer_bits_or = 0ull;
+	uint32_t left_or_sector = kInvalidIndex;
+	uint32_t right = kInvalidIndex;
+	uint8_t is_leaf = 0u;
+};
+
+struct MapSlot {
+	int64_t sx = 0, sy = 0, sz = 0;
+	uint32_t value = kInvalidIndex;
+	uint8_t state = 0u; // 0=empty, 1=occupied, 2=tombstone
+};
+
+struct SectorMap {
+	core::AlignedBuffer<MapSlot, BOIL_SIMD_ALIGN> slots;
+	uint32_t count = 0u, tombstones = 0u;
+
+	void clear() noexcept;
+	[[nodiscard]] std::size_t probe(int64_t sx, int64_t sy, int64_t sz, bool &out_found) const noexcept;
+	[[nodiscard]] uint32_t find(int64_t sx, int64_t sy, int64_t sz) const noexcept;
+	void rehash(std::size_t new_cap) noexcept;
+	void set(int64_t sx, int64_t sy, int64_t sz, uint32_t value) noexcept;
+	void erase(int64_t sx, int64_t sy, int64_t sz) noexcept;
+};
+
+} // namespace bp_detail
+
 /// Two-level interstellar-precision broadphase eliminating Jolt's float QuadTree 1e15f ceiling.
 ///
 /// Architecture:
 ///   - Strict separation between static (`m_static`) and dynamic/kinematic (`m_dynamic`) trees:
 ///     dynamic motion never dirties or rebuilds the static tree.
-///   - Sector-level TLAS (`SpaceTLAS`) keyed by integer 4096 m cell coordinates `(sx, sy, sz)` with
-///     exact `SpaceBounds` and combined `CollisionMask` (`layer_bits_or`) for internal-node pruning.
-///   - Per-sector local-origin `f32` 4-wide NEON `Bvh4Tree` BLAS with conservative outward padding
-///     and exact `f64` `SpaceBounds` verification at leaves (sub-mm precision at 10^15 m+).
+///   - Sector-level TLAS keyed by integer 4096 m cell coordinates `(sx, sy, sz)` with exact
+///     `SpaceBounds` and combined `CollisionMask` (`layer_bits_or`) for internal-node pruning.
+///   - Per-sector local-origin `f32` 4-wide NEON `Bvh4Tree` BLAS with compact 16-byte SoA `ItemMeta`
+///     leaf filtering, conservative outward padding, and exact `f64` `SpaceBounds` verification.
 ///   - Oversized-body overflow list for planets/stations/giant hulls spanning more than one sector.
 class BOIL_EXPORT SpaceBroadphase {
 public:
@@ -128,6 +247,29 @@ public:
 		query_sphere(center, radius, filter, thunk, static_cast<void *>(std::addressof(fn)));
 	}
 
+	/// Swept-AABB broadphase query visiting static sectors first so hits tighten `io_max_t` early.
+	void query_swept_aabb(
+		const SpaceBounds &start_bounds,
+		math::SimdDVec3 disp,
+		const QueryFilter &filter,
+		double &io_max_t,
+		void (*on_slot)(void *, uint32_t, double &),
+		void *user) const noexcept;
+
+	template <typename Fn>
+	void query_swept_aabb(
+		const SpaceBounds &start_bounds,
+		math::SimdDVec3 disp,
+		const QueryFilter &filter,
+		double &io_max_t,
+		Fn &&fn) const noexcept {
+		using FnRef = std::remove_reference_t<Fn>;
+		auto thunk = [](void *ctx, uint32_t slot, double &max_t) {
+			(*static_cast<FnRef *>(ctx))(slot, max_t);
+		};
+		query_swept_aabb(start_bounds, disp, filter, io_max_t, thunk, static_cast<void *>(std::addressof(fn)));
+	}
+
 	// Diagnostics
 	[[nodiscard]] uint64_t static_rebuild_count() const noexcept { return m_static_rebuild_count; }
 	[[nodiscard]] uint32_t dynamic_sector_count() const noexcept;
@@ -157,7 +299,31 @@ private:
 		uint8_t in_overflow = 0u;
 	};
 
-	struct TreeLayer;
+	struct TreeLayer {
+		bool is_static = false;
+		core::AlignedBuffer<bp_detail::Sector, BOIL_SIMD_ALIGN> sectors;
+		bp_detail::SectorMap sector_map;
+		core::AlignedBuffer<bp_detail::TlasNode, BOIL_SIMD_ALIGN> tlas_nodes;
+		core::AlignedBuffer<bp_detail::ItemEntry, BOIL_SIMD_ALIGN> overflow;
+		geom::Bvh4BuildScratch build_scratch;
+		SpaceBounds overflow_bounds = SpaceBounds::empty();
+		CollisionMask overflow_layer_bits_or = 0ull;
+		bool tlas_needs_rebuild = false, tlas_needs_refit = false, overflow_dirty = false;
+
+		explicit TreeLayer(bool static_layer) noexcept : is_static(static_layer) {}
+
+		void clear() noexcept;
+		void refit_tlas_nodes() noexcept;
+		void build_tlas() noexcept;
+		bool flush() noexcept;
+		uint32_t get_or_create_sector(int64_t sx, int64_t sy, int64_t sz) noexcept;
+		void erase_sector_if_empty(uint32_t sec_idx) noexcept;
+
+		void query_aabb_cb(const SpaceBounds &box, const QueryFilter &f, void (*on_slot)(void *, uint32_t), void *user) const noexcept;
+		void query_sphere_cb(const matter::SpacePos &c, double r, const QueryFilter &f, void (*on_slot)(void *, uint32_t), void *user) const noexcept;
+		void query_ray_cb(const SpaceRay &orig_ray, const SpaceRay &unit_ray, const QueryFilter &f, void (*on_slot)(void *, uint32_t), void *user) const noexcept;
+		void query_swept_aabb_cb(const SpaceBounds &start, const math::SimdDVec3 &disp, const QueryFilter &f, double &io_max_t, void (*on_slot)(void *, uint32_t, double &), void *user) const noexcept;
+	};
 
 	void update_body_impl(
 		uint32_t slot,
@@ -178,6 +344,7 @@ private:
 	TreeLayer *m_static = nullptr;
 	TreeLayer *m_dynamic = nullptr;
 	core::AlignedBuffer<BodyRecord, BOIL_SIMD_ALIGN> m_records;
+	core::AlignedBuffer<core::AlignedBuffer<BroadPhasePair>, BOIL_SIMD_ALIGN> m_pair_chunks;
 	uint64_t m_static_rebuild_count = 0u;
 	uint32_t m_body_count = 0u;
 };

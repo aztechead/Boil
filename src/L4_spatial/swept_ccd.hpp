@@ -51,6 +51,18 @@ public:
 		const geom::ShapeStore &shapes,
 		double dt) noexcept;
 
+	/// Fast overload reusing caller-cached `SpaceBounds` and early-out `max_t` tightening,
+	/// eliminating per-pair quaternion rotations in the swept broadphase slab test.
+	[[nodiscard]] static CcdHit sweep_body_pair(
+		uint32_t slot_a,
+		uint32_t slot_b,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		double dt,
+		const SpaceBounds &bounds_a,
+		const SpaceBounds &bounds_b,
+		double max_t) noexcept;
+
 	/// Sweeps a free convex primitive starting at `start_a` with orientation `rot_a` and displacement `disp_a`
 	/// against body `slot_b` over fraction [0, max_t]. Normal points from `shape_a` -> `slot_b`.
 	[[nodiscard]] static CcdHit sweep_convex_against_body(

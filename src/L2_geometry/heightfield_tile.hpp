@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace boil::geom {
@@ -103,6 +104,13 @@ public:
 	size_t commit_dirty_tiles() noexcept;
 	size_t commit_dirty_tiles(core::AlignedBuffer<TileCoord> &out_dirty_tiles) noexcept;
 
+	/// Refits tile `(tx, ty)` min/max quadtree unconditionally (thread-safe across distinct tiles
+	/// when heights are immutable during refit). Call `finish_dirty_commit` once all tiles finish.
+	void refit_tile_unchecked(uint32_t tx, uint32_t ty) noexcept;
+
+	/// Recomputes global bounds and bumps `revision()` atomically after external/parallel tile refits.
+	size_t finish_dirty_commit(std::span<const TileCoord> dirty_tiles) noexcept;
+
 	// ---- Queries ----
 
 	/// Bilinear world-Y height, exact bilinear unit surface normal, and validity (false on holes or OOB).
@@ -178,6 +186,9 @@ public:
 
 	[[nodiscard]] bool is_tile_dirty(uint32_t tx, uint32_t ty) const noexcept;
 	[[nodiscard]] size_t dirty_tile_count() const noexcept;
+	[[nodiscard]] const float *heights_data() const noexcept { return m_heights.data(); }
+	[[nodiscard]] float *heights_mut() noexcept { return m_heights.data(); }
+	[[nodiscard]] size_t sample_count() const noexcept { return static_cast<size_t>(m_width) * static_cast<size_t>(m_height); }
 	[[nodiscard]] float height_at(uint32_t gx, uint32_t gy) const noexcept;
 	[[nodiscard]] MaterialId material_at(uint32_t gx, uint32_t gy) const noexcept;
 	[[nodiscard]] bool is_hole_sample(uint32_t gx, uint32_t gy) const noexcept;

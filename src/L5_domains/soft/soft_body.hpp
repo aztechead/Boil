@@ -46,7 +46,7 @@ struct TriangleFace { uint32_t v0 = 0u, v1 = 0u, v2 = 0u; };
 struct SphereCollider { math::SimdVec3 center = math::SimdVec3::zero(); float radius = 0.0f; };
 
 struct SoftBodyConfig {
-	uint32_t gpu_vertex_threshold = 5000u; // Option C adaptive CPU NEON vs Metal 4 GPU cutoff
+	uint32_t gpu_vertex_threshold = 1024u; // Option C adaptive CPU NEON vs Metal 4 GPU cutoff
 	uint32_t substeps = 4u;
 	uint32_t iterations = 4u;
 	float linear_damping = 0.05f;
@@ -119,6 +119,8 @@ public:
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
+	[[nodiscard]] Result<void> build_bend_colors() noexcept;
+	void sync_from_gpu() const noexcept { if (m_gpu_dirty_cpu) sync_from_gpu_slow(); }
 	void detach_metal() noexcept;
 
 	[[nodiscard]] Result<void> step(
@@ -131,6 +133,7 @@ public:
 	[[nodiscard]] uint32_t edge_count() const noexcept { return static_cast<uint32_t>(m_edges_raw.size()); }
 	[[nodiscard]] uint32_t color_count() const noexcept { return static_cast<uint32_t>(m_color_ranges.size()); }
 	[[nodiscard]] uint32_t bend_count() const noexcept { return static_cast<uint32_t>(m_bends.size()); }
+	[[nodiscard]] uint32_t bend_color_count() const noexcept { return static_cast<uint32_t>(m_bend_color_ranges.size()); }
 	[[nodiscard]] uint32_t volume_count() const noexcept { return static_cast<uint32_t>(m_volumes.size()); }
 	[[nodiscard]] uint32_t pin_count() const noexcept { return static_cast<uint32_t>(m_pins.size()); }
 	[[nodiscard]] uint32_t triangle_count() const noexcept { return static_cast<uint32_t>(m_tris.size()); }
@@ -148,28 +151,32 @@ public:
 	[[nodiscard]] float compute_dihedral_angle(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) const noexcept;
 	[[nodiscard]] float compute_tet_signed_volume(uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) const noexcept;
 
-	[[nodiscard]] std::span<const float> pos_x() const noexcept { return m_pos_x.span(); }
-	[[nodiscard]] std::span<const float> pos_y() const noexcept { return m_pos_y.span(); }
-	[[nodiscard]] std::span<const float> pos_z() const noexcept { return m_pos_z.span(); }
-	[[nodiscard]] std::span<const float> vel_x() const noexcept { return m_vel_x.span(); }
-	[[nodiscard]] std::span<const float> vel_y() const noexcept { return m_vel_y.span(); }
-	[[nodiscard]] std::span<const float> vel_z() const noexcept { return m_vel_z.span(); }
+	[[nodiscard]] std::span<const float> pos_x() const noexcept { sync_from_gpu(); return m_pos_x.span(); }
+	[[nodiscard]] std::span<const float> pos_y() const noexcept { sync_from_gpu(); return m_pos_y.span(); }
+	[[nodiscard]] std::span<const float> pos_z() const noexcept { sync_from_gpu(); return m_pos_z.span(); }
+	[[nodiscard]] std::span<const float> vel_x() const noexcept { sync_from_gpu(); return m_vel_x.span(); }
+	[[nodiscard]] std::span<const float> vel_y() const noexcept { sync_from_gpu(); return m_vel_y.span(); }
+	[[nodiscard]] std::span<const float> vel_z() const noexcept { sync_from_gpu(); return m_vel_z.span(); }
 
 private:
 	struct ColorRange { uint32_t offset = 0u, count = 0u; };
+	struct alignas(16) GpuConstraintParams { uint32_t offset = 0u, count = 0u; float inv_dt_sq = 0.0f; uint32_t first_iter = 0u; };
 	struct GpuState {
 		gpu::MetalRuntime *runtime = nullptr;
-		gpu::PipelineHandle pso_predict{}, pso_edge{}, pso_finalize{};
+		gpu::PipelineHandle pso_predict{}, pso_edge{}, pso_bend{}, pso_finalize{};
 		gpu::BufferHandle pos_x{}, pos_y{}, pos_z{}, prev_x{}, prev_y{}, prev_z{};
 		gpu::BufferHandle vel_x{}, vel_y{}, vel_z{}, inv_mass{};
-		gpu::BufferHandle edges{}, edge_lambda{}, spheres{};
-		bool dirty_verts = true, dirty_edges = true, dirty_spheres = true;
+		gpu::BufferHandle edges{}, edge_lambda{}, bends{}, bend_lambda{}, spheres{};
+		core::AlignedBuffer<GpuConstraintParams, 16> edge_params, bend_params;
+		core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
+		bool dirty_verts = true, dirty_edges = true, dirty_bends = true, dirty_spheres = true;
 	};
 
 	[[nodiscard]] Result<void> step_cpu(
 		float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler, matter::BodyStore *bodies) noexcept;
 	[[nodiscard]] Result<void> step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept;
 	[[nodiscard]] bool ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept;
+	void sync_from_gpu_slow() const noexcept;
 	void release_gpu_buffers() noexcept;
 	void move_from(SoftBodySim &&other) noexcept;
 	void solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_dt_sq, bool first_iter) noexcept;
@@ -177,16 +184,17 @@ private:
 	void solve_volumes_cpu(float inv_dt_sq) noexcept;
 	void accumulate_face_forces_cpu() noexcept;
 
-	core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
+	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
 	core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
-	core::AlignedBuffer<float, 64> m_vel_x, m_vel_y, m_vel_z;
+	mutable core::AlignedBuffer<float, 64> m_vel_x, m_vel_y, m_vel_z;
 	core::AlignedBuffer<float, 64> m_inv_mass;
 	core::AlignedBuffer<float, 64> m_force_x, m_force_y, m_force_z;
 	core::AlignedBuffer<EdgeConstraint, 16> m_edges_raw, m_edges_colored;
 	core::AlignedBuffer<float, 64> m_edge_lambda;
 	core::AlignedBuffer<ColorRange, 16> m_color_ranges;
-	core::AlignedBuffer<BendConstraint, 16> m_bends;
-	core::AlignedBuffer<float, 16> m_bend_lambda;
+	core::AlignedBuffer<BendConstraint, 16> m_bends, m_bends_colored;
+	core::AlignedBuffer<float, 64> m_bend_lambda;
+	core::AlignedBuffer<ColorRange, 16> m_bend_color_ranges;
 	core::AlignedBuffer<VolumeConstraint, 16> m_volumes;
 	core::AlignedBuffer<float, 16> m_vol_lambda;
 	core::AlignedBuffer<PinConstraint, 16> m_pins;
@@ -196,7 +204,8 @@ private:
 	SoftBodyConfig m_config{};
 	matter::SpacePos m_origin = matter::SpacePos::origin();
 	math::SimdDVec3 m_origin_vel = math::SimdDVec3::zero();
-	bool m_colors_dirty = false, m_last_used_gpu = false;
+	bool m_colors_dirty = false, m_bend_colors_dirty = false, m_last_used_gpu = false;
+	mutable bool m_gpu_dirty_cpu = false;
 	double m_last_gpu_ms = 0.0;
 	GpuState m_gpu{};
 };

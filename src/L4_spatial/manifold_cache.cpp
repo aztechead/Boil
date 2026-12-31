@@ -441,6 +441,45 @@ ErrorCode ManifoldCache::store_impulses(const ContactManifold &manifold) noexcep
 	return upsert_locked(write_shard, key, hash, entry);
 }
 
+bool ManifoldCache::store_impulses_fast(const ContactManifold &manifold) noexcept {
+	if (manifold.slot_a == kInvalidIndex || manifold.slot_b == kInvalidIndex) {
+		return false;
+	}
+
+	const bool swapped = ManifoldKey::needs_swap(
+		manifold.slot_a, manifold.slot_b, manifold.sub_a, manifold.sub_b);
+	const ManifoldKey key = swapped
+		? ManifoldKey{manifold.slot_b, manifold.slot_a, manifold.sub_b, manifold.sub_a}
+		: ManifoldKey{manifold.slot_a, manifold.slot_b, manifold.sub_a, manifold.sub_b};
+	const uint64_t hash = ManifoldKey::hash(key);
+	const uint32_t s = shard_index(hash);
+
+	const uint32_t count = std::min(manifold.point_count, ContactManifold::kMaxPoints);
+	Shard &write_shard = m_buffers[m_write_idx].shards[s];
+	if (count == 0u) {
+		SpinLockGuard guard(write_shard.lock);
+		erase_locked(write_shard, key, hash);
+		return true;
+	}
+
+	CachedManifold entry{};
+	entry.point_count = count;
+	entry.normal = swapped ? -manifold.normal : manifold.normal;
+	entry.persisted = 0u;
+	for (uint32_t i = 0u; i < count; ++i) {
+		const ContactPoint &pt = manifold.points[i];
+		entry.local_a[i] = swapped ? pt.local_b : pt.local_a;
+		entry.local_b[i] = swapped ? pt.local_a : pt.local_b;
+		entry.normal_impulse[i] = pt.normal_impulse;
+		entry.tangent1_impulse[i] = pt.tangent1_impulse;
+		entry.tangent2_impulse[i] = pt.tangent2_impulse;
+		entry.feature_ids[i] = pt.feature_id;
+	}
+
+	SpinLockGuard guard(write_shard.lock);
+	return upsert_locked(write_shard, key, hash, entry) == ErrorCode::Ok;
+}
+
 void ManifoldCache::finalize_and_swap(core::AlignedBuffer<ManifoldKey> *out_removed) noexcept {
 	Buffer &read_buf = m_buffers[m_read_idx];
 	Buffer &write_buf = m_buffers[m_write_idx];

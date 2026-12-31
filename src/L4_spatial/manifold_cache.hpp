@@ -121,6 +121,10 @@ public:
 	/// Passing `point_count == 0` erases any entry stored earlier this frame for the same key.
 	ErrorCode store_impulses(const ContactManifold &manifold) noexcept;
 
+	/// Fast write-path variant skipping the read-buffer lookup used solely for `CachedManifold::persisted`,
+	/// cutting per-manifold cache hashing in half. Returns true on success.
+	bool store_impulses_fast(const ContactManifold &manifold) noexcept;
+
 	/// Emits all keys present in `m_read` that were not written to `m_write` (when `out_removed != nullptr`),
 	/// clears `m_read` shards without freeing capacity, and swaps read/write buffer indices.
 	/// `*out_removed` is cleared at entry to reuse caller capacity with zero steady-state allocations.

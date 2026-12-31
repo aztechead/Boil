@@ -105,18 +105,22 @@ set(BOIL_L3_SOURCES
 )
 set(BOIL_L4_SOURCES
 	src/L4_spatial/space_broadphase.cpp
+	src/L4_spatial/space_broadphase_query.cpp
 	src/L4_spatial/manifold_cache.cpp
 	src/L4_spatial/narrowphase.cpp
+	src/L4_spatial/narrowphase_mesh.cpp
 	src/L4_spatial/swept_ccd.cpp
 	src/L4_spatial/query_engine.cpp
 )
 set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
 	src/L5_domains/rigid/contact_solver.cpp
+	src/L5_domains/rigid/contact_solver_pos.cpp
 	src/L5_domains/rigid/rigid_metal4.cpp
 	src/L5_domains/rigid/constraint_solver.cpp
 	src/L5_domains/rigid/constraint_joints_ext.cpp
 	src/L5_domains/soft/soft_body.cpp
+	src/L5_domains/soft/soft_body_gpu.cpp
 	src/L5_domains/soft/hair_sim.cpp
 	src/L5_domains/terrain/deformable_terrain.cpp
 	src/L5_domains/terrain/terrain_metal4.cpp
@@ -132,6 +136,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/persistent_islands.cpp
 	src/L6_world/relative_frame_projector.cpp
 	src/L6_world/world_impl.cpp
+	src/L6_world/ccd_stage.cpp
 	src/L6_world/step_pipeline.cpp
 )
 set(BOIL_L7_SOURCES
@@ -261,6 +266,23 @@ if(BOIL_BUILD_BENCHMARKS)
 		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
 	)
 	target_compile_options(boil_bench PRIVATE
+		${BOIL_COMPILE_OPTIONS}
+		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
+	)
+
+	add_executable(boil_cruel_stress
+		benchmarks/boil_cruel_stress.cpp
+	)
+	add_dependencies(boil_cruel_stress boil_shaders)
+	target_link_libraries(boil_cruel_stress PRIVATE boil)
+	target_include_directories(boil_cruel_stress PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
+	)
+	target_compile_definitions(boil_cruel_stress PRIVATE
+		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+	)
+	target_compile_options(boil_cruel_stress PRIVATE
 		${BOIL_COMPILE_OPTIONS}
 		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
 	)

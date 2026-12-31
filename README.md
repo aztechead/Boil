@@ -62,12 +62,17 @@ python3 tools/check_architecture.py --strict-no-legacy
 ./.build/release/hello_boil
 ./.build/release/hello_boil_c
 
-# Run head-to-head & Metal 4 scaled-up benchmarks
+# Run head-to-head, cruel stress & Metal 4 scaled-up benchmarks
 ./.build/release/boil_bench --scene=all --metallib=.build/release/boil.metallib
+./.build/release/boil_cruel_stress --scene=all --metallib=.build/release/boil.metallib
+
+# Launch the interactive Blood 0.0.28 native macOS showcase app (or --headless)
+./examples/blood_showcase/run.sh
+./examples/blood_showcase/run.sh --headless
 
 # Build standalone universal Apple Silicon XCFramework (macOS + iOS + iOS Simulator) & verify SwiftPM
 ./tools/build_xcframework.sh --ios
 swift build
 ```
 
-See [benchmarks/boil_vs_jolt_report.md](benchmarks/boil_vs_jolt_report.md) for measured Apple M5 Max head-to-head and scaled-up Metal 4 benchmark results.
+See [benchmarks/boil_vs_jolt_report.md](benchmarks/boil_vs_jolt_report.md) for measured Apple M5 Max head-to-head & cruel stress results, and [benchmarks/power_battery_report.md](benchmarks/power_battery_report.md) for macOS & iOS Nominal vs. Maxxed-Out power & battery estimations.

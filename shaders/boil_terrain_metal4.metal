@@ -6,8 +6,11 @@ using namespace metal;
 
 constant uint kBoilTerrainTileDim = 16u;
 constant uint kBoilTerrainHaloDim = 18u;
+constant uint kBoilTerrainHalo2Dim = 20u;
 constant uint kBoilTerrainTileThreads = kBoilTerrainTileDim * kBoilTerrainTileDim;
 constant uint kBoilTerrainHaloElems = kBoilTerrainHaloDim * kBoilTerrainHaloDim;
+constant uint kBoilTerrainHalo2Elems = kBoilTerrainHalo2Dim * kBoilTerrainHalo2Dim;
+constant uint kBoilCraterBatchSize = 256u;
 constant uint kBoilSdfSphereTile = 64u;
 
 struct alignas(16) BoilGpuCraterCmd {
@@ -25,15 +28,15 @@ struct alignas(16) BoilTerrainParams {
 	uint width;
 	uint height;
 	uint crater_count;
-	uint _pad0;
+	uint tiles_x;
 	float talus_slope;
 	float erosion_rate;
 	float cell_x;
 	float cell_y;
 	float cell_z;
-	float _pad1;
-	float _pad2;
-	float _pad3;
+	uint tiles_y;
+	uint _pad0;
+	uint _pad1;
 };
 
 struct alignas(16) BoilSdfCarveParams {
@@ -47,70 +50,169 @@ struct alignas(16) BoilSdfCarveParams {
 	float voxel_size;
 };
 
-/// Applies N simultaneous impact craters (bowl excavation, compaction scaling, ejecta rim)
-/// across the full heightfield grid in parallel. Preserves NaN hole samples verbatim.
+inline void boil_flush_tile_dirty(
+	bool changed,
+	uint2 gid,
+	uint2 group_id,
+	uint tid,
+	uint simd_lane,
+	constant BoilTerrainParams &params,
+	device uint *tile_dirty,
+	threadgroup atomic_uint &s_dirty_mask)
+{
+	uint dmask = 0u;
+	if (changed) {
+		const bool xs = ((gid.x & 63u) == 0u) && (gid.x > 0u);
+		const bool ys = ((gid.y & 63u) == 0u) && (gid.y > 0u);
+		dmask = 1u | (xs ? 2u : 0u) | (ys ? 4u : 0u) | ((xs && ys) ? 8u : 0u);
+	}
+	const uint sg_or = simd_or(dmask);
+	if (simd_lane == 0u && sg_or != 0u) {
+		atomic_fetch_or_explicit(&s_dirty_mask, sg_or, memory_order_relaxed);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (tid == 0u) {
+		const uint m = atomic_load_explicit(&s_dirty_mask, memory_order_relaxed);
+		if (m != 0u) {
+			const uint tx = group_id.x >> 2u;
+			const uint ty = group_id.y >> 2u;
+			if (tx < params.tiles_x && ty < params.tiles_y) {
+				tile_dirty[ty * params.tiles_x + tx] = 1u;
+				if ((m & 2u) != 0u) { tile_dirty[ty * params.tiles_x + (tx - 1u)] = 1u; }
+				if ((m & 4u) != 0u) { tile_dirty[(ty - 1u) * params.tiles_x + tx] = 1u; }
+				if ((m & 8u) != 0u) { tile_dirty[(ty - 1u) * params.tiles_x + (tx - 1u)] = 1u; }
+			}
+		}
+	}
+}
+
+inline float boil_erode_pair(float h_c, float h_n, float thresh, float rate) {
+	if (!isfinite(h_n)) { return 0.0f; }
+	const float dh = h_c - h_n;
+	const float excess = fabs(dh) - thresh;
+	if (excess <= 0.0f) { return 0.0f; }
+	const float flow = rate * excess;
+	return (dh < 0.0f) ? flow : -flow;
+}
+
+inline float boil_erode_8_step(
+	float h_c, float h_l, float h_r, float h_u, float h_d,
+	float h_ul, float h_ur, float h_dl, float h_dr,
+	float thresh_x, float thresh_z, float thresh_d, float rate)
+{
+	if (!isfinite(h_c)) { return h_c; }
+	float delta = 0.0f;
+	delta += boil_erode_pair(h_c, h_l, thresh_x, rate);
+	delta += boil_erode_pair(h_c, h_r, thresh_x, rate);
+	delta += boil_erode_pair(h_c, h_u, thresh_z, rate);
+	delta += boil_erode_pair(h_c, h_d, thresh_z, rate);
+	delta += boil_erode_pair(h_c, h_ul, thresh_d, rate);
+	delta += boil_erode_pair(h_c, h_ur, thresh_d, rate);
+	delta += boil_erode_pair(h_c, h_dl, thresh_d, rate);
+	delta += boil_erode_pair(h_c, h_dr, thresh_d, rate);
+	return h_c + delta;
+}
+
+/// Applies N simultaneous impact craters using 16x16 cooperative threadgroup crater culling.
+/// Host MUST dispatch grid_x/grid_y rounded up to multiples of 16 so cooperative loads complete.
 kernel void boil_terrain_shockwave_batch(
 	device const float *heights_in [[buffer(0)]],
 	device float *heights_out [[buffer(1)]],
 	device const BoilGpuCraterCmd *craters [[buffer(2)]],
-	constant BoilTerrainParams &params [[buffer(3)]],
-	uint2 gid [[thread_position_in_grid]])
+	device uint *tile_dirty [[buffer(3)]],
+	constant BoilTerrainParams &params [[buffer(4)]],
+	uint2 gid [[thread_position_in_grid]],
+	uint2 lid [[thread_position_in_threadgroup]],
+	uint2 group_id [[threadgroup_position_in_grid]],
+	uint simd_lane [[thread_index_in_simdgroup]])
 {
-	if (gid.x >= params.width || gid.y >= params.height) {
-		return;
-	}
-	const uint idx = gid.y * params.width + gid.x;
-	const float h0 = heights_in[idx];
-	if (!isfinite(h0)) {
-		heights_out[idx] = h0;
-		return;
-	}
+	threadgroup uint s_crater_idx[kBoilCraterBatchSize];
+	threadgroup atomic_uint s_local_count;
+	threadgroup atomic_uint s_dirty_mask;
 
+	const uint tid = lid.y * kBoilTerrainTileDim + lid.x;
+	const bool in_bounds = (gid.x < params.width && gid.y < params.height);
+	const uint idx = gid.y * params.width + gid.x;
+	const float h0 = in_bounds ? heights_in[idx] : as_type<float>(0x7FC00000u);
+	const bool valid_h = in_bounds && isfinite(h0);
+
+	const float tg_x0 = float(group_id.x * kBoilTerrainTileDim);
+	const float tg_y0 = float(group_id.y * kBoilTerrainTileDim);
+	const float tg_x1 = tg_x0 + float(kBoilTerrainTileDim - 1u);
+	const float tg_y1 = tg_y0 + float(kBoilTerrainTileDim - 1u);
 	const float fx = float(gid.x);
 	const float fz = float(gid.y);
 	float delta = 0.0f;
 
-	for (uint i = 0u; i < params.crater_count; ++i) {
-		const BoilGpuCraterCmd c = craters[i];
-		const float r = max(c.radius_cells, 1.0e-4f);
-		const float dx = fx - c.gx;
-		const float dz = fz - c.gz;
-		const float dist2 = dx * dx + dz * dz;
-		const float outer_r = 1.5f * r;
-		if (dist2 >= outer_r * outer_r) {
-			continue;
+	if (tid == 0u) { atomic_store_explicit(&s_dirty_mask, 0u, memory_order_relaxed); }
+
+	for (uint base = 0u; base < params.crater_count; base += kBoilCraterBatchSize) {
+		if (tid == 0u) { atomic_store_explicit(&s_local_count, 0u, memory_order_relaxed); }
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+
+		const uint ci = base + tid;
+		if (ci < params.crater_count) {
+			const BoilGpuCraterCmd c = craters[ci];
+			const float outer_r = 1.5f * max(c.radius_cells, 1.0e-4f);
+			const float dx = c.gx - clamp(c.gx, tg_x0, tg_x1);
+			const float dz = c.gz - clamp(c.gz, tg_y0, tg_y1);
+			if (dx * dx + dz * dz <= outer_r * outer_r) {
+				const uint slot = atomic_fetch_add_explicit(&s_local_count, 1u, memory_order_relaxed);
+				s_crater_idx[slot] = ci;
+			}
 		}
-		const float u = sqrt(dist2) / r;
-		if (u < 1.0f) {
-			const float comp = clamp(c.compaction, 0.0f, 1.0f);
-			const float bowl = 1.0f - u * u;
-			delta -= c.depth * bowl * (1.0f + 0.25f * comp);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+
+		const uint local_n = atomic_load_explicit(&s_local_count, memory_order_relaxed);
+		if (valid_h && local_n > 0u) {
+			for (uint i = 0u; i < local_n; ++i) {
+				const BoilGpuCraterCmd c = craters[s_crater_idx[i]];
+				const float r = max(c.radius_cells, 1.0e-4f);
+				const float dx = fx - c.gx;
+				const float dz = fz - c.gz;
+				const float dist2 = dx * dx + dz * dz;
+				const float outer_r = 1.5f * r;
+				if (dist2 >= outer_r * outer_r) { continue; }
+				const float u = sqrt(dist2) / r;
+				if (u < 1.0f) {
+					const float comp = clamp(c.compaction, 0.0f, 1.0f);
+					const float bowl = 1.0f - u * u;
+					delta -= c.depth * bowl * (1.0f + 0.25f * comp);
+				}
+				const float rim_t = (u - 1.0f) * 2.0f;
+				if (fabs(rim_t) < 1.0f) {
+					const float w = 1.0f - rim_t * rim_t;
+					delta += c.depth * max(c.rim_factor, 0.0f) * w * w;
+				}
+			}
 		}
-		const float rim_t = (u - 1.0f) * 2.0f;
-		if (fabs(rim_t) < 1.0f) {
-			const float w = 1.0f - rim_t * rim_t;
-			delta += c.depth * max(c.rim_factor, 0.0f) * w * w;
-		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
 	}
 
-	heights_out[idx] = h0 + delta;
+	const float h_out = valid_h ? (h0 + delta) : h0;
+	if (in_bounds) { heights_out[idx] = h_out; }
+	const bool changed = valid_h && (as_type<uint>(h_out) != as_type<uint>(h0));
+	boil_flush_tile_dirty(changed, gid, group_id, tid, simd_lane, params, tile_dirty, s_dirty_mask);
 }
 
-/// Parallel mass-conserving 8-neighbor thermal/talus erosion pass using an 18x18 threadgroup
-/// halo tile (16x16 active threads + 1-cell border apron).
-/// Pairwise symmetric flux guarantees zero net mass drift across all finite non-hole cells.
+/// Single mass-conserving 8-neighbor thermal erosion pass using an 18x18 threadgroup halo apron.
 /// Host MUST dispatch grid_x/grid_y rounded up to multiples of 16 so cooperative loads complete.
 kernel void boil_terrain_thermal_erosion(
 	device const float *heights_in [[buffer(0)]],
 	device float *heights_out [[buffer(1)]],
-	constant BoilTerrainParams &params [[buffer(2)]],
+	device uint *tile_dirty [[buffer(2)]],
+	constant BoilTerrainParams &params [[buffer(3)]],
 	uint2 gid [[thread_position_in_grid]],
 	uint2 lid [[thread_position_in_threadgroup]],
-	uint2 group_id [[threadgroup_position_in_grid]])
+	uint2 group_id [[threadgroup_position_in_grid]],
+	uint simd_lane [[thread_index_in_simdgroup]])
 {
 	threadgroup float halo[kBoilTerrainHaloDim][kBoilTerrainHaloDim];
+	threadgroup atomic_uint s_dirty_mask;
 
 	const uint tid = lid.y * kBoilTerrainTileDim + lid.x;
+	if (tid == 0u) { atomic_store_explicit(&s_dirty_mask, 0u, memory_order_relaxed); }
+
 	const int base_x = int(group_id.x * kBoilTerrainTileDim) - 1;
 	const int base_y = int(group_id.y * kBoilTerrainTileDim) - 1;
 	const int w_i = int(params.width);
@@ -121,25 +223,67 @@ kernel void boil_terrain_thermal_erosion(
 		const uint tx = s - ty * kBoilTerrainHaloDim;
 		const int sx = base_x + int(tx);
 		const int sy = base_y + int(ty);
-		if (sx >= 0 && sx < w_i && sy >= 0 && sy < h_i) {
-			halo[ty][tx] = heights_in[uint(sy) * params.width + uint(sx)];
-		} else {
-			halo[ty][tx] = as_type<float>(0x7FC00000u); // quiet NaN sentinel blocks OOB flux
-		}
+		halo[ty][tx] = (sx >= 0 && sx < w_i && sy >= 0 && sy < h_i)
+			? heights_in[uint(sy) * params.width + uint(sx)]
+			: as_type<float>(0x7FC00000u);
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	if (gid.x >= params.width || gid.y >= params.height) {
-		return;
-	}
-	const uint out_idx = gid.y * params.width + gid.x;
+	const bool in_bounds = (gid.x < params.width && gid.y < params.height);
 	const int hx = int(lid.x) + 1;
 	const int hy = int(lid.y) + 1;
 	const float h_c = halo[hy][hx];
-	if (!isfinite(h_c)) {
-		heights_out[out_idx] = h_c;
-		return;
+	float h_out = h_c;
+	if (in_bounds && isfinite(h_c)) {
+		const float inv_cy = 1.0f / params.cell_y;
+		const float thresh_x = params.talus_slope * (params.cell_x * inv_cy);
+		const float thresh_z = params.talus_slope * (params.cell_z * inv_cy);
+		const float thresh_d = params.talus_slope * (sqrt(params.cell_x * params.cell_x + params.cell_z * params.cell_z) * inv_cy);
+		h_out = boil_erode_8_step(
+			h_c, halo[hy][hx - 1], halo[hy][hx + 1], halo[hy - 1][hx], halo[hy + 1][hx],
+			halo[hy - 1][hx - 1], halo[hy - 1][hx + 1], halo[hy + 1][hx - 1], halo[hy + 1][hx + 1],
+			thresh_x, thresh_z, thresh_d, params.erosion_rate);
 	}
+	if (in_bounds) { heights_out[gid.y * params.width + gid.x] = h_out; }
+	const bool changed = in_bounds && isfinite(h_c) && (as_type<uint>(h_out) != as_type<uint>(h_c));
+	boil_flush_tile_dirty(changed, gid, group_id, tid, simd_lane, params, tile_dirty, s_dirty_mask);
+}
+
+/// Fuses 2 consecutive mass-conserving thermal erosion iterations per dispatch via a 20x20 input
+/// halo apron and an 18x18 intermediate tile buffer, halving global bandwidth and barriers.
+/// Host MUST dispatch grid_x/grid_y rounded up to multiples of 16 so cooperative loads complete.
+kernel void boil_terrain_thermal_erosion_2iter(
+	device const float *heights_in [[buffer(0)]],
+	device float *heights_out [[buffer(1)]],
+	device uint *tile_dirty [[buffer(2)]],
+	constant BoilTerrainParams &params [[buffer(3)]],
+	uint2 gid [[thread_position_in_grid]],
+	uint2 lid [[thread_position_in_threadgroup]],
+	uint2 group_id [[threadgroup_position_in_grid]],
+	uint simd_lane [[thread_index_in_simdgroup]])
+{
+	threadgroup float h0[kBoilTerrainHalo2Dim][kBoilTerrainHalo2Dim];
+	threadgroup float h1[kBoilTerrainHaloDim][kBoilTerrainHaloDim];
+	threadgroup atomic_uint s_dirty_mask;
+
+	const uint tid = lid.y * kBoilTerrainTileDim + lid.x;
+	if (tid == 0u) { atomic_store_explicit(&s_dirty_mask, 0u, memory_order_relaxed); }
+
+	const int base_x = int(group_id.x * kBoilTerrainTileDim) - 2;
+	const int base_y = int(group_id.y * kBoilTerrainTileDim) - 2;
+	const int w_i = int(params.width);
+	const int h_i = int(params.height);
+
+	for (uint s = tid; s < kBoilTerrainHalo2Elems; s += kBoilTerrainTileThreads) {
+		const uint ty = s / kBoilTerrainHalo2Dim;
+		const uint tx = s - ty * kBoilTerrainHalo2Dim;
+		const int sx = base_x + int(tx);
+		const int sy = base_y + int(ty);
+		h0[ty][tx] = (sx >= 0 && sx < w_i && sy >= 0 && sy < h_i)
+			? heights_in[uint(sy) * params.width + uint(sx)]
+			: as_type<float>(0x7FC00000u);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
 
 	const float inv_cy = 1.0f / params.cell_y;
 	const float thresh_x = params.talus_slope * (params.cell_x * inv_cy);
@@ -147,25 +291,34 @@ kernel void boil_terrain_thermal_erosion(
 	const float thresh_d = params.talus_slope * (sqrt(params.cell_x * params.cell_x + params.cell_z * params.cell_z) * inv_cy);
 	const float rate = params.erosion_rate;
 
-	float delta = 0.0f;
-	const int ox[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
-	const int oz[8] = {0, 0, -1, 1, -1, -1, 1, 1};
-	const float th[8] = {thresh_x, thresh_x, thresh_z, thresh_z, thresh_d, thresh_d, thresh_d, thresh_d};
-
-	for (uint n = 0u; n < 8u; ++n) {
-		const float h_n = halo[hy + oz[n]][hx + ox[n]];
-		if (!isfinite(h_n)) {
-			continue;
-		}
-		const float dh = h_c - h_n;
-		const float excess = fabs(dh) - th[n];
-		if (excess > 0.0f) {
-			const float flow = rate * excess;
-			delta += (dh < 0.0f) ? flow : -flow;
-		}
+	// Iteration 1: 20x20 -> 18x18 intermediate tile.
+	for (uint s = tid; s < kBoilTerrainHaloElems; s += kBoilTerrainTileThreads) {
+		const uint ty = s / kBoilTerrainHaloDim;
+		const uint tx = s - ty * kBoilTerrainHaloDim;
+		const uint hx = tx + 1u;
+		const uint hy = ty + 1u;
+		h1[ty][tx] = boil_erode_8_step(
+			h0[hy][hx], h0[hy][hx - 1u], h0[hy][hx + 1u], h0[hy - 1u][hx], h0[hy + 1u][hx],
+			h0[hy - 1u][hx - 1u], h0[hy - 1u][hx + 1u], h0[hy + 1u][hx - 1u], h0[hy + 1u][hx + 1u],
+			thresh_x, thresh_z, thresh_d, rate);
 	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	heights_out[out_idx] = h_c + delta;
+	// Iteration 2: 18x18 -> 16x16 output tile.
+	const bool in_bounds = (gid.x < params.width && gid.y < params.height);
+	const uint hx1 = lid.x + 1u;
+	const uint hy1 = lid.y + 1u;
+	const float h_orig = h0[lid.y + 2u][lid.x + 2u];
+	float h_out = h_orig;
+	if (in_bounds && isfinite(h_orig)) {
+		h_out = boil_erode_8_step(
+			h1[hy1][hx1], h1[hy1][hx1 - 1u], h1[hy1][hx1 + 1u], h1[hy1 - 1u][hx1], h1[hy1 + 1u][hx1],
+			h1[hy1 - 1u][hx1 - 1u], h1[hy1 - 1u][hx1 + 1u], h1[hy1 + 1u][hx1 - 1u], h1[hy1 + 1u][hx1 + 1u],
+			thresh_x, thresh_z, thresh_d, rate);
+	}
+	if (in_bounds) { heights_out[gid.y * params.width + gid.x] = h_out; }
+	const bool changed = in_bounds && isfinite(h_orig) && (as_type<uint>(h_out) != as_type<uint>(h_orig));
+	boil_flush_tile_dirty(changed, gid, group_id, tid, simd_lane, params, tile_dirty, s_dirty_mask);
 }
 
 /// Parallel volumetric CSG subtraction of a batch of blast spheres across 8x8x8 SDF brick

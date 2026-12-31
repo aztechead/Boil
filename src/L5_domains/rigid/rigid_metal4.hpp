@@ -18,8 +18,8 @@ namespace boil::rigid {
 /// Configuration for MetalRigidBatchSolver shared UMA SoA buffers and Jacobi solver parameters.
 struct RigidBatchConfig {
 	uint32_t max_bodies = 16'384u;
-	uint32_t hash_table_size = 65'536u; ///< Power-of-two multiple of 256 (max 65,536 for single-group block scan)
-	float cell_size = 0.75f;            ///< Must be >= 2 * max_radius for exact 27-neighbor stencil coverage
+	uint32_t hash_table_size = 0u;      ///< 0 = auto-size to clamp(next_pow2(max_bodies * 2), 4096, kMaxHashTableSize)
+	float cell_size = 0.75f;            ///< Recommended >= 2 * max_radius for minimal neighbor stencil coverage
 	float bound_xz = 24.0f;             ///< Half-width of XZ containment box around origin
 	float restitution = 0.15f;
 	float friction = 0.4f;
@@ -32,12 +32,15 @@ struct RigidBatchConfig {
 };
 
 /// Native Metal 4 GPU massive rigid-body batch solver for dense sphere / bounding-sphere swarms.
-/// Keeps pos_radius, vel_invmass, grid_cell, cell_start, and cell_end resident in shared UMA buffers
-/// with zero CPU readback during multi-step GPU execution. Falls back cleanly to CPU if runtime is null.
+/// Keeps pos_radius, vel_invmass, sorted spatial buffers, cell_range, and cell_key resident in
+/// shared UMA buffers with zero CPU readback during multi-step GPU execution.
+/// Falls back cleanly to CPU if runtime is null.
 class MetalRigidBatchSolver {
 public:
 	static constexpr uint32_t kGroupSize = 256u;
-	static constexpr uint32_t kMaxHashTableSize = 65'536u;
+	static constexpr uint32_t kScanElemsPerThread = 4u;
+	static constexpr uint32_t kScanBlockSize = kGroupSize * kScanElemsPerThread;
+	static constexpr uint32_t kMaxHashTableSize = 1'048'576u;
 
 	MetalRigidBatchSolver() noexcept = default;
 	~MetalRigidBatchSolver() noexcept;
@@ -102,16 +105,19 @@ private:
 	uint32_t m_front_index = 0u;
 	uint32_t m_block_count = 0u;
 
-	// Shared UMA GPU buffers (two ping-pong pairs for simultaneous race-free Jacobi passes).
-	gpu::BufferHandle m_pos_radius[2]{};
-	gpu::BufferHandle m_vel_invmass[2]{};
+	// Shared UMA GPU buffers (unsorted canonical state + ping-pong sorted Jacobi state).
+	gpu::BufferHandle m_pos_radius{};
+	gpu::BufferHandle m_vel_invmass{};
+	gpu::BufferHandle m_pos_sorted[2]{};
+	gpu::BufferHandle m_vel_sorted[2]{};
 	gpu::BufferHandle m_grid_cell{};
 	gpu::BufferHandle m_cell_slot{};
+	gpu::BufferHandle m_cell_key{};
 	gpu::BufferHandle m_cell_count{};
-	gpu::BufferHandle m_cell_start{};
-	gpu::BufferHandle m_cell_end{};
+	gpu::BufferHandle m_cell_range{};
 	gpu::BufferHandle m_block_sums{};
 	gpu::BufferHandle m_sorted_bodies{};
+	gpu::BufferHandle m_max_radius_bits{};
 
 	gpu::PipelineHandle m_pso_clear{};
 	gpu::PipelineHandle m_pso_integrate_hash{};
@@ -120,6 +126,7 @@ private:
 	gpu::PipelineHandle m_pso_scan_add{};
 	gpu::PipelineHandle m_pso_scatter{};
 	gpu::PipelineHandle m_pso_jacobi{};
+	gpu::PipelineHandle m_pso_unsort{};
 
 	std::vector<gpu::DispatchDesc> m_dispatch_scratch;
 	std::vector<gpu::BufferBinding> m_binding_scratch;

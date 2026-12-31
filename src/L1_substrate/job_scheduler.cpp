@@ -272,7 +272,9 @@ struct JobScheduler::TierPool {
 	void wake_all_if_sleeping() noexcept {
 		if (m_sleepers.load(std::memory_order_seq_cst) != 0u) {
 			pthread_mutex_lock(&m_wait_mutex);
-			pthread_cond_broadcast(&m_cv);
+			if (m_sleepers.load(std::memory_order_relaxed) != 0u) {
+				pthread_cond_broadcast(&m_cv);
+			}
 			pthread_mutex_unlock(&m_wait_mutex);
 		}
 	}
@@ -442,26 +444,37 @@ struct JobScheduler::TierPool {
 
 		++t_worker_depth;
 		uint32_t last_epoch = 0u;
-		uint64_t idle_start = mach_absolute_time();
+		uint64_t idle_start = 0u;
+		bool spinning_timed = false;
+		constexpr uint32_t kSpinPollsPerTimeCheck = 64u;
 
 		while (!pool->m_shutdown.load(std::memory_order_acquire)) {
 			if (pool->try_join_and_run_barrier(last_epoch)) {
-				idle_start = mach_absolute_time();
+				spinning_timed = false;
 				continue;
 			}
 
 			if (pool->pop_and_run_one_async()) {
-				idle_start = mach_absolute_time();
+				spinning_timed = false;
 				continue;
 			}
 
-			// Adaptive spin before sleeping to keep intra-frame barrier latency sub-microsecond.
+			// Adaptive spin using lightweight yield + relaxed polls between timestamp queries.
 			bool got_work = false;
-			for (uint32_t spin = 0u; spin < 64u; ++spin) {
+			for (uint32_t spin = 0u; spin < kSpinPollsPerTimeCheck; ++spin) {
 				cpu_yield();
-				if (pool->try_join_and_run_barrier(last_epoch) || pool->pop_and_run_one_async()) {
-					got_work = true;
-					break;
+				const uint64_t word = pool->m_barrier.load(std::memory_order_relaxed);
+				if (barrier_open(word) && barrier_epoch(word) != last_epoch) {
+					if (pool->try_join_and_run_barrier(last_epoch)) {
+						got_work = true;
+						break;
+					}
+				}
+				if (pool->m_async_queued.load(std::memory_order_relaxed) != 0u) {
+					if (pool->pop_and_run_one_async()) {
+						got_work = true;
+						break;
+					}
 				}
 				if (pool->m_shutdown.load(std::memory_order_relaxed)) {
 					got_work = true;
@@ -469,12 +482,20 @@ struct JobScheduler::TierPool {
 				}
 			}
 			if (got_work) {
-				idle_start = mach_absolute_time();
+				spinning_timed = false;
 				continue;
 			}
 
-			if (pool->m_spin_ticks > 0u && (mach_absolute_time() - idle_start) < pool->m_spin_ticks) {
-				continue;
+			if (pool->m_spin_ticks > 0u) {
+				const uint64_t now = mach_absolute_time();
+				if (!spinning_timed) {
+					idle_start = now;
+					spinning_timed = true;
+					continue;
+				}
+				if ((now - idle_start) < pool->m_spin_ticks) {
+					continue;
+				}
 			}
 
 			// Dekker sleep protocol: increment sleepers before re-checking both work channels.
@@ -492,7 +513,7 @@ struct JobScheduler::TierPool {
 
 			pool->m_sleepers.fetch_sub(1u, std::memory_order_relaxed);
 			pthread_mutex_unlock(&pool->m_wait_mutex);
-			idle_start = mach_absolute_time();
+			spinning_timed = false;
 		}
 
 		--t_worker_depth;

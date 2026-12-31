@@ -26,6 +26,14 @@ struct NarrowphaseConfig {
 	uint32_t max_manifolds_per_pair = 16u; // Safety cap on distinct manifolds emitted per pair
 };
 
+/// Reusable per-step narrowphase scratch storage eliminating per-frame chunk heap allocations.
+struct NarrowphaseScratch {
+	struct alignas(BOIL_CACHE_LINE_SIZE) ChunkOutput {
+		core::AlignedBuffer<ContactManifold> manifolds;
+	};
+	core::AlignedBuffer<ChunkOutput, BOIL_CACHE_LINE_SIZE> chunks;
+};
+
 /// Non-virtual parallel narrowphase anchored at each pair's `pos_a` (SpacePos) before
 /// dropping into local FP32 NEON geometry. Preserves sub-millimeter precision at 10^15 m+.
 class BOIL_EXPORT Narrowphase {
@@ -53,6 +61,16 @@ public:
 		const matter::MaterialTable &materials,
 		core::AlignedBuffer<ContactManifold> &out_manifolds,
 		substrate::JobScheduler *scheduler = nullptr) const noexcept;
+
+	/// Reusable-scratch overload avoiding per-step chunk buffer allocations.
+	void collide_pairs(
+		std::span<const BroadPhasePair> pairs,
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const matter::MaterialTable &materials,
+		core::AlignedBuffer<ContactManifold> &out_manifolds,
+		substrate::JobScheduler *scheduler,
+		NarrowphaseScratch &scratch) const noexcept;
 
 	[[nodiscard]] const NarrowphaseConfig &config() const noexcept { return m_config; }
 	void set_config(const NarrowphaseConfig &config) noexcept { m_config = config; }
