@@ -103,7 +103,13 @@ set(BOIL_L3_SOURCES
 	src/L3_matter/gravity_field.cpp
 	src/L3_matter/body_store.cpp
 )
-set(BOIL_L4_SOURCES "")
+set(BOIL_L4_SOURCES
+	src/L4_spatial/space_broadphase.cpp
+	src/L4_spatial/manifold_cache.cpp
+	src/L4_spatial/narrowphase.cpp
+	src/L4_spatial/swept_ccd.cpp
+	src/L4_spatial/query_engine.cpp
+)
 set(BOIL_L5_DOMAINS_SOURCES "")
 set(BOIL_L5_ACTORS_SOURCES "")
 set(BOIL_L6_SOURCES "")
@@ -176,6 +182,10 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L2_terrain_sdf.cpp
 		tests/test_L3_space_frames.cpp
 		tests/test_L3_body_store.cpp
+		tests/test_L4_broadphase.cpp
+		tests/test_L4_manifold_cache.cpp
+		tests/test_L4_narrowphase.cpp
+		tests/test_L4_ccd_queries.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
