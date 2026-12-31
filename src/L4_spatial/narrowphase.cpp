@@ -27,22 +27,18 @@ void collide_convex_vs_nonconvex(
 	const geom::LocalBounds &bounds_a, SubShapeId sub_a, const geom::ShapeRecord &rec_b, const math::SimdMat44 &tf_b_mat,
 	const math::SimdMat44 &tf_b_inv_mat, const math::SimdMat44 &tf_b_normal_mat,
 	const geom::CompoundLayout *const *b_layouts, const uint32_t *b_children, uint32_t b_depth) noexcept;
+
+void try_capsule_face_manifold(
+	const geom::ShapeRecord &cap_rec, const math::SimdMat44 &cap_tf, const geom::ConvexPrimitive &cap_prim,
+	const geom::ShapeRecord &face_rec, const math::SimdMat44 &face_tf, bool face_is_rigid,
+	const geom::ConvexPrimitive *face_prim_override, const geom::ShapeStore &shapes,
+	math::SimdVec3 epa_normal, bool cap_is_a, float slop, geom::ContactPatch &io_patch) noexcept;
 } // namespace np_detail
 
 namespace {
-
-using geom::ContactPatch;
-using geom::ConvexHull;
-using geom::ConvexPrimitive;
-using geom::LocalBounds;
-using geom::ShapeKind;
-using geom::ShapeRecord;
-using geom::ShapeStore;
-using geom::SupportFn;
-using math::SimdMat44;
-using math::SimdQuat;
-using math::SimdVec3;
-using matter::SpacePos;
+using geom::ContactPatch; using geom::ConvexHull; using geom::ConvexPrimitive; using geom::LocalBounds;
+using geom::ShapeKind; using geom::ShapeRecord; using geom::ShapeStore; using geom::SupportFn;
+using math::SimdMat44; using math::SimdQuat; using math::SimdVec3; using matter::SpacePos;
 
 constexpr uint32_t kMaxPathDepth = 16u;
 constexpr uint32_t kMaxFaceVerts = 24u;
@@ -483,6 +479,15 @@ struct AffineConvexSupport {
 	if (!epa.valid) return ContactPatch{};
 	ContactPatch patch{epa.normal, epa.penetration, 1u, {epa.point_a}, {epa.point_b}};
 
+	const bool a_cap = (a.record->kind == ShapeKind::Capsule || a.record->kind == ShapeKind::TaperedCapsule);
+	const bool b_cap = (b.record->kind == ShapeKind::Capsule || b.record->kind == ShapeKind::TaperedCapsule);
+	if ((a_cap && is_polyhedral_kind(b.record->kind)) || (b_cap && is_polyhedral_kind(a.record->kind))) {
+		const LeafShape &cl = a_cap ? a : b, &fl = a_cap ? b : a;
+		np_detail::try_capsule_face_manifold(
+			*cl.record, cl.has_baked_prim ? cl.baked_tf : cl.tf.mat, cl.has_baked_prim ? cl.baked_prim : cl.record->primitive,
+			*fl.record, fl.has_baked_prim ? fl.baked_tf : fl.tf.mat, fl.has_baked_prim || fl.tf.is_rigid,
+			fl.has_baked_prim ? &fl.baked_prim : nullptr, shapes, epa.normal, a_cap, slop, patch);
+	}
 	if (is_polyhedral_kind(a.record->kind) && is_polyhedral_kind(b.record->kind)) {
 		SimdVec3 fa_v[kMaxFaceVerts], fb_v[kMaxFaceVerts];
 		SimdVec3 fa_n = SimdVec3::zero(), fb_n = SimdVec3::zero();

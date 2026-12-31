@@ -45,6 +45,124 @@ void commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_flag
 	}
 }
 
+[[nodiscard]] BOIL_FORCE_INLINE double compute_safe_toi(
+	const spatial::CcdHit &hit, double sweep_vn, double dt, float linear_slop_fraction = 0.25f) noexcept {
+	if (hit.initial_overlap) return 0.0;
+	double safe_toi = std::clamp(static_cast<double>(hit.toi), 0.0, 1.0);
+	if (sweep_vn > 1.0e-12 && dt > 0.0) {
+		const double travel = sweep_vn * dt;
+		const double slop = std::max(1.5e-3, 1.0e-3 * std::clamp(static_cast<double>(linear_slop_fraction), 0.0, 1.0));
+		safe_toi = std::max(0.0, safe_toi - std::min(slop, 0.05 * travel) / travel);
+	}
+	return safe_toi;
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE bool pair_needs_ccd_rel_vel(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b,
+	math::SimdDVec3 vel_a, math::SimdDVec3 vel_b, double dt) noexcept {
+	const auto mtypes = core.bodies.motion_types();
+	if (mtypes[slot_b] != static_cast<uint8_t>(matter::MotionType::Dynamic)) {
+		return true; // Static & Kinematic obstacles ALWAYS run full CCD (zero wall/floor tunneling).
+	}
+	const geom::ShapeRecord *rec_a = core.shapes.find(core.bodies.shapes()[slot_a]);
+	const geom::ShapeRecord *rec_b = core.shapes.find(core.bodies.shapes()[slot_b]);
+	const float ra = (rec_a != nullptr && rec_a->inner_radius > 0.0f) ? rec_a->inner_radius : 0.25f;
+	const float rb = (rec_b != nullptr && rec_b->inner_radius > 0.0f) ? rec_b->inner_radius : 0.25f;
+	const double r_min = std::max(0.05, static_cast<double>(std::min(ra, rb)));
+	return (vel_a - vel_b).length() * dt > 0.35 * r_min;
+}
+
+void advance_remaining_continuous_ccd(
+	WorldCore &core,
+	uint32_t slot_a,
+	double rem_dt,
+	uint32_t max_bounces,
+	std::span<const spatial::SpaceBounds> cached_bounds,
+	bool have_cached_bounds,
+	std::span<uint8_t> ccd_handled) noexcept {
+	const std::size_t body_count = core.bodies.size();
+	if (slot_a >= body_count || rem_dt <= 1.0e-6) return;
+	const auto mtypes = core.bodies.motion_types();
+	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
+	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	if (mtypes[slot_a] != kDynamic) return;
+
+	const auto layers = core.bodies.layers();
+	const auto masks = core.bodies.masks();
+	const auto materials = core.bodies.materials();
+	const auto dofs = core.bodies.dof_masks();
+	const auto lin_vels = core.bodies.linear_velocities();
+	auto positions = core.bodies.positions();
+	const uint8_t dof_a = dofs[slot_a];
+	const CollisionMask bit_a = (layers[slot_a] < 64u) ? (1ull << layers[slot_a]) : 0ull;
+
+	for (uint32_t bounce = 0u; bounce <= max_bounces && rem_dt > 1.0e-6; ++bounce) {
+		const math::SimdDVec3 v_cur = mask_linear_dof(lin_vels[slot_a], dof_a);
+		const double disp_len = v_cur.length() * rem_dt;
+		if (disp_len <= 1.0e-6) break;
+
+		const spatial::SpaceBounds bounds_a = compute_body_space_bounds(core, slot_a);
+		if (!bounds_a.is_valid()) {
+			positions[slot_a].advance(v_cur * rem_dt);
+			break;
+		}
+		spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), true, true, true};
+		spatial::CcdHit hit{};
+		double best_t = 1.0, q_max = 1.0;
+
+		core.broadphase.query_swept_aabb(
+			bounds_a, v_cur * rem_dt, filter, q_max,
+			[&](uint32_t slot_b, double &io_max_t) noexcept {
+				if (slot_b == slot_a || slot_b >= body_count) return;
+				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
+				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
+				const bool b_stat = (mtypes[slot_b] == kStatic);
+				const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
+				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, v_cur, vb, rem_dt)) return;
+				const spatial::SpaceBounds bounds_b = (b_stat && have_cached_bounds)
+					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
+				const spatial::CcdHit cand = spatial::SweptCcd::sweep_body_pair(
+					slot_a, slot_b, core.bodies, core.shapes, rem_dt, bounds_a, bounds_b, best_t);
+				if (cand.hit && (!hit.hit || cand.toi < hit.toi || (cand.toi == hit.toi && slot_b < hit.slot_b))) {
+					hit = cand;
+					best_t = std::min(best_t, std::min(1.0, static_cast<double>(cand.toi) + 1.0e-7));
+					io_max_t = std::min(io_max_t, best_t);
+				}
+			});
+
+		if (!hit.hit) {
+			positions[slot_a].advance(v_cur * rem_dt);
+			break;
+		}
+		if (bounce == max_bounces) {
+			const uint32_t slot_b = hit.slot_b;
+			const bool b_stat = (slot_b >= body_count || mtypes[slot_b] == kStatic);
+			const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
+			const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
+			const double safe_t = compute_safe_toi(hit, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
+			if (safe_t > 0.0) positions[slot_a].advance(v_cur * (rem_dt * safe_t));
+			break;
+		}
+
+		const uint32_t slot_b = hit.slot_b;
+		const bool b_stat = (slot_b >= body_count || mtypes[slot_b] == kStatic);
+		const bool b_dyn = (!b_stat && mtypes[slot_b] == kDynamic);
+		const math::SimdDVec3 vb = b_stat ? math::SimdDVec3::zero() : lin_vels[slot_b];
+		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
+		const double safe_t = compute_safe_toi(hit, math::SimdDVec3::dot(v_cur - vb, n), rem_dt);
+		const MaterialId mat_b = (slot_b < body_count) ? materials[slot_b] : kDefaultMaterialId;
+		const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
+		(void)spatial::SweptCcd::resolve_ccd_time_steal(
+			slot_a, hit, core.bodies, rem_dt, 0.25f, mat.restitution, &v_cur, b_stat ? nullptr : &vb);
+		if (b_dyn && slot_b < ccd_handled.size() && ccd_handled[slot_b] == 0u) {
+			if (safe_t > 0.0) positions[slot_b].advance(mask_linear_dof(vb * (rem_dt * safe_t), dofs[slot_b]));
+			ccd_handled[slot_b] = 1u;
+		}
+		if (safe_t <= 1.0e-4) break;
+		rem_dt *= (1.0 - safe_t);
+	}
+}
+
 void refresh_cached_bounds(WorldCore &core) noexcept {
 	const std::size_t body_count = core.bodies.size();
 	if (core.scratch_bounds.try_resize(body_count) != ErrorCode::Ok) return;
@@ -157,6 +275,8 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				if (slot_b == slot_a || slot_b >= body_count) return;
 				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
+				const math::SimdDVec3 vb = (mtypes[slot_b] == kStatic) ? math::SimdDVec3::zero() : lin_vels[slot_b];
+				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, lin_vels[slot_a], vb, dt_sub)) return;
 				const spatial::SpaceBounds bounds_b = have_cached_bounds
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
 				const spatial::CcdHit hit = spatial::SweptCcd::sweep_body_pair(
@@ -254,19 +374,29 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				ke, std::max(0.1f, rec_a->inner_radius), slot_a, slot_b, mat_b};
 			(void)core.scratch_ccd_impacts.try_push_back(ev);
 		}
+		const double safe_toi_a = compute_safe_toi(
+			best, math::SimdDVec3::dot(swept_vels[idx] - other_sv, n), dt_sub, 0.25f);
 		(void)spatial::SweptCcd::resolve_ccd_time_steal(
 			slot_a, best, core.bodies, dt_sub, 0.25f, mat.restitution, &swept_vels[idx], other_sv_ptr);
-		if (b_dyn && other_ccd == kInvalidIndex && core.scratch_ccd_handled[slot_b] == 0u) {
-			double safe_toi_b = best.initial_overlap ? 0.0 : std::clamp(static_cast<double>(best.toi), 0.0, 1.0);
-			const double sweep_vn_b = math::SimdDVec3::dot(swept_vels[idx] - other_sv, n);
-			if (!best.initial_overlap && sweep_vn_b > 1.0e-12) {
-				const double travel = sweep_vn_b * dt_sub;
-				safe_toi_b = std::max(0.0, safe_toi_b - std::min(1.5e-3, 0.05 * travel) / travel);
-			}
-			if (safe_toi_b > 0.0) {
-				positions[slot_b].advance(mask_linear_dof(other_sv * (dt_sub * safe_toi_b), dof_b));
+		const bool b_discrete_hit = (b_dyn && other_ccd == kInvalidIndex && core.scratch_ccd_handled[slot_b] == 0u);
+		if (b_discrete_hit) {
+			if (safe_toi_a > 0.0) {
+				positions[slot_b].advance(mask_linear_dof(other_sv * (dt_sub * safe_toi_a), dof_b));
 			}
 			core.scratch_ccd_handled[slot_b] = 1u;
+		}
+		// Continuous remaining-time advancement: prevents time-stealing CCD stutter when a heavy
+		// projectile plows through lighter dynamic stacks or bounces off walls at mid-substep.
+		const double rem_dt = (1.0 - safe_toi_a) * dt_sub;
+		if (ccd_count < 256u && rem_dt > 1.0e-6) {
+			if (b_discrete_hit) {
+				advance_remaining_continuous_ccd(
+					core, slot_b, rem_dt, 1u, cached_bounds, have_cached_bounds, core.scratch_ccd_handled.span());
+			}
+			if (a_dyn) {
+				advance_remaining_continuous_ccd(
+					core, slot_a, rem_dt, 3u, cached_bounds, have_cached_bounds, core.scratch_ccd_handled.span());
+			}
 		}
 	}
 

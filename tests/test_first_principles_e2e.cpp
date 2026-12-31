@@ -1770,4 +1770,136 @@ TEST_SUITE("FirstPrinciplesE2E") {
 		}
 	}
 
+	TEST_CASE("CannonballPyramidZeroStutterAndRagdollSettlingProofs") {
+		// 1. Cannonball plowing through 6-row pyramid: zero time-stealing CCD stutter.
+		{
+			auto wr = boil::World::create(make_world_desc());
+			REQUIRE(wr.ok());
+			boil::World *w = wr.value();
+			auto plane = w->create_plane_shape(boil::Vec3f{0.0f, 1.0f, 0.0f}, 0.0f);
+			auto box = w->create_box_shape(boil::Vec3f{0.5f, 0.5f, 0.5f}, 0.02f);
+			auto ball_sh = w->create_sphere_shape(0.7f);
+			REQUIRE(plane.ok());
+			REQUIRE(box.ok());
+			REQUIRE(ball_sh.ok());
+			boil::BodyDesc pd{};
+			pd.shape = plane.value();
+			pd.motion_type = boil::MotionType::Static;
+			pd.start_active = false;
+			REQUIRE(w->create_body(pd).ok());
+
+			std::vector<boil::BodyHandle> boxes;
+			std::vector<double> init_x, init_y;
+			for (int row = 0; row < 6; ++row) {
+				const int count = 6 - row;
+				for (int col = 0; col < count; ++col) {
+					const double x = (static_cast<double>(col) - static_cast<double>(count - 1) * 0.5) * 1.04;
+					const double y = 0.5 + static_cast<double>(row) * 1.01;
+					boil::BodyDesc bd{};
+					bd.shape = box.value();
+					bd.mass = 2.0f;
+					bd.linear_damping = 0.04f;
+					bd.angular_damping = 0.04f;
+					bd.position = boil::WorldPos::from_meters(x, y, 0.0);
+					auto bh = w->create_body(bd);
+					REQUIRE(bh.ok());
+					boxes.push_back(bh.value());
+					init_x.push_back(x);
+					init_y.push_back(y);
+				}
+			}
+			for (int i = 0; i < 10; ++i) {
+				REQUIRE(w->step(kDt, 2u).ok());
+			}
+			boil::BodyDesc cb{};
+			cb.shape = ball_sh.value();
+			cb.motion_quality = boil::MotionQuality::LinearCast;
+			cb.mass = 45.0f;
+			cb.position = boil::WorldPos::from_meters(-10.5, 2.3, 0.0);
+			cb.linear_velocity = boil::Vec3d{55.0, 1.2, 0.0};
+			auto ch = w->create_body(cb);
+			REQUIRE(ch.ok());
+
+			double prev_x = -10.5;
+			double min_dx_during_impact = 1.0e9;
+			for (int f = 0; f < 30; ++f) {
+				REQUIRE(w->step(kDt, 2u).ok());
+				const double cx = w->get_body_pose(ch.value()).value().position.local_x;
+				const double dx = cx - prev_x;
+				// Impact spans roughly x in [-3.5, +4.0]; cannonball must NEVER time-steal freeze (< 0.25 m/frame).
+				if (prev_x >= -3.5 && prev_x <= 4.0) {
+					min_dx_during_impact = std::min(min_dx_during_impact, dx);
+				}
+				prev_x = cx;
+			}
+			double max_disp = 0.0;
+			for (std::size_t i = 0u; i < boxes.size(); ++i) {
+				const auto p = w->get_body_pose(boxes[i]).value().position;
+				const double d = std::hypot(p.local_x - init_x[i], p.local_y - init_y[i]);
+				max_disp = std::max(max_disp, d);
+			}
+			CHECK(min_dx_during_impact > 0.25);
+			CHECK(prev_x > 8.0);
+			CHECK(max_disp > 8.0);
+			boil::World::destroy(w);
+		}
+
+		// 2. 16-bone humanoid ragdoll on static staircase settles quietly without stationary jitter or floor clipping.
+		{
+			auto wr = boil::World::create(make_world_desc());
+			REQUIRE(wr.ok());
+			boil::World *w = wr.value();
+			auto plane = w->create_plane_shape(boil::Vec3f{0.0f, 1.0f, 0.0f}, 0.0f);
+			REQUIRE(plane.ok());
+			boil::BodyDesc pd{};
+			pd.shape = plane.value();
+			pd.motion_type = boil::MotionType::Static;
+			pd.start_active = false;
+			REQUIRE(w->create_body(pd).ok());
+
+			for (int st = 0; st < 6; ++st) {
+				const double step_h = static_cast<double>(6 - st) * 0.55;
+				const double sx = -6.0 + static_cast<double>(st) * 1.6;
+				auto step_sh = w->create_box_shape(boil::Vec3f{0.85f, static_cast<float>(step_h * 0.5), 2.8f}, 0.02f);
+				REQUIRE(step_sh.ok());
+				boil::BodyDesc sd{};
+				sd.shape = step_sh.value();
+				sd.motion_type = boil::MotionType::Static;
+				sd.position = boil::WorldPos::from_meters(sx, step_h * 0.5, 0.0);
+				sd.start_active = false;
+				REQUIRE(w->create_body(sd).ok());
+			}
+
+			boil::RagdollDesc rd{};
+			rd.root_pose = boil::WorldPose{boil::WorldPos::from_meters(-5.2, 5.2, 0.0), boil::Quatd::identity()};
+			auto rh = w->create_ragdoll_humanoid_16(rd);
+			REQUIRE(rh.ok());
+			std::array<boil::BodyHandle, 16> bones{};
+			REQUIRE(w->get_ragdoll_bones(rh.value(), bones).value() == 16u);
+			for (boil::BodyHandle bh : bones) {
+				REQUIRE(w->set_body_velocity(bh, boil::Vec3d{2.5, 0.0, 0.0}, boil::Vec3d{0.0, 0.0, -1.0}).ok());
+			}
+
+			for (int f = 0; f < 360; ++f) {
+				REQUIRE(w->step(kDt, 2u).ok());
+			}
+			double max_speed = 0.0;
+			double max_omega = 0.0;
+			double min_y = 1.0e9;
+			for (boil::BodyHandle bh : bones) {
+				const auto p = w->get_body_pose(bh).value().position;
+				const auto v = w->get_body_linear_velocity(bh).value();
+				const auto o = w->get_body_angular_velocity(bh).value();
+				min_y = std::min(min_y, p.local_y);
+				max_speed = std::max(max_speed, std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z));
+				max_omega = std::max(max_omega, std::sqrt(o.x * o.x + o.y * o.y + o.z * o.z));
+			}
+			CHECK(min_y >= 0.0);
+			CHECK(max_speed < 0.20);
+			CHECK(max_omega < 0.50);
+			CHECK(w->active_body_count() == 0u);
+			boil::World::destroy(w);
+		}
+	}
+
 } // TEST_SUITE("FirstPrinciplesE2E")

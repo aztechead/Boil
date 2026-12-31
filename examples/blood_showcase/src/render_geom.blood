@@ -92,6 +92,24 @@ pub fn tri_ring(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, w: f3
     }
 }
 
+pub fn tri_capsule_segment(mut out: Vec<ui.engine.TriInst>, sx0: f32, sy0: f32, sx1: f32, sy1: f32, rad: f32, fill: ui.Color, rim: ui.Color) {
+    let dx = sx1 - sx0
+    let dy = sy1 - sy0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    let rim_r = rad + 1.25
+    if len < 0.001 {
+        tri_disc(mut out, sx0, sy0, rim_r, rim, 12i64)
+        tri_disc(mut out, sx0, sy0, rad, fill, 12i64)
+        return
+    }
+    tri_line(mut out, sx0, sy0, sx1, sy1, rim_r * 2.0, rim)
+    tri_disc(mut out, sx0, sy0, rim_r, rim, 10i64)
+    tri_disc(mut out, sx1, sy1, rim_r, rim, 10i64)
+    tri_line(mut out, sx0, sy0, sx1, sy1, rad * 2.0, fill)
+    tri_disc(mut out, sx0, sy0, rad, fill, 10i64)
+    tri_disc(mut out, sx1, sy1, rad, fill, 10i64)
+}
+
 pub fn tri_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, hh: f32, r: f32, ang_rad: f32, fill: ui.Color, rim: ui.Color) {
     // Local Y axis of capsule rotated by ang_rad around Z (screen Y flipped -> -ang_rad).
     let sx = std.f32.sin(ang_rad)
@@ -100,11 +118,7 @@ pub fn tri_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, hh: f32, r
     let ay = cy - cy_v * hh
     let bx = cx - sx * hh
     let by = cy + cy_v * hh
-    tri_line(mut out, ax, ay, bx, by, r * 2.0, fill)
-    tri_disc(mut out, ax, ay, r, fill, 10i64)
-    tri_disc(mut out, bx, by, r, fill, 10i64)
-    tri_ring(mut out, ax, ay, r, 1.0, rim, 10i64)
-    tri_ring(mut out, bx, by, r, 1.0, rim, 10i64)
+    tri_capsule_segment(mut out, ax, ay, bx, by, r, fill, rim)
 }
 
 pub fn tri_grid(mut out: Vec<ui.engine.TriInst>, w: f32, h: f32, step: f32) {

@@ -70,7 +70,14 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
         let _ = s.aux_world.add_gravity_source(BoilWorldPos.local(0.0, 0.0, 0.0), mu, 2.2, 0.0)
         let r0 = 7.5
         let v_circ = std.f64.sqrt(mu / r0)
-        s.orbit_sat = s.aux_world.create_sphere(0.45, BoilWorldPos.local(0.0, r0, 0.0), vec3d(v_circ, 0.0, 0.0), 10.0, .Dynamic, .Discrete)
+        let sat_sh = BoilHandle.invalid()
+        if BoilC.shape_create_sphere(s.aux_world.handle, 0.45, mut sat_sh) == .Ok {
+            // Zero linear/angular damping in vacuum so Keplerian energy stays conserved!
+            s.orbit_sat = s.aux_world.create_body_from_shape(
+                sat_sh, BoilWorldPos.local(0.0, r0, 0.0), BoilQuatd {}, vec3d(v_circ, 0.0, 0.0),
+                10.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32,
+            )
+        }
         s.orbit_grav_y = s.aux_world.sample_gravity(BoilWorldPos.local(0.0, r0, 0.0)).y
         s.orbit_min_r = r0
         s.orbit_max_r = r0
@@ -79,11 +86,11 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
 }
 
 pub fn ShowcaseState.ping_interstellar_ray(mut s: ShowcaseState) needs { BoilC } {
-    // Ray origin tracks slightly behind the moving ship at cell_x = CELL_1E15 (exact integer cell precision!).
+    // Ray origin tracks slightly behind the moving ship at cell_x = CELL_1E15+ (exact integer cell precision!).
     let p_a = s.world.pose(s.ship_pod_a)
-    let target_x = p_a.position.local_x
-    let origin = BoilWorldPos.local(target_x, 0.0, 0.0)
-    s.last_ray = s.world.ray_cast(origin, vec3d(1.0, 0.0, 0.0), 1.0e15 + 50000.0)
+    let origin = BoilWorldPos.local(p_a.position.local_x, 0.0, 0.0)
+    let span = 1.0e15 + (p_a.position.cell_x - CELL_1E15).to_f64() * BOIL_CELL_SIZE_M + 50000.0
+    s.last_ray = s.world.ray_cast(origin, vec3d(1.0, 0.0, 0.0), span)
     let hits: Vec<BoilHandle> = [BoilHandle.invalid(), BoilHandle.invalid(), BoilHandle.invalid(), BoilHandle.invalid()]
     s.ship_overlap_cnt = s.world.overlap_sphere(p_a.position, 14.0, mut hits.view_of_mut())
     s.ship_speed_x = s.world.velocity(s.ship_pod_a).x

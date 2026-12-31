@@ -660,6 +660,45 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 
 namespace np_detail {
 
+void try_capsule_face_manifold(
+	const ShapeRecord &cap_rec, const SimdMat44 &cap_tf, const ConvexPrimitive &cap_prim,
+	const ShapeRecord &face_rec, const SimdMat44 &face_tf, bool face_is_rigid, const ConvexPrimitive *face_prim_override,
+	const ShapeStore &shapes, SimdVec3 epa_normal, bool cap_is_a, float slop, ContactPatch &io_patch) noexcept {
+	const SimdVec3 face_dir = cap_is_a ? -epa_normal : epa_normal;
+	SimdVec3 rf_v[kMaxFaceVerts], rf_n = SimdVec3::zero();
+	const uint32_t rf_c = extract_supporting_face_raw(
+		face_rec, shapes, face_tf, face_is_rigid, face_prim_override, face_dir, rf_v, kMaxFaceVerts, rf_n);
+	if (rf_c < 3u || SimdVec3::dot(rf_n, face_dir) < 0.85f) return;
+	const float hh = (cap_rec.kind == ShapeKind::Capsule) ? cap_prim.data.capsule.half_height : cap_prim.data.tapered_capsule.half_height;
+	const float rt = (cap_rec.kind == ShapeKind::Capsule) ? cap_prim.data.capsule.radius : cap_prim.data.tapered_capsule.top_radius;
+	const float rb = (cap_rec.kind == ShapeKind::Capsule) ? cap_prim.data.capsule.radius : cap_prim.data.tapered_capsule.bottom_radius;
+	const SimdVec3 p0 = cap_tf.transform_point(SimdVec3(0.0f, -hh, 0.0f)), p1 = cap_tf.transform_point(SimdVec3(0.0f, hh, 0.0f));
+	const SimdVec3 seg = p1 - p0;
+	if (seg.length_sq() <= 1.0e-8f || std::abs(SimdVec3::dot(seg.normalized(), rf_n)) >= 0.35f) return;
+	const SimdVec3 q0 = p0 - rf_n * rb, q1 = p1 - rf_n * rt;
+	float t0 = 0.0f, t1 = 1.0f;
+	for (uint32_t e = 0u; e < rf_c; ++e) {
+		const SimdVec3 v0 = rf_v[e], v1 = rf_v[(e + 1u) % rf_c];
+		const SimdVec3 en = SimdVec3::cross(v1 - v0, rf_n);
+		const float d0 = SimdVec3::dot(q0 - v0, en), d1 = SimdVec3::dot(q1 - v0, en);
+		if (d0 > 0.0f && d1 > 0.0f) return;
+		if (d0 > 0.0f) t0 = std::max(t0, d0 / (d0 - d1));
+		else if (d1 > 0.0f) t1 = std::min(t1, d0 / (d0 - d1));
+		if (t0 > t1) return;
+	}
+	const SimdVec3 pts[2] = {q0 + (q1 - q0) * t0, q0 + (q1 - q0) * t1};
+	SimdVec3 ca[2], cb[2]; float cd[2]; uint32_t cn = 0u;
+	for (uint32_t k = 0u; k < 2u; ++k) {
+		if (k == 1u && (pts[1] - pts[0]).length_sq() < 1.0e-6f) continue;
+		const float depth = SimdVec3::dot(rf_v[0] - pts[k], rf_n);
+		if (depth < -slop) continue;
+		const SimdVec3 on_ref = pts[k] + rf_n * depth;
+		ca[cn] = cap_is_a ? pts[k] : on_ref; cb[cn] = cap_is_a ? on_ref : pts[k];
+		cd[cn++] = std::max(0.0f, depth);
+	}
+	if (cn == 2u) geom::reduce_manifold_to_4(ca, cb, cd, 2u, cap_is_a ? -rf_n : rf_n, io_patch);
+}
+
 void collide_convex_vs_nonconvex(
 	uint32_t slot_a, uint32_t slot_b, SpacePos base_origin,
 	MaterialId mat_a, MaterialId mat_b,

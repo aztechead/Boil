@@ -1,6 +1,6 @@
 namespace blood_showcase
 
-fn ragdoll_bone_half_h(idx: u32) -> f32 {
+pub fn ragdoll_bone_half_h(idx: u32) -> f32 {
     match idx {
         0u32 => 0.07, 1u32 => 0.09, 2u32 => 0.11, 3u32 => 0.05,
         4u32 => 0.12, 5u32 => 0.11, 6u32 => 0.05,
@@ -10,7 +10,7 @@ fn ragdoll_bone_half_h(idx: u32) -> f32 {
     }
 }
 
-fn ragdoll_bone_radius(idx: u32) -> f32 {
+pub fn ragdoll_bone_radius(idx: u32) -> f32 {
     match idx {
         0u32 => 0.13, 1u32 => 0.12, 2u32 => 0.14, 3u32 => 0.10,
         4u32 => 0.055, 5u32 => 0.045, 6u32 => 0.040,
@@ -40,8 +40,8 @@ pub fn ShowcaseState.spawn_ragdoll_at(mut s: ShowcaseState, x: f64, y: f64, z: f
     while bi < cnt {
         let bh = buf[bi.to_u64()]
         s.ragdoll_bone_handles.push(bh)
-        // Push gently right down the staircase so ragdolls tumble visibly.
-        let _ = s.world.apply_impulse(bh, vec3d(4.5, 0.0, 0.0))
+        // Uniform initial linear + angular velocity so limbs tumble naturally without mid-air pretzeling.
+        let _ = s.world.set_velocity(bh, vec3d(2.4, 0.0, 0.0), vec3d(0.0, 0.0, -0.7))
         bi = bi + 1u32
     }
     s.ragdoll_count = s.ragdoll_count + 1u32
@@ -76,16 +76,90 @@ pub fn ShowcaseState.sync_ragdoll(mut s: ShowcaseState) needs { BoilC } {
         let bh = s.ragdoll_bone_handles[i]
         let p = s.world.pose(bh)
         let b_idx = (i % 16u64).to_u32()
+        let hh = ragdoll_bone_half_h(b_idx)
+        let wx = world_pos_x(p.position)
+        let wy = world_pos_y(p.position)
+        let wz = world_pos_z(p.position)
+        let axis = quat_rotate_vec3d(p.rotation, 0.0, hh.to_f64(), 0.0)
         s.ragdoll_poses.push(BonePose {
-            x: world_pos_x(p.position).to_f32(),
-            y: world_pos_y(p.position).to_f32(),
-            angle_z: quat_z_angle(p.rotation),
-            half_h: ragdoll_bone_half_h(b_idx),
+            x: wx.to_f32(),
+            y: wy.to_f32(),
+            x0: (wx - axis.x).to_f32(),
+            y0: (wy - axis.y).to_f32(),
+            x1: (wx + axis.x).to_f32(),
+            y1: (wy + axis.y).to_f32(),
+            z: wz.to_f32(),
+            half_h: hh,
             radius: ragdoll_bone_radius(b_idx),
             idx: b_idx,
         })
         i = i + 1u64
     }
+}
+
+pub fn max_ragdoll_joint_err(s: ShowcaseState) -> f64 needs { BoilC } {
+    let parent_idx = [-1i64, 0i64, 1i64, 2i64, 2i64, 4i64, 5i64, 2i64, 7i64, 8i64, 0i64, 10i64, 11i64, 0i64, 13i64, 14i64]
+    let ox = [0.0f64, 0.0, 0.0, 0.0, -0.30, 0.0, 0.0, 0.30, 0.0, 0.0, -0.11, 0.0, 0.0, 0.11, 0.0, 0.0]
+    let oy = [0.0f64, 0.22, 0.26, 0.30, 0.10, 0.28, 0.22, 0.10, 0.28, 0.22, -0.32, -0.40, -0.24, -0.32, -0.40, -0.24]
+    let oz = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.08, 0.0, 0.0, 0.08]
+    let half_pi = 1.57079632679
+    let q_arm_l = quat_from_axis_angle_d(0.0, 0.0, 1.0, half_pi)
+    let q_arm_r = quat_from_axis_angle_d(0.0, 0.0, 1.0, -half_pi)
+    let q_foot = quat_from_axis_angle_d(1.0, 0.0, 0.0, half_pi)
+    let r_count = s.ragdoll_bone_handles.len() / 16u64
+    let max_err = 0.0
+    let r: u64 = 0u64
+    while r < r_count {
+        let base = r * 16u64
+        let i: u64 = 1u64
+        while i < 16u64 {
+            let p_i = parent_idx[i].to_u64()
+            let pp = s.world.pose(s.ragdoll_bone_handles[base + p_i])
+            let cp = s.world.pose(s.ragdoll_bone_handles[base + i])
+            let hx = ox[i] * 0.5
+            let hy = oy[i] * 0.5
+            let hz = oz[i] * 0.5
+            let pa_off = quat_rotate_vec3d(pp.rotation, hx, hy, hz)
+            let lq = if i == 4u64 { q_arm_l } else if i == 7u64 { q_arm_r } else if i == 12u64 || i == 15u64 { q_foot } else { BoilQuatd {} }
+            let inv_lq = BoilQuatd { x: -lq.x, y: -lq.y, z: -lq.z, w: lq.w }
+            let c_local = quat_rotate_vec3d(inv_lq, -hx, -hy, -hz)
+            let c_world = quat_rotate_vec3d(cp.rotation, c_local.x, c_local.y, c_local.z)
+            let dx = (world_pos_x(pp.position) + pa_off.x) - (world_pos_x(cp.position) + c_world.x)
+            let dy = (world_pos_y(pp.position) + pa_off.y) - (world_pos_y(cp.position) + c_world.y)
+            let dz = (world_pos_z(pp.position) + pa_off.z) - (world_pos_z(cp.position) + c_world.z)
+            let err = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if err > max_err { max_err = err }
+            i = i + 1u64
+        }
+        r = r + 1u64
+    }
+    max_err
+}
+
+pub fn min_ragdoll_bottom_y(s: ShowcaseState) -> f64 {
+    let min_bot = 999.0
+    let i: u64 = 0u64
+    while i < s.ragdoll_poses.len() {
+        let bp = s.ragdoll_poses[i]
+        let b0 = (bp.y0 - bp.radius).to_f64()
+        let b1 = (bp.y1 - bp.radius).to_f64()
+        if b0 < min_bot { min_bot = b0 }
+        if b1 < min_bot { min_bot = b1 }
+        i = i + 1u64
+    }
+    min_bot
+}
+
+pub fn max_ragdoll_bone_speed(s: ShowcaseState) -> f64 needs { BoilC } {
+    let max_spd = 0.0
+    let i: u64 = 0u64
+    while i < s.ragdoll_bone_handles.len() {
+        let v = s.world.velocity(s.ragdoll_bone_handles[i])
+        let sp = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+        if sp > max_spd { max_spd = sp }
+        i = i + 1u64
+    }
+    max_spd
 }
 
 pub fn ShowcaseState.setup_vehicle(mut s: ShowcaseState) needs { BoilC } {
@@ -167,7 +241,7 @@ pub fn ShowcaseState.setup_vehicle(mut s: ShowcaseState) needs { BoilC } {
 
 pub fn ShowcaseState.update_vehicle_input(mut s: ShowcaseState) needs { BoilC } {
     if !BoilHandle.is_valid(s.vehicle) { return }
-    let throttle: f32 = if s.input_up { 1.0 } else if s.auto_cruise && s.vehicle_x < 42.0 { 0.85 } else { 0.0 }
+    let throttle: f32 = if s.vehicle_handbrake { 0.0 } else if s.input_up { 1.0 } else if s.auto_cruise && s.vehicle_x < 42.0 { 0.52 } else { 0.0 }
     let brake: f32 = if s.input_down { 1.0 } else { 0.0 }
     let steer: f32 = if s.input_left { 0.6 } else if s.input_right { -0.6 } else { 0.0 }
     let hb: f32 = if s.vehicle_handbrake { 1.0 } else { 0.0 }
@@ -179,13 +253,9 @@ pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
         let p = s.world.pose(s.vehicle_chassis)
         s.vehicle_x = world_pos_x(p.position)
         s.vehicle_y = world_pos_y(p.position)
-        // Chassis is rotated +90 deg around Y, so pitch around world Z is -local X roll/pitch component.
-        let sinp = 2.0 * (p.rotation.w * p.rotation.z + p.rotation.x * p.rotation.y)
-        let cosp = 1.0 - 2.0 * (p.rotation.y * p.rotation.y + p.rotation.z * p.rotation.z)
-        let sin_r = 2.0 * (p.rotation.w * p.rotation.x - p.rotation.y * p.rotation.z)
-        let _ = sinp
-        let _ = cosp
-        s.vehicle_angle = -std.f64.asin(std.f64.clamp(sin_r, -1.0, 1.0)).to_f32()
+        // Chassis is rotated +90 deg around Y, so local +Z is vehicle forward along world +X.
+        let fwd = quat_rotate_vec3d(p.rotation, 0.0, 0.0, 1.0)
+        s.vehicle_angle = std.f64.atan2(fwd.y, fwd.x).to_f32()
         // Loop gently past x = 44 in interactive mode so vehicle stays in frame.
         if s.vehicle_x > 44.0 {
             let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)

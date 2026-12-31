@@ -130,7 +130,11 @@ pub struct SceneBody {
 pub struct BonePose {
     pub x: f32
     pub y: f32
-    pub angle_z: f32
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub z: f32
     pub half_h: f32
     pub radius: f32
     pub idx: u32
@@ -171,6 +175,12 @@ pub struct ShowcaseState {
     pub cannon_fired: bool
     pub last_cannon_speed: f32
     pub max_pyramid_disp: f64
+    pub cannon_trail: Vec<OrbitPt>
+    pub cannon_impacted: bool
+    pub cannon_impact_x: f32
+    pub cannon_impact_y: f32
+    pub cannon_burst_age: u32
+    pub cannon_prev_vx: f64
 
     // 2. Joints
     pub j_pendulum: BoilHandle
@@ -245,6 +255,7 @@ pub struct ShowcaseState {
     pub boat_target_disp: f64
     pub motorboat_handle: BoilHandle
     pub motorboat_launched: bool
+    pub motorboat_trail: Vec<OrbitPt>
     pub wave_drop_count: u32
 
     // 8. Aero Glider
@@ -323,6 +334,17 @@ pub fn quat_z_angle(q: BoilQuatd) -> f32 {
     let siny = 2.0 * (q.w * q.z + q.x * q.y)
     let cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
     std.f64.atan2(siny, cosy).to_f32()
+}
+
+pub fn quat_rotate_vec3d(q: BoilQuatd, vx: f64, vy: f64, vz: f64) -> BoilVec3d {
+    let tx = 2.0 * (q.y * vz - q.z * vy)
+    let ty = 2.0 * (q.z * vx - q.x * vz)
+    let tz = 2.0 * (q.x * vy - q.y * vx)
+    vec3d(
+        vx + q.w * tx + (q.y * tz - q.z * ty),
+        vy + q.w * ty + (q.z * tx - q.x * tz),
+        vz + q.w * tz + (q.x * ty - q.y * tx),
+    )
 }
 
 pub fn unwrap_delta(cur: f32, prev: f32) -> f32 {

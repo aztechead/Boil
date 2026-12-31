@@ -24,15 +24,21 @@ using matter::SpacePos;
 [[nodiscard]] SimdVec3 compute_capsule_inertia(float half_height, float radius, float mass) noexcept {
 	const ConvexPrimitive prim = ConvexPrimitive::make_capsule(half_height, radius);
 	const geom::MassProperties mp = geom::mass_properties(prim, 1.0f);
+	float ix = 0.02f, iy = 0.02f, iz = 0.02f;
 	if (mp.mass > 1.0e-6f) {
 		const float scale = mass / mp.mass;
-		const float ix = std::max(1.0e-4f, mp.inertia.c[0].x() * scale);
-		const float iy = std::max(1.0e-4f, mp.inertia.c[1].y() * scale);
-		const float iz = std::max(1.0e-4f, mp.inertia.c[2].z() * scale);
-		return SimdVec3(ix, iy, iz);
+		ix = mp.inertia.c[0].x() * scale;
+		iy = mp.inertia.c[1].y() * scale;
+		iz = mp.inertia.c[2].z() * scale;
+	} else {
+		const float rough = 0.4f * mass * radius * radius;
+		ix = iy = iz = rough;
 	}
-	const float rough = std::max(1.0e-3f, 0.4f * mass * radius * radius);
-	return SimdVec3(rough, rough, rough);
+	// Stabilize ragdoll chain inertia (matching Jolt's RagdollSettings::Stabilize):
+	// avoid extreme 300:1 inertia ratios on light end-effectors (hands/feet) that cause PGS buzz.
+	const float max_i = std::max(0.025f, std::max(ix, std::max(iy, iz)));
+	const float floor_i = std::max(0.015f, 0.5f * max_i);
+	return SimdVec3(std::max(ix, floor_i), std::max(iy, floor_i), std::max(iz, floor_i));
 }
 
 [[nodiscard]] SimdDVec3 quat_error_rotvec(const DQuat &current, const DQuat &target) noexcept {
@@ -211,8 +217,8 @@ Result<RagdollRig> RagdollRig::create(
 		bd.motion_type = MotionType::Dynamic;
 		bd.mass = s.mass;
 		bd.inertia_diag = compute_capsule_inertia(half_height, s.bone_radius, s.mass);
-		bd.linear_damping = 0.05f;
-		bd.angular_damping = 0.10f;
+		bd.linear_damping = 0.12f;
+		bd.angular_damping = 0.35f;
 		bd.user_data = s.user_tag;
 
 		const Result<BodyHandle> body_res = bodies.create(bd);

@@ -28,6 +28,12 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         cannon_fired: false,
         last_cannon_speed: 55.0,
         max_pyramid_disp: 0.0,
+        cannon_trail: Vec.new(),
+        cannon_impacted: false,
+        cannon_impact_x: 0.0,
+        cannon_impact_y: 0.0,
+        cannon_burst_age: 0u32,
+        cannon_prev_vx: 0.0,
 
         j_pendulum: BoilHandle.invalid(),
         j_windmill: BoilHandle.invalid(),
@@ -96,6 +102,7 @@ pub fn create_state(initial: SceneKind) -> ShowcaseState needs { BoilC } {
         boat_target_disp: 0.0,
         motorboat_handle: BoilHandle.invalid(),
         motorboat_launched: false,
+        motorboat_trail: Vec.new(),
         wave_drop_count: 0u32,
 
         glider_handle: BoilHandle.invalid(),
@@ -165,6 +172,8 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.orbit_trail.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
+    s.cannon_trail.clear()
+    s.motorboat_trail.clear()
     s.step_history.clear()
 }
 
@@ -184,6 +193,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.orbit_trail.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
+    s.cannon_trail.clear()
+    s.motorboat_trail.clear()
     s.step_history.clear()
 
     s.scene = kind
@@ -191,6 +202,11 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.cannonball = BoilHandle.invalid()
     s.cannon_fired = false
     s.max_pyramid_disp = 0.0
+    s.cannon_impacted = false
+    s.cannon_impact_x = 0.0
+    s.cannon_impact_y = 0.0
+    s.cannon_burst_age = 0u32
+    s.cannon_prev_vx = 0.0
     s.terrain = BoilHandle.invalid()
     s.sdf_terrain = BoilHandle.invalid()
     s.tunnel_ball = BoilHandle.invalid()
@@ -354,6 +370,31 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
     s.stress_finite_ok = all_finite
 
     match s.scene {
+        .Pyramid => {
+            if BoilHandle.is_valid(s.cannonball) {
+                let cp = s.world.pose(s.cannonball)
+                let cv = s.world.velocity(s.cannonball)
+                let cx = world_pos_x(cp.position).to_f32()
+                let cy = world_pos_y(cp.position).to_f32()
+                s.cannon_trail.push(OrbitPt { x: cx, y: cy })
+                if s.cannon_trail.len() > 28u64 {
+                    let trimmed: Vec<OrbitPt> = Vec.new()
+                    let ti: u64 = 1u64
+                    while ti < s.cannon_trail.len() { trimmed.push(s.cannon_trail[ti]); ti = ti + 1u64 }
+                    s.cannon_trail = move trimmed
+                }
+                if !s.cannon_impacted && (s.cannon_prev_vx - cv.x > 4.0 || s.max_pyramid_disp > 0.08) {
+                    s.cannon_impacted = true
+                    s.cannon_impact_x = cx
+                    s.cannon_impact_y = cy
+                    s.cannon_burst_age = 0u32
+                }
+                if s.cannon_impacted && s.cannon_burst_age < 40u32 {
+                    s.cannon_burst_age = s.cannon_burst_age + 1u32
+                }
+                s.cannon_prev_vx = cv.x
+            }
+        }
         .Joints => s.sync_joints(),
         .Ragdoll => s.sync_ragdoll(),
         .Vehicle => s.sync_vehicle(),
@@ -367,7 +408,19 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
                 s.tunnel_ball_z = tp.position.local_z
             }
         }
-        .Buoyancy => s.sample_water_surface(),
+        .Buoyancy => {
+            s.sample_water_surface()
+            if BoilHandle.is_valid(s.motorboat_handle) {
+                let mp = s.world.pose(s.motorboat_handle)
+                s.motorboat_trail.push(OrbitPt { x: world_pos_x(mp.position).to_f32(), y: world_pos_y(mp.position).to_f32() })
+                if s.motorboat_trail.len() > 24u64 {
+                    let trimmed: Vec<OrbitPt> = Vec.new()
+                    let ti: u64 = 1u64
+                    while ti < s.motorboat_trail.len() { trimmed.push(s.motorboat_trail[ti]); ti = ti + 1u64 }
+                    s.motorboat_trail = move trimmed
+                }
+            }
+        }
         .AeroGlider => {
             if s.frame % 2u64 == 0u64 && s.glider_trail.len() < 120u64 {
                 s.glider_trail.push(OrbitPt { x: s.glider_x.to_f32(), y: s.glider_y.to_f32() })
@@ -396,140 +449,404 @@ pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64
 
 pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
     let abi = World.abi_version()
-    print_str("Boil Physics Showcase — Blood 0.0.28 (11-Scene Headless Verification, ABI v${abi})\n")
-    let sep = "-------------------------------------------------------------------------------------------------\n"
+    print_str("Boil Physics Showcase — Blood 0.0.28 (11-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
+    let sep = "-------------------------------------------------------------------------------------------------------------\n"
     print_str(sep)
 
     let s = create_state(.Pyramid)
     defer s.destroy()
     let all_ok = abi == BOIL_C_ABI_VERSION
 
-    // 1. Pyramid & LinearCast Cannonball
+    // 1. Pyramid & LinearCast Cannonball (smoothness, zero floor clipping, settling)
     let f: u64 = 0u64
-    while f < 65u64 {
+    let pyr_prev_cx = -10.5
+    let pyr_min_dx = 999.0
+    let pyr_min_y = 999.0
+    let pyr_finite = true
+    while f < 650u64 {
         if f == 10u64 { s.fire_cannonball() }
         s.step_frame()
+        if !s.stress_finite_ok { pyr_finite = false }
+        if f == 10u64 && BoilHandle.is_valid(s.cannonball) {
+            pyr_prev_cx = world_pos_x(s.world.pose(s.cannonball).position)
+        } else if f >= 11u64 && f <= 40u64 && BoilHandle.is_valid(s.cannonball) {
+            let cx = world_pos_x(s.world.pose(s.cannonball).position)
+            let dx = cx - pyr_prev_cx
+            if dx < pyr_min_dx { pyr_min_dx = dx }
+            pyr_prev_cx = cx
+        }
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            if s.bodies[bi].kind == .BoxPyramid && s.bodies[bi].y < pyr_min_y { pyr_min_y = s.bodies[bi].y }
+            bi = bi + 1u64
+        }
         f = f + 1u64
     }
-    let ok1 = s.cannon_fired && s.max_pyramid_disp > 2.0 && s.stress_finite_ok
-    if !ok1 { all_ok = false }
-    print_str("01. Pyramid  | step=${fmt_fixed(s.telemetry.step_time_us, 1)}us max_disp=${fmt_fixed(s.max_pyramid_disp, 2)}m spd=${fmt_fixed(s.last_cannon_speed.to_f64(), 0)}m/s finite=${s.stress_finite_ok} | ok=${ok1}\n")
-
-    // 2. Joints & Contraptions
-    s.load_scene(.Joints)
-    f = 0u64
-    while f < 75u64 {
-        if f == 12u64 { s.drop_bridge_anvil() }
-        s.step_frame()
-        f = f + 1u64
-    }
-    let ok2 = std.f32.abs(s.windmill_angle) > 0.2 && (s.gear_a_delta * s.gear_b_delta) < 0.0 && s.bridge_broken
-    if !ok2 { all_ok = false }
-    print_str("02. Joints   | wm_ang=${fmt_fixed(s.windmill_angle.to_f64(), 2)} gearA=${fmt_fixed(s.gear_a_delta.to_f64(), 2)} gearB=${fmt_fixed(s.gear_b_delta.to_f64(), 2)} br_broken=${s.bridge_broken} | ok=${ok2}\n")
-
-    // 3. 16-Bone Ragdolls & Stairs
-    s.load_scene(.Ragdoll)
-    f = 0u64
-    while f < 70u64 { s.step_frame(); f = f + 1u64 }
-    let r_finite = s.ragdoll_poses.len() >= 16u64
-    let root_x = if s.ragdoll_poses.len() > 0u64 { s.ragdoll_poses[0].x } else { 0.0 }
-    let root_y = if s.ragdoll_poses.len() > 0u64 { s.ragdoll_poses[0].y } else { 0.0 }
+    let pyr_max_spd = 0.0
     let bi: u64 = 0u64
-    while bi < 16u64 && bi < s.ragdoll_poses.len() {
-        let bp = s.ragdoll_poses[bi]
-        let dx = bp.x - root_x
-        let dy = bp.y - root_y
-        if !std.f32.is_finite(bp.x) || !std.f32.is_finite(bp.y) || (dx * dx + dy * dy) > 9.0 {
-            r_finite = false
+    while bi < s.bodies.len() {
+        if s.bodies[bi].kind == .BoxPyramid {
+            let v = s.world.velocity(s.bodies[bi].handle)
+            let sp = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+            if sp > pyr_max_spd { pyr_max_spd = sp }
         }
         bi = bi + 1u64
     }
-    let ok3 = s.ragdoll_poses.len() == 32u64 && r_finite && root_y < 5.0
-    if !ok3 { all_ok = false }
-    print_str("03. Ragdoll  | bones=${s.ragdoll_poses.len()} root_y=${fmt_fixed(root_y.to_f64(), 2)}m connected_finite=${r_finite} | ok=${ok3}\n")
+    let ok1 = s.cannon_fired && s.cannon_impacted && pyr_min_dx > 0.25 && pyr_min_y >= 0.40 && s.max_pyramid_disp > 8.0 && pyr_max_spd < 0.05 && pyr_finite
+    if !ok1 { all_ok = false }
+    print_str("01. Pyramid  | min_dx=${fmt_fixed(pyr_min_dx, 3)} min_y=${fmt_fixed(pyr_min_y, 2)} disp=${fmt_fixed(s.max_pyramid_disp, 1)}m box_spd=${fmt_fixed(pyr_max_spd, 4)} fin=${pyr_finite} | ok=${ok1}\n")
 
-    // 4. Wheeled Vehicle & Suspension
-    s.load_scene(.Vehicle)
+    // 2. Joints & Contraptions (all 5 mechanisms)
+    s.load_scene(.Joints)
+    let pend_max_err = 0.0
+    let pend_min_y = 999.0
+    let spr_min_y = 999.0
+    let spr_max_y = -999.0
+    let wm_prev: f32 = 0.0
+    let wm_omega_min: f32 = 999.0
+    let wm_omega_max: f32 = -999.0
+    let br_pre_sag = 0.0
+    let br_pre_broken = false
+    let jnt_finite = true
     f = 0u64
-    while f < 90u64 { s.step_frame(); f = f + 1u64 }
+    while f < 180u64 {
+        if f == 60u64 { s.drop_bridge_anvil() }
+        s.step_frame()
+        if !s.stress_finite_ok { jnt_finite = false }
+        let wm_o = unwrap_delta(s.windmill_angle, wm_prev) * 60.0
+        wm_prev = s.windmill_angle
+        if f >= 30u64 {
+            if wm_o < wm_omega_min { wm_omega_min = wm_o }
+            if wm_o > wm_omega_max { wm_omega_max = wm_o }
+        }
+        if f == 59u64 { br_pre_broken = s.bridge_broken }
+        let ji: u64 = 0u64
+        while ji < s.bodies.len() {
+            let b = s.bodies[ji]
+            if b.kind == .PendulumBob {
+                let ddx = b.x - b.init_x
+                let ddy = b.y - b.init_y
+                let d = std.f64.sqrt(ddx * ddx + ddy * ddy + b.z * b.z)
+                let perr = std.f64.abs(d - 2.7)
+                if perr > pend_max_err { pend_max_err = perr }
+                if b.y < pend_min_y { pend_min_y = b.y }
+            }
+            if b.kind == .SpringBob {
+                if b.y < spr_min_y { spr_min_y = b.y }
+                if b.y > spr_max_y { spr_max_y = b.y }
+            }
+            if b.kind == .BridgeSpan && f < 60u64 {
+                let sag = std.f64.abs(b.y - b.init_y)
+                if sag > br_pre_sag { br_pre_sag = sag }
+            }
+            ji = ji + 1u64
+        }
+        f = f + 1u64
+    }
+    let gear_ratio = if std.f32.abs(s.gear_a_delta) > 0.01 { s.gear_b_delta / s.gear_a_delta } else { 0.0 }
+    let ok2 = jnt_finite && pend_max_err < 0.08 && pend_min_y > 1.0 &&
+        wm_omega_min < -3.05 && wm_omega_max > -3.35 &&
+        spr_min_y > 0.5 && (spr_max_y - spr_min_y) > 1.0 &&
+        std.f32.abs(gear_ratio + 3.0) < 0.15 &&
+        !br_pre_broken && br_pre_sag < 0.05 && s.bridge_broken
+    if !ok2 { all_ok = false }
+    print_str("02. Joints   | p_err=${fmt_fixed(pend_max_err, 4)} wm=[${fmt_fixed(wm_omega_min.to_f64(), 2)},${fmt_fixed(wm_omega_max.to_f64(), 2)}] spr=[${fmt_fixed(spr_min_y, 2)},${fmt_fixed(spr_max_y, 2)}] gr=${fmt_fixed(gear_ratio.to_f64(), 3)} sag=${fmt_fixed(br_pre_sag, 4)} brk=${s.bridge_broken} | ok=${ok2}\n")
+
+    // 3. 16-Bone Ragdolls & Stairs (floor clearance, joint error, stationary sleep)
+    s.load_scene(.Ragdoll)
+    let r_min_bot = 999.0
+    let r_max_jerr = 0.0
+    let r_finite = true
+    f = 0u64
+    while f < 320u64 {
+        s.step_frame()
+        if s.ragdoll_poses.len() != 32u64 { r_finite = false }
+        let ri: u64 = 0u64
+        while ri < s.ragdoll_poses.len() {
+            let bp = s.ragdoll_poses[ri]
+            if !std.f32.is_finite(bp.x0) || !std.f32.is_finite(bp.y0) || !std.f32.is_finite(bp.x1) || !std.f32.is_finite(bp.y1) { r_finite = false }
+            ri = ri + 1u64
+        }
+        let mb = min_ragdoll_bottom_y(s)
+        let je = max_ragdoll_joint_err(s)
+        if mb < r_min_bot { r_min_bot = mb }
+        if je > r_max_jerr { r_max_jerr = je }
+        f = f + 1u64
+    }
+    let r_settle_spd = max_ragdoll_bone_speed(s)
+    let r_act = s.telemetry.active_bodies
+    let ok3 = s.ragdoll_poses.len() == 32u64 && r_finite && r_min_bot >= 0.0 && r_max_jerr < 0.15 && r_settle_spd < 0.10 && r_act == 0u32
+    if !ok3 { all_ok = false }
+    print_str("03. Ragdoll  | min_y=${fmt_fixed(r_min_bot, 3)} jerr=${fmt_fixed(r_max_jerr, 4)} spd=${fmt_fixed(r_settle_spd, 4)} act=${r_act} fin=${r_finite} | ok=${ok3}\n")
+
+    // 4. Wheeled Vehicle & Suspension (grounding, travel, clearance, handbrake)
+    s.load_scene(.Vehicle)
+    let v_min_clr = 999.0
+    let v_min_susp: f32 = 999.0
+    let v_max_susp: f32 = 0.0
+    let v_max_ang: f32 = 0.0
+    let v_all4_frames: u32 = 0u32
+    let v_prev_spin: f32 = 0.0
+    let v_total_spin: f32 = 0.0
+    let v_finite = true
+    f = 0u64
+    while f < 180u64 {
+        s.step_frame()
+        if !s.stress_finite_ok { v_finite = false }
+        let gy = s.world.terrain_sample_height(s.vehicle_terrain, BoilWorldPos.local(s.vehicle_x, 0.0, 0.0))
+        if s.vehicle_y - gy < v_min_clr { v_min_clr = s.vehicle_y - gy }
+        if std.f32.abs(s.vehicle_angle) > v_max_ang { v_max_ang = std.f32.abs(s.vehicle_angle) }
+        let fg: u32 = 0u32
+        let wi: u64 = 0u64
+        while wi < s.vehicle_wheels.len() {
+            if s.vehicle_wheels[wi].grounded { fg = fg + 1u32 }
+            let sl = s.vehicle_wheels[wi].suspension_len
+            if sl < v_min_susp { v_min_susp = sl }
+            if sl > v_max_susp { v_max_susp = sl }
+            wi = wi + 1u64
+        }
+        if fg == 4u32 { v_all4_frames = v_all4_frames + 1u32 }
+        if s.vehicle_wheels.len() > 0u64 {
+            let cs = s.vehicle_wheels[0].spin_angle_rad
+            if f > 0u64 { v_total_spin = v_total_spin + std.f32.abs(unwrap_delta(cs, v_prev_spin)) }
+            v_prev_spin = cs
+        }
+        f = f + 1u64
+    }
     let g_cnt: u32 = 0u32
-    let max_spin: f32 = 0.0
     let wi: u64 = 0u64
     while wi < s.vehicle_wheels.len() {
         if s.vehicle_wheels[wi].grounded { g_cnt = g_cnt + 1u32 }
-        let sp = std.f32.abs(s.vehicle_wheels[wi].spin_angle_rad)
-        if sp > max_spin { max_spin = sp }
         wi = wi + 1u64
     }
-    let ok4 = s.vehicle_x > 1.0 && g_cnt >= 2u32 && max_spin > 1.0
-    if !ok4 { all_ok = false }
-    print_str("04. Vehicle  | x=${fmt_fixed(s.vehicle_x, 2)}m grounded=${g_cnt}/4 max_spin=${fmt_fixed(max_spin.to_f64(), 2)}rad | ok=${ok4}\n")
-
-    // 5. Parallel Character Controllers
-    s.load_scene(.Characters)
+    let v_x_end = s.vehicle_x
+    let hb_vx0 = s.world.velocity(s.vehicle_chassis).x
+    s.vehicle_handbrake = true
     f = 0u64
-    while f < 100u64 { s.step_frame(); f = f + 1u64 }
+    while f < 60u64 { s.step_frame(); f = f + 1u64 }
+    let hb_vx1 = s.world.velocity(s.vehicle_chassis).x
+    let ok4 = v_finite && v_x_end > 8.0 && v_min_clr > 0.15 && v_all4_frames >= 120u32 && g_cnt >= 2u32 && (v_max_susp - v_min_susp) > 0.02 && v_total_spin > 5.0 && v_max_ang < 0.6 && hb_vx1 < hb_vx0 * 0.5
+    if !ok4 { all_ok = false }
+    print_str("04. Vehicle  | x=${fmt_fixed(v_x_end, 1)}m clr=${fmt_fixed(v_min_clr, 2)} grd=${g_cnt}/4 all4=${v_all4_frames}/180 susp=[${fmt_fixed(v_min_susp.to_f64(), 2)},${fmt_fixed(v_max_susp.to_f64(), 2)}] spin=${fmt_fixed(v_total_spin.to_f64(), 1)} hb=${fmt_fixed(hb_vx0, 1)}->${fmt_fixed(hb_vx1, 1)} | ok=${ok4}\n")
+
+    // 5. Parallel Character Controllers (stairs, steep ramp, crate push, jump)
+    s.load_scene(.Characters)
+    let crate_min_y = 999.0
+    let ramp_max_y = -999.0
+    f = 0u64
+    while f < 100u64 {
+        s.step_frame()
+        if s.ch_ramp_state.position.local_y > ramp_max_y { ramp_max_y = s.ch_ramp_state.position.local_y }
+        let cp = s.world.pose(s.ch_crate)
+        if cp.position.local_y < crate_min_y { crate_min_y = cp.position.local_y }
+        f = f + 1u64
+    }
     let stair_dy = s.ch_stairs_state.position.local_y - s.ch_stairs_init_y
     let crate_dx = s.ch_crate_x - s.ch_crate_init_x
-    let ramp_blocked = s.ch_ramp_saw_steep || s.ch_ramp_state.ground_state == GROUND_ON_STEEP || s.ch_ramp_state.position.local_y < 2.2
-    let ok5 = stair_dy > 0.35 && ramp_blocked && crate_dx > 0.2
+    let j_start = s.ch_pusher_state.position.local_y
+    let j_peak = j_start
+    s.jump_characters()
+    f = 0u64
+    while f < 90u64 {
+        s.step_frame()
+        let py = s.ch_pusher_state.position.local_y
+        if py > j_peak { j_peak = py }
+        f = f + 1u64
+    }
+    let j_end = s.ch_pusher_state.position.local_y
+    let ok5 = stair_dy > 0.60 && s.ch_ramp_saw_steep && ramp_max_y < 2.8 && crate_dx > 1.50 && crate_min_y >= 0.40 && (j_peak - j_start) > 1.0 && std.f64.abs(j_end - j_start) < 0.20
     if !ok5 { all_ok = false }
-    print_str("05. Chars    | stair_dy=${fmt_fixed(stair_dy, 2)}m ramp_y=${fmt_fixed(s.ch_ramp_state.position.local_y, 2)}m steep=${s.ch_ramp_saw_steep} crate_dx=${fmt_fixed(crate_dx, 2)}m | ok=${ok5}\n")
+    print_str("05. Chars    | stair_dy=${fmt_fixed(stair_dy, 2)} steep=${s.ch_ramp_saw_steep} crate_dx=${fmt_fixed(crate_dx, 2)} jump=${fmt_fixed(j_start, 2)}->${fmt_fixed(j_peak, 2)}->${fmt_fixed(j_end, 2)} | ok=${ok5}\n")
 
     // 6. Real-Impact Deformable Terrain & SDF Tunnel
     s.load_scene(.TerrainTunnel)
+    let tb_min_x = 999.0
+    let tb_max_x = -999.0
+    let tb_min_y = 999.0
+    let tb_max_y = -999.0
+    let tb_max_abs_z = 0.0
     f = 0u64
-    while f < 90u64 { s.step_frame(); f = f + 1u64 }
-    let ok6 = s.terrain_rev_cur > s.terrain_rev_init && s.tunnel_excavated_vol > 0.0
+    while f < 150u64 {
+        s.step_frame()
+        if s.tunnel_ball_x < tb_min_x { tb_min_x = s.tunnel_ball_x }
+        if s.tunnel_ball_x > tb_max_x { tb_max_x = s.tunnel_ball_x }
+        if s.tunnel_ball_y < tb_min_y { tb_min_y = s.tunnel_ball_y }
+        if s.tunnel_ball_y > tb_max_y { tb_max_y = s.tunnel_ball_y }
+        if std.f64.abs(s.tunnel_ball_z) > tb_max_abs_z { tb_max_abs_z = std.f64.abs(s.tunnel_ball_z) }
+        f = f + 1u64
+    }
+    let min_h = 999.0
+    let ti: u64 = 0u64
+    while ti < s.terrain_profile.len() {
+        if s.terrain_profile[ti].to_f64() < min_h { min_h = s.terrain_profile[ti].to_f64() }
+        ti = ti + 1u64
+    }
+    let b0 = s.bodies[0]
+    let h0 = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(b0.x, 0.0, b0.z))
+    let b0_clr = (b0.y - b0.half_w.to_f64()) - h0
+    let b0_v = s.world.velocity(b0.handle)
+    let b0_spd = std.f64.sqrt(b0_v.x * b0_v.x + b0_v.y * b0_v.y + b0_v.z * b0_v.z)
+    let crater_depth = -min_h
+    let ok6 = s.terrain_rev_cur > s.terrain_rev_init && crater_depth > 0.10 && b0_clr >= -0.05 && b0_spd < 0.25 &&
+        s.tunnel_excavated_vol > 0.0 && tb_min_x > -7.3 && tb_max_x < 7.3 && (tb_max_x - tb_min_x) > 4.0 &&
+        tb_min_y > 2.7 && tb_max_y < 5.3 && tb_max_abs_z < 0.1
     if !ok6 { all_ok = false }
-    print_str("06. Terrain  | rev=${s.terrain_rev_init}->${s.terrain_rev_cur} tunnel_vol=${fmt_fixed(s.tunnel_excavated_vol, 2)}m3 ball_x=${fmt_fixed(s.tunnel_ball_x, 2)} | ok=${ok6}\n")
+    print_str("06. Terrain  | rev=${s.terrain_rev_init}->${s.terrain_rev_cur} depth=${fmt_fixed(crater_depth, 3)}m b0_clr=${fmt_fixed(b0_clr, 3)} ball_x=[${fmt_fixed(tb_min_x, 1)},${fmt_fixed(tb_max_x, 1)}] | ok=${ok6}\n")
 
     // 7. Water Buoyancy & Real Bow Waves
     s.load_scene(.Buoyancy)
+    let w_finite = true
+    let w_max_eta: f32 = 0.0
+    let w_max_deta: f32 = 0.0
     f = 0u64
-    while f < 90u64 { s.step_frame(); f = f + 1u64 }
+    while f < 150u64 {
+        s.step_frame()
+        let wi2: u64 = 0u64
+        while wi2 < s.water_surface.len() {
+            let e = s.water_surface[wi2]
+            if !std.f32.is_finite(e) { w_finite = false }
+            if std.f32.abs(e) > w_max_eta { w_max_eta = std.f32.abs(e) }
+            if wi2 + 1u64 < s.water_surface.len() {
+                let d = std.f32.abs(s.water_surface[wi2 + 1u64] - e)
+                if d > w_max_deta { w_max_deta = d }
+            }
+            wi2 = wi2 + 1u64
+        }
+        f = f + 1u64
+    }
     let wood_y = s.average_y_of(.BoatWood)
     let steel_y = s.average_y_of(.SteelBlock)
-    let ok7 = wood_y > steel_y && s.water_peak_eta > 0.02 && s.boat_target_disp > 0.001
+    let ok7 = w_finite && w_max_eta < 1.5 && w_max_deta < 0.3 && wood_y > -0.2 && steel_y >= -3.6 && steel_y <= -3.3 && s.water_peak_eta > 0.02 && s.boat_target_disp > 0.005
     if !ok7 { all_ok = false }
-    print_str("07. Buoyancy | wood_y=${fmt_fixed(wood_y, 2)}m steel_y=${fmt_fixed(steel_y, 2)}m peak_eta=${fmt_fixed(s.water_peak_eta.to_f64(), 3)}m tgt_disp=${fmt_fixed(s.boat_target_disp, 3)}m | ok=${ok7}\n")
+    print_str("07. Buoyancy | wood=${fmt_fixed(wood_y, 2)} steel=${fmt_fixed(steel_y, 2)} eta=${fmt_fixed(s.water_peak_eta.to_f64(), 3)} deta=${fmt_fixed(w_max_deta.to_f64(), 3)} tgt=${fmt_fixed(s.boat_target_disp, 3)}m | ok=${ok7}\n")
 
     // 8. Aero Glider vs Bare Rock
     s.load_scene(.AeroGlider)
+    let g_finite = true
     f = 0u64
-    while f < 75u64 { s.step_frame(); f = f + 1u64 }
-    let ok8 = s.glider_y > s.rock_y + 1.0
+    while f < 100u64 {
+        s.step_frame()
+        if !std.f64.is_finite(s.glider_x) || !std.f64.is_finite(s.glider_y) || !std.f64.is_finite(s.rock_y) { g_finite = false }
+        f = f + 1u64
+    }
+    let lift_adv = s.glider_y - s.rock_y
+    let ok8 = g_finite && lift_adv > 3.0
     if !ok8 { all_ok = false }
-    print_str("08. Aero     | glider_y=${fmt_fixed(s.glider_y, 2)}m rock_y=${fmt_fixed(s.rock_y, 2)}m lift_adv=${fmt_fixed(s.glider_y - s.rock_y, 2)}m | ok=${ok8}\n")
+    print_str("08. Aero     | g_y=${fmt_fixed(s.glider_y, 2)}m r_y=${fmt_fixed(s.rock_y, 2)}m lift_adv=${fmt_fixed(lift_adv, 2)}m fin=${g_finite} | ok=${ok8}\n")
 
-    // 9. XPBD Soft Cloth & Strand Hair
+    // 9. XPBD Soft Cloth & Strand Hair (finite, bounded, wind response, pin tracking)
     s.load_scene(.SoftHair)
+    let sh_finite = true
+    let sh_max_abs: f32 = 0.0
     f = 0u64
-    while f < 60u64 { s.step_frame(); f = f + 1u64 }
-    let ok9 = s.cloth_mean_x > 0.04 && s.hair_tip_dx > 0.04
+    while f < 90u64 {
+        s.step_frame()
+        let vi: u64 = 0u64
+        while vi < s.cloth_v_verts.len() {
+            let v = s.cloth_v_verts[vi]
+            if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) { sh_finite = false }
+            let ax = std.f32.abs(v.x); let ay = std.f32.abs(v.y); let az = std.f32.abs(v.z)
+            if ax > sh_max_abs { sh_max_abs = ax }
+            if ay > sh_max_abs { sh_max_abs = ay }
+            if az > sh_max_abs { sh_max_abs = az }
+            vi = vi + 1u64
+        }
+        vi = 0u64
+        while vi < s.cloth_h_verts.len() {
+            let v = s.cloth_h_verts[vi]
+            if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) { sh_finite = false }
+            let ax = std.f32.abs(v.x); let ay = std.f32.abs(v.y); let az = std.f32.abs(v.z)
+            if ax > sh_max_abs { sh_max_abs = ax }
+            if ay > sh_max_abs { sh_max_abs = ay }
+            if az > sh_max_abs { sh_max_abs = az }
+            vi = vi + 1u64
+        }
+        vi = 0u64
+        while vi < s.hair_verts.len() {
+            let v = s.hair_verts[vi]
+            if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) { sh_finite = false }
+            let ax = std.f32.abs(v.x); let ay = std.f32.abs(v.y); let az = std.f32.abs(v.z)
+            if ax > sh_max_abs { sh_max_abs = ax }
+            if ay > sh_max_abs { sh_max_abs = ay }
+            if az > sh_max_abs { sh_max_abs = az }
+            vi = vi + 1u64
+        }
+        f = f + 1u64
+    }
+    let wind_cloth = s.cloth_mean_x
+    let wind_hair = s.hair_tip_dx
+    let cv = s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()]
+    let pp = s.world.pose(s.cloth_payload)
+    let r_off = quat_rotate_vec3d(pp.rotation, 0.0, 0.28, 0.0)
+    let pdx = cv.x.to_f64() - (world_pos_x(pp.position) + r_off.x)
+    let pdy = (3.8 + cv.y.to_f64()) - (world_pos_y(pp.position) + r_off.y)
+    let pdz = cv.z.to_f64() - (world_pos_z(pp.position) + r_off.z)
+    let pin_err = std.f64.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
+    // Compare against fresh vacuum run
+    s.load_scene(.SoftHair)
+    s.toggle_soft_wind()
+    f = 0u64
+    while f < 90u64 { s.step_frame(); f = f + 1u64 }
+    let vac_cloth = s.cloth_mean_x
+    let vac_hair = s.hair_tip_dx
+    let ok9 = sh_finite && sh_max_abs < 10.0 && wind_cloth > 0.3 && wind_hair > 0.3 && pin_err < 0.15 && std.f32.abs(vac_cloth) < wind_cloth * 0.5 && std.f32.abs(vac_hair) < wind_hair * 0.5
     if !ok9 { all_ok = false }
-    print_str("09. SoftHair | cloth_dz=${fmt_fixed(s.cloth_mean_x.to_f64(), 3)}m hair_tip_dx=${fmt_fixed(s.hair_tip_dx.to_f64(), 3)}m wind=${s.wind_enabled} | ok=${ok9}\n")
+    print_str("09. SoftHair | cdz=${fmt_fixed(wind_cloth.to_f64(), 3)}->${fmt_fixed(vac_cloth.to_f64(), 3)} hdx=${fmt_fixed(wind_hair.to_f64(), 3)}->${fmt_fixed(vac_hair.to_f64(), 3)} pin=${fmt_fixed(pin_err, 3)}m max=${fmt_fixed(sh_max_abs.to_f64(), 1)} | ok=${ok9}\n")
 
-    // 10. Space, Keplerian Orbit & 10^15 m Ship
+    // 10. Space, Keplerian Orbit (180 frames) & 10^15 m Ship
     s.load_scene(.SpaceOrbit)
+    let init_ray_hit = s.last_ray.hit
+    let init_ray_cell = s.last_ray.point.cell_x
+    let ship_max_sep_err = 0.0
     f = 0u64
-    while f < 60u64 { s.step_frame(); f = f + 1u64 }
+    while f < 180u64 {
+        s.step_frame()
+        let pa = s.world.pose(s.ship_pod_a)
+        let pb = s.world.pose(s.ship_pod_b)
+        let sdx = world_pos_x(pb.position) - world_pos_x(pa.position)
+        let sdy = world_pos_y(pb.position) - world_pos_y(pa.position)
+        let sdz = world_pos_z(pb.position) - world_pos_z(pa.position)
+        let serr = std.f64.abs(std.f64.sqrt(sdx * sdx + sdy * sdy + sdz * sdz) - 8.0)
+        if serr > ship_max_sep_err { ship_max_sep_err = serr }
+        f = f + 1u64
+    }
+    let pa_end = s.world.pose(s.ship_pod_a)
+    s.ping_interstellar_ray()
     let rho0 = s.air_sea.density.to_f64()
     let rho_h = s.air_scale_h.density.to_f64()
     let rho_orb = s.air_orbit.density.to_f64()
-    let orbit_ok = s.orbit_min_r > 4.0 && s.orbit_max_r < 12.0
-    let ok10 = orbit_ok && rho0 > 1.2 && rho0 < 1.25 && rho_h > 0.4 && rho_h < 0.5 && rho_orb < 0.0001 && s.last_ray.hit && s.last_ray.point.cell_x == CELL_1E15
+    let orbit_dr = s.orbit_max_r - s.orbit_min_r
+    let ok10 = orbit_dr < 0.25 && rho0 > 1.20 && rho0 < 1.25 && rho_h > 0.42 && rho_h < 0.48 && rho_orb == 0.0 &&
+        ship_max_sep_err < 0.01 && std.f64.abs(s.ship_speed_x - 30000.0) < 1.0 &&
+        init_ray_hit && init_ray_cell == CELL_1E15 && s.last_ray.hit && s.last_ray.point.cell_x == pa_end.position.cell_x
     if !ok10 { all_ok = false }
-    print_str("10. Space    | r=[${fmt_fixed(s.orbit_min_r, 2)},${fmt_fixed(s.orbit_max_r, 2)}] rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} cell_x=${s.last_ray.point.cell_x} | ok=${ok10}\n")
+    print_str("10. Space    | dr=${fmt_fixed(orbit_dr, 5)} rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} sep_e=${fmt_fixed(ship_max_sep_err, 4)} cell=${init_ray_cell}->${s.last_ray.point.cell_x} | ok=${ok10}\n")
 
-    // 11. Live Stress Benchmark (1,000 batch bodies)
+    // 11. Live Stress Benchmark (1,000 batch bodies + floor + burst + <1ms/step)
     s.stress_target = 1000u32
     s.load_scene(.StressBench)
+    let st_min_y = 999.0
+    let st_sum_us = 0.0
+    let st_finite = true
     f = 0u64
-    while f < 45u64 { s.step_frame(); f = f + 1u64 }
-    let ok11 = s.stress_bodies_spawned == 1000u32 && s.stress_finite_ok && s.telemetry.step_time_us > 0.0 && s.telemetry.active_bodies > 0u32
+    while f < 60u64 {
+        s.step_frame()
+        if !s.stress_finite_ok { st_finite = false }
+        st_sum_us = st_sum_us + s.telemetry.step_time_us
+        let si: u64 = 0u64
+        while si < s.bodies.len() {
+            if s.bodies[si].y < st_min_y { st_min_y = s.bodies[si].y }
+            si = si + 1u64
+        }
+        f = f + 1u64
+    }
+    let avg_us = st_sum_us / 60.0
+    let vy0 = s.world.velocity(s.bodies[0].handle).y
+    s.stress_burst_impulse()
+    let vy1 = s.world.velocity(s.bodies[0].handle).y
+    let ok11 = s.stress_bodies_spawned == 1000u32 && st_finite && st_min_y >= -0.1 && avg_us < 1000.0 && (vy1 - vy0) > 5.0
     if !ok11 { all_ok = false }
-    print_str("11. Stress   | spawned=${s.stress_bodies_spawned} act=${s.telemetry.active_bodies} cnt=${s.telemetry.contacts} isl=${s.telemetry.active_islands} step=${fmt_fixed(s.telemetry.step_time_us, 1)}us finite=${s.stress_finite_ok} | ok=${ok11}\n")
+    print_str("11. Stress   | n=${s.stress_bodies_spawned} min_y=${fmt_fixed(st_min_y, 2)} avg=${fmt_fixed(avg_us, 1)}us burst_dvy=${fmt_fixed(vy1 - vy0, 2)} fin=${st_finite} | ok=${ok11}\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")

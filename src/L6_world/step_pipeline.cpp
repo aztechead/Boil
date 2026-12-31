@@ -144,9 +144,17 @@ void solve_single_island(
 		}
 	}
 	if (pos_iters > 0u) {
-		work.solver.solve_position(lb_span, work.compiled_contacts, pos_iters, cs_cfg.penetration_slop,
-			cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
-		rigid::ConstraintSolver::solve_position(lb_span, lc_span, pos_iters, 0.35f);
+		if (!lc_span.empty() && !work.compiled_contacts.empty()) {
+			for (uint32_t iter = 0u; iter < pos_iters; ++iter) {
+				rigid::ConstraintSolver::solve_position(lb_span, lc_span, 1u, 0.30f);
+				work.solver.solve_position(lb_span, work.compiled_contacts, 1u, cs_cfg.penetration_slop,
+					cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
+			}
+		} else {
+			work.solver.solve_position(lb_span, work.compiled_contacts, pos_iters, cs_cfg.penetration_slop,
+				cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
+			rigid::ConstraintSolver::solve_position(lb_span, lc_span, pos_iters, 0.35f);
+		}
 	}
 
 	auto body_rotations = core.bodies.rotations();

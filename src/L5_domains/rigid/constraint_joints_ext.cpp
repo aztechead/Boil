@@ -91,14 +91,15 @@ void compute_sixdof_angles(const LocalSolverBody &a, const LocalSolverBody &b, c
 
 void setup_swing_twist(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept {
 	e.point.calculate_constraint_properties(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b));
+	// q_ref = a.rot * ref_rel_rot is B's rest orientation, so q_ref^-1 * b.rot lives in B's rest frame
+	// where the twist axis is local_axis_b (which maps to local_axis_a via ref_rel_rot).
 	SimdVec3 ref_x, ref_y, ref_z;
-	detail::build_basis(e.desc.local_axis_a, e.desc.local_normal_a, ref_x, ref_y, ref_z);
+	detail::build_basis(e.desc.local_axis_b, e.desc.local_normal_b, ref_x, ref_y, ref_z);
 	const SimdQuat q_ref = (a.rot * e.desc.ref_rel_rot).normalized();
 	SimdQuat q_swing, q_twist;
 	swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 	const float twist_angle = 2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), ref_x), q_twist.w());
 	const SimdVec3 w_twist = b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x));
-	e.angular[0].deactivate(); e.angular[1].deactivate();
 	if (e.desc.enable_limits) {
 		const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
 		SimdVec3 s_axis;
@@ -116,15 +117,18 @@ void setup_swing_twist(const LocalSolverBody &a, const LocalSolverBody &b, Const
 			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
 			detail::setup_limit_angle(e.angular[1], a, b, q_ref.rotate(ref_y), sy, -hy, hy);
 		} else {
+			e.angular[1].deactivate();
 			SimdVec3 swing_axis;
 			float swing_err = 0.0f;
 			if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err)) {
 				e.angular[0].calculate_constraint_properties(a, b, swing_axis);
 				e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = 0.0f;
+			} else {
+				e.angular[0].deactivate();
 			}
 		}
 		detail::setup_limit_angle(e.angular[2], a, b, w_twist, twist_angle, e.desc.twist_min, e.desc.twist_max);
-	} else e.angular[2].deactivate();
+	} else { e.angular[0].deactivate(); e.angular[1].deactivate(); e.angular[2].deactivate(); }
 	if (e.desc.motor.is_active()) e.motor_angular.calculate_motor_properties(a, b, w_twist, dt, detail::wrap_angle(twist_angle - e.desc.motor.target_position), e.desc.motor);
 	else e.motor_angular.deactivate();
 	if (e.desc.secondary_motor.is_active()) {
@@ -318,8 +322,9 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 		case ConstraintKind::SwingTwist: {
 			PointConstraintPart::solve_position(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b), baumgarte);
 			if (!e.desc.enable_limits) break;
+			constexpr float kAngleSlop = 0.004f;
 			SimdVec3 ref_x, ref_y, ref_z, swing_axis;
-			build_basis(e.desc.local_axis_a, e.desc.local_normal_a, ref_x, ref_y, ref_z);
+			build_basis(e.desc.local_axis_b, e.desc.local_normal_b, ref_x, ref_y, ref_z);
 			SimdQuat q_ref = (a.rot * e.desc.ref_rel_rot).normalized(), q_swing, q_twist;
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 			const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
@@ -329,19 +334,19 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 				q_swing.to_axis_angle(s_axis, s_angle);
 				const SimdVec3 s_vec = s_axis * s_angle;
 				const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
-				const float eff_hy = (hy <= kLenEps) ? 0.0f : hy;
-				const float eff_hz = (hz <= kLenEps) ? 0.0f : hz;
+				const float eff_hy = (hy <= kLenEps) ? 0.0f : (hy + kAngleSlop);
+				const float eff_hz = (hz <= kLenEps) ? 0.0f : (hz + kAngleSlop);
 				solve_limit_angle_pos(a, b, q_ref.rotate(ref_y), sy, -eff_hy, eff_hy, baumgarte, false);
 				solve_limit_angle_pos(a, b, q_ref.rotate(ref_z), sz, -eff_hz, eff_hz, baumgarte, false);
 			} else {
 				float swing_err = 0.0f;
-				if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err))
-					AngleConstraintPart::solve_position(a, b, swing_axis, swing_err, baumgarte);
+				if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err) && swing_err > kAngleSlop)
+					AngleConstraintPart::solve_position(a, b, swing_axis, swing_err - kAngleSlop, baumgarte);
 			}
 			q_ref = (a.rot * e.desc.ref_rel_rot).normalized();
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 			const float twist_ang = 2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), ref_x), q_twist.w());
-			solve_limit_angle_pos(a, b, b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x)), twist_ang, e.desc.twist_min, e.desc.twist_max, baumgarte, true);
+			solve_limit_angle_pos(a, b, b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x)), twist_ang, e.desc.twist_min - kAngleSlop, e.desc.twist_max + kAngleSlop, baumgarte, true);
 			break;
 		}
 		case ConstraintKind::SixDof: {

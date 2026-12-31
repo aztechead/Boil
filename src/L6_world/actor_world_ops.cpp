@@ -344,6 +344,9 @@ Result<RagdollHandle> core_create_ragdoll_humanoid_16(WorldCore &core, const Rag
 		}
 		jd.has_limits = true; jd.min_limit = js.swing_limit_rad; jd.max_limit = js.swing_limit_rad;
 		jd.twist_min = -js.twist_limit_rad; jd.twist_max = js.twist_limit_rad;
+		// Passive joint friction (realistic tendon/muscle resistance so resting ragdolls settle cleanly).
+		jd.motor_mode = JointMotorMode::Velocity; jd.motor_target = 0.0f; jd.motor_max_effort = 2.0f;
+		jd.secondary_motor_mode = JointMotorMode::Velocity; jd.secondary_motor_target = 0.0f; jd.secondary_motor_max_effort = 2.0f;
 		auto jr = core_create_joint(core, jd);
 		if (!jr.ok()) { cleanup_ragdoll_resources(core, entry.joints.span(), entry.rig); return jr.error(); }
 		(void)entry.joints.try_push_back(jr.value());
