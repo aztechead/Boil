@@ -1,0 +1,211 @@
+// Boil Physics Engine — Layer 5 Dual-Tier Power-Aware Water Hydrodynamics Solver
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <boil/platform.hpp>
+#include <boil/result.hpp>
+#include <boil/units.hpp>
+
+#include "L0_core/soa_buffer.hpp"
+#include "L1_substrate/math_simd.hpp"
+#include "L1_substrate/metal_runtime.hpp"
+#include "L1_substrate/thermal_governor.hpp"
+#include "L2_geometry/shape_store.hpp"
+#include "L3_matter/body_store.hpp"
+#include "L3_matter/exchange_buffers.hpp"
+#include "L3_matter/space_coord.hpp"
+
+#include <cstdint>
+
+namespace boil::fluid {
+
+/// Configuration descriptor for a coupled 2.5D shallow-water / 3D Metal 4 FP16 water volume.
+struct WaterVolumeDesc {
+	matter::SpacePos origin = matter::SpacePos::origin();
+	float cell_size = 0.5f;
+	uint32_t dim_x = 64u;
+	uint32_t dim_y = 64u;
+	uint32_t dim_z = 64u;
+	float surface_y = 0.0f; ///< Rest water level in volume-local Y (meters relative to origin).
+	float density_kg_m3 = static_cast<float>(units::kWaterDensity); ///< 998.2 fresh / 1025.0 sea.
+	float viscosity = 0.05f;
+	float gravity = static_cast<float>(units::kGravityEarth);
+	bool enable_3d_gpu = false;
+
+	// Optional overrides (0 defaults to matching dim_x / dim_z / cell_size).
+	uint32_t shallow_dim_x = 0u;
+	uint32_t shallow_dim_z = 0u;
+	float shallow_cell_size = 0.0f;
+	float rest_depth = 4.0f;        ///< Equilibrium column depth H_0 for wave speed c = sqrt(g * H_0).
+	uint32_t jacobi_iterations = 8u;
+	float drag_coefficient = 1.05f;
+	float angular_drag = 0.8f;
+	float buoyancy_accel = 0.0f;    ///< Optional 3D passive-scalar vertical buoyancy acceleration.
+};
+
+/// Read-only hydrodynamic sample at a world-space point.
+struct WaterSample {
+	float surface_y = 0.0f; ///< Water surface elevation in volume-local Y (relative to origin).
+	float depth = 0.0f;     ///< Positive when submerged (surface_y - local_y).
+	math::SimdVec3 velocity = math::SimdVec3::zero();
+	float pressure = 0.0f;  ///< Hydrostatic (+ 3D dynamic) pressure in Pascals.
+	bool submerged = false;
+};
+
+/// Per-step execution telemetry for adaptive-budget and GPU profiling validation.
+struct WaterStepStats {
+	double gpu_ms = 0.0;
+	uint32_t active_3d_dim_x = 0u;
+	uint32_t active_3d_dim_y = 0u;
+	uint32_t active_3d_dim_z = 0u;
+	uint32_t gpu_dispatches = 0u;
+	bool used_3d_gpu = false;
+};
+
+/// Dual-tier Apple Silicon water hydrodynamics engine:
+///   - Tier 1: Ultra-low-power staggered MAC 2.5D shallow-water heightfield (always ready).
+///   - Tier 2: SLC-sized 3D Metal 4 FP16 Eulerian incompressible fluid volume (thermal-gated).
+/// Emits exclusive matter::FluidWrench entries with zero sibling coupling to Rigid/Soft/Terrain.
+class BOIL_EXPORT WaterSolver {
+public:
+	WaterSolver() noexcept = default;
+	~WaterSolver() noexcept;
+
+	WaterSolver(const WaterSolver &) = delete;
+	WaterSolver &operator=(const WaterSolver &) = delete;
+	WaterSolver(WaterSolver &&other) noexcept;
+	WaterSolver &operator=(WaterSolver &&other) noexcept;
+
+	/// Initializes Tier 1 shallow water and (if desc.enable_3d_gpu) Tier 2 Metal 4 FP16 compute.
+	/// If external_runtime is null when enable_3d_gpu is true, creates and owns a MetalRuntime.
+	[[nodiscard]] Result<void> init(
+		const WaterVolumeDesc &desc,
+		gpu::MetalRuntime *external_runtime = nullptr,
+		const char *shader_path = nullptr) noexcept;
+
+	void shutdown() noexcept;
+	void reset() noexcept;
+
+	/// Tier 1: CFL-substepped staggered MAC shallow-water heightfield update.
+	void step_shallow_water(float dt) noexcept;
+
+	/// Injects a body displacement bow wave (dipole height + radial/forward momentum) into Tier 1.
+	void inject_body_displacement(
+		const matter::SpacePos &world_p,
+		const math::SimdVec3 &body_vel,
+		float radius,
+		float strength = 1.0f) noexcept;
+
+	/// Tier 2: Runs one batched Metal 4 FP16 Eulerian step (advect -> divergence -> Jacobi -> project)
+	/// capped to budget.fluid_grid_max_dim. Dim == 0 gracefully skips GPU work (0 dispatches).
+	[[nodiscard]] Result<void> step_3d_gpu(
+		float dt,
+		const substrate::AdaptiveBudget &budget) noexcept;
+
+	/// Convenience full step: updates Tier 1 shallow water, and Tier 2 when thermal budget permits.
+	[[nodiscard]] Result<void> step(
+		float dt,
+		const substrate::AdaptiveBudget &budget) noexcept;
+
+	/// Two-way rigid-body coupling: computes exact Archimedes buoyancy at true COB, wave slope
+	/// pressure-gradient push, quadratic hydrodynamic drag, angular damping, and injects displacement
+	/// back into the water grid. Clears out_wrenches before writing (zero double-counting).
+	void couple_bodies(
+		const matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		float dt,
+		core::AlignedBuffer<matter::FluidWrench> &out_wrenches) noexcept;
+
+	/// Read-only water surface, depth, velocity, and pressure query at world_p.
+	[[nodiscard]] WaterSample sample_water(const matter::SpacePos &world_p) const noexcept;
+
+	/// Injects a localized 3D velocity impulse (and optional passive scalar dye) into unified-memory vel_a.
+	[[nodiscard]] Result<void> inject_3d_velocity_impulse(
+		uint32_t cx,
+		uint32_t cy,
+		uint32_t cz,
+		float radius_cells,
+		const math::SimdVec3 &vel,
+		float dye = 0.0f) noexcept;
+
+	/// Measures scaled divergence RMS/max and counts any non-finite FP16 values in the active 3D volume.
+	[[nodiscard]] Result<void> measure_3d_divergence(
+		float &out_pre_rms_div,
+		float &out_post_rms_div,
+		float &out_post_max_div,
+		uint32_t &out_nonfinite_count) const noexcept;
+
+	[[nodiscard]] const WaterVolumeDesc &desc() const noexcept { return m_desc; }
+	[[nodiscard]] const WaterStepStats &last_stats() const noexcept { return m_last_stats; }
+	[[nodiscard]] bool is_initialized() const noexcept { return m_initialized; }
+	[[nodiscard]] bool gpu_ready() const noexcept { return m_gpu_ready; }
+	[[nodiscard]] uint32_t shallow_dim_x() const noexcept { return m_sw_nx; }
+	[[nodiscard]] uint32_t shallow_dim_z() const noexcept { return m_sw_nz; }
+	[[nodiscard]] float shallow_cell_size() const noexcept { return m_sw_dx; }
+	[[nodiscard]] uint64_t gpu_memory_bytes() const noexcept { return m_gpu_total_bytes; }
+
+private:
+	[[nodiscard]] Result<void> init_gpu(gpu::MetalRuntime *external_runtime, const char *shader_path) noexcept;
+	void release_gpu() noexcept;
+	void clear_3d_buffers() noexcept;
+	void inject_3d_world_nudge(
+		const math::SimdDVec3 &local_p,
+		const math::SimdVec3 &vel,
+		float radius,
+		float weight) noexcept;
+	void sample_surface_and_grad(
+		float local_x,
+		float local_z,
+		float &out_eta,
+		float &out_deta_dx,
+		float &out_deta_dz,
+		float &out_vx,
+		float &out_vz) const noexcept;
+	[[nodiscard]] math::SimdVec3 sample_3d_vel_pressure(
+		float local_x,
+		float local_y,
+		float local_z,
+		float &out_pressure_scaled) const noexcept;
+
+	WaterVolumeDesc m_desc{};
+	WaterStepStats m_last_stats{};
+
+	// Tier 1 staggered MAC 2.5D shallow-water state (64-byte aligned SoA).
+	uint32_t m_sw_nx = 0u;
+	uint32_t m_sw_nz = 0u;
+	float m_sw_dx = 0.5f;
+	float m_sw_origin_x = 0.0f;
+	float m_sw_origin_z = 0.0f;
+	core::AlignedBuffer<float, 64> m_eta;
+	core::AlignedBuffer<float, 64> m_vx; ///< (m_sw_nx + 1) * m_sw_nz
+	core::AlignedBuffer<float, 64> m_vz; ///< m_sw_nx * (m_sw_nz + 1)
+
+	// Tier 2 Metal 4 FP16 Eulerian 3D fluid resources.
+	gpu::MetalRuntime *m_runtime = nullptr;
+	bool m_owns_runtime = false;
+	bool m_gpu_ready = false;
+	bool m_initialized = false;
+
+	gpu::PipelineHandle m_pso_advect{};
+	gpu::PipelineHandle m_pso_divergence{};
+	gpu::PipelineHandle m_pso_jacobi{};
+	gpu::PipelineHandle m_pso_project{};
+
+	gpu::BufferHandle m_buf_vel_a{};
+	gpu::BufferHandle m_buf_vel_b{};
+	gpu::BufferHandle m_buf_div{};
+	gpu::BufferHandle m_buf_p_a{};
+	gpu::BufferHandle m_buf_p_b{};
+	uint64_t m_gpu_total_bytes = 0u;
+	uint32_t m_alloc_voxels = 0u;
+	uint32_t m_active_3d_x = 0u;
+	uint32_t m_active_3d_y = 0u;
+	uint32_t m_active_3d_z = 0u;
+	bool m_last_p_in_b = false;
+
+	core::AlignedBuffer<gpu::DispatchDesc, 16> m_dispatch_scratch;
+	core::AlignedBuffer<gpu::BufferBinding, 16> m_binding_scratch;
+};
+
+} // namespace boil::fluid

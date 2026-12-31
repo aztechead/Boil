@@ -1,0 +1,394 @@
+// Boil Physics Engine — Layer 2 Pure 4-Wide ARM64 NEON SoA BVH4
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "L0_core/soa_buffer.hpp"
+#include "L1_substrate/math_simd.hpp"
+#include "L2_geometry/shape_types.hpp"
+
+#include <boil/platform.hpp>
+#include <boil/result.hpp>
+
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <type_traits>
+
+namespace boil::geom {
+
+/// 128-byte (1 Apple Silicon cache line) 4-wide SoA BVH node.
+/// Encoding per lane `l` in [0..3]:
+///   - `counts[l] > 0`                        : leaf covering `item_indices[children[l] .. children[l] + counts[l])`.
+///   - `counts[l] == 0 && children[l] != kInv`: internal node index into `nodes()`.
+///   - `counts[l] == 0 && children[l] == kInv`: empty slot (bounds = [+inf, -inf]).
+struct alignas(64) Bvh4Node {
+	float min_x[4];
+	float min_y[4];
+	float min_z[4];
+	float max_x[4];
+	float max_y[4];
+	float max_z[4];
+	uint32_t children[4];
+	uint32_t counts[4];
+};
+static_assert(sizeof(Bvh4Node) == 128u, "Bvh4Node must occupy exactly one 128-byte Apple Silicon cache line");
+
+/// Pure 4-wide ARM64 NEON BVH4 acceleration structure with SAH-binned builder and incremental refit.
+class Bvh4Tree {
+public:
+	static constexpr uint32_t kDefaultMaxLeafItems = 4u;
+	static constexpr uint32_t kMaxTraversalStack = 256u;
+
+	Bvh4Tree() noexcept = default;
+	~Bvh4Tree() noexcept = default;
+
+	Bvh4Tree(const Bvh4Tree &) = delete;
+	Bvh4Tree &operator=(const Bvh4Tree &) = delete;
+	Bvh4Tree(Bvh4Tree &&) noexcept = default;
+	Bvh4Tree &operator=(Bvh4Tree &&) noexcept = default;
+
+	/// Builds a 4-wide BVH by constructing a binned SAH binary BVH and collapsing top-down.
+	[[nodiscard]] Result<void> build(
+		std::span<const LocalBounds> item_bounds,
+		uint32_t max_leaf_items = kDefaultMaxLeafItems) noexcept;
+
+	/// Bottom-up O(N) refit preserving topology for dynamic or mutated item bounds.
+	/// `item_bounds.size()` must match `item_count()`.
+	[[nodiscard]] Result<void> refit(std::span<const LocalBounds> item_bounds) noexcept;
+
+	void clear() noexcept;
+
+	/// Visits every conservative candidate item index whose leaf bounds overlap `box` (100% recall, zero false negatives).
+	/// `on_leaf_item` may return `void` or `bool` (returning `false` stops traversal early).
+	template <typename Visitor>
+	void query_aabb(const LocalBounds &box, Visitor &&on_leaf_item) const noexcept {
+		if (m_nodes.empty()) {
+			return;
+		}
+		if (!box.is_valid()) {
+			return;
+		}
+
+		const math::SimdVec4 q_min_x = math::SimdVec4::splat(box.min.x());
+		const math::SimdVec4 q_min_y = math::SimdVec4::splat(box.min.y());
+		const math::SimdVec4 q_min_z = math::SimdVec4::splat(box.min.z());
+		const math::SimdVec4 q_max_x = math::SimdVec4::splat(box.max.x());
+		const math::SimdVec4 q_max_y = math::SimdVec4::splat(box.max.y());
+		const math::SimdVec4 q_max_z = math::SimdVec4::splat(box.max.z());
+		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+
+		uint32_t stack[kMaxTraversalStack];
+		uint32_t sp = 0u;
+		stack[sp++] = 0u;
+
+		while (sp > 0u) {
+			const Bvh4Node &node = m_nodes[stack[--sp]];
+			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+			const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+			const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+			const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+			const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+			const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
+
+			const math::SimdUVec4 hit =
+				bmin_x.cmp_le(q_max_x) & bmax_x.cmp_ge(q_min_x) &
+				bmin_y.cmp_le(q_max_y) & bmax_y.cmp_ge(q_min_y) &
+				bmin_z.cmp_le(q_max_z) & bmax_z.cmp_ge(q_min_z) &
+				~ch_vec.cmp_eq(k_invalid);
+
+			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
+			const uint32_t hit_count = math::SimdUVec4::sort4_true(hit, lane_ids);
+			alignas(16) uint32_t sorted_lanes[4];
+			lane_ids.store4(sorted_lanes);
+
+			for (uint32_t i = 0u; i < hit_count; ++i) {
+				const uint32_t lane = sorted_lanes[i];
+				const uint32_t child = node.children[lane];
+				const uint32_t count = node.counts[lane];
+				if (count > 0u) {
+					for (uint32_t j = 0u; j < count; ++j) {
+						const uint32_t item_idx = m_item_indices[child + j];
+						if constexpr (std::is_convertible_v<std::invoke_result_t<Visitor &, uint32_t>, bool>) {
+							if (!on_leaf_item(item_idx)) {
+								return;
+							}
+						} else {
+							on_leaf_item(item_idx);
+						}
+					}
+				} else if (sp < kMaxTraversalStack) {
+					stack[sp++] = child;
+				}
+			}
+		}
+	}
+
+	/// Visits every conservative candidate item index whose leaf bounds overlap `(center, radius)` (100% recall, zero false negatives).
+	/// `on_leaf_item` may return `void` or `bool` (returning `false` stops traversal early).
+	template <typename Visitor>
+	void query_sphere(math::SimdVec3 center, float radius, Visitor &&on_leaf_item) const noexcept {
+		if (m_nodes.empty() || radius < 0.0f) {
+			return;
+		}
+
+		const math::SimdVec4 cx = math::SimdVec4::splat(center.x());
+		const math::SimdVec4 cy = math::SimdVec4::splat(center.y());
+		const math::SimdVec4 cz = math::SimdVec4::splat(center.z());
+		const math::SimdVec4 zero = math::SimdVec4::zero();
+		const math::SimdVec4 r_sq = math::SimdVec4::splat(radius * radius);
+		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+
+		uint32_t stack[kMaxTraversalStack];
+		uint32_t sp = 0u;
+		stack[sp++] = 0u;
+
+		while (sp > 0u) {
+			const Bvh4Node &node = m_nodes[stack[--sp]];
+			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+			const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+			const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+			const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+			const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+			const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
+
+			const math::SimdVec4 dx = math::SimdVec4::max(math::SimdVec4::max(bmin_x - cx, zero), cx - bmax_x);
+			const math::SimdVec4 dy = math::SimdVec4::max(math::SimdVec4::max(bmin_y - cy, zero), cy - bmax_y);
+			const math::SimdVec4 dz = math::SimdVec4::max(math::SimdVec4::max(bmin_z - cz, zero), cz - bmax_z);
+			const math::SimdVec4 dist_sq = math::SimdVec4::fma(dz, dz, math::SimdVec4::fma(dy, dy, dx * dx));
+
+			const math::SimdUVec4 hit = dist_sq.cmp_le(r_sq) & ~ch_vec.cmp_eq(k_invalid);
+
+			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
+			const uint32_t hit_count = math::SimdUVec4::sort4_true(hit, lane_ids);
+			alignas(16) uint32_t sorted_lanes[4];
+			lane_ids.store4(sorted_lanes);
+
+			for (uint32_t i = 0u; i < hit_count; ++i) {
+				const uint32_t lane = sorted_lanes[i];
+				const uint32_t child = node.children[lane];
+				const uint32_t count = node.counts[lane];
+				if (count > 0u) {
+					for (uint32_t j = 0u; j < count; ++j) {
+						const uint32_t item_idx = m_item_indices[child + j];
+						if constexpr (std::is_convertible_v<std::invoke_result_t<Visitor &, uint32_t>, bool>) {
+							if (!on_leaf_item(item_idx)) {
+								return;
+							}
+						} else {
+							on_leaf_item(item_idx);
+						}
+					}
+				} else if (sp < kMaxTraversalStack) {
+					stack[sp++] = child;
+				}
+			}
+		}
+	}
+
+	/// Front-to-back 4-wide NEON slab ray traversal updating `best_t` via `on_leaf_item(item_idx, io_best_t)`.
+	/// Returns the final `best_t` (initialized to `ray.max_t`).
+	template <typename RayLeafFn>
+	float query_ray(const Ray3f &ray, RayLeafFn &&on_leaf_item) const noexcept {
+		if (m_nodes.empty() || ray.max_t < 0.0f) {
+			return ray.max_t;
+		}
+
+		float best_t = ray.max_t;
+		const float ox = ray.origin.x();
+		const float oy = ray.origin.y();
+		const float oz = ray.origin.z();
+		const float dx = ray.direction.x();
+		const float dy = ray.direction.y();
+		const float dz = ray.direction.z();
+
+		const bool active_x = (dx != 0.0f);
+		const bool active_y = (dy != 0.0f);
+		const bool active_z = (dz != 0.0f);
+
+		const math::SimdVec4 orig_x = math::SimdVec4::splat(ox);
+		const math::SimdVec4 orig_y = math::SimdVec4::splat(oy);
+		const math::SimdVec4 orig_z = math::SimdVec4::splat(oz);
+		const math::SimdVec4 inv_x = math::SimdVec4::splat(active_x ? (1.0f / dx) : 0.0f);
+		const math::SimdVec4 inv_y = math::SimdVec4::splat(active_y ? (1.0f / dy) : 0.0f);
+		const math::SimdVec4 inv_z = math::SimdVec4::splat(active_z ? (1.0f / dz) : 0.0f);
+		const math::SimdVec4 zero = math::SimdVec4::zero();
+		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+
+		struct StackEntry {
+			uint32_t index;
+			uint32_t count;
+			float t_enter;
+		};
+
+		StackEntry stack[kMaxTraversalStack];
+		uint32_t sp = 0u;
+		stack[sp++] = StackEntry{0u, 0u, 0.0f};
+
+		while (sp > 0u) {
+			const StackEntry entry = stack[--sp];
+			if (entry.t_enter > best_t) {
+				continue;
+			}
+			if (entry.count > 0u) {
+				for (uint32_t j = 0u; j < entry.count; ++j) {
+					on_leaf_item(m_item_indices[entry.index + j], best_t);
+				}
+				continue;
+			}
+
+			const Bvh4Node &node = m_nodes[entry.index];
+			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+			const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+			const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+			const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+			const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+			const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
+
+			math::SimdVec4 tmin = zero;
+			math::SimdVec4 tmax = math::SimdVec4::splat(best_t);
+			math::SimdUVec4 valid = ~ch_vec.cmp_eq(k_invalid);
+
+			if (active_x) {
+				const math::SimdVec4 tx0 = (bmin_x - orig_x) * inv_x;
+				const math::SimdVec4 tx1 = (bmax_x - orig_x) * inv_x;
+				tmin = math::SimdVec4::max(tmin, math::SimdVec4::min(tx0, tx1));
+				tmax = math::SimdVec4::min(tmax, math::SimdVec4::max(tx0, tx1));
+			} else {
+				valid &= bmin_x.cmp_le(orig_x) & bmax_x.cmp_ge(orig_x);
+			}
+
+			if (active_y) {
+				const math::SimdVec4 ty0 = (bmin_y - orig_y) * inv_y;
+				const math::SimdVec4 ty1 = (bmax_y - orig_y) * inv_y;
+				tmin = math::SimdVec4::max(tmin, math::SimdVec4::min(ty0, ty1));
+				tmax = math::SimdVec4::min(tmax, math::SimdVec4::max(ty0, ty1));
+			} else {
+				valid &= bmin_y.cmp_le(orig_y) & bmax_y.cmp_ge(orig_y);
+			}
+
+			if (active_z) {
+				const math::SimdVec4 tz0 = (bmin_z - orig_z) * inv_z;
+				const math::SimdVec4 tz1 = (bmax_z - orig_z) * inv_z;
+				tmin = math::SimdVec4::max(tmin, math::SimdVec4::min(tz0, tz1));
+				tmax = math::SimdVec4::min(tmax, math::SimdVec4::max(tz0, tz1));
+			} else {
+				valid &= bmin_z.cmp_le(orig_z) & bmax_z.cmp_ge(orig_z);
+			}
+
+			const math::SimdUVec4 hit = valid & tmin.cmp_le(tmax);
+			math::SimdVec4 t_sorted = tmin;
+			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
+			const uint32_t hit_count = math::sort4_true_ascending(hit, t_sorted, lane_ids);
+
+			alignas(16) float sorted_t[4];
+			alignas(16) uint32_t sorted_lanes[4];
+			t_sorted.store4(sorted_t);
+			lane_ids.store4(sorted_lanes);
+
+			// Push farthest-to-nearest so nearest entry is popped first and tightens `best_t`.
+			for (uint32_t i = hit_count; i > 0u; --i) {
+				const uint32_t k = i - 1u;
+				if (sp < kMaxTraversalStack) {
+					const uint32_t lane = sorted_lanes[k];
+					stack[sp++] = StackEntry{node.children[lane], node.counts[lane], sorted_t[k]};
+				}
+			}
+		}
+
+		return best_t;
+	}
+
+	/// Visits every item index whose bounding box is within `max_dist_sq` of `point`, ordered best-first.
+	/// `on_leaf_item(item_idx, io_best_dist_sq)` may shrink `io_best_dist_sq` to prune farther subtrees.
+	template <typename ClosestLeafFn>
+	float query_closest(math::SimdVec3 point, float max_dist_sq, ClosestLeafFn &&on_leaf_item) const noexcept {
+		if (m_nodes.empty() || max_dist_sq < 0.0f) {
+			return max_dist_sq;
+		}
+
+		float best_dist_sq = max_dist_sq;
+		const math::SimdVec4 px = math::SimdVec4::splat(point.x());
+		const math::SimdVec4 py = math::SimdVec4::splat(point.y());
+		const math::SimdVec4 pz = math::SimdVec4::splat(point.z());
+		const math::SimdVec4 zero = math::SimdVec4::zero();
+		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+
+		struct StackEntry {
+			uint32_t index;
+			uint32_t count;
+			float dist_sq;
+		};
+
+		StackEntry stack[kMaxTraversalStack];
+		uint32_t sp = 0u;
+		stack[sp++] = StackEntry{0u, 0u, 0.0f};
+
+		while (sp > 0u) {
+			const StackEntry entry = stack[--sp];
+			if (entry.dist_sq > best_dist_sq) {
+				continue;
+			}
+			if (entry.count > 0u) {
+				for (uint32_t j = 0u; j < entry.count; ++j) {
+					on_leaf_item(m_item_indices[entry.index + j], best_dist_sq);
+				}
+				continue;
+			}
+
+			const Bvh4Node &node = m_nodes[entry.index];
+			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+			const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+			const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+			const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+			const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+			const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+			const math::SimdUVec4 ch_vec = math::SimdUVec4::load4(node.children);
+
+			const math::SimdVec4 dx = math::SimdVec4::max(math::SimdVec4::max(bmin_x - px, zero), px - bmax_x);
+			const math::SimdVec4 dy = math::SimdVec4::max(math::SimdVec4::max(bmin_y - py, zero), py - bmax_y);
+			const math::SimdVec4 dz = math::SimdVec4::max(math::SimdVec4::max(bmin_z - pz, zero), pz - bmax_z);
+			const math::SimdVec4 dist_sq = math::SimdVec4::fma(dz, dz, math::SimdVec4::fma(dy, dy, dx * dx));
+
+			const math::SimdUVec4 hit = dist_sq.cmp_le(math::SimdVec4::splat(best_dist_sq)) & ~ch_vec.cmp_eq(k_invalid);
+			math::SimdVec4 d_sorted = dist_sq;
+			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
+			const uint32_t hit_count = math::sort4_true_ascending(hit, d_sorted, lane_ids);
+
+			alignas(16) float sorted_d[4];
+			alignas(16) uint32_t sorted_lanes[4];
+			d_sorted.store4(sorted_d);
+			lane_ids.store4(sorted_lanes);
+
+			for (uint32_t i = hit_count; i > 0u; --i) {
+				const uint32_t k = i - 1u;
+				if (sp < kMaxTraversalStack) {
+					const uint32_t lane = sorted_lanes[k];
+					stack[sp++] = StackEntry{node.children[lane], node.counts[lane], sorted_d[k]};
+				}
+			}
+		}
+
+		return best_dist_sq;
+	}
+
+	[[nodiscard]] bool empty() const noexcept { return m_nodes.empty(); }
+	[[nodiscard]] uint32_t node_count() const noexcept { return static_cast<uint32_t>(m_nodes.size()); }
+	[[nodiscard]] uint32_t item_count() const noexcept { return m_item_count; }
+	[[nodiscard]] uint32_t max_depth() const noexcept { return m_max_depth; }
+	[[nodiscard]] const LocalBounds &root_bounds() const noexcept { return m_root_bounds; }
+	[[nodiscard]] std::span<const Bvh4Node> nodes() const noexcept { return m_nodes.span(); }
+	[[nodiscard]] std::span<const uint32_t> item_indices() const noexcept { return m_item_indices.span(); }
+
+private:
+	core::AlignedBuffer<Bvh4Node, BOIL_CACHE_LINE_SIZE> m_nodes;
+	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> m_item_indices;
+	LocalBounds m_root_bounds = LocalBounds::empty();
+	uint32_t m_item_count = 0u;
+	uint32_t m_max_depth = 0u;
+};
+
+} // namespace boil::geom

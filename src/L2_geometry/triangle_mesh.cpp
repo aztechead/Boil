@@ -1,0 +1,537 @@
+// Boil Physics Engine — Layer 2 Triangle Mesh & Compound Layout Implementation
+// SPDX-License-Identifier: MIT
+
+#include "L2_geometry/triangle_mesh.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace boil::geom {
+
+namespace {
+
+enum class TriFeature : uint8_t {
+	Interior = 0,
+	Edge0 = 1,
+	Edge1 = 2,
+	Edge2 = 3,
+	Vert0 = 4,
+	Vert1 = 5,
+	Vert2 = 6,
+};
+
+struct EdgeRef {
+	uint32_t v_min = 0u;
+	uint32_t v_max = 0u;
+	uint32_t tri_idx = 0u;
+	uint8_t edge_idx = 0u;
+	uint8_t reversed = 0u;
+};
+
+[[nodiscard]] inline uint32_t edge_opposite_vertex(const IndexedTriangle &tri, uint8_t edge_idx) noexcept {
+	if (edge_idx == 0u) return tri.i2;
+	if (edge_idx == 1u) return tri.i0;
+	return tri.i1;
+}
+
+[[nodiscard]] inline uint8_t vertex_incident_edge_mask(TriFeature feat) noexcept {
+	switch (feat) {
+		case TriFeature::Vert0: return 0b101u; // edges (i0,i1) and (i2,i0)
+		case TriFeature::Vert1: return 0b011u; // edges (i0,i1) and (i1,i2)
+		case TriFeature::Vert2: return 0b110u; // edges (i1,i2) and (i2,i0)
+		default: return 0u;
+	}
+}
+
+/// Exact Moller-Trumbore ray-triangle intersection with small barycentric seam tolerance
+/// so rays aimed directly at a shared internal mesh diagonal do not leak through.
+[[nodiscard]] inline bool intersect_ray_triangle(
+	const Ray3f &ray,
+	math::SimdVec3 v0,
+	math::SimdVec3 v1,
+	math::SimdVec3 v2,
+	float max_t,
+	bool cull_backfaces,
+	float &out_t,
+	float &out_det) noexcept {
+	constexpr float kDetEps = 1.0e-9f;
+	constexpr float kBaryEps = 1.0e-6f;
+
+	const math::SimdVec3 e1 = v1 - v0;
+	const math::SimdVec3 e2 = v2 - v0;
+	const math::SimdVec3 pvec = math::SimdVec3::cross(ray.direction, e2);
+	const float det = math::SimdVec3::dot(e1, pvec);
+
+	if (cull_backfaces) {
+		if (det <= kDetEps) {
+			return false;
+		}
+	} else {
+		if (std::abs(det) <= kDetEps) {
+			return false;
+		}
+	}
+
+	const float inv_det = 1.0f / det;
+	const math::SimdVec3 tvec = ray.origin - v0;
+	const float u = math::SimdVec3::dot(tvec, pvec) * inv_det;
+	if (u < -kBaryEps || u > 1.0f + kBaryEps) {
+		return false;
+	}
+
+	const math::SimdVec3 qvec = math::SimdVec3::cross(tvec, e1);
+	const float v = math::SimdVec3::dot(ray.direction, qvec) * inv_det;
+	if (v < -kBaryEps || (u + v) > 1.0f + kBaryEps) {
+		return false;
+	}
+
+	const float t = math::SimdVec3::dot(e2, qvec) * inv_det;
+	if (t < 0.0f || t > max_t) {
+		return false;
+	}
+
+	out_t = t;
+	out_det = det;
+	return true;
+}
+
+/// Ericson's Voronoi-region closest point on triangle `(a, b, c)` returning exact feature classification.
+[[nodiscard]] inline math::SimdVec3 closest_point_on_triangle(
+	math::SimdVec3 p,
+	math::SimdVec3 a,
+	math::SimdVec3 b,
+	math::SimdVec3 c,
+	TriFeature &out_feature) noexcept {
+	const math::SimdVec3 ab = b - a;
+	const math::SimdVec3 ac = c - a;
+	const math::SimdVec3 ap = p - a;
+	const float d1 = math::SimdVec3::dot(ab, ap);
+	const float d2 = math::SimdVec3::dot(ac, ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) {
+		out_feature = TriFeature::Vert0;
+		return a;
+	}
+
+	const math::SimdVec3 bp = p - b;
+	const float d3 = math::SimdVec3::dot(ab, bp);
+	const float d4 = math::SimdVec3::dot(ac, bp);
+	if (d3 >= 0.0f && d4 <= d3) {
+		out_feature = TriFeature::Vert1;
+		return b;
+	}
+
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+		const float v = d1 / (d1 - d3);
+		out_feature = TriFeature::Edge0;
+		return a + ab * v;
+	}
+
+	const math::SimdVec3 cp = p - c;
+	const float d5 = math::SimdVec3::dot(ab, cp);
+	const float d6 = math::SimdVec3::dot(ac, cp);
+	if (d6 >= 0.0f && d5 <= d6) {
+		out_feature = TriFeature::Vert2;
+		return c;
+	}
+
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+		const float w = d2 / (d2 - d6);
+		out_feature = TriFeature::Edge2;
+		return a + ac * w;
+	}
+
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+		out_feature = TriFeature::Edge1;
+		return b + (c - b) * w;
+	}
+
+	const float denom = va + vb + vc;
+	if (denom <= 1.0e-20f) {
+		out_feature = TriFeature::Vert0;
+		return a;
+	}
+	const float inv_denom = 1.0f / denom;
+	const float v = vb * inv_denom;
+	const float w = vc * inv_denom;
+	out_feature = TriFeature::Interior;
+	return a + ab * v + ac * w;
+}
+
+} // namespace
+
+LocalBounds transform_bounds(
+	const LocalBounds &local_bounds,
+	math::SimdVec3 pos,
+	math::SimdQuat rot,
+	math::SimdVec3 scale) noexcept {
+	if (!local_bounds.is_valid()) {
+		return LocalBounds::empty();
+	}
+
+	const math::SimdMat44 r = math::SimdMat44::from_quat(rot);
+	const math::SimdVec3 c0 = math::SimdVec3(r.c[0]) * scale.x();
+	const math::SimdVec3 c1 = math::SimdVec3(r.c[1]) * scale.y();
+	const math::SimdVec3 c2 = math::SimdVec3(r.c[2]) * scale.z();
+
+	const math::SimdVec3 local_center = local_bounds.center();
+	const math::SimdVec3 local_ext = local_bounds.half_extents();
+
+	const math::SimdVec3 world_center = pos + c0 * local_center.x() + c1 * local_center.y() + c2 * local_center.z();
+	const math::SimdVec3 world_ext =
+		c0.abs() * local_ext.x() + c1.abs() * local_ext.y() + c2.abs() * local_ext.z();
+
+	return LocalBounds{world_center - world_ext, world_center + world_ext};
+}
+
+Result<TriangleMesh> TriangleMesh::build(
+	std::span<const math::SimdVec3> vertices,
+	std::span<const IndexedTriangle> triangles,
+	float active_edge_cos_threshold) noexcept {
+	if (vertices.empty() || triangles.empty()) {
+		return ErrorCode::DegenerateGeometry;
+	}
+	if (!std::isfinite(active_edge_cos_threshold)) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (triangles.size() > static_cast<std::size_t>(kInvalidIndex - 1u)) {
+		return ErrorCode::OutOfCapacity;
+	}
+
+	for (const math::SimdVec3 &v : vertices) {
+		if (!v.is_finite()) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+
+	TriangleMesh mesh;
+	if (mesh.m_vertices.try_resize(vertices.size()) != ErrorCode::Ok ||
+	    mesh.m_triangles.try_resize(triangles.size()) != ErrorCode::Ok ||
+	    mesh.m_tri_normals.try_resize(triangles.size()) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+
+	for (std::size_t i = 0u; i < vertices.size(); ++i) {
+		mesh.m_vertices[i] = vertices[i];
+	}
+
+	const uint32_t v_count = static_cast<uint32_t>(vertices.size());
+	const uint32_t t_count = static_cast<uint32_t>(triangles.size());
+
+	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> tri_bounds;
+	if (tri_bounds.try_resize(t_count) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+
+	std::vector<EdgeRef> edges;
+	edges.reserve(static_cast<std::size_t>(t_count) * 3u);
+
+	for (uint32_t ti = 0u; ti < t_count; ++ti) {
+		const IndexedTriangle &src = triangles[ti];
+		if (src.i0 >= v_count || src.i1 >= v_count || src.i2 >= v_count) {
+			return ErrorCode::InvalidArgument;
+		}
+
+		IndexedTriangle dst = src;
+		dst.active_edges = 0x07u; // Start with all edges active; clear internal coplanar/concave seams below.
+		mesh.m_triangles[ti] = dst;
+
+		const math::SimdVec3 p0 = vertices[dst.i0];
+		const math::SimdVec3 p1 = vertices[dst.i1];
+		const math::SimdVec3 p2 = vertices[dst.i2];
+
+		LocalBounds b;
+		b.min = math::SimdVec3::min(math::SimdVec3::min(p0, p1), p2);
+		b.max = math::SimdVec3::max(math::SimdVec3::max(p0, p1), p2);
+		tri_bounds[ti] = b;
+
+		const math::SimdVec3 cr = math::SimdVec3::cross(p1 - p0, p2 - p0);
+		mesh.m_tri_normals[ti] = cr.normalized_or(math::SimdVec3::zero(), 1.0e-20f);
+
+		const uint32_t edge_pairs[3][2] = {
+			{dst.i0, dst.i1},
+			{dst.i1, dst.i2},
+			{dst.i2, dst.i0},
+		};
+		for (uint8_t e = 0u; e < 3u; ++e) {
+			const uint32_t a = edge_pairs[e][0];
+			const uint32_t c = edge_pairs[e][1];
+			edges.push_back(EdgeRef{
+				std::min(a, c),
+				std::max(a, c),
+				ti,
+				e,
+				static_cast<uint8_t>(a > c ? 1u : 0u),
+			});
+		}
+	}
+
+	// Sort undirected edges deterministically to classify shared dihedral angles.
+	std::sort(edges.begin(), edges.end(), [](const EdgeRef &a, const EdgeRef &b) noexcept {
+		if (a.v_min != b.v_min) return a.v_min < b.v_min;
+		if (a.v_max != b.v_max) return a.v_max < b.v_max;
+		if (a.tri_idx != b.tri_idx) return a.tri_idx < b.tri_idx;
+		return a.edge_idx < b.edge_idx;
+	});
+
+	std::size_t idx = 0u;
+	while (idx < edges.size()) {
+		std::size_t end = idx + 1u;
+		while (end < edges.size() &&
+		       edges[end].v_min == edges[idx].v_min &&
+		       edges[end].v_max == edges[idx].v_max) {
+			++end;
+		}
+		if ((end - idx) == 2u) {
+			const EdgeRef &e0 = edges[idx];
+			const EdgeRef &e1 = edges[idx + 1u];
+			if (e0.tri_idx != e1.tri_idx && e0.reversed != e1.reversed) {
+				const math::SimdVec3 n0 = mesh.m_tri_normals[e0.tri_idx];
+				const math::SimdVec3 n1 = mesh.m_tri_normals[e1.tri_idx];
+				if (!n0.is_near_zero() && !n1.is_near_zero()) {
+					const float cos_angle = math::SimdVec3::dot(n0, n1);
+					const math::SimdVec3 shared_v = vertices[e0.v_min];
+					const math::SimdVec3 opp0 = vertices[edge_opposite_vertex(mesh.m_triangles[e0.tri_idx], e0.edge_idx)];
+					const math::SimdVec3 opp1 = vertices[edge_opposite_vertex(mesh.m_triangles[e1.tri_idx], e1.edge_idx)];
+					const float side0 = math::SimdVec3::dot(n1, opp0 - shared_v);
+					const float side1 = math::SimdVec3::dot(n0, opp1 - shared_v);
+					const bool coplanar = (cos_angle > active_edge_cos_threshold);
+					if (coplanar || side1 > 0.0f) {
+						mesh.m_triangles[e0.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e0.edge_idx));
+					}
+					if (coplanar || side0 > 0.0f) {
+						mesh.m_triangles[e1.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e1.edge_idx));
+					}
+				}
+			}
+		}
+		idx = end;
+	}
+
+	const Result<void> bvh_res = mesh.m_bvh.build(tri_bounds.span());
+	if (!bvh_res.ok()) {
+		return bvh_res.error();
+	}
+
+	return mesh;
+}
+
+RayHit TriangleMesh::ray_cast(const Ray3f &ray, bool cull_backfaces) const noexcept {
+	RayHit best;
+	if (!valid() || ray.max_t < 0.0f) {
+		return best;
+	}
+
+	uint32_t best_tri = kInvalidIndex;
+	float best_det = 1.0f;
+
+	(void)m_bvh.query_ray(ray, [&](uint32_t tri_idx, float &io_best_t) noexcept {
+		const IndexedTriangle &tri = m_triangles[tri_idx];
+		float t = 0.0f;
+		float det = 0.0f;
+		if (intersect_ray_triangle(
+			    ray,
+			    m_vertices[tri.i0],
+			    m_vertices[tri.i1],
+			    m_vertices[tri.i2],
+			    io_best_t,
+			    cull_backfaces,
+			    t,
+			    det)) {
+			if (t < io_best_t) {
+				io_best_t = t;
+				best_tri = tri_idx;
+				best_det = det;
+				best.hit = true;
+				best.t = t;
+			}
+		}
+	});
+
+	if (best.hit && best_tri != kInvalidIndex) {
+		const IndexedTriangle &tri = m_triangles[best_tri];
+		const math::SimdVec3 n = m_tri_normals[best_tri];
+		best.normal = (!cull_backfaces && best_det < 0.0f) ? (-n) : n;
+		best.sub_shape = SubShapeId{static_cast<uint64_t>(best_tri)};
+		best.material_id = tri.material_id;
+	}
+	return best;
+}
+
+ClosestPointResult TriangleMesh::closest_point(math::SimdVec3 point, float max_distance) const noexcept {
+	ClosestPointResult res;
+	if (!valid() || max_distance < 0.0f) {
+		return res;
+	}
+
+	const float initial_dist_sq = (max_distance >= 1.0e18f)
+		? std::numeric_limits<float>::infinity()
+		: (max_distance * max_distance);
+
+	uint32_t best_tri = kInvalidIndex;
+	TriFeature best_feat = TriFeature::Interior;
+	math::SimdVec3 best_cp = math::SimdVec3::zero();
+	float best_dist_sq = initial_dist_sq;
+
+	(void)m_bvh.query_closest(point, initial_dist_sq, [&](uint32_t tri_idx, float &io_best_dist_sq) noexcept {
+		const IndexedTriangle &tri = m_triangles[tri_idx];
+		TriFeature feat = TriFeature::Interior;
+		const math::SimdVec3 cp = closest_point_on_triangle(
+			point,
+			m_vertices[tri.i0],
+			m_vertices[tri.i1],
+			m_vertices[tri.i2],
+			feat);
+		const float dsq = (point - cp).length_sq();
+		const bool strictly_closer = dsq < best_dist_sq;
+		// Break exact distance ties along shared seams in favor of triangle interior normals.
+		const bool seam_tie_upgrade =
+			(best_tri != kInvalidIndex) &&
+			(feat == TriFeature::Interior) &&
+			(best_feat != TriFeature::Interior) &&
+			(dsq <= best_dist_sq + 1.0e-10f);
+		if (strictly_closer || seam_tie_upgrade) {
+			best_dist_sq = std::min(best_dist_sq, dsq);
+			io_best_dist_sq = best_dist_sq;
+			best_tri = tri_idx;
+			best_feat = feat;
+			best_cp = cp;
+		}
+	});
+
+	if (best_tri == kInvalidIndex) {
+		return res;
+	}
+
+	const IndexedTriangle &tri = m_triangles[best_tri];
+	const math::SimdVec3 n_face = m_tri_normals[best_tri];
+	const math::SimdVec3 diff = point - best_cp;
+	const float dist_sq = diff.length_sq();
+	const math::SimdVec3 oriented_face =
+		(math::SimdVec3::dot(diff, n_face) >= 0.0f || dist_sq <= 1.0e-12f) ? n_face : (-n_face);
+
+	math::SimdVec3 normal = oriented_face;
+	if (best_feat == TriFeature::Edge0 || best_feat == TriFeature::Edge1 || best_feat == TriFeature::Edge2) {
+		const uint8_t edge_idx = static_cast<uint8_t>(static_cast<uint8_t>(best_feat) - static_cast<uint8_t>(TriFeature::Edge0));
+		const bool is_active = (tri.active_edges & (1u << edge_idx)) != 0u;
+		if (is_active && dist_sq > 1.0e-12f) {
+			normal = diff / std::sqrt(dist_sq);
+		} else {
+			normal = oriented_face;
+		}
+	} else if (best_feat == TriFeature::Vert0 || best_feat == TriFeature::Vert1 || best_feat == TriFeature::Vert2) {
+		const uint8_t incident_mask = vertex_incident_edge_mask(best_feat);
+		const bool any_active = (tri.active_edges & incident_mask) != 0u;
+		if (any_active && dist_sq > 1.0e-12f) {
+			normal = diff / std::sqrt(dist_sq);
+		} else {
+			normal = oriented_face;
+		}
+	}
+
+	res.point = best_cp;
+	res.normal = normal;
+	res.signed_distance = std::sqrt(dist_sq);
+	res.sub_shape = SubShapeId{static_cast<uint64_t>(best_tri)};
+	res.material_id = tri.material_id;
+	return res;
+}
+
+Result<CompoundLayout> CompoundLayout::build(
+	std::span<const CompoundChild> children,
+	uint32_t max_leaf_items) noexcept {
+	if (children.size() > static_cast<std::size_t>(kInvalidIndex - 1u)) {
+		return ErrorCode::OutOfCapacity;
+	}
+
+	CompoundLayout layout;
+	if (children.empty()) {
+		layout.m_child_id_bits = 1u;
+		return layout;
+	}
+
+	if (layout.m_children.try_resize(children.size()) != ErrorCode::Ok ||
+	    layout.m_child_bounds.try_resize(children.size()) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+
+	for (std::size_t i = 0u; i < children.size(); ++i) {
+		layout.m_children[i] = children[i];
+		layout.m_child_bounds[i] = children[i].child_bounds;
+	}
+
+	// Reserve at least one all-1s sentinel pattern so `child_index` never collides with `kEmptySubShapeId`.
+	layout.m_child_id_bits = std::max(1u, static_cast<uint32_t>(std::bit_width(static_cast<uint32_t>(children.size()))));
+
+	const Result<void> bvh_res = layout.m_bvh.build(layout.m_child_bounds.span(), max_leaf_items);
+	if (!bvh_res.ok()) {
+		return bvh_res.error();
+	}
+	return layout;
+}
+
+Result<void> CompoundLayout::update_child_transform(
+	uint32_t index,
+	math::SimdVec3 pos,
+	math::SimdQuat rot,
+	math::SimdVec3 scale,
+	const LocalBounds &child_local_bounds) noexcept {
+	if (index >= static_cast<uint32_t>(m_children.size())) {
+		return ErrorCode::InvalidArgument;
+	}
+	const LocalBounds world_b = transform_bounds(child_local_bounds, pos, rot, scale);
+	CompoundChild &c = m_children[index];
+	c.pos = pos;
+	c.rot = rot;
+	c.scale = scale;
+	c.child_bounds = world_b;
+	m_child_bounds[index] = world_b;
+	return Result<void>::success();
+}
+
+Result<void> CompoundLayout::refit() noexcept {
+	return m_bvh.refit(m_child_bounds.span());
+}
+
+SubShapeId CompoundLayout::encode_child_sub_shape(
+	uint32_t child_index,
+	SubShapeId leaf_sub_shape) const noexcept {
+	if (child_index >= static_cast<uint32_t>(m_children.size())) {
+		return SubShapeId::empty();
+	}
+	if (leaf_sub_shape.is_empty()) {
+		SubShapeIdBuilder builder;
+		(void)builder.push(child_index, m_child_id_bits);
+		return builder.finish();
+	}
+	const uint64_t mask = (1ull << m_child_id_bits) - 1ull;
+	return SubShapeId{(leaf_sub_shape.bits << m_child_id_bits) | (static_cast<uint64_t>(child_index) & mask)};
+}
+
+uint32_t CompoundLayout::decode_child_sub_shape(
+	SubShapeId id,
+	SubShapeId *out_leaf_sub_shape) const noexcept {
+	if (id.is_empty() || m_children.empty()) {
+		if (out_leaf_sub_shape != nullptr) {
+			*out_leaf_sub_shape = SubShapeId::empty();
+		}
+		return kInvalidIndex;
+	}
+	SubShapeIdReader reader{id.bits};
+	const uint32_t child_idx = reader.pop(m_child_id_bits);
+	if (out_leaf_sub_shape != nullptr) {
+		*out_leaf_sub_shape = SubShapeId{reader.bits};
+	}
+	if (child_idx >= static_cast<uint32_t>(m_children.size())) {
+		return kInvalidIndex;
+	}
+	return child_idx;
+}
+
+} // namespace boil::geom

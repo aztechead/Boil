@@ -1,0 +1,24 @@
+name: Boil CI (Apple Silicon)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build Boil
+        run: |
+          cmake -B .build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOIL_TARGET_CPU=apple-m4
+          cmake --build .build/release -j
+      - name: Run Unit, E2E & C11 ABI Tests + Strict Architecture Gate
+        run: |
+          ctest --test-dir .build/release --output-on-failure
+          python3 tools/check_architecture.py --strict-no-legacy
+      - name: Smoke Test Examples
+        run: |
+          ./.build/release/hello_boil
+          ./.build/release/hello_boil_c
