@@ -1,0 +1,292 @@
+// Boil Physics Engine — Hermetic Public Ontological Descriptors & Query Types
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <boil/handles.hpp>
+#include <boil/platform.hpp>
+#include <boil/types.hpp>
+#include <boil/units.hpp>
+
+#include <cstdint>
+
+namespace boil {
+
+/// Exact interstellar coordinate: 4096 m integer coarse cell + local residual in [-2048, 2048) m.
+struct WorldPos {
+	int64_t cell_x = 0;
+	int64_t cell_y = 0;
+	int64_t cell_z = 0;
+	double local_x = 0.0;
+	double local_y = 0.0;
+	double local_z = 0.0;
+
+	[[nodiscard]] static constexpr WorldPos from_meters(double x, double y, double z) noexcept {
+		return WorldPos{0, 0, 0, x, y, z};
+	}
+
+	[[nodiscard]] static constexpr WorldPos from_vec3d(Vec3d p) noexcept {
+		return WorldPos{0, 0, 0, p.x, p.y, p.z};
+	}
+
+	[[nodiscard]] static constexpr WorldPos from_cell_local(
+		int64_t cx, int64_t cy, int64_t cz, double lx, double ly, double lz) noexcept {
+		return WorldPos{cx, cy, cz, lx, ly, lz};
+	}
+};
+
+struct WorldPose {
+	WorldPos position{};
+	Quatd rotation = Quatd::identity();
+};
+
+struct WorldDesc {
+	uint32_t max_bodies = 65536u;
+	uint32_t max_contacts = 131072u;
+	uint32_t worker_threads = 0u; // 0 = auto Apple Silicon P+E topology
+	PowerProfile power_profile = PowerProfile::Balanced;
+	bool enable_metal_gpu = true;
+	bool gpu_render_active = false;
+	const char *metallib_path = nullptr; // optional explicit path to boil.metallib
+	Vec3d uniform_gravity = Vec3d{0.0, -units::kGravityEarth, 0.0};
+};
+
+struct FrameDesc {
+	FrameHandle parent = FrameHandle::invalid();
+	WorldPos local_origin{};
+	Vec3d local_velocity{};
+	Vec3d local_acceleration{};
+	Quatd local_orientation = Quatd::identity();
+	Vec3d local_angular_velocity{};
+	Vec3d local_angular_acceleration{};
+};
+
+struct GravitySourceDesc {
+	WorldPos center{};
+	double mu_gm = 0.0;
+	double surface_radius = 0.0;
+	double softening = 0.0;
+	bool active = true;
+};
+
+struct MaterialDesc {
+	float friction_static = 0.5f;
+	float friction_kinetic = 0.45f;
+	float restitution = 0.0f;
+	float density = 1000.0f;
+	float hardness = 1.0e5f;
+	float compaction = 0.2f;
+	float angle_of_repose_rad = 0.55f;
+	float drag_coeff = 0.47f;
+};
+
+enum class MotionType : uint8_t {
+	Static = 0,
+	Kinematic = 1,
+	Dynamic = 2,
+};
+
+enum class MotionQuality : uint8_t {
+	Discrete = 0,
+	LinearCast = 1,
+};
+
+enum DofMask : uint8_t {
+	kDofTx = 1u << 0u,
+	kDofTy = 1u << 1u,
+	kDofTz = 1u << 2u,
+	kDofRx = 1u << 3u,
+	kDofRy = 1u << 4u,
+	kDofRz = 1u << 5u,
+	kDofAll = 0x3Fu,
+	kDofPlane2D = kDofTx | kDofTy | kDofRz,
+};
+
+struct BodyDesc {
+	WorldPos position{};
+	Quatd rotation = Quatd::identity();
+	Vec3d linear_velocity{};
+	Vec3d angular_velocity{};
+	ShapeHandle shape = ShapeHandle::invalid();
+	FrameHandle frame = FrameHandle::invalid();
+	MaterialId material = kDefaultMaterialId;
+	CollisionLayer layer = kDefaultLayer;
+	CollisionMask collision_mask = kAllLayersMask;
+	MotionType motion_type = MotionType::Dynamic;
+	MotionQuality motion_quality = MotionQuality::Discrete;
+	uint8_t dof_mask = kDofAll;
+	float mass = 0.0f; // 0 = auto from shape & material density
+	Vec3f inertia_diag = Vec3f{0.0f, 0.0f, 0.0f}; // 0 = auto from shape
+	float linear_damping = 0.05f;
+	float angular_damping = 0.05f;
+	bool start_active = true;
+	uint64_t user_data = 0u;
+};
+
+enum class JointKind : uint8_t {
+	Fixed = 0,
+	Point = 1,
+	Distance = 2,
+	Hinge = 3,
+	Slider = 4,
+	Cone = 5,
+	SwingTwist = 6,
+	SixDof = 7,
+	Gear = 8,
+	RackAndPinion = 9,
+	Pulley = 10,
+	Path = 11,
+};
+
+enum class JointMotorMode : uint8_t {
+	Off = 0,
+	Velocity = 1,
+	Position = 2,
+};
+
+struct JointDesc {
+	JointKind kind = JointKind::Fixed;
+	BodyHandle body_a = BodyHandle::invalid();
+	BodyHandle body_b = BodyHandle::invalid(); // invalid() = world anchor
+	Vec3f local_pos_a{};
+	Vec3f local_pos_b{};
+	Vec3f local_axis_a = Vec3f{1.0f, 0.0f, 0.0f};
+	Vec3f local_axis_b = Vec3f{1.0f, 0.0f, 0.0f};
+	Vec3f local_normal_a = Vec3f{0.0f, 1.0f, 0.0f};
+	Vec3f local_normal_b = Vec3f{0.0f, 1.0f, 0.0f};
+	Quatf ref_rel_rot = Quatf::identity();
+	float min_limit = 0.0f;
+	float max_limit = 0.0f;
+	float twist_min = -units::kPiF;
+	float twist_max = units::kPiF;
+	float ratio = 1.0f;
+	float frequency_hz = 0.0f;
+	float damping_ratio = 0.0f;
+	JointMotorMode motor_mode = JointMotorMode::Off;
+	float motor_target = 0.0f;
+	float motor_kp = 0.0f;
+	float motor_kd = 0.0f;
+	float motor_max_effort = 1.0e20f;
+	float break_force = 1.0e30f;
+	float break_torque = 1.0e30f;
+	uint8_t dof_locked_mask = 0x3Fu;
+	bool has_limits = false;
+};
+
+struct CompoundChildDesc {
+	ShapeHandle shape = ShapeHandle::invalid();
+	Vec3f local_pos{};
+	Quatf local_rot = Quatf::identity();
+	Vec3f local_scale = Vec3f{1.0f, 1.0f, 1.0f};
+};
+
+struct TerrainDesc {
+	WorldPos origin{};
+	uint32_t width = 0u;
+	uint32_t height = 0u;
+	Vec3f cell_scale = Vec3f{1.0f, 1.0f, 1.0f};
+	const float *initial_heights = nullptr; // width * height, optional (nullptr = flat 0)
+	MaterialId material = kDefaultMaterialId;
+	bool deformable = true;
+	bool attach_sdf_layer = false;
+	float sdf_voxel_size = 0.25f;
+	float crater_energy_threshold_j = 50.0f;
+};
+
+struct CraterReport {
+	bool deformed = false;
+	float radius = 0.0f;
+	float depth = 0.0f;
+	double excavated_volume = 0.0;
+	double rim_volume = 0.0;
+	uint32_t dirty_tiles = 0u;
+	uint64_t new_revision = 0u;
+};
+
+struct WaterDesc {
+	WorldPos origin{};
+	float cell_size = 0.5f;
+	uint32_t dim_x = 64u;
+	uint32_t dim_y = 64u;
+	uint32_t dim_z = 64u;
+	float surface_y = 0.0f;
+	float rest_depth = 8.0f;
+	float density = static_cast<float>(units::kWaterDensity);
+	float viscosity = 0.01f;
+	bool enable_3d_gpu = true;
+};
+
+struct AtmosphereDesc {
+	bool spherical = false;
+	WorldPos planet_center{};
+	double planet_radius = units::kEarthRadiusMeters;
+	double sea_level_y = 0.0;
+	double sea_level_density = units::kSeaLevelAirDensity;
+	double scale_height = units::kEarthScaleHeight;
+	double vacuum_cutoff_altitude = 120'000.0;
+	Vec3f ambient_wind{};
+	bool enable_3d_wake_grid = false;
+	WorldPos wake_origin{};
+	float wake_cell_size = 2.0f;
+	uint32_t wake_dim = 64u;
+};
+
+struct AeroSurfaceDesc {
+	BodyHandle body = BodyHandle::invalid();
+	Vec3f local_cp{};
+	Vec3f local_normal = Vec3f{0.0f, 1.0f, 0.0f};
+	Vec3f local_chord = Vec3f{1.0f, 0.0f, 0.0f};
+	float area = 1.0f;
+	float cl_slope = 6.2831853f;
+	float stall_angle_rad = 0.2617994f; // 15 deg
+	float cd0 = 0.02f;
+	float aspect_ratio = 6.0f;
+};
+
+struct CharacterDesc {
+	WorldPos position{};
+	float half_height = 0.6f;
+	float radius = 0.35f;
+	float mass = 75.0f;
+	float max_slope_rad = 0.8726646f; // 50 deg
+	float max_step_height = 0.35f;
+	float push_strength = 100.0f;
+	CollisionLayer layer = kDefaultLayer;
+	CollisionMask collision_mask = kAllLayersMask;
+};
+
+struct QueryFilterDesc {
+	CollisionMask layer_mask = kAllLayersMask;
+	BodyHandle ignore_body = BodyHandle::invalid();
+	bool include_static = true;
+	bool include_dynamic = true;
+	bool include_kinematic = true;
+};
+
+struct RayHitReport {
+	bool hit = false;
+	double distance = 0.0;
+	BodyHandle body = BodyHandle::invalid();
+	SubShapeId sub_shape = SubShapeId::empty();
+	MaterialId material = kDefaultMaterialId;
+	WorldPos point{};
+	Vec3f normal{};
+};
+
+struct WaterSampleReport {
+	float surface_y = 0.0f;
+	float depth = 0.0f;
+	Vec3f velocity{};
+	float pressure = 0.0f;
+	bool submerged = false;
+};
+
+struct AirSampleReport {
+	double altitude = 0.0;
+	float density = 0.0f;
+	float pressure = 0.0f;
+	float speed_of_sound = 0.0f;
+	Vec3f wind_velocity{};
+};
+
+} // namespace boil

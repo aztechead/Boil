@@ -1,0 +1,4 @@
+module BoilC {
+	header "boil_c.h"
+	export *
+}

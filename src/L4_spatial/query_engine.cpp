@@ -102,16 +102,23 @@ struct LocalQueryHit {
 	LocalQueryHit out;
 	const double a = dir.length_sq();
 	if (a <= kDirEps) return out;
-	const double r = std::max(0.0, radius), b = SimdDVec3::dot(orig, dir), c = orig.length_sq() - r * r;
-	if (c <= 0.0) {
+	const double r = std::max(0.0, radius);
+	const double orig_sq = orig.length_sq();
+	if (orig_sq <= r * r) {
 		return LocalQueryHit{true, 0.0, SubShapeId::empty(), kDefaultMaterialId, orig,
-			(orig.length_sq() > 1.0e-24) ? orig.normalized() : (-dir).normalized_or(SimdDVec3::unit_y())};
+			(orig_sq > 1.0e-24) ? orig.normalized() : (-dir).normalized_or(SimdDVec3::unit_y())};
 	}
-	const double disc = b * b - a * c;
-	if (disc < 0.0) return out;
-	const double t = (-b - std::sqrt(disc)) / a;
+	// Cancellation-free closest-approach formulation: exact even for 10^15 m+ interstellar rays.
+	const double b = SimdDVec3::dot(orig, dir);
+	if (b >= 0.0) return out;
+	const double t_closest = -b / a;
+	const SimdDVec3 closest = orig + dir * t_closest;
+	const double perp_sq = closest.length_sq();
+	if (perp_sq > r * r) return out;
+	const double half_chord = std::sqrt(std::max(0.0, r * r - perp_sq) / a);
+	const double t = t_closest - half_chord;
 	if (t >= 0.0 && t <= max_t) {
-		const SimdDVec3 pt = orig + dir * t;
+		const SimdDVec3 pt = closest - dir * half_chord;
 		return LocalQueryHit{true, t, SubShapeId::empty(), kDefaultMaterialId, pt, pt.normalized_or(SimdDVec3::unit_y())};
 	}
 	return out;

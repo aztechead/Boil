@@ -5,7 +5,14 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
+
+#if !TARGET_OS_SIMULATOR
+	#define BOIL_HAS_METAL4_SDK 1
+#else
+	#define BOIL_HAS_METAL4_SDK 0
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -22,7 +29,7 @@ inline constexpr uint32_t kSlotMask = (1u << kSlotBits) - 1u;
 inline constexpr uint32_t kGenMask = (1u << (32u - kSlotBits)) - 1u;
 inline constexpr uint64_t kPushAlign = 256u;
 inline constexpr uint64_t kInitialPushBytes = 1024u * 1024u;
-inline constexpr NSUInteger kResidencyInitCap = 128u;
+[[maybe_unused]] inline constexpr NSUInteger kResidencyInitCap = 128u;
 
 [[nodiscard]] constexpr uint32_t pack_handle(uint32_t slot, uint32_t gen) noexcept {
 	return (gen << kSlotBits) | (slot & kSlotMask);
@@ -73,12 +80,14 @@ struct MetalRuntime::Impl {
 	id<MTLCommandQueue> mtl3_queue = nil;
 	id<MTLLibrary> library = nil;
 
-	id<MTL4CommandQueue> mtl4_queue API_AVAILABLE(macos(26.0)) = nil;
-	id<MTL4CommandAllocator> mtl4_allocator API_AVAILABLE(macos(26.0)) = nil;
-	id<MTL4CommandBuffer> mtl4_cmd_buffer API_AVAILABLE(macos(26.0)) = nil;
-	id<MTL4ArgumentTable> mtl4_arg_table API_AVAILABLE(macos(26.0)) = nil;
-	id<MTL4Compiler> mtl4_compiler API_AVAILABLE(macos(26.0)) = nil;
-	id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0)) = nil;
+#if BOIL_HAS_METAL4_SDK
+	id<MTL4CommandQueue> mtl4_queue API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
+	id<MTL4CommandAllocator> mtl4_allocator API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
+	id<MTL4CommandBuffer> mtl4_cmd_buffer API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
+	id<MTL4ArgumentTable> mtl4_arg_table API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
+	id<MTL4Compiler> mtl4_compiler API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
+	id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0), ios(18.0)) = nil;
+#endif
 	bool residency_dirty = false;
 	bool use_metal4 = false;
 
@@ -92,29 +101,33 @@ struct MetalRuntime::Impl {
 
 	~Impl() noexcept {
 		@autoreleasepool {
-			if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+			if (@available(macOS 26.0, iOS 26.0, *)) {
 				if (mtl4_queue != nil && residency_set != nil) {
 					[mtl4_queue removeResidencySet:residency_set];
 				}
 			}
-			if (@available(macOS 15.0, *)) {
+			if (@available(macOS 15.0, iOS 18.0, *)) {
 				if (residency_set != nil) {
 					[residency_set removeAllAllocations];
 					[residency_set commit];
 					residency_set = nil;
 				}
 			}
+#endif
 			push_buffer = nil;
 			pipelines.clear();
 			buffers.clear();
 			library = nil;
-			if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+			if (@available(macOS 26.0, iOS 26.0, *)) {
 				mtl4_compiler = nil;
 				mtl4_arg_table = nil;
 				mtl4_cmd_buffer = nil;
 				mtl4_allocator = nil;
 				mtl4_queue = nil;
 			}
+#endif
 			mtl3_queue = nil;
 			device = nil;
 		}
@@ -141,22 +154,29 @@ struct MetalRuntime::Impl {
 	}
 
 	void set_residency(id<MTLAllocation> alloc, bool add) noexcept {
+#if BOIL_HAS_METAL4_SDK
 		if (!use_metal4 || alloc == nil) { return; }
-		if (@available(macOS 15.0, *)) {
+		if (@available(macOS 15.0, iOS 18.0, *)) {
 			if (residency_set == nil) { return; }
 			if (add) { [residency_set addAllocation:alloc]; } else { [residency_set removeAllocation:alloc]; }
 			residency_dirty = true;
 		}
+#else
+		(void)alloc;
+		(void)add;
+#endif
 	}
 
 	void commit_residency_if_dirty() noexcept {
+#if BOIL_HAS_METAL4_SDK
 		if (!use_metal4 || !residency_dirty) { return; }
-		if (@available(macOS 15.0, *)) {
+		if (@available(macOS 15.0, iOS 18.0, *)) {
 			if (residency_set != nil) {
 				[residency_set commit];
 				residency_dirty = false;
 			}
 		}
+#endif
 	}
 
 	[[nodiscard]] bool ensure_push_buffer(uint64_t required) noexcept {
@@ -184,8 +204,9 @@ struct MetalRuntime::Impl {
 	}
 
 	void init_metal4() noexcept {
+#if BOIL_HAS_METAL4_SDK
 		if (!info.supports_metal4) { return; }
-		if (@available(macOS 26.0, *)) {
+		if (@available(macOS 26.0, iOS 26.0, *)) {
 			NSError *err = nil;
 			MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
 			rdesc.label = @"BoilResidencySet";
@@ -218,6 +239,7 @@ struct MetalRuntime::Impl {
 			use_metal4 = true;
 			clear_error();
 		}
+#endif
 	}
 
 	[[nodiscard]] Result<void> validate_batch(
@@ -288,7 +310,8 @@ struct MetalRuntime::Impl {
 
 	[[nodiscard]] Result<void> dispatch_metal4(
 		const DispatchDesc *descs, uint32_t count, double *out_gpu_ms) noexcept {
-		if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+		if (@available(macOS 26.0, iOS 26.0, *)) {
 			commit_residency_if_dirty();
 			[mtl4_allocator reset];
 			[mtl4_cmd_buffer beginCommandBufferWithAllocator:mtl4_allocator];
@@ -356,7 +379,12 @@ struct MetalRuntime::Impl {
 			clear_error();
 			return Result<void>::success();
 		}
-		set_error("Metal 4 unavailable on this macOS version");
+#else
+		(void)descs;
+		(void)count;
+		(void)out_gpu_ms;
+#endif
+		set_error("Metal 4 unavailable on this target");
 		return ErrorCode::MetalUnavailable;
 	}
 
@@ -433,9 +461,11 @@ Result<MetalRuntime *> MetalRuntime::create() noexcept {
 		impl->info.max_threads_per_threadgroup = static_cast<uint32_t>([dev maxThreadsPerThreadgroup].width);
 		impl->info.unified_memory = ([dev hasUnifiedMemory] == YES);
 		impl->info.supports_apple9 = ([dev supportsFamily:MTLGPUFamilyApple9] == YES);
-		if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+		if (@available(macOS 26.0, iOS 26.0, *)) {
 			impl->info.supports_metal4 = ([dev supportsFamily:MTLGPUFamilyMetal4] == YES);
 		}
+#endif
 		impl->init_metal4();
 
 		MetalRuntime *runtime = new (std::nothrow) MetalRuntime(impl);
@@ -490,13 +520,15 @@ Result<void> MetalRuntime::load_library_from_source(const char *msl_source) noex
 		NSError *err = nil;
 		id<MTLLibrary> lib = nil;
 		if (m_impl->use_metal4) {
-			if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+			if (@available(macOS 26.0, iOS 26.0, *)) {
 				MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor alloc] init];
 				desc.name = @"BoilSourceLibrary";
 				desc.source = ns_src;
 				desc.options = opts;
 				lib = [m_impl->mtl4_compiler newLibraryWithDescriptor:desc error:&err];
 			}
+#endif
 		} else {
 			lib = [m_impl->device newLibraryWithSource:ns_src options:opts error:&err];
 		}
@@ -531,7 +563,8 @@ Result<PipelineHandle> MetalRuntime::create_pipeline(const char *function_name) 
 		NSError *err = nil;
 		id<MTLComputePipelineState> pso = nil;
 		if (m_impl->use_metal4) {
-			if (@available(macOS 26.0, *)) {
+#if BOIL_HAS_METAL4_SDK
+			if (@available(macOS 26.0, iOS 26.0, *)) {
 				MTL4LibraryFunctionDescriptor *fdesc = [[MTL4LibraryFunctionDescriptor alloc] init];
 				fdesc.library = m_impl->library;
 				fdesc.name = ns_name;
@@ -541,6 +574,7 @@ Result<PipelineHandle> MetalRuntime::create_pipeline(const char *function_name) 
 															   compilerTaskOptions:nil
 																			 error:&err];
 			}
+#endif
 		} else {
 			pso = [m_impl->device newComputePipelineStateWithFunction:fn error:&err];
 		}

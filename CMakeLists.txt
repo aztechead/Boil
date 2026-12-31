@@ -6,8 +6,8 @@ if(NOT APPLE)
 	message(FATAL_ERROR "Boil builds exclusively for Apple Silicon (macOS / iOS).")
 endif()
 
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
-	message(FATAL_ERROR "Boil requires Apple Silicon ARM64 (detected: ${CMAKE_SYSTEM_PROCESSOR}).")
+if(NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64" OR CMAKE_OSX_ARCHITECTURES MATCHES "arm64"))
+	message(FATAL_ERROR "Boil requires Apple Silicon ARM64 (detected: '${CMAKE_SYSTEM_PROCESSOR}', OSX archs: '${CMAKE_OSX_ARCHITECTURES}').")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -131,8 +131,13 @@ set(BOIL_L5_ACTORS_SOURCES
 set(BOIL_L6_SOURCES
 	src/L6_world/persistent_islands.cpp
 	src/L6_world/relative_frame_projector.cpp
+	src/L6_world/world_impl.cpp
+	src/L6_world/step_pipeline.cpp
 )
-set(BOIL_L7_SOURCES "")
+set(BOIL_L7_SOURCES
+	src/L7_api/world_facade.cpp
+	src/L7_api/boil_c_api.cpp
+)
 
 set_source_files_properties(
 	src/L1_substrate/thermal_governor.mm
@@ -219,6 +224,8 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L5_terrain_metal4.cpp
 		tests/test_L5_water.cpp
 		tests/test_L5_air.cpp
+		tests/test_L6_world_e2e.cpp
+		tests/test_L7_c_api.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
@@ -237,5 +244,35 @@ if(BOIL_BUILD_TESTS)
 		-fexceptions
 	)
 	add_test(NAME boil_unit_tests COMMAND boil_tests)
-	add_test(NAME boil_arch_lint COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
+	add_test(NAME boil_arch_lint COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py" --strict-no-legacy)
+endif()
+
+if(BOIL_BUILD_BENCHMARKS)
+	add_executable(boil_bench
+		benchmarks/boil_bench.cpp
+	)
+	add_dependencies(boil_bench boil_shaders)
+	target_link_libraries(boil_bench PRIVATE boil)
+	target_include_directories(boil_bench PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
+	)
+	target_compile_definitions(boil_bench PRIVATE
+		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+	)
+	target_compile_options(boil_bench PRIVATE
+		${BOIL_COMPILE_OPTIONS}
+		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
+	)
+
+	add_executable(hello_boil examples/hello_boil.cpp)
+	add_dependencies(hello_boil boil_shaders)
+	target_link_libraries(hello_boil PRIVATE boil)
+	target_compile_options(hello_boil PRIVATE ${BOIL_COMPILE_OPTIONS} $<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>)
+
+	add_executable(hello_boil_c examples/hello_boil_c.c)
+	add_dependencies(hello_boil_c boil_shaders)
+	target_link_libraries(hello_boil_c PRIVATE boil)
+	set_target_properties(hello_boil_c PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
+	target_compile_options(hello_boil_c PRIVATE -mcpu=${BOIL_TARGET_CPU} -Wall -Wextra -Wpedantic -Werror)
 endif()

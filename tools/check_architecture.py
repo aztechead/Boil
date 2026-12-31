@@ -209,6 +209,10 @@ def main() -> int:
                     errors.append(f"[DAG] {rel}:{idx}: shader includes non-shader/public '{target}'.")
                 continue
 
+            # L7_api is the implementation layer for public L7 facade headers (world.hpp, boil.hpp, boil_c.h)
+            if src_layer == "L7_api" and dst_layer == "public":
+                continue
+
             # Upward layer violation
             if dst_rank > src_rank:
                 errors.append(
