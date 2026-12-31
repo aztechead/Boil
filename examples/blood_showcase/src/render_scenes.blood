@@ -912,16 +912,20 @@ fn draw_stress_bench(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tr
 }
 
 fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
-    // World mapping: X in [-144, +148] m (292 m wide), Y in [-20, +240] m (260 m high)
-    let sx_scale = w / 292.0
-    let sy_scale = (h - 24.0) / 260.0
-    let ox = 144.0 * sx_scale
-    let sea_y = h - 38.0
+    // World mapping: X in [-140, +144] m (284 m exact terrain+ocean span), Y in [-20, +235] m
+    let sx_scale = w / 284.0
+    let sea_y = h - 54.0
+    let sy_scale = (sea_y - 16.0) / 235.0
+    let ox = 140.0 * sx_scale
 
     // 1. Sunlit coastal sky gradient + warm coastal sun disk
-    tri_quad_vgrad(mut out, 0.0, 0.0, w, sea_y + 18.0,
+    tri_quad_vgrad(mut out, 0.0, 0.0, w, sea_y + 12.0,
         ui.Color.srgb(26u8, 66u8, 122u8, 1.0),
         ui.Color.srgb(122u8, 178u8, 214u8, 1.0))
+    // Solid subterranean bedrock base behind everything below sea_y (eliminates any black abyss gap)
+    tri_quad_vgrad(mut out, 0.0, sea_y, w, h,
+        ui.Color.srgb(24u8, 42u8, 64u8, 1.0),
+        ui.Color.srgb(26u8, 24u8, 24u8, 1.0))
     let sun_x = w * 0.78
     let sun_y = h * 0.20
     tri_disc(mut out, sun_x, sun_y, 44.0, ui.Color.srgb(255u8, 228u8, 152u8, 0.20), 20i64)
@@ -934,39 +938,24 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
     tri_line(mut out, 0.0, alt_120, w, alt_120, 1.0, ui.Color.srgb(220u8, 240u8, 255u8, 0.22))
     tri_line(mut out, 0.0, alt_200, w, alt_200, 1.0, ui.Color.srgb(220u8, 240u8, 255u8, 0.18))
 
-    // Distant coastal ridge haze silhouette
+    // Distant coastal ridge haze silhouette smoothly tapering to sea level (no abrupt vertical cliff)
+    let ridge_end = w * 0.64
     let rx: f32 = 0.0
-    while rx < w * 0.62 {
-        let rx2 = rx + 36.0
-        let ry1 = sea_y - (52.0 + 18.0 * std.f32.sin(rx * 0.012 + 0.5)) * sy_scale
-        let ry2 = sea_y - (52.0 + 18.0 * std.f32.sin(rx2 * 0.012 + 0.5)) * sy_scale
-        tri_solid(mut out, rx, ry1, rx2, ry2, rx2, sea_y + 10.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
-        tri_solid(mut out, rx, ry1, rx2, sea_y + 10.0, rx, sea_y + 10.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
+    while rx < ridge_end {
+        let rx2_raw = rx + 12.0
+        let rx2 = if rx2_raw > ridge_end { ridge_end } else { rx2_raw }
+        let t1 = 1.0 - (rx / ridge_end)
+        let t2 = 1.0 - (rx2 / ridge_end)
+        let env1 = t1 * t1 * (3.0 - 2.0 * t1)
+        let env2 = t2 * t2 * (3.0 - 2.0 * t2)
+        let ry1 = sea_y - (54.0 + 18.0 * std.f32.sin(rx * 0.012 + 0.5)) * env1 * sy_scale
+        let ry2 = sea_y - (54.0 + 18.0 * std.f32.sin(rx2 * 0.012 + 0.5)) * env2 * sy_scale
+        tri_solid(mut out, rx, ry1, rx2, ry2, rx2, sea_y + 2.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
+        tri_solid(mut out, rx, ry1, rx2, sea_y + 2.0, rx, sea_y + 2.0, ui.Color.srgb(74u8, 112u8, 146u8, 0.42))
         rx = rx2
     }
 
-    // 2. Open Ocean Water Basin on the right (live WaterSolver surface heights)
-    let wn = s.divers_water_surface.len()
-    let span_w = DIVERS_WATER_DX.to_f32() * DIVERS_WATER_CELL
-    let wx_start = DIVERS_WATER_OX.to_f32() - span_w * 0.5 + 1.0
-    let wx_step = (span_w - 2.0) / 55.0
-    let w_top = ui.Color.srgb(34u8, 152u8, 224u8, 0.80)
-    let w_bot = ui.Color.srgb(12u8, 52u8, 102u8, 0.96)
-    let wi: u64 = 0u64
-    while wi + 1u64 < wn {
-        let x0 = ox + (wx_start + wi.to_f32() * wx_step) * sx_scale
-        let x1 = ox + (wx_start + (wi + 1u64).to_f32() * wx_step) * sx_scale
-        let eta0 = s.divers_water_surface[wi]
-        let eta1 = s.divers_water_surface[wi + 1u64]
-        let y0 = sea_y - eta0 * sy_scale * 1.5
-        let y1 = sea_y - eta1 * sy_scale * 1.5
-        tri_grad(mut out, x0, y0, x1, y1, x1, h, w_top, w_top, w_bot)
-        tri_grad(mut out, x0, y0, x1, h, x0, h, w_top, w_bot, w_bot)
-        tri_line(mut out, x0, y0, x1, y1, 2.4, ui.Color.srgb(184u8, 246u8, 255u8, 0.98))
-        wi = wi + 1u64
-    }
-
-    // 3. Coastal Headland DeformableTerrain (solid rock + sunlit grass crest + live carved craters!)
+    // 2. Coastal Headland + Seabed DeformableTerrain (drawn UNDER translucent ocean water so seabed shows cleanly!)
     let tn = s.divers_terrain_profile.len()
     let rock_top = ui.Color.srgb(112u8, 96u8, 78u8, 1.0)
     let rock_bot = ui.Color.srgb(44u8, 38u8, 36u8, 1.0)
@@ -989,9 +978,9 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
         } else if h0 > 0.2 {
             ui.Color.srgb(122u8, 168u8, 86u8, 1.0)
         } else {
-            ui.Color.srgb(68u8, 92u8, 118u8, 0.72)
+            ui.Color.srgb(96u8, 108u8, 118u8, 0.85)
         }
-        tri_line(mut out, x0, y0, x1, y1, if carved { 3.2 } else { 2.4 }, crest_c)
+        tri_line(mut out, x0, y0, x1, y1, if carved { 3.2 } else { 2.2 }, crest_c)
 
         // Draw faint original profile line directly above carved craters so deformation is unmistakable
         if carved {
@@ -1000,6 +989,32 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
             tri_line(mut out, x0, by0, x1, by1, 1.2, ui.Color.srgb(255u8, 224u8, 168u8, 0.55))
         }
         ti = ti + 1u64
+    }
+
+    // 3. Translucent Open Ocean Water Basin on top of the sloped seabed (1:1 true physical wave height!)
+    let wn = s.divers_water_surface.len()
+    let span_w = DIVERS_WATER_DX.to_f32() * DIVERS_WATER_CELL
+    let wx_start = DIVERS_WATER_OX.to_f32() - span_w * 0.5
+    let wx_step = span_w / 55.0
+    let w_top = ui.Color.srgb(36u8, 162u8, 232u8, 0.64)
+    let w_bot = ui.Color.srgb(12u8, 56u8, 110u8, 0.82)
+    let wi: u64 = 0u64
+    while wi + 1u64 < wn {
+        let wx0 = wx_start + wi.to_f32() * wx_step
+        let wx1 = wx_start + (wi + 1u64).to_f32() * wx_step
+        let x0 = ox + wx0 * sx_scale
+        let x1 = ox + wx1 * sx_scale
+        let eta0 = s.divers_water_surface[wi]
+        let eta1 = s.divers_water_surface[wi + 1u64]
+        let y0 = sea_y - eta0 * sy_scale
+        let y1 = sea_y - eta1 * sy_scale
+        let sb0 = sea_y - divers_headland_height(wx0) * sy_scale
+        let sb1 = sea_y - divers_headland_height(wx1) * sy_scale
+        let bot0 = if sb0 > y0 { (if sb0 < h { sb0 } else { h }) } else { y0 }
+        let bot1 = if sb1 > y1 { (if sb1 < h { sb1 } else { h }) } else { y1 }
+        tri_grad(mut out, x0, y0, x1, y1, x1, bot1, w_top, w_top, w_bot)
+        tri_grad(mut out, x0, y0, x1, bot1, x0, bot0, w_top, w_bot, w_bot)
+        wi = wi + 1u64
     }
 
     // 4. Crater scars & expanding impact flashes / ocean splash plumes
@@ -1027,26 +1042,45 @@ fn draw_divers_stress(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.T
         mi = mi + 1u64
     }
 
-    // 5. Tumbling loose debris shards (boxes, capsules, spheres, buoyant ocean panels)
+    // 5. Tumbling loose debris shards (clipped cleanly to viewport bounds)
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         let b = s.bodies[bi]
         let sx = ox + b.x.to_f32() * sx_scale
         let sy = sea_y - b.y.to_f32() * sy_scale
-        let rw = b.half_w * sx_scale
-        let rh = b.half_h * sy_scale
-        let draw_w = if rw < 2.2 { 2.2 } else { rw }
-        let draw_h = if rh < 1.8 { 1.8 } else { rh }
-        match b.kind {
-            .DiverDebrisBox => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
-                ui.Color.srgb(238u8, 178u8, 86u8, 0.94), ui.Color.srgb(255u8, 232u8, 184u8, 0.6)),
-            .DiverDebrisCap => tri_rot_box(mut out, sx, sy, draw_w * 1.4, draw_h * 0.75, b.angle_z,
-                ui.Color.srgb(228u8, 98u8, 72u8, 0.94), ui.Color.srgb(255u8, 206u8, 188u8, 0.55)),
-            .DiverDebrisFloat => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
-                ui.Color.srgb(96u8, 240u8, 212u8, 0.95), ui.Color.srgb(224u8, 255u8, 248u8, 0.7)),
-            _ => tri_disc(mut out, sx, sy, if rw < 2.1 { 2.1 } else { rw }, ui.Color.srgb(198u8, 212u8, 232u8, 0.95), 6i64),
+        if sx >= -4.0 && sx <= w + 4.0 && sy >= -4.0 && sy <= h + 4.0 {
+            let rw = b.half_w * sx_scale
+            let rh = b.half_h * sy_scale
+            let draw_w = if rw < 2.2 { 2.2 } else { rw }
+            let draw_h = if rh < 1.8 { 1.8 } else { rh }
+            match b.kind {
+                .DiverDebrisBox => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
+                    ui.Color.srgb(238u8, 178u8, 86u8, 0.94), ui.Color.srgb(255u8, 232u8, 184u8, 0.6)),
+                .DiverDebrisCap => tri_rot_box(mut out, sx, sy, draw_w * 1.4, draw_h * 0.75, b.angle_z,
+                    ui.Color.srgb(228u8, 98u8, 72u8, 0.94), ui.Color.srgb(255u8, 206u8, 188u8, 0.55)),
+                .DiverDebrisFloat => tri_rot_box(mut out, sx, sy, draw_w, draw_h, b.angle_z,
+                    ui.Color.srgb(96u8, 240u8, 212u8, 0.95), ui.Color.srgb(224u8, 255u8, 248u8, 0.7)),
+                _ => tri_disc(mut out, sx, sy, if rw < 2.1 { 2.1 } else { rw }, ui.Color.srgb(198u8, 212u8, 232u8, 0.95), 6i64),
+            }
         }
         bi = bi + 1u64
+    }
+
+    // 5b. Bright ocean surface foam crest drawn above submerged debris (clamped above dry shoreline)
+    let ci_w: u64 = 0u64
+    while ci_w + 1u64 < wn {
+        let wx0 = wx_start + ci_w.to_f32() * wx_step
+        let wx1 = wx_start + (ci_w + 1u64).to_f32() * wx_step
+        let x0 = ox + wx0 * sx_scale
+        let x1 = ox + wx1 * sx_scale
+        let y0_raw = sea_y - s.divers_water_surface[ci_w] * sy_scale
+        let y1_raw = sea_y - s.divers_water_surface[ci_w + 1u64] * sy_scale
+        let sb0 = sea_y - divers_headland_height(wx0) * sy_scale
+        let sb1 = sea_y - divers_headland_height(wx1) * sy_scale
+        let y0 = if y0_raw > sb0 { sb0 } else { y0_raw }
+        let y1 = if y1_raw > sb1 { sb1 } else { y1_raw }
+        tri_line(mut out, x0, y0, x1, y1, 2.2, ui.Color.srgb(184u8, 246u8, 255u8, 0.95))
+        ci_w = ci_w + 1u64
     }
 
     // 6. Active high-speed modular Divers + glowing re-entry trails

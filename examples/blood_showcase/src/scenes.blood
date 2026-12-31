@@ -1045,18 +1045,24 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     }
     s.sync_divers_visuals()
     let dbi: u64 = 0u64
+    let d_contained = true
     while dbi < s.bodies.len() {
         let dp = s.world.pose(s.bodies[dbi].handle)
         if !is_finite_pose(dp) { d_finite = false }
+        let bx = world_pos_x(dp.position)
+        let by = world_pos_y(dp.position)
+        let bz = world_pos_z(dp.position)
+        if bx < -142.0 || bx > 146.0 || bz < -33.0 || bz > 33.0 || by < -16.5 { d_contained = false }
         dbi = dbi + 1u64
     }
     let d_avg_ms = if s.divers_ticks > 0u64 { s.divers_step_sum_ms / s.divers_ticks.to_f64() } else { 0.0 }
     let d_ticks_s = if d_avg_ms > 0.0001 { 1000.0 / d_avg_ms } else { 0.0 }
-    let ok12 = d_finite && s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0 &&
+    let ok12 = d_finite && d_contained && s.divers_water_peak_eta < 3.5 &&
+        s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0 &&
         s.divers_crashes >= 2u32 && s.divers_craters >= 1u32 && s.divers_debris_count >= 80u32 &&
         s.divers_terrain_rev_cur > s.divers_terrain_rev_init
     if !ok12 { all_ok = false }
-    print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)})\n")
+    print_str("12. Divers Stress: ${if ok12 { "PASS" } else { "FAIL" }} (divers=${s.divers_live}/${s.divers_spawned} crashes=${s.divers_crashes} craters=${s.divers_craters} splashes=${s.divers_splashes} debris=${s.divers_debris_count} bodies=${s.divers_total_bodies} active=${s.divers_active_bodies} max_spd=${fmt_fixed(s.divers_max_speed, 1)} avg_step_ms=${fmt_fixed(d_avg_ms, 3)} ticks_s=${fmt_fixed(d_ticks_s, 1)} eta=${fmt_fixed(s.divers_water_peak_eta.to_f64(), 3)} contained=${d_contained})\n")
 
     // 13. Parachute Cluster (3 massive 9x9 canopies = 243 verts + 5,000 kg multi-part craft, 300 frames = 5.0 s)
     s.load_scene(.ParachuteCluster)

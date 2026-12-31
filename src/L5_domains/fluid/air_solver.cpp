@@ -569,14 +569,16 @@ uint32_t AirSolver::wake_bodies_in_wind(matter::BodyStore &bodies, const geom::S
 			if (air.density <= 0.0f || wind_sq <= 1.0e-4f) continue;
 			float area = 0.0f, char_rad = 0.0f;
 			estimate_shape_drag_geometry(shapes, body_shapes[slot], rotations[slot].inv_rotate(math::SimdDVec3(air.wind_velocity / std::sqrt(wind_sq))).to_vec3f(), area, char_rad, 0u);
-			if (0.5f * air.density * wind_sq * area * m_default_drag_cd > thresh && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+			const float f_drag = 0.5f * air.density * wind_sq * area * m_default_drag_cd;
+			if (f_drag > thresh && f_drag * inv_masses[slot] > 1.5f && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
 		}
 	}
 	for (const AeroSurface &surf : m_aero_surfaces) {
 		const uint32_t slot = surf.body_slot;
 		if (slot >= n || surf.area <= 0.0f || active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
 		const AirSample air = sample_air(positions[slot]);
-		if (air.density > 0.0f && 0.5f * air.density * air.wind_velocity.length_sq() * surf.area * std::max(surf.cd0, 0.2f) > thresh && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+		const float f_aero = 0.5f * air.density * air.wind_velocity.length_sq() * surf.area * std::max(surf.cd0, 0.2f);
+		if (air.density > 0.0f && f_aero > thresh && f_aero * inv_masses[slot] > 1.5f && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
 	}
 	return woken;
 }

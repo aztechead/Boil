@@ -395,30 +395,28 @@ void WaterSolver::reset() noexcept {
 
 void WaterSolver::step_shallow_water(float dt) noexcept {
 	if (!m_initialized || !std::isfinite(dt) || dt <= 0.0f || m_sw_nx < 2u || m_sw_nz < 2u) return;
-	const float h0 = m_desc.rest_depth, dx = m_sw_dx, inv_dx = 1.0f / dx;
-	const float dt_cfl = 0.45f * dx / std::max(std::sqrt(m_desc.gravity * h0), 1.0e-3f), ratio = dt / dt_cfl;
+	const float h0 = m_desc.rest_depth, dx = m_sw_dx, inv_dx = 1.0f / dx, c_wave = std::max(std::sqrt(m_desc.gravity * h0), 1.0e-3f);
+	const float dt_cfl = 0.45f * dx / c_wave, ratio = dt / dt_cfl;
 	const uint32_t substeps = (std::isfinite(ratio) && ratio >= 1.0f) ? static_cast<uint32_t>(std::min(std::ceil(ratio), 16.0f)) : 1u;
 	const float sub_dt = dt / static_cast<float>(substeps), g_k = m_desc.gravity * sub_dt * inv_dx, h_k = h0 * sub_dt * inv_dx;
-	const float v_damp = std::exp(-std::max(0.0f, m_desc.viscosity) * sub_dt), e_damp = std::exp(-std::max(0.0f, m_desc.viscosity * 0.25f) * sub_dt), eta_max = 0.85f * h0;
+	const float eff_visc = std::max(0.12f, m_desc.viscosity), v_max = 0.45f * c_wave;
+	const float v_damp = std::exp(-eff_visc * sub_dt), e_damp = std::exp(-eff_visc * 0.35f * sub_dt), eta_max = 0.85f * h0;
 	const uint32_t nx = m_sw_nx, nz = m_sw_nz, vxs = nx + 1u;
 	float *eta = m_eta.data(), *vx = m_vx.data(), *vz = m_vz.data();
+	auto sponge = [&](uint32_t x, uint32_t z) noexcept -> float { const uint32_t bd = std::min({x, nx - 1u - x, z, nz - 1u - z}); return (bd < 3u) ? (0.92f + 0.025f * static_cast<float>(bd)) : 1.0f; };
 	for (uint32_t s = 0u; s < substeps; ++s) {
 		for (uint32_t z = 0u; z < nz; ++z) {
 			const uint32_t re = z * nx, rv = z * vxs; vx[rv] = vx[rv + nx] = 0.0f;
-			for (uint32_t x = 1u; x < nx; ++x) vx[rv + x] = (vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp;
+			for (uint32_t x = 1u; x < nx; ++x) vx[rv + x] = std::clamp((vx[rv + x] - g_k * (eta[re + x] - eta[re + x - 1u])) * v_damp * sponge(x, z), -v_max, v_max);
 		}
 		for (uint32_t x = 0u; x < nx; ++x) vz[x] = vz[nz * nx + x] = 0.0f;
 		for (uint32_t z = 1u; z < nz; ++z)
-			for (uint32_t x = 0u; x < nx; ++x) { const uint32_t i = z * nx + x; vz[i] = (vz[i] - g_k * (eta[i] - eta[i - nx])) * v_damp; }
-		for (uint32_t z = 0u; z < nz; ++z) {
-			const bool spz = (z < 3u || z + 3u >= nz);
+			for (uint32_t x = 0u; x < nx; ++x) { const uint32_t i = z * nx + x; vz[i] = std::clamp((vz[i] - g_k * (eta[i] - eta[i - nx])) * v_damp * sponge(x, z), -v_max, v_max); }
+		for (uint32_t z = 0u; z < nz; ++z)
 			for (uint32_t x = 0u; x < nx; ++x) {
 				const uint32_t i = z * nx + x, rv = z * vxs + x;
-				float hn = (eta[i] - h_k * ((vx[rv + 1u] - vx[rv]) + (vz[i + nx] - vz[i]))) * e_damp;
-				if (spz || x < 3u || x + 3u >= nx) hn *= 0.985f;
-				eta[i] = std::clamp(hn, -eta_max, eta_max);
+				eta[i] = std::clamp((eta[i] - h_k * ((vx[rv + 1u] - vx[rv]) + (vz[i + nx] - vz[i]))) * e_damp * sponge(x, z), -eta_max, eta_max);
 			}
-		}
 	}
 }
 
@@ -432,17 +430,33 @@ void WaterSolver::inject_body_displacement(const matter::SpacePos &world_p, cons
 	const int32_t x1 = std::min(static_cast<int32_t>(m_sw_nx) - 2, static_cast<int32_t>(std::ceil((lx + 2.2f * r_eff - m_sw_origin_x) / m_sw_dx)));
 	const int32_t z0 = std::max(1, static_cast<int32_t>(std::floor((lz - 2.2f * r_eff - m_sw_origin_z) / m_sw_dx)));
 	const int32_t z1 = std::min(static_cast<int32_t>(m_sw_nz) - 2, static_cast<int32_t>(std::ceil((lz + 2.2f * r_eff - m_sw_origin_z) / m_sw_dx)));
-	const float eta_max = 0.85f * m_desc.rest_depth, bow_amp = strength * 0.25f * std::min(h_spd, 12.0f), splash_amp = strength * 0.15f * std::clamp(-vy, -8.0f, 8.0f);
+	if (x0 > x1 || z0 > z1) return;
+	const float eta_max = 0.85f * m_desc.rest_depth, v_max = 0.45f * std::max(std::sqrt(m_desc.gravity * m_desc.rest_depth), 1.0e-3f);
+	const float bow_amp = strength * 0.25f * std::min(h_spd, 12.0f), splash_amp = strength * 0.14f * std::clamp(-vy, -8.0f, 8.0f);
+	float sum_d = 0.0f, sum_w = 0.0f;
 	for (int32_t z = z0; z <= z1; ++z) {
 		const float dz = m_sw_origin_z + (static_cast<float>(z) + 0.5f) * m_sw_dx - lz;
 		for (int32_t x = x0; x <= x1; ++x) {
 			const float dx = m_sw_origin_x + (static_cast<float>(x) + 0.5f) * m_sw_dx - lx, r2 = dx * dx + dz * dz;
 			if (r2 > 4.84f * r_eff * r_eff) continue;
-			const float w = fast_exp_neg(r2 * inv_r2), proj = (dx * dir_x + dz * dir_z) * inv_r, rad = strength * 0.18f * std::max(0.0f, -vy) * inv_r * w;
-			const uint32_t idx = static_cast<uint32_t>(z) * m_sw_nx + static_cast<uint32_t>(x);
-			m_eta[idx] = std::clamp(m_eta[idx] + (bow_amp * proj + splash_amp * (1.0f - 0.5f * r2 * inv_r2)) * w, -eta_max, eta_max);
-			m_vx[static_cast<uint32_t>(z) * (m_sw_nx + 1u) + static_cast<uint32_t>(x)] += strength * 0.35f * vhx * w + rad * dx;
-			m_vz[idx] += strength * 0.35f * vhz * w + rad * dz;
+			const float u = r2 * inv_r2, w = fast_exp_neg(u), proj = (dx * dir_x + dz * dir_z) * inv_r;
+			sum_d += (bow_amp * proj + splash_amp * (u - 1.0f)) * w; sum_w += w;
+		}
+	}
+	if (sum_w <= 1.0e-6f) return;
+	const float c_shift = sum_d / sum_w;
+	const uint32_t vxs = m_sw_nx + 1u;
+	for (int32_t z = z0; z <= z1; ++z) {
+		const float dz = m_sw_origin_z + (static_cast<float>(z) + 0.5f) * m_sw_dx - lz;
+		for (int32_t x = x0; x <= x1; ++x) {
+			const float dx = m_sw_origin_x + (static_cast<float>(x) + 0.5f) * m_sw_dx - lx, r2 = dx * dx + dz * dz;
+			if (r2 > 4.84f * r_eff * r_eff) continue;
+			const float u = r2 * inv_r2, w = fast_exp_neg(u), proj = (dx * dir_x + dz * dir_z) * inv_r, rad = strength * 0.16f * std::max(0.0f, -vy) * inv_r * w;
+			const uint32_t ux = static_cast<uint32_t>(x), uz = static_cast<uint32_t>(z), idx = uz * m_sw_nx + ux, ivx = uz * vxs + ux;
+			m_eta[idx] = std::clamp(m_eta[idx] + (bow_amp * proj + splash_amp * (u - 1.0f) - c_shift) * w, -eta_max, eta_max);
+			const float dvx = 0.5f * (strength * 0.35f * vhx * w + rad * dx), dvz = 0.5f * (strength * 0.35f * vhz * w + rad * dz);
+			m_vx[ivx] = std::clamp(m_vx[ivx] + dvx, -v_max, v_max); m_vx[ivx + 1u] = std::clamp(m_vx[ivx + 1u] + dvx, -v_max, v_max);
+			m_vz[idx] = std::clamp(m_vz[idx] + dvz, -v_max, v_max); m_vz[idx + m_sw_nx] = std::clamp(m_vz[idx + m_sw_nx] + dvz, -v_max, v_max);
 		}
 	}
 }
@@ -666,10 +680,12 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 		float ec = 0.0f, dxc = 0.0f, dzc = 0.0f, wxc = 0.0f, wzc = 0.0f;
 		if (frac > 0.0f) sample_surface_and_grad(cob_geom.x(), cob_geom.z(), ec, dxc, dzc, wxc, wzc);
 		const SimdVec3 v_water = (frac > 0.0f) ? combine_water_vel(wxc, wzc, sample_3d_vel_pressure(cob_geom.x(), cob_geom.y(), cob_geom.z(), nullptr)) : SimdVec3::zero();
-		if (frac > 0.0f && bv.length_sq() > 1.0e-6f) {
-			const float hull_r = std::max(sub.radius_eff, 0.5f * m_sw_dx), inj = std::clamp(dt * 3.0f * (0.25f + 0.75f * frac), 0.0f, 0.35f);
-			inject_body_displacement(pos_col[slot], bv, hull_r, inj);
-			if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && bv.length_sq() > 1.0e-2f) inject_3d_world_nudge(lpd, bv, hull_r, inj * 0.5f);
+		const SimdVec3 v_rel_cm = bv - v_water;
+		if (frac > 0.0f && v_rel_cm.length_sq() > 1.0e-4f) {
+			const float area_scale = std::clamp((sub.radius_eff * sub.radius_eff) / std::max(m_sw_dx * m_sw_dx, 1.0e-4f), 0.015f, 1.0f);
+			const float hull_r = std::max(sub.radius_eff, 0.5f * m_sw_dx), inj = std::clamp(dt * 3.0f * (0.25f + 0.75f * frac) * area_scale, 0.0f, 0.35f);
+			inject_body_displacement(pos_col[slot], v_rel_cm, hull_r, inj);
+			if (m_gpu_ready && m_last_stats.used_3d_gpu && m_active_3d_x != 0u && v_rel_cm.length_sq() > 1.0e-2f) inject_3d_world_nudge(lpd, v_rel_cm, hull_r, inj * 0.5f);
 		}
 		if (mt != dyn_tag) continue;
 		const SimdVec3 v_rel = (bv + SimdVec3::cross(bw, r_cb)) - v_water; const float v_len = v_rel.length();

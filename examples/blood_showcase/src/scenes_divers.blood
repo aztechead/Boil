@@ -118,6 +118,13 @@ pub fn ShowcaseState.setup_divers_stress(mut s: ShowcaseState) needs { BoilC } {
     s.divers_terrain_rev_init = s.world.terrain_revision(s.terrain)
     s.divers_terrain_rev_cur = s.divers_terrain_rev_init
 
+    // 1b. Static perimeter containment walls (y in [-20, +150]) + solid bedrock slab so zero debris ever escapes!
+    let _ = s.world.create_box(vec3f(3.0, 85.0, 38.0), BoilWorldPos.local(-143.0, 65.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(3.0, 85.0, 38.0), BoilWorldPos.local(147.0, 65.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(150.0, 85.0, 3.0), BoilWorldPos.local(2.0, 65.0, -34.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(150.0, 85.0, 3.0), BoilWorldPos.local(2.0, 65.0, 34.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(150.0, 3.0, 38.0), BoilWorldPos.local(2.0, -18.5, 0.0), 0.0, .Static, 0.0, 0.0)
+
     // 2. Open ocean water basin covering x in [+32, +144] m, z in [-32, +32] m, surface_y = 0 m
     let use_water_gpu = s.enable_metal_gpu && s.profile != .BatterySaver && s.profile != .CpuOnly
     s.water_gpu_active = use_water_gpu
@@ -203,7 +210,7 @@ pub fn ShowcaseState.spawn_one_diver(mut s: ShowcaseState, low_alt_wave: bool) n
     let over_sea = (idx % 3u32) == 2u32
     let r_aim = divers_rng_u01(mut s)
     let aim_x = if over_sea {
-        44.0 + r_aim * 80.0
+        44.0 + r_aim * 76.0
     } else {
         -112.0 + r_aim * 134.0
     }
@@ -229,9 +236,11 @@ pub fn ShowcaseState.spawn_one_diver(mut s: ShowcaseState, low_alt_wave: bool) n
 
     let side_sign = if (idx % 2u32) == 0u32 { -1.0 } else { 1.0 }
     let horiz = alt / (std.f64.sin(angle_rad) / std.f64.cos(angle_rad))
-    let sx = aim_x + side_sign * horiz * 0.65
+    let sx_raw = aim_x + side_sign * horiz * 0.65
+    let sx = if sx_raw < -134.0 { -134.0 } else if sx_raw > 136.0 { 136.0 } else { sx_raw }
     let sy = aim_y + alt
-    let sz = aim_z + (divers_rng_u01(mut s) - 0.5) * 4.0
+    let sz_raw = aim_z + (divers_rng_u01(mut s) - 0.5) * 4.0
+    let sz = if sz_raw < -22.0 { -22.0 } else if sz_raw > 22.0 { 22.0 } else { sz_raw }
 
     let dx = aim_x - sx
     let dy = aim_y - sy
@@ -330,10 +339,12 @@ fn ShowcaseState.shatter_diver(
         let u3 = divers_rng_u01(mut s)
         let ang = u0 * TWO_PI_F.to_f64()
         let ring_r = if is_water { 0.8 + u1 * 3.8 } else { 0.6 + u1 * 4.8 }
-        let px = wx + std.f64.cos(ang) * ring_r
-        let pz = wz + std.f64.sin(ang) * ring_r * 0.75
+        let px_raw = wx + std.f64.cos(ang) * ring_r
+        let px = if px_raw < -137.0 { -137.0 } else if px_raw > 140.0 { 140.0 } else { px_raw }
+        let pz_raw = wz + std.f64.sin(ang) * ring_r * 0.75
+        let pz = if pz_raw < -27.0 { -27.0 } else if pz_raw > 27.0 { 27.0 } else { pz_raw }
         let py = if is_water {
-            0.8 + u2 * 3.0
+            0.6 + u2 * 2.2
         } else {
             let gh = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(px, 0.0, pz))
             let base_y = if gh > wy { gh } else { wy }
@@ -344,16 +355,16 @@ fn ShowcaseState.shatter_diver(
         d.position = BoilWorldPos.local(px, py, pz)
         d.rotation = quat_from_axis_angle_d(u1 - 0.5, u2 - 0.5, u3 - 0.5 + 0.1, u0 * TWO_PI_F.to_f64())
         if is_water {
-            // Mix buoyant hull panels (density ~440 kg/m^3 -> bob on waves!) & heavy sinking chunks (density ~2400 kg/m^3)
+            // Mix buoyant hull panels (density ~305 kg/m^3 -> bob on waves!) & heavy sinking chunks (density ~2300 kg/m^3)
             let is_buoyant = (i % 2u32) == 0u32
             d.shape = if is_buoyant { s.divers_sh_dfloat } else { s.divers_sh_dsph }
-            d.mass = if is_buoyant { 320.0 } else { 420.0 }
-            d.linear_damping = 0.25
-            d.angular_damping = 0.28
+            d.mass = if is_buoyant { 260.0 } else { 380.0 }
+            d.linear_damping = 0.35
+            d.angular_damping = 0.40
             d.linear_velocity = vec3d(
-                vx * 0.08 + std.f64.cos(ang) * (4.0 + u3 * 14.0),
-                -18.0 - u2 * 24.0,
-                std.f64.sin(ang) * (4.0 + u1 * 10.0),
+                vx * 0.05 + std.f64.cos(ang) * (3.0 + u3 * 10.0),
+                -6.0 - u2 * 12.0,
+                std.f64.sin(ang) * (3.0 + u1 * 8.0),
             )
             kinds.push(if is_buoyant { BodyVisualKind.DiverDebrisFloat } else { BodyVisualKind.DiverDebrisSph })
             hws.push(if is_buoyant { 0.68 } else { 0.34 })
@@ -362,14 +373,14 @@ fn ShowcaseState.shatter_diver(
             let slot = i % 3u32
             d.shape = match slot { 0u32 => s.divers_sh_dbox, 1u32 => s.divers_sh_dcap, _ => s.divers_sh_dsph }
             d.mass = match slot { 0u32 => 26.0, 1u32 => 22.0, _ => 18.0 }
-            d.linear_damping = 0.06
-            d.angular_damping = 0.08
+            d.linear_damping = 0.10
+            d.angular_damping = 0.14
             // Radial crater ejecta burst!
-            let kick = 6.0 + u3 * 24.0
+            let kick = 6.0 + u3 * 20.0
             d.linear_velocity = vec3d(
-                vx * 0.06 + std.f64.cos(ang) * kick,
-                9.0 + u2 * 22.0 + std.f64.abs(vy) * 0.04,
-                std.f64.sin(ang) * kick * 0.55,
+                vx * 0.05 + std.f64.cos(ang) * kick,
+                8.0 + u2 * 18.0 + std.f64.abs(vy) * 0.03,
+                std.f64.sin(ang) * kick * 0.50,
             )
             kinds.push(match slot { 0u32 => BodyVisualKind.DiverDebrisBox, 1u32 => BodyVisualKind.DiverDebrisCap, _ => BodyVisualKind.DiverDebrisSph })
             hws.push(match slot { 0u32 => 0.55, 1u32 => 0.22, _ => 0.34 })
@@ -567,10 +578,10 @@ pub fn ShowcaseState.sample_divers_terrain(mut s: ShowcaseState) needs { BoilC }
 pub fn ShowcaseState.sample_divers_water(mut s: ShowcaseState) needs { BoilC } {
     s.divers_water_surface.clear()
     if !BoilHandle.is_valid(s.water) { return }
-    let peak = s.divers_water_peak_eta
+    let live_peak: f32 = 0.0
     let span = DIVERS_WATER_DX.to_f64() * DIVERS_WATER_CELL.to_f64()
-    let x_start = DIVERS_WATER_OX - span * 0.5 + 1.0
-    let x_step = (span - 2.0) / 55.0
+    let x_start = DIVERS_WATER_OX - span * 0.5
+    let x_step = span / 55.0
     let i: i64 = 0i64
     while i < 56i64 {
         let wx = x_start + i.to_f64() * x_step
@@ -578,10 +589,10 @@ pub fn ShowcaseState.sample_divers_water(mut s: ShowcaseState) needs { BoilC } {
         let ey = smp.surface_y
         s.divers_water_surface.push(ey)
         let ae = std.f32.abs(ey)
-        if ae > peak { peak = ae }
+        if ae > live_peak { live_peak = ae }
         i = i + 1i64
     }
-    s.divers_water_peak_eta = peak
+    s.divers_water_peak_eta = live_peak
 }
 
 pub fn ShowcaseState.sync_divers_visuals(mut s: ShowcaseState) needs { BoilC } {

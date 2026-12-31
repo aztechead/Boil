@@ -593,9 +593,9 @@ test "divers_stress_emulation_proof" {
         assert s.divers_terrain_profile.len() == DIVERS_TERRAIN_W.to_u64()
         assert s.divers_water_surface.len() == 56u64
 
-        // Step 240 exact ticks at 120 Hz (2.0 s simulated time).
+        // Step 360 exact ticks at 120 Hz (3.0 s simulated time — multiple headland craters & ocean splashes).
         let t: u64 = 0u64
-        while t < 240u64 {
+        while t < 360u64 {
             s.step_divers_tick()
             assert s.stress_finite_ok
             t = t + 1u64
@@ -620,18 +620,27 @@ test "divers_stress_emulation_proof" {
         }
         assert max_dent > 0.1
 
-        // Verify all sampled ocean wave heights are finite.
+        // Verify all sampled ocean wave heights are finite and physically bounded (never pinned at 6.80 m clamp!).
+        assert s.divers_water_peak_eta < 3.5
         let wi: u64 = 0u64
         while wi < s.divers_water_surface.len() {
-            assert std.f32.is_finite(s.divers_water_surface[wi])
+            let e = s.divers_water_surface[wi]
+            assert std.f32.is_finite(e) && std.f32.abs(e) < 3.5
             wi = wi + 1u64
         }
+        assert std.f32.abs(s.divers_water_surface[55u64]) < 2.5
 
-        // Verify every live debris shard pose is finite.
+        // Verify every live debris shard pose is finite AND strictly contained inside the basin walls + bedrock!
         let bi: u64 = 0u64
         while bi < s.bodies.len() {
             let p = s.world.pose(s.bodies[bi].handle)
             assert is_finite_pose(p)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            assert bx >= -142.0 && bx <= 146.0
+            assert bz >= -33.0 && bz <= 33.0
+            assert by >= -16.5
             bi = bi + 1u64
         }
 
@@ -642,6 +651,42 @@ test "divers_stress_emulation_proof" {
         let prof0 = s.profile
         s.cycle_power_profile()
         assert s.profile != prof0
+    }
+}
+
+test "divers_stress_full_endurance_containment_and_water_stability" {
+    provide { BoilC } {
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        let max_eta_seen: f32 = 0.0
+        let max_right_eta: f32 = 0.0
+        let t: u64 = 0u64
+        while t < 1200u64 {
+            s.step_divers_tick()
+            assert s.stress_finite_ok
+            if s.divers_water_peak_eta > max_eta_seen { max_eta_seen = s.divers_water_peak_eta }
+            if s.divers_water_surface.len() == 56u64 {
+                let re = std.f32.abs(s.divers_water_surface[55u64])
+                if re > max_right_eta { max_right_eta = re }
+            }
+            t = t + 1u64
+        }
+        assert s.divers_debris_count >= 2500u32
+        assert s.divers_splashes >= 10u32
+        assert max_eta_seen > 0.05 && max_eta_seen < 3.5
+        assert max_right_eta < 2.5
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            assert is_finite_pose(p)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            assert bx >= -142.0 && bx <= 146.0
+            assert bz >= -33.0 && bz <= 33.0
+            assert by >= -16.5
+            bi = bi + 1u64
+        }
     }
 }
 

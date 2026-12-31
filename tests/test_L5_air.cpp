@@ -425,4 +425,38 @@ TEST_SUITE("L5_AirAerodynamics") {
 		solver.shutdown();
 		MetalRuntime::destroy(rt);
 	}
+
+	TEST_CASE("GentleBreezeDoesNotWakeHeavySleepingBodiesWhileStrongWindWakesLightBodies") {
+		AtmosphereDesc desc{};
+		desc.spherical = false;
+		desc.sea_level_density = 1.225;
+		desc.ambient_wind = SimdVec3(-4.5f, 0.0f, 0.0f);
+
+		AirSolver solver;
+		REQUIRE(solver.init(desc).ok());
+
+		ShapeStore shapes;
+		const auto box_h = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3(0.55f, 0.24f, 0.42f))).value();
+
+		BodyStore bodies;
+		BodyCreateDesc heavy{};
+		heavy.position = SpacePos::from_dvec3(SimdDVec3(0.0, 2.0, 0.0));
+		heavy.shape = box_h;
+		heavy.motion_type = MotionType::Dynamic;
+		heavy.mass = 26.0f;
+		heavy.inertia_diag = SimdVec3::splat(4.0f);
+		heavy.start_active = false;
+		const auto h_heavy = bodies.create(heavy).value();
+
+		BodyCreateDesc light = heavy;
+		light.position = SpacePos::from_dvec3(SimdDVec3(4.0, 2.0, 0.0));
+		light.mass = 0.5f;
+		const auto h_light = bodies.create(light).value();
+
+		// 4.5 m/s breeze (~3.2 N): 0.12 m/s^2 on 26 kg rock stays asleep, 6.4 m/s^2 on 0.5 kg debris wakes!
+		const uint32_t woken = solver.wake_bodies_in_wind(bodies, shapes);
+		CHECK(woken == 1u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_heavy)] == 0u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_light)] == 1u);
+	}
 }
