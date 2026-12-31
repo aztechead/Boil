@@ -89,8 +89,20 @@ set(BOIL_L1_SOURCES
 	src/L1_substrate/job_scheduler.cpp
 	src/L1_substrate/metal_runtime.mm
 )
-set(BOIL_L2_SOURCES "")
-set(BOIL_L3_SOURCES "")
+set(BOIL_L2_SOURCES
+	src/L2_geometry/primitives.cpp
+	src/L2_geometry/gjk_epa.cpp
+	src/L2_geometry/bvh4.cpp
+	src/L2_geometry/convex_hull.cpp
+	src/L2_geometry/triangle_mesh.cpp
+	src/L2_geometry/heightfield_tile.cpp
+	src/L2_geometry/sdf_volume.cpp
+)
+set(BOIL_L3_SOURCES
+	src/L3_matter/reference_frame.cpp
+	src/L3_matter/gravity_field.cpp
+	src/L3_matter/body_store.cpp
+)
 set(BOIL_L4_SOURCES "")
 set(BOIL_L5_DOMAINS_SOURCES "")
 set(BOIL_L5_ACTORS_SOURCES "")
@@ -159,6 +171,11 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L1_math.cpp
 		tests/test_L1_scheduler.cpp
 		tests/test_L1_metal.cpp
+		tests/test_L2_primitives_gjk.cpp
+		tests/test_L2_mesh_hull.cpp
+		tests/test_L2_terrain_sdf.cpp
+		tests/test_L3_space_frames.cpp
+		tests/test_L3_body_store.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
