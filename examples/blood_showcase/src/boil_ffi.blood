@@ -1120,6 +1120,21 @@ pub extern service BoilC {
         mut out_hit: BoilOverlapHit,
         mut out_found: bool,
     ) -> BoilStatus = "boil_query_closest_point"
+    fn world_set_relativity(
+        world: BoilWorld,
+        enabled: bool,
+        speed_of_light_mps: f64,
+    ) -> BoilStatus = "boil_world_set_relativity"
+    fn body_get_proper_time(
+        world: BoilWorld,
+        move body: BoilHandle,
+        mut out_proper_time_s: f64,
+    ) -> BoilStatus = "boil_body_get_proper_time"
+    fn world_get_gpu_status(
+        world: BoilWorld,
+        mut out_metal_ready: bool,
+        mut out_library_loaded: bool,
+    ) -> BoilStatus = "boil_world_get_gpu_status"
 }
 
 pub fn vec3f(x: f32, y: f32, z: f32) -> BoilVec3f { BoilVec3f { x, y, z } }
@@ -1228,7 +1243,9 @@ pub fn World.create_ex_at(
         BoilC.world_create(desc, mut raw)
     }
     if st == .Ok && raw != 0u64 {
-        (Option.Some(World { handle: BoilWorld.from_raw(raw) }), enable_gpu)
+        let w = World { handle: BoilWorld.from_raw(raw) }
+        let (metal_ok, lib_ok) = w.gpu_status()
+        (Option.Some(w), enable_gpu && metal_ok && lib_ok)
     } else if enable_gpu {
         // Clean CPU fallback if Metal is unavailable in a headless/virtualized host.
         desc.enable_metal_gpu = false
@@ -2027,4 +2044,26 @@ pub fn World.query_closest_point(
         let _ = BoilC.query_closest_point(w.handle, move probe, max_radius, move ignore_body, mut hit, mut found)
     }
     (hit, found)
+}
+
+pub fn World.set_relativity(w: World, enabled: bool, speed_of_light_mps: f64) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.world_set_relativity(w.handle, enabled, speed_of_light_mps)
+}
+
+pub fn World.body_proper_time(w: World, body: BoilHandle) -> f64 needs { BoilC } {
+    let tau = 0.0
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) {
+        let _ = BoilC.body_get_proper_time(w.handle, move body, mut tau)
+    }
+    tau
+}
+
+pub fn World.gpu_status(w: World) -> (bool, bool) needs { BoilC } {
+    let metal_ok = false
+    let lib_ok = false
+    if BoilWorld.is_valid(w.handle) {
+        let _ = BoilC.world_get_gpu_status(w.handle, mut metal_ok, mut lib_ok)
+    }
+    (metal_ok, lib_ok)
 }

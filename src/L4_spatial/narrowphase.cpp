@@ -20,7 +20,8 @@ uint32_t extract_supporting_face_raw(
 	uint32_t max_verts, math::SimdVec3 &out_normal) noexcept;
 
 void collide_convex_vs_nonconvex(
-	uint32_t slot_a, uint32_t slot_b, matter::SpacePos base_origin, MaterialId mat_a, MaterialId mat_b,
+	uint32_t slot_a, uint32_t slot_b, matter::SpacePos base_origin, math::SimdDVec3 b_rel_origin, math::DQuat b_rot,
+	MaterialId mat_a, MaterialId mat_b,
 	const geom::ShapeStore &shapes, const matter::MaterialTable &materials, const NarrowphaseConfig &cfg,
 	core::AlignedBuffer<ContactManifold> &out, const geom::ShapeRecord &rec_a, const math::SimdMat44 &tf_a_mat,
 	bool tf_a_is_rigid, const geom::ConvexPrimitive &baked_a, const math::SimdMat44 &baked_tf_a, bool has_baked_a,
@@ -58,7 +59,7 @@ constexpr float kContactSlopSat = 1.0e-6f;
 }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_primitive_kind(ShapeKind k) noexcept { return k >= ShapeKind::Sphere && k <= ShapeKind::Plane; }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_simple_fast_kind(ShapeKind k) noexcept { return k == ShapeKind::Sphere || k == ShapeKind::Box || k == ShapeKind::Capsule; }
-[[nodiscard]] BOIL_FORCE_INLINE bool is_non_convex_kind(ShapeKind k) noexcept { return k == ShapeKind::TriangleMesh || k == ShapeKind::HeightField || k == ShapeKind::SdfVolume; }
+[[nodiscard]] BOIL_FORCE_INLINE bool is_non_convex_kind(ShapeKind k) noexcept { return k == ShapeKind::TriangleMesh || k == ShapeKind::HeightField || k == ShapeKind::SdfVolume || k == ShapeKind::SphericalTerrain; }
 [[nodiscard]] BOIL_FORCE_INLINE bool is_unbounded_kind(ShapeKind k) noexcept { return k == ShapeKind::Plane || k == ShapeKind::SdfVolume; }
 [[nodiscard]] bool is_unbounded_shape(const ShapeStore &shapes, ShapeHandle h, int depth = 0) noexcept {
 	if (depth >= static_cast<int>(kMaxPathDepth)) return false;
@@ -244,12 +245,14 @@ void build_box_face_verts(
 struct PairCtx {
 	uint32_t slot_a = kInvalidIndex, slot_b = kInvalidIndex;
 	SpacePos base_origin = SpacePos::origin();
+	math::SimdDVec3 rel_a = math::SimdDVec3::zero(), rel_b = math::SimdDVec3::zero();
+	math::DQuat rot_a = math::DQuat::identity(), rot_b = math::DQuat::identity();
 	MaterialId mat_a = kDefaultMaterialId, mat_b = kDefaultMaterialId;
 	const ShapeStore *shapes = nullptr;
 	const matter::MaterialTable *materials = nullptr;
 	const NarrowphaseConfig *cfg = nullptr;
 	core::AlignedBuffer<ContactManifold> *out = nullptr;
-	[[nodiscard]] PairCtx swapped() const noexcept { return {slot_b, slot_a, base_origin, mat_b, mat_a, shapes, materials, cfg, out}; }
+	[[nodiscard]] PairCtx swapped() const noexcept { return {slot_b, slot_a, base_origin, rel_b, rel_a, rot_b, rot_a, mat_b, mat_a, shapes, materials, cfg, out}; }
 };
 
 struct ShapeTransform {
@@ -543,7 +546,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 		if (patch.count > 0u) emit_patch(ctx, a.path.encode(), b.path.encode(), patch, ctx.materials->combine(ctx.mat_a, ctx.mat_b));
 	} else if (is_convex_kind(ka) && ka != ShapeKind::Plane && is_non_convex_kind(kb)) {
 		np_detail::collide_convex_vs_nonconvex(
-			ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.mat_a, ctx.mat_b,
+			ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.rel_b, ctx.rot_b, ctx.mat_a, ctx.mat_b,
 			*ctx.shapes, *ctx.materials, *ctx.cfg, *ctx.out,
 			*a.record, a.tf.mat, a.tf.is_rigid, a.baked_prim, a.baked_tf, a.has_baked_prim,
 			a.world_bounds, a.path.encode(),
@@ -709,17 +712,21 @@ void Narrowphase::collide_pair(
 	const ShapeRecord *rec_a = shapes.find(sh_a), *rec_b = shapes.find(sh_b);
 	if (!rec_a || !rec_b || rec_a->kind == ShapeKind::Empty || rec_b->kind == ShapeKind::Empty) return;
 
-	// Anchor local FP32 math at pos_a via exact integer-cell SpacePos subtraction (NUM-11).
-	const SpacePos base_origin = bodies.positions()[pair.slot_a];
-	const math::SimdDVec3 rel_pos = bodies.positions()[pair.slot_b] - base_origin;
-	const SimdMat44 root_a = SimdMat44::from_rotation_translation(bodies.rotations()[pair.slot_a].to_quat_f32(), SimdVec3::zero());
-	const SimdMat44 root_b = SimdMat44::from_rotation_translation(bodies.rotations()[pair.slot_b].to_quat_f32(), rel_pos.to_vec3f());
+	// Anchor local FP32 math at the non-SphericalTerrain body so Earth-radius planets keep exact FP64 residuals (NUM-11).
+	const bool a_is_sph = (rec_a->kind == ShapeKind::SphericalTerrain && rec_b->kind != ShapeKind::SphericalTerrain);
+	const SpacePos base_origin = a_is_sph ? bodies.positions()[pair.slot_b] : bodies.positions()[pair.slot_a];
+	const math::SimdDVec3 rel_a = bodies.positions()[pair.slot_a] - base_origin;
+	const math::SimdDVec3 rel_b = bodies.positions()[pair.slot_b] - base_origin;
+	const math::DQuat q_a = bodies.rotations()[pair.slot_a], q_b = bodies.rotations()[pair.slot_b];
+	const SimdMat44 root_a = SimdMat44::from_rotation_translation(q_a.to_quat_f32(), rel_a.to_vec3f());
+	const SimdMat44 root_b = SimdMat44::from_rotation_translation(q_b.to_quat_f32(), rel_b.to_vec3f());
 	const LocalBounds bounds_a = compute_world_bounds(rec_a->local_bounds, root_a);
 	const LocalBounds bounds_b = compute_world_bounds(rec_b->local_bounds, root_b);
 	const bool unb_a = is_unbounded_shape(shapes, sh_a), unb_b = is_unbounded_shape(shapes, sh_b);
-	if (!unb_a && !unb_b && (!bounds_a.is_valid() || !bounds_b.is_valid() || !pad_bounds(bounds_a, m_config.contact_slop).overlaps(bounds_b))) return;
+	const bool sph_pair = (rec_a->kind == ShapeKind::SphericalTerrain || rec_b->kind == ShapeKind::SphericalTerrain);
+	if (!sph_pair && !unb_a && !unb_b && (!bounds_a.is_valid() || !bounds_b.is_valid() || !pad_bounds(bounds_a, m_config.contact_slop).overlaps(bounds_b))) return;
 
-	const PairCtx ctx{pair.slot_a, pair.slot_b, base_origin, bodies.materials()[pair.slot_a], bodies.materials()[pair.slot_b], &shapes, &materials, &m_config, &out_manifolds};
+	const PairCtx ctx{pair.slot_a, pair.slot_b, base_origin, rel_a, rel_b, q_a, q_b, bodies.materials()[pair.slot_a], bodies.materials()[pair.slot_b], &shapes, &materials, &m_config, &out_manifolds};
 
 	// Fast single-leaf dispatch bypassing the 71 KB LeafShape[64] composite stack frame.
 	if (!is_composite_kind(rec_a->kind) && !is_composite_kind(rec_b->kind)) {

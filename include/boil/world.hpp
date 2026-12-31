@@ -31,6 +31,8 @@ public:
 	void set_power_profile(PowerProfile profile) noexcept;
 	void set_gpu_render_active(bool active) noexcept;
 	void set_uniform_gravity(Vec3d gravity) noexcept;
+	[[nodiscard]] Result<void> set_relativity(bool enabled, double speed_of_light = units::kSpeedOfLight) noexcept;
+	void get_gpu_status(bool &out_metal_ready, bool &out_library_loaded) const noexcept;
 	[[nodiscard]] TelemetrySnapshot telemetry() const noexcept;
 	[[nodiscard]] uint64_t step_count() const noexcept;
 

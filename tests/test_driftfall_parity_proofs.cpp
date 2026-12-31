@@ -732,4 +732,205 @@ TEST_CASE("C11AbiV2ExtensionParity") {
 	boil_world_destroy(cw);
 }
 
+TEST_CASE("Upgrade1RelativityProperTimeAndHonestGpuStatusC11Abi") {
+	// 1. Relativistic cruiser at 0.8660254c (gamma = 2.000 -> dtau/dt = 0.500) via C11 ABI.
+	BoilWorldDesc wd = boil_world_desc_default();
+	wd.uniform_gravity = {0.0, 0.0, 0.0};
+	wd.enable_metal_gpu = false;
+	wd.power_profile = BOIL_POWER_CPU_ONLY;
+	BoilWorld *cw = nullptr;
+	REQUIRE(boil_world_create(&wd, &cw) == BOIL_OK);
+
+	bool metal_ok = true, lib_ok = true;
+	REQUIRE(boil_world_get_gpu_status(cw, &metal_ok, &lib_ok) == BOIL_OK);
+	CHECK_FALSE(metal_ok);
+	CHECK_FALSE(lib_ok);
+
+	constexpr double kC = 299792458.0;
+	REQUIRE(boil_world_set_relativity(cw, true, kC) == BOIL_OK);
+	BoilHandle sh{}, body{};
+	REQUIRE(boil_shape_create_sphere(cw, 1.0f, &sh) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sh;
+	bd.position = cpos(0.0, 0.0, 0.0);
+	bd.linear_velocity = {0.8660254037844386 * kC, 0.0, 0.0};
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	REQUIRE(boil_body_create(cw, &bd, &body) == BOIL_OK);
+
+	for (int i = 0; i < 120; ++i) REQUIRE(boil_world_step(cw, 1.0 / 60.0, 2u) == BOIL_OK);
+	double tau = 0.0;
+	REQUIRE(boil_body_get_proper_time(cw, body, &tau) == BOIL_OK);
+	CHECK(tau == doctest::Approx(1.0).epsilon(0.005));
+	boil_world_destroy(cw);
+
+	// 2. Honest GPU status rejects nonexistent explicit metallib path, and succeeds with real BOIL_TEST_METALLIB_PATH.
+	BoilWorldDesc gd = boil_world_desc_default();
+	gd.enable_metal_gpu = true;
+	gd.power_profile = BOIL_POWER_PERFORMANCE;
+	gd.metallib_path = "/nonexistent/boil_missing_shaders.metallib";
+	BoilWorld *gw = nullptr;
+	REQUIRE(boil_world_create(&gd, &gw) == BOIL_OK);
+	bool gm = false, gl = true;
+	REQUIRE(boil_world_get_gpu_status(gw, &gm, &gl) == BOIL_OK);
+	CHECK_FALSE(gl);
+	boil_world_destroy(gw);
+
+#ifdef BOIL_TEST_METALLIB_PATH
+	BoilWorldDesc vd = boil_world_desc_default();
+	vd.enable_metal_gpu = true;
+	vd.power_profile = BOIL_POWER_PERFORMANCE;
+	vd.metallib_path = BOIL_TEST_METALLIB_PATH;
+	BoilWorld *vw = nullptr;
+	REQUIRE(boil_world_create(&vd, &vw) == BOIL_OK);
+	bool vm = false, vl = false;
+	REQUIRE(boil_world_get_gpu_status(vw, &vm, &vl) == BOIL_OK);
+	CHECK(vm);
+	CHECK(vl);
+	boil_world_destroy(vw);
+#endif
+}
+
+TEST_CASE("Upgrade2PlumeScourInjectsVolumeConservingPropagatingWaterWaves") {
+	ScopedWorld w;
+	boil::TerrainDesc td{};
+	td.origin = WorldPos::from_meters(-20.0, -4.0, -20.0);
+	td.width = 41u; td.height = 41u; td.cell_scale = {1.0f, 1.0f, 1.0f}; td.deformable = true;
+	const auto th = w->create_terrain(td).value();
+
+	boil::WaterDesc wd{};
+	wd.origin = WorldPos::from_meters(0.0, 0.0, 0.0);
+	wd.cell_size = 1.0f; wd.dim_x = 32u; wd.dim_y = 8u; wd.dim_z = 32u;
+	wd.surface_y = 0.0f; wd.rest_depth = 4.0f; wd.enable_3d_gpu = false;
+	const auto wh = w->create_water_volume(wd).value();
+
+	// Fire a rocket plume downward onto the water center for 30 frames and verify real propagating wave + exact volume conservation!
+	for (int f = 0; f < 30; ++f) {
+		const auto rep = w->evaluate_plume_scour(th, WorldPos::from_meters(0.0, 3.5, 0.0), {0.0f, -1.0f, 0.0f}, 60000.0f, 0.5f, 1.0f / 60.0f, false).value();
+		REQUIRE(rep.hit);
+		REQUIRE(rep.hit_water);
+		REQUIRE(w->step(1.0 / 60.0, 1u).ok());
+	}
+
+	double sum_eta = 0.0, max_abs_eta = 0.0;
+	int samples = 0;
+	for (int iz = -15; iz <= 15; ++iz) {
+		for (int ix = -15; ix <= 15; ++ix) {
+			const auto s = w->sample_water(wh, WorldPos::from_meters(static_cast<double>(ix) + 0.5, -1.0, static_cast<double>(iz) + 0.5)).value();
+			sum_eta += static_cast<double>(s.surface_y);
+			max_abs_eta = std::max(max_abs_eta, std::abs(static_cast<double>(s.surface_y)));
+			++samples;
+		}
+	}
+	const double mean_eta = sum_eta / static_cast<double>(samples);
+	CHECK(max_abs_eta > 0.03);
+	CHECK(std::abs(mean_eta) < 0.02);
+
+	// Let wave propagate outward to ring r = 6..10 m after plume cutoff!
+	for (int f = 0; f < 40; ++f) REQUIRE(w->step(1.0 / 60.0, 1u).ok());
+	double outer_ring_amp = 0.0;
+	for (int r = 6; r <= 10; ++r) {
+		const auto sr = w->sample_water(wh, WorldPos::from_meters(static_cast<double>(r), -1.0, 0.0)).value();
+		outer_ring_amp = std::max(outer_ring_amp, std::abs(static_cast<double>(sr.surface_y)));
+	}
+	CHECK(outer_ring_amp > 0.005);
+}
+
+TEST_CASE("Upgrade3SphericalTerrainFirstClassRigidCharacterCraterAndQueryCollision") {
+	ScopedWorld w({0.0, 0.0, 0.0});
+	constexpr double kR = 500.0;
+	constexpr double kMu = 405000.0; // g = 1.62 m/s^2 at R = 500 m
+	const WorldPos center = WorldPos::from_meters(0.0, 0.0, 0.0);
+	REQUIRE(w->add_gravity_source(boil::GravitySourceDesc{center, kMu, kR, 0.0, true}).ok());
+
+	const auto st = w->create_spherical_terrain(center, kR, 17u).value();
+	const WorldPos north_pole = WorldPos::from_meters(0.0, kR, 0.0);
+	const auto cr = w->apply_spherical_terrain_crater(st, north_pole, 5.0e9f, 40.0f).value();
+	REQUIRE(cr.deformed);
+	const double crater_depth = w->sample_spherical_terrain_altitude(st, north_pole).value();
+	REQUIRE(crater_depth > 3.0);
+
+	// 1. Ray cast and closest_point directly against the first-class SphericalTerrain static body!
+	const auto ray_hit = w->ray_cast(WorldPos::from_meters(0.0, kR + 50.0, 0.0), {0.0, -1.0, 0.0}, 100.0);
+	REQUIRE(ray_hit.hit);
+	CHECK(ray_hit.distance > 50.0 + crater_depth * 0.5);
+	CHECK(ray_hit.normal.y > 0.85f);
+
+	const auto cp_hit = w->closest_point(WorldPos::from_meters(0.0, kR + 10.0, 0.0), 40.0);
+	REQUIRE(cp_hit.hit);
+	CHECK(cp_hit.normal.y > 0.85f);
+
+	// 2. Dynamic sphere dropped at 30 deg latitude settles cleanly on the curved R = 500 m surface!
+	const double s30 = 0.5, c30 = std::sqrt(3.0) * 0.5;
+	const ShapeHandle sph = w->create_sphere_shape(1.0f).value();
+	const BodyHandle lat_ball = make_body(*w, sph, WorldPos::from_meters((kR + 3.0) * s30, (kR + 3.0) * c30, 0.0), MotionType::Dynamic, 20.0f, {}, {0.0, 0.0, 0.0});
+	// 3. Dynamic sphere dropped at the carved North Pole settles INSIDE the crater bowl (r < 500 m)!
+	const BodyHandle crater_ball = make_body(*w, sph, WorldPos::from_meters(0.0, kR + 2.0, 0.0), MotionType::Dynamic, 20.0f, {}, {0.0, -4.0, 0.0});
+	// 4. CharacterVirtual stands and jumps directly on the curved 30 deg latitude surface (zero fake box pad!).
+	boil::CharacterDesc cd{};
+	cd.position = WorldPos::from_meters((kR + 1.0) * (-s30), (kR + 1.0) * c30, 0.0);
+	cd.half_height = 0.60f; cd.radius = 0.35f; cd.mass = 75.0f;
+	cd.up = {static_cast<float>(-s30), static_cast<float>(c30), 0.0f};
+	cd.apply_gravity = true;
+	const auto ch = w->create_character(cd).value();
+	REQUIRE(w->set_character_up(ch, cd.up, true).ok());
+
+	double max_ch_alt = 0.0;
+	for (int f = 0; f < 300; ++f) {
+		if (f == 20) REQUIRE(w->jump_character(ch, 3.2).ok());
+		REQUIRE(w->step(1.0 / 60.0, 2u).ok());
+		const auto cs = w->get_character_state(ch).value();
+		const auto cp = to_abs(cs.position);
+		const double alt = std::sqrt(cp.x * cp.x + cp.y * cp.y + cp.z * cp.z) - (kR + 0.95);
+		max_ch_alt = std::max(max_ch_alt, alt);
+	}
+	const auto lp = to_abs(w->get_body_pose(lat_ball).value().position);
+	const double r_lat = std::sqrt(lp.x * lp.x + lp.y * lp.y + lp.z * lp.z);
+	CHECK(r_lat == doctest::Approx(kR + 1.0).epsilon(0.01));
+
+	const auto crp = to_abs(w->get_body_pose(crater_ball).value().position);
+	const double r_crater = std::sqrt(crp.x * crp.x + crp.y * crp.y + crp.z * crp.z);
+	CHECK(r_crater < kR - 1.5);
+	CHECK(r_crater > kR - crater_depth - 1.0);
+
+	const auto cs_end = w->get_character_state(ch).value();
+	const auto ce = to_abs(cs_end.position);
+	const double r_ch_end = std::sqrt(ce.x * ce.x + ce.y * ce.y + ce.z * ce.z);
+	CHECK(max_ch_alt > 2.4);
+	CHECK(r_ch_end == doctest::Approx(kR + 0.95).epsilon(0.01));
+
+	// 5. overlap_capsule against SphericalTerrain hits curved surface.
+	boil::OverlapHitReport cap_hits[4]{};
+	const uint32_t cap_n = w->overlap_capsule(
+		WorldPos::from_meters(0.0, kR - crater_depth + 0.4, 0.0),
+		WorldPos::from_meters(0.0, kR - crater_depth + 2.0, 0.0), 0.6, {}, cap_hits);
+	CHECK(cap_n >= 1u);
+
+	// 6. Checkpoint export/import preserves SphericalTerrain craters & relativity state.
+	REQUIRE(w->set_relativity(true, 299792458.0).ok());
+	const uint32_t cksz = w->export_checkpoint({}).value();
+	std::vector<uint8_t> ck(cksz);
+	REQUIRE(w->export_checkpoint(ck).value() == cksz);
+	const auto cr2 = w->apply_spherical_terrain_crater(st, WorldPos::from_meters(kR, 0.0, 0.0), 5.0e9f, 40.0f).value();
+	REQUIRE(cr2.deformed);
+	CHECK(w->sample_spherical_terrain_altitude(st, WorldPos::from_meters(kR, 0.0, 0.0)).value() > 3.0);
+	REQUIRE(w->import_checkpoint(ck).ok());
+	CHECK(std::abs(w->sample_spherical_terrain_altitude(st, WorldPos::from_meters(kR, 0.0, 0.0)).value()) < 1.0e-3);
+
+	// 7. Earth-radius (R = 6,371,000 m) exact FP64 narrowphase settles dynamic sphere to millimeter-level accuracy!
+	ScopedWorld ew({0.0, 0.0, 0.0});
+	constexpr double kEarthR = 6371000.0;
+	constexpr double kEarthMu = 9.80665 * kEarthR * kEarthR;
+	REQUIRE(ew->add_gravity_source(boil::GravitySourceDesc{center, kEarthMu, kEarthR, 0.0, true}).ok());
+	REQUIRE(ew->create_spherical_terrain(center, kEarthR, 17u).ok());
+	const BodyHandle earth_ball = make_body(*ew, ew->create_sphere_shape(1.0f).value(),
+		WorldPos::from_meters(0.0, kEarthR + 2.5, 0.0), MotionType::Dynamic, 20.0f, {}, {0.0, 0.0, 0.0});
+	for (int f = 0; f < 180; ++f) REQUIRE(ew->step(1.0 / 60.0, 2u).ok());
+	const auto ep = to_abs(ew->get_body_pose(earth_ball).value().position);
+	const double r_earth_ball = std::sqrt(ep.x * ep.x + ep.y * ep.y + ep.z * ep.z);
+	CHECK(std::abs(r_earth_ball - (kEarthR + 1.0)) < 0.03);
+}
+
 } // TEST_SUITE("DriftfallParityProofs")

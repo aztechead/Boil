@@ -115,6 +115,14 @@ public:
 		float radius,
 		float strength = 1.0f) noexcept;
 
+	/// Injects a zero-mean volume-conserving radial surface depression and outward wave momentum
+	/// driven by directed exhaust/jet impingement pressure (e.g., hovering lander rocket plume).
+	void inject_surface_pressure(
+		const matter::SpacePos &world_p,
+		float radius_m,
+		float pressure_pa,
+		float dt) noexcept;
+
 	/// Tier 2: Runs one batched Metal 4 FP16 Eulerian step (advect -> divergence -> Jacobi -> project)
 	/// capped to budget.fluid_grid_max_dim. Dim == 0 gracefully skips GPU work (0 dispatches).
 	[[nodiscard]] Result<void> step_3d_gpu(

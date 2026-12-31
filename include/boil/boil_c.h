@@ -678,6 +678,11 @@ BoilStatus boil_query_closest_point(
 	const BoilWorld *world, BoilWorldPos probe, double max_radius, BoilHandle ignore_body,
 	BoilOverlapHit *out_hit, bool *out_found);
 
+/* Relativity & Metal GPU Status */
+BOIL_C_API BoilStatus boil_world_set_relativity(BoilWorld *world, bool enabled, double speed_of_light_mps);
+BOIL_C_API BoilStatus boil_body_get_proper_time(const BoilWorld *world, BoilHandle body, double *out_proper_time_s);
+BOIL_C_API BoilStatus boil_world_get_gpu_status(const BoilWorld *world, bool *out_metal_ready, bool *out_library_loaded);
+
 #ifdef __cplusplus
 }
 #endif

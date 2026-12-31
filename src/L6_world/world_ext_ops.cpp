@@ -26,6 +26,9 @@ inline constexpr double kMaxExtPhysicalMag = 1.0e100;
 	for (const TerrainEntry &te : core.terrains.dense_span()) {
 		if (te.body == h || te.sdf_body == h) return true;
 	}
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
+		if (se.body == h) return true;
+	}
 	return false;
 }
 
@@ -274,6 +277,12 @@ Result<void> core_set_body_motion_type(
 Result<void> core_set_body_shape(WorldCore &core, BodyHandle body, ShapeHandle shape) noexcept {
 	const uint32_t slot = core.bodies.slot_of(body);
 	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	for (const TerrainEntry &te : core.terrains.dense_span()) {
+		if (te.body == body || te.sdf_body == body) return ErrorCode::InvalidState;
+	}
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
+		if (se.body == body) return ErrorCode::InvalidState;
+	}
 	if (shape.is_valid() && !core.shapes.is_alive(shape)) return ErrorCode::InvalidHandle;
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, slot);
 	if (!core.bodies.set_shape(body, shape)) return ErrorCode::InvalidHandle;

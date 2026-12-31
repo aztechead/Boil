@@ -88,6 +88,7 @@ pub fn ShowcaseState.setup_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC 
     s.eva_tether_max_dist = 0.0
     s.eva_moon_terrain = BoilHandle.invalid()
     s.eva_moon_ch = BoilHandle.invalid()
+    s.eva_moon_probe = BoilHandle.invalid()
     s.eva_moon_alt0 = 0.0
     s.eva_moon_alt_crater = 0.0
     s.eva_moon_jump_cur = 0.0
@@ -316,15 +317,11 @@ pub fn ShowcaseState.setup_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC 
             s.eva_moon_alt_crater = s.aux_world.spherical_terrain_sample_altitude(s.eva_moon_terrain, north_pole)
         }
 
-        // Tilted 30 deg latitude lunar pad + radial-up jumping astronaut
-        let pad_pos = BoilWorldPos.local(EVA_MOON_CX + (EVA_MOON_R - 0.5) * EVA_SIN30, (EVA_MOON_R - 0.5) * EVA_COS30, 0.0)
-        let pad_rot = quat_from_axis_angle_d(0.0, 0.0, 1.0, -0.5235987756)
-        let _ = s.aux_world.create_box_rot(vec3f(12.0, 0.5, 12.0), pad_pos, pad_rot, 0.0, .Static, 0.0, 0.0, 0u32)
-
+        // Character stands & jumps DIRECTLY on the real curved 3D SphericalHeightField Moon terrain (zero fake box pad!)
         let moon_ch_desc = BoilC.character_desc_default()
         moon_ch_desc.position = BoilWorldPos.local(
-            EVA_MOON_CX + (EVA_MOON_R + 0.96) * EVA_SIN30,
-            (EVA_MOON_R + 0.96) * EVA_COS30,
+            EVA_MOON_CX + (EVA_MOON_R + 0.97) * EVA_SIN30,
+            (EVA_MOON_R + 0.97) * EVA_COS30,
             0.0,
         )
         moon_ch_desc.half_height = 0.60
@@ -336,6 +333,16 @@ pub fn ShowcaseState.setup_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC 
         if BoilHandle.is_valid(s.eva_moon_ch) {
             let _ = s.aux_world.character_set_up(s.eva_moon_ch, vec3f(EVA_SIN30.to_f32(), EVA_COS30.to_f32(), 0.0), true)
         }
+        // Dynamic rigid probe dropped straight into the carved North Pole crater to prove rigid-vs-SphericalTerrain!
+        s.eva_moon_probe = s.aux_world.create_sphere(
+            1.2,
+            BoilWorldPos.local(EVA_MOON_CX, EVA_MOON_R + 2.0, 0.0),
+            vec3d(0.0, -3.5, 0.0),
+            80.0,
+            .Dynamic,
+            .Discrete,
+        )
+        s.eva_moon_probe_r = EVA_MOON_R + 2.0
     }
 
     s.sync_orbital_eva_dock()
@@ -497,6 +504,16 @@ pub fn ShowcaseState.sync_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC }
             if h_pad > s.eva_moon_jump_peak {
                 s.eva_moon_jump_peak = h_pad
             }
+        }
+    }
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_moon_probe) {
+        let pp = s.aux_world.pose(s.eva_moon_probe)
+        let pdx = world_pos_x(pp.position) - EVA_MOON_CX
+        let pdy = world_pos_y(pp.position)
+        let pdz = world_pos_z(pp.position)
+        let pr = std.f64.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
+        if std.f64.is_finite(pr) {
+            s.eva_moon_probe_r = pr
         }
     }
 }
@@ -726,20 +743,24 @@ fn draw_eva_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut 
     tri_ring(mut out, cx, cy, mr, 1.8, ui.Color.srgb(206u8, 218u8, 236u8, 0.8), 36i64)
     tri_line(mut out, cx - mr, cy, cx + mr, cy, 0.9, ui.Color.srgb(72u8, 82u8, 102u8, 0.45))
 
-    // Carved asteroid crater notch at North Pole (visual scale proportional to crater_depth)
+    // Carved asteroid crater notch at North Pole + live dynamic rigid lander probe resting inside crater!
     let notch_w = mr * 0.24
     let notch_d = std.f32.min(mr * 0.22, 6.0 + crater_depth.to_f32() * 1.4)
     let npy = cy - mr
     tri_solid(mut out, cx - notch_w, npy - 2.0, cx + notch_w, npy - 2.0, cx, npy + notch_d, ui.Color.srgb(18u8, 24u8, 36u8, 1.0))
     tri_line(mut out, cx - notch_w, npy - 2.0, cx, npy + notch_d, 2.0, ui.Color.srgb(255u8, 168u8, 72u8, 0.95))
     tri_line(mut out, cx, npy + notch_d, cx + notch_w, npy - 2.0, 2.0, ui.Color.srgb(255u8, 168u8, 72u8, 0.95))
+    let probe_alt_m = (s.eva_moon_probe_r - EVA_MOON_R).to_f32()
+    let probe_sy = npy - probe_alt_m * (notch_d / std.f32.max(crater_depth.to_f32(), 1.0))
+    tri_disc(mut out, cx, probe_sy, 4.5, ui.Color.srgb(255u8, 212u8, 84u8, 1.0), 12i64)
+    tri_ring(mut out, cx, probe_sy, 4.5, 1.4, ui.Color.srgb(255u8, 246u8, 198u8, 0.95), 12i64)
 
-    // Tilted 30 deg latitude lunar landing pad + radial jumper peak apex indicator
+    // 30 deg latitude curved spherical-terrain landing marker + radial jumper (NO fake flat box pad!)
     let dx = EVA_SIN30.to_f32()
     let dy = -EVA_COS30.to_f32()
     let px = cx + dx * mr
     let py = cy + dy * mr
-    tri_rot_box(mut out, px, py, 16.0, 3.0, -0.5235988, ui.Color.srgb(212u8, 188u8, 118u8, 1.0), ui.Color.srgb(255u8, 236u8, 168u8, 0.95))
+    tri_disc(mut out, px, py, 3.2, ui.Color.srgb(96u8, 238u8, 255u8, 0.95), 8i64)
 
     let jump_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_peak.to_f32() * 11.0)
     let cur_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_cur.to_f32() * 11.0)

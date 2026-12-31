@@ -13,6 +13,7 @@
 #include "L2_geometry/primitives.hpp"
 #include "L2_geometry/sdf_volume.hpp"
 #include "L2_geometry/shape_types.hpp"
+#include "L2_geometry/spherical_terrain.hpp"
 #include "L2_geometry/triangle_mesh.hpp"
 
 #include <cstdint>
@@ -124,6 +125,21 @@ public:
 		return m_records.insert(rec);
 	}
 
+	[[nodiscard]] Result<ShapeHandle> add_spherical_terrain(SphericalHeightField &&field) noexcept {
+		const uint32_t idx = static_cast<uint32_t>(m_spherical_terrains.size());
+		const float rmax = std::nextafter(static_cast<float>(std::min(field.max_radius_m(), 1.0e28)), std::numeric_limits<float>::infinity());
+		ShapeRecord rec{};
+		rec.kind = ShapeKind::SphericalTerrain;
+		rec.payload_index = idx;
+		rec.local_bounds = LocalBounds{math::SimdVec3::splat(-rmax), math::SimdVec3::splat(rmax)};
+		rec.inner_radius = 0.0f;
+		const ErrorCode err = m_spherical_terrains.try_push_back(std::move(field));
+		if (err != ErrorCode::Ok) {
+			return err;
+		}
+		return m_records.insert(rec);
+	}
+
 	[[nodiscard]] Result<ShapeHandle> add_decorator(ShapeKind kind, const DecoratorDesc &desc) noexcept {
 		const ShapeRecord *child = m_records.find(desc.child);
 		if (child == nullptr) {
@@ -165,6 +181,12 @@ public:
 	}
 	[[nodiscard]] SdfVolume *sdf_mut(uint32_t idx) noexcept {
 		return idx < m_sdfs.size() ? &m_sdfs[idx] : nullptr;
+	}
+	[[nodiscard]] const SphericalHeightField *spherical_terrain(uint32_t idx) const noexcept {
+		return idx < m_spherical_terrains.size() ? &m_spherical_terrains[idx] : nullptr;
+	}
+	[[nodiscard]] SphericalHeightField *spherical_terrain_mut(uint32_t idx) noexcept {
+		return idx < m_spherical_terrains.size() ? &m_spherical_terrains[idx] : nullptr;
 	}
 
 	void refresh_bounds(ShapeHandle h) noexcept {
@@ -236,6 +258,11 @@ private:
 				m_sdfs[payload_idx].release();
 			}
 			break;
+		case ShapeKind::SphericalTerrain:
+			if (payload_idx < m_spherical_terrains.size()) {
+				m_spherical_terrains[payload_idx].release();
+			}
+			break;
 		default:
 			break;
 		}
@@ -271,6 +298,9 @@ private:
 			rec->local_bounds = m_heightfields[rec->payload_index].bounds();
 		} else if (rec->kind == ShapeKind::SdfVolume && rec->payload_index < m_sdfs.size()) {
 			rec->local_bounds = m_sdfs[rec->payload_index].active_bounds();
+		} else if (rec->kind == ShapeKind::SphericalTerrain && rec->payload_index < m_spherical_terrains.size()) {
+			const float rmax = std::nextafter(static_cast<float>(std::min(m_spherical_terrains[rec->payload_index].max_radius_m(), 1.0e28)), std::numeric_limits<float>::infinity());
+			rec->local_bounds = LocalBounds{math::SimdVec3::splat(-rmax), math::SimdVec3::splat(rmax)};
 		} else if (rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom) {
 			refresh_bounds_impl(rec->decorator.child, depth + 1u);
 			const ShapeRecord *child = m_records.find(rec->decorator.child);
@@ -292,6 +322,7 @@ private:
 	core::AlignedBuffer<CompoundLayout, 16> m_compounds;
 	core::AlignedBuffer<HeightFieldGrid, 16> m_heightfields;
 	core::AlignedBuffer<SdfVolume, 16> m_sdfs;
+	core::AlignedBuffer<SphericalHeightField, 16> m_spherical_terrains;
 };
 
 } // namespace boil::geom

@@ -520,7 +520,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
 		    rec->kind == geom::ShapeKind::HeightField || rec->kind == geom::ShapeKind::TriangleMesh ||
-		    rec->kind == geom::ShapeKind::SdfVolume || !rec->local_bounds.is_valid()) continue;
+		    rec->kind == geom::ShapeKind::SdfVolume || rec->kind == geom::ShapeKind::SphericalTerrain || !rec->local_bounds.is_valid()) continue;
 		(void)valid_slots.try_push_back(slot);
 	}
 	if (valid_slots.empty()) return stats;

@@ -172,18 +172,29 @@ Result<PlumeScourReport> core_evaluate_plume_scour(
 
 	bool has_water = false;
 	float water_surface_y = 0.0f;
-	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+	fluid::WaterSolver *hit_ws = nullptr;
+	for (fluid::WaterSolver &ws : core.waters.dense_span()) {
 		if (!ws.is_initialized()) continue;
 		const double hx = 0.5 * static_cast<double>(ws.shallow_dim_x()) * static_cast<double>(ws.shallow_cell_size());
 		const double hz = 0.5 * static_cast<double>(ws.shallow_dim_z()) * static_cast<double>(ws.shallow_cell_size());
 		const math::SimdDVec3 lp = wp - ws.desc().origin;
-		if (!lp.is_finite() || std::abs(lp.x()) > hx || std::abs(lp.z()) > hz) continue;
-		const fluid::WaterSample wsam = ws.sample_water(wp, &core.gravity);
+		if (!lp.is_finite()) continue;
+		const double sy_est = static_cast<double>(ws.desc().surface_y);
+		double ix = lp.x(), iz = lp.z();
+		if (dir_u.y() < -1.0e-4f && lp.y() > sy_est) {
+			const double t = (sy_est - lp.y()) / static_cast<double>(dir_u.y());
+			ix += static_cast<double>(dir_u.x()) * t;
+			iz += static_cast<double>(dir_u.z()) * t;
+		}
+		if (std::abs(ix) > hx || std::abs(iz) > hz) continue;
+		const matter::SpacePos sample_p = ws.desc().origin.translated(math::SimdDVec3(ix, sy_est, iz));
+		const fluid::WaterSample wsam = ws.sample_water(sample_p, &core.gravity);
 		const double orig_y = static_cast<double>(ws.desc().origin.cy) * matter::kSpaceCellSize + ws.desc().origin.ly;
 		const float wy = static_cast<float>(orig_y + static_cast<double>(wsam.surface_y));
 		if (!has_water || wy > water_surface_y) {
 			has_water = true;
 			water_surface_y = wy;
+			hit_ws = &ws;
 		}
 	}
 
@@ -193,6 +204,10 @@ Result<PlumeScourReport> core_evaluate_plume_scour(
 		wp, dir_u, thrust_n, nozzle_exit_radius, *hf, entry->origin,
 		has_water, water_surface_y, dt, allow_carve,
 		&core.scratch_dirty_terrain, terrain, entry->shape);
+	if (res.hit_water && hit_ws != nullptr && res.impingement_pressure_pa > 0.0f && dt > 0.0f) {
+		hit_ws->inject_surface_pressure(
+			res.hit_world, std::max(nozzle_exit_radius * 2.5f, 1.5f), res.impingement_pressure_pa, dt);
+	}
 	if (res.scoured) {
 		(void)entry->edit_log.record_plume_scour(
 			wp, dir_u, thrust_n, nozzle_exit_radius, has_water, water_surface_y, dt);
@@ -256,13 +271,33 @@ Result<TerrainHandle> core_create_spherical_terrain(
 	geom::SphericalTerrainConfig cfg{radius_m, face_res, 10000.0f};
 	geom::SphericalHeightField field;
 	if (const Result<void> r = field.init(cfg); !r.ok()) return r.error();
-	SphericalTerrainEntry entry{};
-	entry.center = c;
-	entry.radius_m = radius_m;
-	entry.material = material;
-	entry.revision = field.revision();
-	entry.field = std::move(field);
-	return core.spherical_terrains.insert(std::move(entry));
+	const uint64_t rev = field.revision();
+	auto sh_res = core.shapes.add_spherical_terrain(std::move(field));
+	if (!sh_res.ok()) return sh_res.error();
+	const ShapeHandle shape = sh_res.value();
+	const geom::ShapeRecord *srec = core.shapes.find(shape);
+	const uint32_t payload_index = (srec != nullptr) ? srec->payload_index : kInvalidIndex;
+	BodyDesc bd{};
+	bd.position = center;
+	bd.shape = shape;
+	bd.material = material;
+	bd.motion_type = MotionType::Static;
+	bd.start_active = false;
+	auto body_res = core_create_body(core, bd);
+	if (!body_res.ok()) {
+		(void)core.shapes.remove(shape);
+		return body_res.error();
+	}
+	const BodyHandle body = body_res.value();
+	SphericalTerrainEntry entry{shape, body, payload_index, c, radius_m, material, rev};
+	auto th = core.spherical_terrains.insert(std::move(entry));
+	if (!th.ok()) {
+		(void)core_destroy_body(core, body);
+		(void)core.shapes.remove(shape);
+		return th.error();
+	}
+	core.broadphase.optimize();
+	return th.value();
 }
 
 Result<double> core_sample_spherical_terrain_altitude(
@@ -274,7 +309,9 @@ Result<double> core_sample_spherical_terrain_altitude(
 	const math::SimdDVec3 rel = wp - entry->center;
 	const double r = rel.length();
 	if (!std::isfinite(r) || r <= 1.0e-12) return ErrorCode::InvalidArgument;
-	return r - entry->field.sample_radius(rel / r);
+	const geom::SphericalHeightField *sf = core.shapes.spherical_terrain(entry->payload_index);
+	if (sf == nullptr) return ErrorCode::InvalidState;
+	return r - sf->sample_radius(rel / r);
 }
 
 Result<CraterReport> core_apply_spherical_terrain_crater(
@@ -290,6 +327,8 @@ Result<CraterReport> core_apply_spherical_terrain_crater(
 	const math::SimdDVec3 rel = wp - entry->center;
 	const double dist = rel.length();
 	if (!std::isfinite(dist) || dist <= 1.0e-12) return ErrorCode::InvalidArgument;
+	geom::SphericalHeightField *sf = core.shapes.spherical_terrain_mut(entry->payload_index);
+	if (sf == nullptr) return ErrorCode::InvalidState;
 
 	const matter::PhysicsMaterial &mat = core.materials.get(entry->material);
 	const float yield_pa = std::max(mat.hardness, 1.0f);
@@ -300,8 +339,19 @@ Result<CraterReport> core_apply_spherical_terrain_crater(
 	const double depth = std::clamp(0.5 * 0.35 * (radius + static_cast<double>(energy_r)), 0.0, std::max(0.5, entry->radius_m * 0.1));
 	if (radius <= 0.0 || depth <= 0.0) return CraterReport{};
 
-	const geom::SphericalCraterResult cr = entry->field.carve_crater(rel / dist, radius, depth);
+	const geom::SphericalCraterResult cr = sf->carve_crater(rel / dist, radius, depth);
 	entry->revision = cr.revision;
+	const uint32_t t_slot = core.bodies.slot_of(entry->body);
+	if (t_slot != kInvalidIndex) {
+		core.manifold_cache.invalidate_slot(t_slot);
+		core.shapes.refresh_bounds(entry->shape);
+		sync_single_body_bounds(core, t_slot);
+		core.broadphase.optimize();
+	} else {
+		core.shapes.refresh_bounds(entry->shape);
+	}
+	wake_dynamic_in_bounds(
+		core, spatial::SpaceBounds{wp, math::SimdDVec3::splat(radius * 1.5 + 4.0)}, 0.5);
 	return CraterReport{
 		cr.modified_vertices > 0u,
 		static_cast<float>(cr.crater_radius_m),

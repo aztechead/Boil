@@ -135,6 +135,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	if (rec == nullptr) return false;
 	switch (rec->kind) {
 	case geom::ShapeKind::Plane: return true;
+	case geom::ShapeKind::SphericalTerrain: return false;
 	case geom::ShapeKind::SdfVolume: {
 		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
 		return sdf != nullptr && sdf->background_value() < 0.0f;
@@ -173,6 +174,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 		}
 		return false;
 	}
+	case geom::ShapeKind::SphericalTerrain:
 	default: return false;
 	}
 }
@@ -270,6 +272,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 		}
 		return cp;
 	}
+	case geom::ShapeKind::SphericalTerrain:
 	default: return out;
 	}
 }
@@ -432,8 +435,11 @@ Result<WorldCore *> create_world_core(const WorldDesc &desc) noexcept {
 	if (desc.enable_metal_gpu) {
 		if (auto rt = gpu::MetalRuntime::create(); rt.ok()) {
 			core->metal = rt.value();
-			if (core->has_metallib_path && file_exists(core->metallib_path)) (void)core->metal->load_library_from_file(core->metallib_path);
-			else if (file_exists("boil.metallib")) (void)core->metal->load_library_from_file("boil.metallib");
+			if (core->has_metallib_path) {
+				if (file_exists(core->metallib_path)) (void)core->metal->load_library_from_file(core->metallib_path);
+			} else if (file_exists("boil.metallib")) {
+				(void)core->metal->load_library_from_file("boil.metallib");
+			}
 		}
 	}
 	return core;
@@ -547,6 +553,9 @@ bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept {
 			return false;
 		}
 	}
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
+		if (shape_references_target(core.shapes, se.shape, shape)) return false;
+	}
 	return core.shapes.remove(shape);
 }
 
@@ -641,6 +650,9 @@ bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	if (dead_slot == kInvalidIndex) return false;
 	for (const TerrainEntry &te : core.terrains.dense_span()) {
 		if (te.body == handle || te.sdf_body == handle) return false;
+	}
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
+		if (se.body == handle) return false;
 	}
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, dead_slot);
 	swap_remove_if(core.joint_meta, [&](const JointMeta &jm) noexcept {

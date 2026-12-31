@@ -87,6 +87,9 @@ public:
 	/// Returns true when command submission executes via the native Metal 4 encoder path.
 	[[nodiscard]] bool using_metal4_path() const noexcept;
 
+	/// Returns true when a compiled Metal shader library is currently loaded.
+	[[nodiscard]] bool has_library() const noexcept;
+
 	/// Returns the most recent runtime diagnostic message (empty string if none).
 	[[nodiscard]] const char *last_error() const noexcept;
 

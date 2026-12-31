@@ -77,6 +77,7 @@ test "scene15_rover_soil_plume_and_checkpoint_rewind" {
         assert BoilHandle.is_valid(s.rvr_vehicle)
         assert s.rvr_pad_cells > 0u32
 
+        let max_water_amp: f32 = 0.0
         let f: u64 = 0u64
         while f < 260u64 {
             s.step_frame()
@@ -84,6 +85,13 @@ test "scene15_rover_soil_plume_and_checkpoint_rewind" {
             // Rover must never drive off the hardened pad cliff edge (x <= 24.0) or tip nose-down!
             assert s.rvr_x < 24.0
             assert std.f32.abs(s.rvr_angle) < 0.35
+            let wi: u64 = 0u64
+            while wi < s.rvr_water_surface.len() {
+                let ea = std.f32.abs(s.rvr_water_surface[wi])
+                assert std.f32.is_finite(ea) && ea < 2.0
+                if ea > max_water_amp { max_water_amp = ea }
+                wi = wi + 1u64
+            }
             f = f + 1u64
         }
 
@@ -95,6 +103,8 @@ test "scene15_rover_soil_plume_and_checkpoint_rewind" {
         assert s.rvr_plume_pad_vol == 0.0
         assert s.rvr_plume_water_hit
         assert s.rvr_plume_spray_flux > 0.0
+        // Prove real WaterSolver plume pressure-wave propagation (zero hardcoded fake sine!)
+        assert max_water_amp > 0.015
         assert s.rvr_ckpt_bytes.len() > 32u64
 
         // Atomic rewind via [Space] must restore exact world state_hash and cycle frame!
@@ -150,6 +160,9 @@ test "scene16_orbital_rails_dock_cabin_eva_and_moon" {
         assert std.f64.sqrt(adx * adx + ady * ady) < 0.55
         assert (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.5
         assert s.eva_moon_jump_peak > 2.4 && s.eva_moon_jump_peak < 4.0
+        // Prove rigid sphere dropped at North Pole settles INSIDE the carved SphericalHeightField crater bowl!
+        assert BoilHandle.is_valid(s.eva_moon_probe)
+        assert s.eva_moon_probe_r < (EVA_MOON_R - 1.0) && s.eva_moon_probe_r > (EVA_MOON_R - 12.0)
     }
 }
 

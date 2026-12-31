@@ -17,13 +17,13 @@ namespace {
 static_assert(sizeof(float) == 4u && sizeof(double) == 8u);
 
 inline constexpr uint8_t kMagic[4] = {'B', 'C', 'K', '1'};
-inline constexpr uint32_t kCheckpointVersion = 1u;
-inline constexpr uint32_t kHeaderBytes = 44u;
+inline constexpr uint32_t kCheckpointVersion = 2u;
+inline constexpr uint32_t kHeaderBytes = 48u;
 inline constexpr std::size_t kChecksumOffset = 12u;
 inline constexpr uint64_t kFnvOffsetBasis = 0xCBF2'9CE4'8422'2325ull;
 inline constexpr uint64_t kFnvPrime = 0x0000'0100'0000'01B3ull;
 
-inline constexpr uint64_t kGravityBytes = 3u * sizeof(double);
+inline constexpr uint64_t kGravityBytes = 3u * sizeof(double) + sizeof(uint8_t) + sizeof(double);
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kMotorBytes = sizeof(uint8_t) + 5u * sizeof(float);
@@ -43,7 +43,7 @@ struct CheckpointHeader {
 	uint8_t magic[4] = {};
 	uint32_t version = 0u, payload_bytes = 0u;
 	uint64_t fnv1a_checksum = 0u, step_count = 0u;
-	uint32_t body_count = 0u, constraint_count = 0u, soft_count = 0u, terrain_count = 0u;
+	uint32_t body_count = 0u, constraint_count = 0u, soft_count = 0u, terrain_count = 0u, spherical_terrain_count = 0u;
 };
 
 [[nodiscard]] bool checked_add_u64(uint64_t a, uint64_t b, uint64_t &out) noexcept {
@@ -166,8 +166,9 @@ struct ByteReader {
 	constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
 	const auto soft_span = core.soft_bodies.dense_span();
 	const auto terrain_span = core.terrains.dense_span();
+	const auto sph_span = core.spherical_terrains.dense_span();
 	if (core.bodies.size() > kMaxU32 || core.constraints.size() > kMaxU32 ||
-	    soft_span.size() > kMaxU32 || terrain_span.size() > kMaxU32) return ErrorCode::OutOfCapacity;
+	    soft_span.size() > kMaxU32 || terrain_span.size() > kMaxU32 || sph_span.size() > kMaxU32) return ErrorCode::OutOfCapacity;
 
 	uint64_t total = kGravityBytes, prod = 0u;
 	if (!checked_mul_u64(core.bodies.size(), kBodyRecordBytes, prod) || !checked_add_u64(total, prod, total) ||
@@ -190,6 +191,14 @@ struct ByteReader {
 		    !checked_mul_u64(cell_count, sizeof(uint32_t), prod) ||
 		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
+	for (const SphericalTerrainEntry &se : sph_span) {
+		const geom::SphericalHeightField *st = core.shapes.spherical_terrain(se.payload_index);
+		if (st == nullptr || !st->is_initialized() || st->elevations_data() == nullptr) return ErrorCode::InvalidState;
+		if (st->sample_count() > kMaxU32) return ErrorCode::OutOfCapacity;
+		if (!checked_add_u64(total, kTerrainHeaderBytes, total) ||
+		    !checked_mul_u64(st->sample_count(), sizeof(float), prod) ||
+		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
+	}
 	if (total > kMaxU32 - kHeaderBytes) return ErrorCode::OutOfCapacity;
 	return total;
 }
@@ -198,17 +207,21 @@ void write_header(ByteWriter &w, const CheckpointHeader &h) noexcept {
 	w.put_raw(h.magic, sizeof(h.magic));
 	w.put_u32(h.version); w.put_u32(h.payload_bytes);
 	w.put_u64(h.fnv1a_checksum); w.put_u64(h.step_count);
-	w.put_u32(h.body_count); w.put_u32(h.constraint_count); w.put_u32(h.soft_count); w.put_u32(h.terrain_count);
+	w.put_u32(h.body_count); w.put_u32(h.constraint_count); w.put_u32(h.soft_count);
+	w.put_u32(h.terrain_count); w.put_u32(h.spherical_terrain_count);
 }
 
 [[nodiscard]] bool read_header(ByteReader &r, CheckpointHeader &h) noexcept {
 	return r.get_raw(h.magic, sizeof(h.magic)) && r.get_u32(h.version) && r.get_u32(h.payload_bytes) &&
 	       r.get_u64(h.fnv1a_checksum) && r.get_u64(h.step_count) && r.get_u32(h.body_count) &&
-	       r.get_u32(h.constraint_count) && r.get_u32(h.soft_count) && r.get_u32(h.terrain_count);
+	       r.get_u32(h.constraint_count) && r.get_u32(h.soft_count) && r.get_u32(h.terrain_count) &&
+	       r.get_u32(h.spherical_terrain_count);
 }
 
 void write_payload(const WorldCore &core, ByteWriter &w) noexcept {
 	w.put_d3(core.gravity.uniform_gravity());
+	w.put_u8(core.enable_relativity ? 1u : 0u);
+	w.put_f64(core.speed_of_light);
 	const auto &b = core.bodies;
 	for (std::size_t s = 0u, n = b.size(); s < n; ++s) {
 		w.put_h(b.handle_at_slot(static_cast<uint32_t>(s)));
@@ -276,13 +289,25 @@ void write_payload(const WorldCore &core, ByteWriter &w) noexcept {
 			for (uint32_t gx = 0u; gx < cw; ++gx) w.put_u32(hf->material_at(gx, gy));
 		}
 	}
+	const auto sph_span = core.spherical_terrains.dense_span();
+	for (std::size_t i = 0u; i < sph_span.size(); ++i) {
+		const geom::SphericalHeightField *st = core.shapes.spherical_terrain(sph_span[i].payload_index);
+		const uint32_t sc = static_cast<uint32_t>(st->sample_count());
+		w.put_h(core.spherical_terrains.handle_at(i)); w.put_u64(st->revision()); w.put_u32(sc);
+		w.put_raw(st->elevations_data(), static_cast<std::size_t>(sc) * sizeof(float));
+	}
 }
 
 template <bool Apply>
 [[nodiscard]] ErrorCode process_payload(WorldCore &core, ByteReader &r) noexcept {
-	math::SimdDVec3 gravity{};
-	if (!r.get_d3(gravity) || !fin_d3(gravity)) return ErrorCode::InvalidArgument;
-	if constexpr (Apply) core.gravity.set_uniform_gravity(gravity);
+	math::SimdDVec3 gravity{}; uint8_t rel_en = 0u; double rel_c = 0.0;
+	if (!r.get_d3(gravity) || !fin_d3(gravity) || !r.get_u8(rel_en) || !r.get_f64(rel_c) ||
+	    rel_en > 1u || !fin_d(rel_c) || (rel_en != 0u && rel_c <= 0.0)) return ErrorCode::InvalidArgument;
+	if constexpr (Apply) {
+		core.gravity.set_uniform_gravity(gravity);
+		core.enable_relativity = (rel_en != 0u);
+		core.speed_of_light = rel_c;
+	}
 
 	auto &b = core.bodies;
 	const std::size_t body_count = b.size();
@@ -453,6 +478,28 @@ template <bool Apply>
 			core.shapes.refresh_bounds(te.shape);
 		}
 	}
+	auto sph_span = core.spherical_terrains.dense_span();
+	for (std::size_t i = 0u; i < sph_span.size(); ++i) {
+		SphericalTerrainEntry &se = sph_span[i];
+		geom::SphericalHeightField *st = core.shapes.spherical_terrain_mut(se.payload_index);
+		TerrainHandle h{}; uint64_t rev = 0u; uint32_t sc = 0u;
+		if (!r.get_h(h) || !r.get_u64(rev) || !r.get_u32(sc)) return ErrorCode::InvalidArgument;
+		if (st == nullptr || !st->is_initialized() || st->elevations_data() == nullptr) return ErrorCode::InvalidState;
+		const std::size_t byte_len = static_cast<std::size_t>(sc) * sizeof(float);
+		if constexpr (!Apply) {
+			if (h != core.spherical_terrains.handle_at(i) || static_cast<std::size_t>(sc) != st->sample_count()) return ErrorCode::InvalidState;
+			for (uint32_t si = 0u; si < sc; ++si) {
+				float val = 0.0f;
+				if (!r.get_f32(val) || !fin_f(val) || std::abs(val) > 1.0e8f) return ErrorCode::InvalidArgument;
+			}
+		} else {
+			if (byte_len > r.size - r.pos) return ErrorCode::InvalidArgument;
+			std::memcpy(st->elevations_data_mut(), r.src + r.pos, byte_len);
+			r.pos += byte_len;
+			st->finish_elevation_restore(rev);
+			core.shapes.refresh_bounds(se.shape);
+		}
+	}
 	return (r.pos == r.size) ? ErrorCode::Ok : ErrorCode::InvalidArgument;
 }
 
@@ -475,6 +522,7 @@ Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t
 	h.constraint_count = static_cast<uint32_t>(core.constraints.size());
 	h.soft_count = static_cast<uint32_t>(core.soft_bodies.size());
 	h.terrain_count = static_cast<uint32_t>(core.terrains.size());
+	h.spherical_terrain_count = static_cast<uint32_t>(core.spherical_terrains.size());
 
 	ByteWriter w{out_bytes.data(), static_cast<std::size_t>(total_bytes), 0u, true};
 	write_header(w, h);
@@ -500,7 +548,8 @@ Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in
 	const std::span<const uint8_t> payload = in_bytes.subspan(kHeaderBytes, h.payload_bytes);
 	if (fnv1a_64(payload) != h.fnv1a_checksum) return ErrorCode::InvalidArgument;
 	if (h.body_count != core.bodies.size() || h.constraint_count != core.constraints.size() ||
-	    h.soft_count != core.soft_bodies.size() || h.terrain_count != core.terrains.size()) {
+	    h.soft_count != core.soft_bodies.size() || h.terrain_count != core.terrains.size() ||
+	    h.spherical_terrain_count != core.spherical_terrains.size()) {
 		return ErrorCode::InvalidState;
 	}
 

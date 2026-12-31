@@ -157,6 +157,11 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         air_curve: Vec.new(),
         ship_pod_a: BoilHandle.invalid(),
         ship_pod_b: BoilHandle.invalid(),
+        rel_cruiser: BoilHandle.invalid(),
+        rel_beta: 0.0,
+        rel_gamma: 1.0,
+        rel_proper_time: 0.0,
+        rel_coord_time: 0.0,
         ship_cell_x: CELL_1E15,
         ship_speed_x: 30000.0,
         ship_overlap_cnt: 0u32,
@@ -332,6 +337,8 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         eva_tether_max_dist: 0.0,
         eva_moon_terrain: BoilHandle.invalid(),
         eva_moon_ch: BoilHandle.invalid(),
+        eva_moon_probe: BoilHandle.invalid(),
+        eva_moon_probe_r: 502.0,
         eva_moon_alt0: 0.0,
         eva_moon_alt_crater: 0.0,
         eva_moon_jump_cur: 0.0,
@@ -466,6 +473,11 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.orbit_sat = BoilHandle.invalid()
     s.ship_pod_a = BoilHandle.invalid()
     s.ship_pod_b = BoilHandle.invalid()
+    s.rel_cruiser = BoilHandle.invalid()
+    s.rel_beta = 0.0
+    s.rel_gamma = 1.0
+    s.rel_proper_time = 0.0
+    s.rel_coord_time = 0.0
     s.dzhan_handle = BoilHandle.invalid()
     s.dzhan_stem_y_sign = 1i32
     s.dzhan_flips = 0i32
@@ -583,6 +595,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.eva_tether_max_dist = 0.0
     s.eva_moon_terrain = BoilHandle.invalid()
     s.eva_moon_ch = BoilHandle.invalid()
+    s.eva_moon_probe = BoilHandle.invalid()
+    s.eva_moon_probe_r = 502.0
     s.eva_moon_alt0 = 0.0
     s.eva_moon_alt_crater = 0.0
     s.eva_moon_jump_cur = 0.0
@@ -1257,9 +1271,10 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     let ok10 = orbit_dr < 0.25 && rho0 > 1.20 && rho0 < 1.25 && rho_h > 0.42 && rho_h < 0.48 && rho_orb == 0.0 &&
         ship_max_sep_err < 0.01 && std.f64.abs(s.ship_speed_x - 30000.0) < 1.0 &&
         init_ray_hit && init_ray_cell == CELL_1E15 && s.last_ray.hit && s.last_ray.point.cell_x == pa_end.position.cell_x &&
-        s.dzhan_flips >= 2i32 && s.dzhan_L_drift_pct < 0.5
+        s.dzhan_flips >= 2i32 && s.dzhan_L_drift_pct < 0.5 &&
+        s.rel_proper_time > 1.45 && s.rel_proper_time < 1.55
     if !ok10 { all_ok = false }
-    print_str("10. Space    | dr=${fmt_fixed(orbit_dr, 5)} rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} sep_e=${fmt_fixed(ship_max_sep_err, 4)} cell=${init_ray_cell}->${s.last_ray.point.cell_x} flips=${s.dzhan_flips} L_drift=${fmt_fixed(s.dzhan_L_drift_pct, 4)}% | ok=${ok10}\n")
+    print_str("10. Space    | dr=${fmt_fixed(orbit_dr, 5)} rho=${fmt_fixed(rho0, 3)}/${fmt_fixed(rho_h, 3)}/${fmt_fixed(rho_orb, 3)} sep_e=${fmt_fixed(ship_max_sep_err, 4)} cell=${init_ray_cell}->${s.last_ray.point.cell_x} flips=${s.dzhan_flips} tau=${fmt_fixed(s.rel_proper_time, 3)}/${fmt_fixed(s.rel_coord_time, 2)}s | ok=${ok10}\n")
 
     // 11. Live Stress Benchmark (1,000 batch bodies + floor + burst + <1ms/step)
     s.stress_target = 1000u32
@@ -1364,13 +1379,20 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     if !ok14 { all_ok = false }
     print_str("14. Rocket   | phase=${rocket_phase_name(s.rkt_phase)} alt=${fmt_fixed(s.rkt_alt_m, 1)}m burn=${fmt_fixed(s.rkt_prop_burned_kg, 0)}kg dP=${fmt_fixed(s.rkt_split_p_err, 5)} wake=${fmt_fixed(s.rkt_wake_occl.to_f64(), 2)}/${fmt_fixed(s.rkt_wake_exposed.to_f64(), 2)} T=${fmt_fixed(s.rkt_thermal.surface_temp_k.to_f64(), 0)}K abl=${fmt_fixed(s.rkt_thermal.total_ablated_kg.to_f64(), 3)}kg cnt=${s.rkt_contact_count} | ok=${ok14}\n")
 
-    // 15. 6WD Ackermann Rover, Soil Ruts, Talus, Plume Scour & Deterministic Binary Checkpoint
+    // 15. 6WD Ackermann Rover, Soil Ruts, Talus, Plume Scour (Real Water Waves) & Deterministic Binary Checkpoint
     s.load_scene(.RoverSoilPlume)
     let rvr_finite = true
+    let rvr_wave_amp: f32 = 0.0
     f = 0u64
-    while f < 175u64 {
+    while f < 240u64 {
         s.step_frame()
         if !s.stress_finite_ok { rvr_finite = false }
+        let wi15: u64 = 0u64
+        while wi15 < s.rvr_water_surface.len() {
+            let ea = std.f32.abs(s.rvr_water_surface[wi15])
+            if ea > rvr_wave_amp { rvr_wave_amp = ea }
+            wi15 = wi15 + 1u64
+        }
         f = f + 1u64
     }
     let rvr_max_ack = s.rvr_ackermann_diff
@@ -1385,15 +1407,15 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     let ok15 = rvr_finite && rvr_x_pre > -6.0 && rvr_max_ack > 0.002 &&
         s.rvr_pad_cells > 0u32 && rvr_rut > 0.01 && rvr_talus > 0u32 &&
         rvr_soil_vol > 0.0 && rvr_pad_vol == 0.0 && rvr_water_hit && rvr_spray > 0.0 &&
-        s.rvr_ckpt_bytes.len() > 32u64 && s.rvr_rewind_exact
+        rvr_wave_amp > 0.015 && s.rvr_ckpt_bytes.len() > 32u64 && s.rvr_rewind_exact
     if !ok15 { all_ok = false }
-    print_str("15. Rover    | x=${fmt_fixed(rvr_x_pre, 1)}m ack=${fmt_fixed(rvr_max_ack.to_f64(), 4)} rut=${fmt_fixed(rvr_rut.to_f64(), 3)}m scour=${fmt_fixed(rvr_soil_vol.to_f64(), 2)}/${fmt_fixed(rvr_pad_vol.to_f64(), 2)} w_hit=${rvr_water_hit} ckpt=${s.rvr_ckpt_bytes.len()}B exact=${s.rvr_rewind_exact} | ok=${ok15}\n")
+    print_str("15. Rover    | x=${fmt_fixed(rvr_x_pre, 1)}m ack=${fmt_fixed(rvr_max_ack.to_f64(), 4)} rut=${fmt_fixed(rvr_rut.to_f64(), 3)}m scour=${fmt_fixed(rvr_soil_vol.to_f64(), 2)}/${fmt_fixed(rvr_pad_vol.to_f64(), 2)} w_amp=${fmt_fixed(rvr_wave_amp.to_f64(), 3)}m ckpt=${s.rvr_ckpt_bytes.len()}B exact=${s.rvr_rewind_exact} | ok=${ok15}\n")
 
-    // 16. Orbital Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA + Spherical Moon
+    // 16. Orbital Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA + Real Spherical Moon Collision
     s.load_scene(.OrbitalEvaDock)
     let eva_finite = true
     f = 0u64
-    while f < 120u64 {
+    while f < 180u64 {
         s.step_frame()
         if !s.stress_finite_ok { eva_finite = false }
         f = f + 1u64
@@ -1401,9 +1423,10 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     let ok16 = eva_finite && s.eva_rail_warps >= 1u32 && s.eva_rail_r_err < 0.05 &&
         s.eva_dock_locked && s.eva_crouch_ok && s.eva_headroom_blocked &&
         s.eva_tether_max_dist > 1.0 && s.eva_tether_max_dist < 5.5 &&
-        (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.05 && s.eva_moon_jump_peak > 0.2
+        (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.05 && s.eva_moon_jump_peak > 1.5 &&
+        s.eva_moon_probe_r < (EVA_MOON_R - 1.0) && s.eva_moon_probe_r > (EVA_MOON_R - 12.0)
     if !ok16 { all_ok = false }
-    print_str("16. OrbitEVA | warps=${s.eva_rail_warps} dr=${fmt_fixed(s.eva_rail_r_err, 4)}m dock=${s.eva_dock_locked} crouch=${s.eva_crouch_ok} blk=${s.eva_headroom_blocked} teth=${fmt_fixed(s.eva_tether_max_dist, 2)}m crater=${fmt_fixed(s.eva_moon_alt_crater - s.eva_moon_alt0, 2)}m jump=${fmt_fixed(s.eva_moon_jump_peak, 2)}m | ok=${ok16}\n")
+    print_str("16. OrbitEVA | warps=${s.eva_rail_warps} dr=${fmt_fixed(s.eva_rail_r_err, 4)}m dock=${s.eva_dock_locked} teth=${fmt_fixed(s.eva_tether_max_dist, 2)}m crater=${fmt_fixed(s.eva_moon_alt_crater - s.eva_moon_alt0, 2)}m jump=${fmt_fixed(s.eva_moon_jump_peak, 2)}m probe_r=${fmt_fixed(s.eva_moon_probe_r, 2)}m | ok=${ok16}\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")

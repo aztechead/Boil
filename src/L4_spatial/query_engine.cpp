@@ -225,6 +225,15 @@ template <typename LeafRayFn>
 		if (sdf == nullptr || !sdf->is_initialized()) return out;
 		return run_shifted_leaf_ray(sdf->active_bounds(), !is_unbounded_solid_sdf(shapes, *rec), orig, dir, max_t, [&](const Ray3f &r) noexcept { return sdf->ray_cast(r); });
 	}
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		const double dir_len = dir.length();
+		if (st == nullptr || !st->is_initialized() || dir_len <= kDirEps) return out;
+		const geom::SphericalRayHit h = st->ray_cast(orig, dir / dir_len, max_t * dir_len);
+		if (!h.hit) return out;
+		const double t = h.distance / dir_len;
+		return (t >= 0.0 && t <= max_t) ? LocalQueryHit{true, t, SubShapeId::empty(), kDefaultMaterialId, h.point, h.normal} : out;
+	}
 	case ShapeKind::Scaled: {
 		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
 		if (!has_valid_scale(s)) return out;
@@ -417,6 +426,20 @@ struct ScaledConvexSupport {
 		const SimdDVec3 n = SimdDVec3::from_vec3f(s.normal).normalized_or(SimdDVec3::unit_y());
 		return accept_sd(static_cast<double>(s.distance), p - n * static_cast<double>(s.distance), n, geom::SdfVolume::encode_brick_sub_shape_id(sdf->world_to_brick(p.to_vec3f())), sdf->default_material());
 	}
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		if (st == nullptr || !st->is_initialized()) return false;
+		if (for_overlap) {
+			const geom::SphericalContact c = st->collide_sphere(p, max_d);
+			if (!c.hit) return false;
+			out = LocalQueryHit{true, c.penetration, SubShapeId::empty(), kDefaultMaterialId, c.point, c.normal.normalized_or(SimdDVec3::unit_y())};
+			return true;
+		}
+		const double len = p.length();
+		const SimdDVec3 dir = (len > 1.0e-12) ? (p / len) : SimdDVec3::unit_y();
+		const double r_surf = st->sample_radius(dir);
+		return accept_sd(len - r_surf, dir * r_surf, st->sample_normal(dir), SubShapeId::empty(), kDefaultMaterialId);
+	}
 	case ShapeKind::Scaled: return eval_point_sdf_scaled_d(rec->decorator.child, shapes, p, max_d, SimdDVec3::from_vec3f(rec->decorator.scale), for_overlap, want_deepest, out, depth + 1u);
 	case ShapeKind::Transformed: {
 		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation); const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
@@ -576,6 +599,19 @@ struct ScaledConvexSupport {
 			}
 		}
 		return best_sd <= radius;
+	}
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		if (st == nullptr || !st->is_initialized()) return false;
+		const double t_mid = std::clamp(-SimdDVec3::dot(la, ab) / ab.length_sq(), 0.0, 1.0);
+		const SimdDVec3 pts[3] = {la, lb, la + ab * t_mid};
+		bool found = false;
+		for (const SimdDVec3 &p : pts) {
+			if (const auto c = st->collide_sphere(p, radius); c.hit && (!found || c.penetration > out.t)) {
+				found = true; out = LocalQueryHit{true, c.penetration, SubShapeId::empty(), kDefaultMaterialId, c.point, c.normal};
+			}
+		}
+		return found;
 	}
 	case ShapeKind::Scaled:
 		return capsule_overlap_scaled_d(rec->decorator.child, shapes, la, lb, radius, SimdDVec3::from_vec3f(rec->decorator.scale), out, depth + 1u);

@@ -285,9 +285,9 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro2", "Alt: ${fmt_fixed(s.probe_alt_m / 1000.0, 1)}km rho=${fmt_fixed(s.air_probe.density.to_f64(), 3)}", mono_st)
                         v.text("ro3", "Ship cell_x: ${s.ship_cell_x}", mono_st)
                         v.text("ro4", "Ray hit: ${s.last_ray.hit} ovlp=${s.ship_overlap_cnt}", mono_st)
-                        v.text("ro5", "Flips: ${s.dzhan_flips}", mono_st)
-                        v.text("ro6", "|L| drift: ${fmt_fixed(s.dzhan_L_drift_pct, 4)}%", mono_st)
-                        v.text("ro7", "KE_rot: ${fmt_fixed(s.dzhan_ke_rot, 2)} J", mono_st)
+                        v.text("ro5", "Flips: ${s.dzhan_flips} | |L| ${fmt_fixed(s.dzhan_L_drift_pct, 3)}%", mono_st)
+                        v.text("ro6", "Rel: ${fmt_fixed(s.rel_beta, 3)}c g=${fmt_fixed(s.rel_gamma, 2)}", mono_st)
+                        v.text("ro7", "tau/t: ${fmt_fixed(s.rel_proper_time, 2)}s / ${fmt_fixed(s.rel_coord_time, 2)}s", mono_st)
                     }
                     .StressBench => {
                         let cap = stress_draw_cap()

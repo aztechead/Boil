@@ -665,4 +665,27 @@ BoilStatus boil_query_closest_point(
 	return BOIL_OK;
 }
 
+/* Relativity & Metal GPU Status */
+BoilStatus boil_world_set_relativity(BoilWorld *world, bool enabled, double speed_of_light_mps) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_relativity(enabled, speed_of_light_mps));
+}
+
+BoilStatus boil_body_get_proper_time(const BoilWorld *world, BoilHandle body, double *out_proper_time_s) {
+	if (out_proper_time_s) *out_proper_time_s = 0.0;
+	if (!valid_world(world) || !out_proper_time_s) return BOIL_ERR_INVALID_ARGUMENT;
+	return finish_value(
+		world->world->get_body_proper_time(from_c_handle<boil::BodyTag>(body)),
+		out_proper_time_s);
+}
+
+BoilStatus boil_world_get_gpu_status(
+	const BoilWorld *world, bool *out_metal_ready, bool *out_library_loaded) {
+	if (out_metal_ready) *out_metal_ready = false;
+	if (out_library_loaded) *out_library_loaded = false;
+	if (!valid_world(world) || !out_metal_ready || !out_library_loaded) return BOIL_ERR_INVALID_ARGUMENT;
+	world->world->get_gpu_status(*out_metal_ready, *out_library_loaded);
+	return BOIL_OK;
+}
+
 } // extern "C"

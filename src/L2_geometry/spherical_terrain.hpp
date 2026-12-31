@@ -122,6 +122,13 @@ public:
 	[[nodiscard]] double max_radius_m() const noexcept { return m_max_radius_m; }
 	[[nodiscard]] uint64_t revision() const noexcept { return m_revision.load(std::memory_order_acquire); }
 	[[nodiscard]] float face_vertex_elevation(uint32_t face, uint32_t ix, uint32_t iy) const noexcept;
+	[[nodiscard]] size_t sample_count() const noexcept { return m_elevations.size(); }
+	[[nodiscard]] const float *elevations_data() const noexcept { return m_elevations.data(); }
+	[[nodiscard]] float *elevations_data_mut() noexcept { return m_elevations.data(); }
+	void finish_elevation_restore(uint64_t revision) noexcept {
+		recompute_radius_bounds();
+		m_revision.store(revision, std::memory_order_release);
+	}
 
 private:
 	struct PendingVertex {

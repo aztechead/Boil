@@ -411,6 +411,12 @@ test "scene10_space_orbit_and_1e15m_ray" {
         s.ping_interstellar_ray()
         assert s.last_ray.hit && s.last_ray.body == s.ship_pod_a && s.last_ray.point.cell_x == pa_end.position.cell_x
         assert s.orbit_trail.len() > 80u64
+        // Relativistic 0.8660254c cruiser: gamma = 2.000 -> after t = 3.0 s, proper time tau = 1.500 s!
+        assert BoilHandle.is_valid(s.rel_cruiser)
+        assert s.rel_beta > 0.86 && s.rel_beta < 0.87
+        assert s.rel_gamma > 1.98 && s.rel_gamma < 2.02
+        assert s.rel_proper_time > 1.47 && s.rel_proper_time < 1.53
+        assert std.f64.abs(s.rel_coord_time - 3.0) < 0.01
     }
 }
 
@@ -457,6 +463,19 @@ test "metal_gpu_world_init_and_step" {
         let b = w.create_sphere(0.5, BoilWorldPos.local(0.0, 3.0, 0.0), vec3d(0.0, 0.0, 0.0), 1.0, .Dynamic, .Discrete)
         assert BoilHandle.is_valid(b)
         assert w.step(1.0 / 60.0, 1u32) == .Ok
+        // Honest GPU status check: CPU-only world reports (false, false); invalid metallib path reports lib_ok = false!
+        let (w_cpu_opt, gpu_cpu_ok) = World.create_ex_at(.CpuOnly, vec3d(0.0, -9.80665, 0.0), false, 32u32, "")
+        assert w_cpu_opt.is_some() && !gpu_cpu_ok
+        let w_cpu = match w_cpu_opt { .Some(world) => world, .None => World.empty() }
+        defer w_cpu.destroy()
+        let (m0, l0) = w_cpu.gpu_status()
+        assert !m0 && !l0
+        let (w_bad_opt, gpu_bad_ok) = World.create_ex_at(.Performance, vec3d(0.0, -9.80665, 0.0), true, 32u32, "/nonexistent/boil_missing.metallib")
+        assert w_bad_opt.is_some() && !gpu_bad_ok
+        let w_bad = match w_bad_opt { .Some(world) => world, .None => World.empty() }
+        defer w_bad.destroy()
+        let (_m1, l1) = w_bad.gpu_status()
+        assert !l1
     }
 }
 

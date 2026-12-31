@@ -511,6 +511,7 @@ Result<MetalRuntime *> MetalRuntime::create() noexcept {
 void MetalRuntime::destroy(MetalRuntime *runtime) noexcept { delete runtime; }
 DeviceInfo MetalRuntime::device_info() const noexcept { return m_impl->info; }
 bool MetalRuntime::using_metal4_path() const noexcept { return m_impl->use_metal4; }
+bool MetalRuntime::has_library() const noexcept { return m_impl != nullptr && m_impl->library != nil; }
 const char *MetalRuntime::last_error() const noexcept { return m_impl->error_buf; }
 
 Result<void> MetalRuntime::load_library_from_file(const char *metallib_path) noexcept {

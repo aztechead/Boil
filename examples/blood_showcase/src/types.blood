@@ -389,6 +389,11 @@ pub struct ShowcaseState {
     pub air_curve: Vec<f32>
     pub ship_pod_a: BoilHandle
     pub ship_pod_b: BoilHandle
+    pub rel_cruiser: BoilHandle
+    pub rel_beta: f64
+    pub rel_gamma: f64
+    pub rel_proper_time: f64
+    pub rel_coord_time: f64
     pub ship_cell_x: i64
     pub ship_speed_x: f64
     pub ship_overlap_cnt: u32
@@ -570,6 +575,8 @@ pub struct ShowcaseState {
     pub eva_tether_max_dist: f64
     pub eva_moon_terrain: BoilHandle
     pub eva_moon_ch: BoilHandle
+    pub eva_moon_probe: BoilHandle
+    pub eva_moon_probe_r: f64
     pub eva_moon_alt0: f64
     pub eva_moon_alt_crater: f64
     pub eva_moon_jump_cur: f64

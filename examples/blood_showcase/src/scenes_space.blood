@@ -1,6 +1,9 @@
 namespace blood_showcase
 
 pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
+    // Enable true Special Relativity (c = 299,792,458 m/s) for proper-momentum & time-dilation integration!
+    let _ = s.world.set_relativity(true, 299792458.0)
+
     // Primary world: Earth spherical atmosphere + 10^15 m relativistic 2-body constrained ship + laser raycast!
     let atmo = BoilAtmosphereDesc {
         spherical: true,
@@ -56,6 +59,31 @@ pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
     s.bodies.push(SceneBody { handle: s.ship_pod_a, kind: .ShipPod, half_w: 3.2, half_h: 2.2, x: 1.0e15, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15, init_y: 0.0 })
     s.bodies.push(SceneBody { handle: s.ship_pod_b, kind: .ShipPod, half_w: 2.5, half_h: 1.8, x: 1.0e15 + 8.0, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15 + 8.0, init_y: 0.0 })
     s.ship_cell_x = CELL_1E15
+
+    // High-beta relativistic cruiser at 0.8660254c (Lorentz gamma = 2.000 -> exact proper time dtau/dt = 0.500!).
+    let rel_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 1.5, mut rel_sh)
+    let rdesc = BoilC.body_desc_default()
+    rdesc.shape = rel_sh
+    rdesc.position = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, -30.0, 0.0)
+    rdesc.linear_velocity = vec3d(259627884.4926516, 0.0, 0.0)
+    rdesc.motion_type = .Dynamic
+    rdesc.motion_quality = .Discrete
+    rdesc.mass = 1000.0
+    rdesc.linear_damping = 0.0
+    rdesc.angular_damping = 0.0
+    rdesc.collision_mask = 0u64
+    rdesc.start_active = true
+    let rh = BoilHandle.invalid()
+    if BoilHandle.is_valid(rel_sh) && BoilC.body_create(s.world.handle, rdesc, mut rh) == .Ok {
+        s.rel_cruiser = rh
+    } else {
+        s.rel_cruiser = BoilHandle.invalid()
+    }
+    s.rel_beta = 0.86602540378
+    s.rel_gamma = 2.0
+    s.rel_proper_time = 0.0
+    s.rel_coord_time = 0.0
 
     // Zero-g Dzhanibekov T-handle in the same CELL_1E15 deep-space region (offset +20m in Y so raycast/overlap stay clean).
     // Exact triaxial principal moments I1 < I2 < I3 = (0.30, 1.00, 1.25) satisfying I1 + I2 >= I3 (MSP-10); zero damping; collision_mask = 0.
@@ -210,6 +238,15 @@ pub fn ShowcaseState.sync_space_orbit(mut s: ShowcaseState) needs { BoilC } {
         let pa = s.world.pose(s.ship_pod_a)
         s.ship_cell_x = pa.position.cell_x
         s.ship_speed_x = s.world.velocity(s.ship_pod_a).x
+    }
+    if BoilHandle.is_valid(s.rel_cruiser) {
+        let rv = s.world.velocity(s.rel_cruiser)
+        let spd = std.f64.sqrt(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z)
+        let beta_raw = spd / 299792458.0
+        s.rel_beta = if beta_raw < 0.999999 { beta_raw } else { 0.999999 }
+        s.rel_gamma = 1.0 / std.f64.sqrt(1.0 - s.rel_beta * s.rel_beta)
+        s.rel_proper_time = s.world.body_proper_time(s.rel_cruiser)
+        s.rel_coord_time = s.frame.to_f64() / 60.0
     }
     s.sample_dzhanibekov(false)
 }

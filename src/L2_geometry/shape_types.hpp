@@ -32,6 +32,7 @@ enum class ShapeKind : uint8_t {
 	Scaled = 14,
 	Transformed = 15,
 	OffsetCom = 16,
+	SphericalTerrain = 17,
 };
 
 struct alignas(16) LocalBounds {

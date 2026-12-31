@@ -3,7 +3,30 @@
 
 #include "world_impl_private.hpp"
 
+#include <cmath>
+
 namespace boil {
+
+// ---- Relativity & Metal GPU Status ----
+
+Result<void> World::set_relativity(bool enabled, double speed_of_light) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) {
+		return ErrorCode::InvalidState;
+	}
+	if (enabled && (!std::isfinite(speed_of_light) || speed_of_light <= 0.0)) {
+		return ErrorCode::InvalidArgument;
+	}
+	m_impl->core->enable_relativity = enabled;
+	if (std::isfinite(speed_of_light) && speed_of_light > 0.0) {
+		m_impl->core->speed_of_light = speed_of_light;
+	}
+	return Result<void>::success();
+}
+
+void World::get_gpu_status(bool &out_metal_ready, bool &out_library_loaded) const noexcept {
+	out_metal_ready = (m_impl != nullptr && m_impl->core != nullptr && m_impl->core->metal != nullptr);
+	out_library_loaded = (out_metal_ready && m_impl->core->metal->has_library());
+}
 
 // ---- Rigid Body Extensions, Batch Destruction, Broadphase, Contacts & Checkpoints ----
 

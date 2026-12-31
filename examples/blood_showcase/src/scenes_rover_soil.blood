@@ -489,7 +489,7 @@ pub fn draw_rover_soil_plume(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.e
         ui.Color.srgb(12u8, 17u8, 30u8, 0.55),
         ui.Color.srgb(42u8, 30u8, 34u8, 0.42))
 
-    // Coastal water basin (x in [27, 40], live surface + plume impingement depression!)
+    // Coastal water basin (x in [27, 40], 100% REAL live WaterSolver surface waves from plume pressure injection!)
     let cf = (s.frame % 180u64).to_u32()
     let (_px, firing, zone) = rvr_plume_cycle_x(cf)
     let wy_b = gy + 4.4 * scale
@@ -502,18 +502,8 @@ pub fn draw_rover_soil_plume(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.e
         let wx1 = wx0 + 0.5
         let sx0 = margin_x + (wx0 - x_min) * scale
         let sx1 = margin_x + (wx1 - x_min) * scale
-        let mut_e0 = s.rvr_water_surface[wi]
-        let mut_e1 = s.rvr_water_surface[wi + 1u64]
-        let dep0: f32 = if firing && zone == 2u32 {
-            let d = wx0 - s.rvr_plume_x.to_f32()
-            -0.38 * std.f32.exp(-d * d * 0.35) + 0.14 * std.f32.sin(std.f32.abs(d) * 2.2 - s.frame.to_f32() * 0.45) * std.f32.exp(-std.f32.abs(d) * 0.25)
-        } else { 0.0 }
-        let dep1: f32 = if firing && zone == 2u32 {
-            let d = wx1 - s.rvr_plume_x.to_f32()
-            -0.38 * std.f32.exp(-d * d * 0.35) + 0.14 * std.f32.sin(std.f32.abs(d) * 2.2 - s.frame.to_f32() * 0.45) * std.f32.exp(-std.f32.abs(d) * 0.25)
-        } else { 0.0 }
-        let sy0 = gy - (mut_e0 + dep0) * scale
-        let sy1 = gy - (mut_e1 + dep1) * scale
+        let sy0 = gy - s.rvr_water_surface[wi] * scale
+        let sy1 = gy - s.rvr_water_surface[wi + 1u64] * scale
         tri_grad(mut out, sx0, sy0, sx1, sy1, sx1, wy_b, w_top, w_top, w_bot)
         tri_grad(mut out, sx0, sy0, sx1, wy_b, sx0, wy_b, w_top, w_bot, w_bot)
         tri_line(mut out, sx0, sy0, sx1, sy1, 2.2, ui.Color.srgb(142u8, 236u8, 255u8, 0.95))

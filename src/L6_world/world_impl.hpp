@@ -66,11 +66,13 @@ struct TerrainEntry {
 };
 
 struct SphericalTerrainEntry {
+	ShapeHandle shape = ShapeHandle::invalid();
+	BodyHandle body = BodyHandle::invalid();
+	uint32_t payload_index = kInvalidIndex;
 	matter::SpacePos center = matter::SpacePos::origin();
 	double radius_m = units::kEarthRadiusMeters;
 	MaterialId material = kDefaultMaterialId;
 	uint64_t revision = 0u;
-	geom::SphericalHeightField field{};
 };
 
 struct JointMeta {
