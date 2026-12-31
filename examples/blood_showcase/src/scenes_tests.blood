@@ -206,12 +206,14 @@ test "scene05_parallel_characters" {
         let f: u64 = 0u64
         while f < 100u64 {
             s.step_frame()
-            assert s.ch_ramp_state.position.local_y < 2.8
             assert s.world.pose(s.ch_crate).position.local_y >= 0.40
             f = f + 1u64
         }
         assert s.ch_stairs_state.position.local_y > s.ch_stairs_init_y + 0.60
         assert s.ch_ramp_saw_steep
+        // Steep 65 deg ramp: character slides down under gravity to floor and cannot climb back up.
+        assert s.ch_ramp_state.position.local_y < 1.25
+        assert s.ch_ramp_state.position.local_x < 1.8
         assert s.ch_crate_x > s.ch_crate_init_x + 1.50
         let j0 = s.ch_pusher_state.position.local_y
         let j_peak = j0

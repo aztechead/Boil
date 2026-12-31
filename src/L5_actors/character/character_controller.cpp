@@ -256,9 +256,12 @@ void record_push_impulse(
 	const bool is_steep = (ndu > 0.0 && ndu < cos_max_slope);
 
 	if (is_steep && !allow_upward_slope_climb) {
-		// Prevent climbing steep ramps by projecting onto the horizontal wall normal.
+		// Prevent climbing steep ramps by blocking uphill horizontal & upward components,
+		// while still projecting downward motion onto the true ramp plane so gravity slides down smoothly.
 		const SimdDVec3 n_horiz = (n_last - up * ndu).normalized_or(n_last);
-		if (const double vn = SimdDVec3::dot(out, n_horiz); vn < 0.0) out -= n_horiz * vn;
+		if (const double vn_h = SimdDVec3::dot(out, n_horiz); vn_h < 0.0) out -= n_horiz * vn_h;
+		if (const double vu = SimdDVec3::dot(out, up); vu > 0.0) out -= up * vu;
+		if (const double vn = SimdDVec3::dot(out, n_last); vn < 0.0) out -= n_last * vn;
 		if (const double vu = SimdDVec3::dot(out, up); vu > 0.0) out -= up * vu;
 	} else if (const double vn = SimdDVec3::dot(out, n_last); vn < 0.0) {
 		out -= n_last * vn;

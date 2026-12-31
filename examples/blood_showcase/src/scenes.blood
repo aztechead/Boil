@@ -629,19 +629,19 @@ pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
     if !ok4 { all_ok = false }
     print_str("04. Vehicle  | x=${fmt_fixed(v_x_end, 1)}m clr=${fmt_fixed(v_min_clr, 2)} grd=${g_cnt}/4 all4=${v_all4_frames}/180 susp=[${fmt_fixed(v_min_susp.to_f64(), 2)},${fmt_fixed(v_max_susp.to_f64(), 2)}] spin=${fmt_fixed(v_total_spin.to_f64(), 1)} hb=${fmt_fixed(hb_vx0, 1)}->${fmt_fixed(hb_vx1, 1)} | ok=${ok4}\n")
 
-    // 5. Parallel Character Controllers (stairs, steep ramp, crate push, jump)
+    // 5. Parallel Character Controllers (stairs, steep ramp slide & block, crate push, jump)
     s.load_scene(.Characters)
     let crate_min_y = 999.0
-    let ramp_max_y = -999.0
     f = 0u64
     while f < 100u64 {
         s.step_frame()
-        if s.ch_ramp_state.position.local_y > ramp_max_y { ramp_max_y = s.ch_ramp_state.position.local_y }
         let cp = s.world.pose(s.ch_crate)
         if cp.position.local_y < crate_min_y { crate_min_y = cp.position.local_y }
         f = f + 1u64
     }
     let stair_dy = s.ch_stairs_state.position.local_y - s.ch_stairs_init_y
+    let ramp_end_y = s.ch_ramp_state.position.local_y
+    let ramp_end_x = s.ch_ramp_state.position.local_x
     let crate_dx = s.ch_crate_x - s.ch_crate_init_x
     let j_start = s.ch_pusher_state.position.local_y
     let j_peak = j_start
@@ -654,9 +654,9 @@ pub fn run_headless_showcase() -> u8 needs { BoilC, std.sys.Stdio } {
         f = f + 1u64
     }
     let j_end = s.ch_pusher_state.position.local_y
-    let ok5 = stair_dy > 0.60 && s.ch_ramp_saw_steep && ramp_max_y < 2.8 && crate_dx > 1.50 && crate_min_y >= 0.40 && (j_peak - j_start) > 1.0 && std.f64.abs(j_end - j_start) < 0.20
+    let ok5 = stair_dy > 0.60 && s.ch_ramp_saw_steep && ramp_end_y < 1.25 && ramp_end_x < 1.8 && crate_dx > 1.50 && crate_min_y >= 0.40 && (j_peak - j_start) > 1.0 && std.f64.abs(j_end - j_start) < 0.20
     if !ok5 { all_ok = false }
-    print_str("05. Chars    | stair_dy=${fmt_fixed(stair_dy, 2)} steep=${s.ch_ramp_saw_steep} crate_dx=${fmt_fixed(crate_dx, 2)} jump=${fmt_fixed(j_start, 2)}->${fmt_fixed(j_peak, 2)}->${fmt_fixed(j_end, 2)} | ok=${ok5}\n")
+    print_str("05. Chars    | stair_dy=${fmt_fixed(stair_dy, 2)} steep=${s.ch_ramp_saw_steep} ramp_y=${fmt_fixed(ramp_end_y, 2)} crate_dx=${fmt_fixed(crate_dx, 2)} jump=${fmt_fixed(j_start, 2)}->${fmt_fixed(j_peak, 2)}->${fmt_fixed(j_end, 2)} | ok=${ok5}\n")
 
     // 6. Real-Impact Deformable Terrain & SDF Tunnel
     s.load_scene(.TerrainTunnel)

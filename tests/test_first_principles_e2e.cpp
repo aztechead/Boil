@@ -1900,6 +1900,49 @@ TEST_SUITE("FirstPrinciplesE2E") {
 			CHECK(w->active_body_count() == 0u);
 			boil::World::destroy(w);
 		}
+
+		// 3. Character on a steep 65 deg ramp slides down under gravity (never glues floating mid-ramp) and cannot climb back up.
+		{
+			auto wr = boil::World::create(make_world_desc());
+			REQUIRE(wr.ok());
+			boil::World *w = wr.value();
+			auto plane = w->create_plane_shape(boil::Vec3f{0.0f, 1.0f, 0.0f}, 0.0f);
+			auto ramp_sh = w->create_box_shape(boil::Vec3f{2.6f, 0.2f, 1.4f}, 0.02f);
+			REQUIRE(plane.ok());
+			REQUIRE(ramp_sh.ok());
+			boil::BodyDesc pd{};
+			pd.shape = plane.value();
+			pd.motion_type = boil::MotionType::Static;
+			pd.start_active = false;
+			REQUIRE(w->create_body(pd).ok());
+			boil::BodyDesc rd{};
+			rd.shape = ramp_sh.value();
+			rd.motion_type = boil::MotionType::Static;
+			rd.position = boil::WorldPos::from_meters(2.2, 1.9, 0.0);
+			rd.rotation = boil::Quatd{0.0, 0.0, std::sin(0.567232), std::cos(0.567232)}; // +65 deg around Z
+			rd.start_active = false;
+			REQUIRE(w->create_body(rd).ok());
+
+			boil::CharacterDesc cd{};
+			cd.position = boil::WorldPos::from_meters(1.4, 3.2, 0.0);
+			cd.apply_gravity = true;
+			cd.max_slope_rad = 0.8726646f;
+			auto ch = w->create_character(cd);
+			REQUIRE(ch.ok());
+			bool saw_steep = false;
+			for (int i = 0; i < 90; ++i) {
+				REQUIRE(w->set_character_horizontal_velocity(ch.value(), boil::Vec3d{3.2, 0.0, 0.0}).ok());
+				REQUIRE(w->step(kDt).ok());
+				const auto st = w->get_character_state(ch.value()).value();
+				if (st.ground_state == boil::CharacterGroundState::OnSteepGround) saw_steep = true;
+			}
+			const auto final_st = w->get_character_state(ch.value()).value();
+			CHECK(saw_steep);
+			// Must slide all the way down to the floor (y ~ 0.95) and remain blocked from climbing past the ramp base.
+			CHECK(final_st.position.local_y < 1.25);
+			CHECK(final_st.position.local_x < 1.8);
+			boil::World::destroy(w);
+		}
 	}
 
 } // TEST_SUITE("FirstPrinciplesE2E")

@@ -271,6 +271,10 @@ pub fn ShowcaseState.sync_vehicle(mut s: ShowcaseState) needs { BoilC } {
 pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
 
+    // Static arena end-walls at x = -7.5 and x = +9.5 so characters stay visibly in-frame.
+    let _ = s.world.create_box(vec3f(0.4, 3.0, 12.0), BoilWorldPos.local(-7.9, 3.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.4, 3.0, 12.0), BoilWorldPos.local(9.9, 3.0, 0.0), 0.0, .Static, 0.0, 0.0)
+
     // Lane A (z = -6): Stair climber walking along +X up 4 steps (0.25m rise < 0.35m max_step_height)
     let st: i64 = 0i64
     while st < 4i64 {
@@ -320,7 +324,8 @@ pub fn ShowcaseState.setup_characters(mut s: ShowcaseState) needs { BoilC } {
 
     cd.position = BoilWorldPos.local(-1.5, 1.0, -6.0)
     s.ch_stairs = s.world.create_character(cd)
-    cd.position = BoilWorldPos.local(1.6, 2.6, 0.0)
+    // Spawn halfway up the steep 65 deg ramp so it visibly slides down under gravity and then gets blocked at the base!
+    cd.position = BoilWorldPos.local(1.4, 3.2, 0.0)
     s.ch_ramp = s.world.create_character(cd)
     cd.position = BoilWorldPos.local(-1.5, 1.0, 6.0)
     s.ch_pusher = s.world.create_character(cd)
