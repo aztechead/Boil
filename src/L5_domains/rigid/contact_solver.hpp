@@ -13,6 +13,7 @@
 #include "L3_matter/space_coord.hpp"
 #include "L4_spatial/spatial_types.hpp"
 #include "L5_domains/rigid/contact_shock_prop.hpp"
+#include "L5_domains/rigid/contact_solver_simd.hpp"
 #include "L5_domains/rigid/contact_sort_color.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
 
@@ -179,8 +180,10 @@ public:
 		std::span<matter::LocalSolverBody> bodies,
 		std::span<const CompiledContactConstraint> compiled) const noexcept;
 
-	/// Runs warm-started PGS velocity iterations. Uses LargeIslandSplitter + single persistent
-	/// JobScheduler worker team when `compiled.size() >= parallel_threshold` and `scheduler != nullptr`.
+	/// Runs warm-started PGS velocity iterations. Uses LargeIslandSplitter + 4-wide NEON AoSoA
+	/// bundles inside a single persistent JobScheduler worker team when
+	/// `compiled.size() >= parallel_threshold` and `scheduler != nullptr`.
+	/// When `fused_warm_start` is true, Color Pass 0 applies warm-start impulses in parallel.
 	void solve_velocity(
 		std::span<matter::LocalSolverBody> bodies,
 		std::span<CompiledContactConstraint> compiled,
@@ -188,7 +191,8 @@ public:
 		LargeIslandSplitter *splitter = nullptr,
 		substrate::JobScheduler *scheduler = nullptr,
 		uint32_t parallel_threshold = 128u,
-		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
+		substrate::JobTier tier = substrate::JobTier::Performance,
+		bool fused_warm_start = false) noexcept;
 
 	/// Resolves penetration overlap directly on body pos/rot without injecting rebound velocity (CNT-16).
 	/// Uses fast linearized small-angle quaternion updates and cached cold contact data.
@@ -283,6 +287,7 @@ private:
 	mutable ContactSortColorScratch m_sort_color;
 	mutable std::vector<uint8_t> m_supported;
 	mutable ContactShockProp m_shock_prop;
+	mutable SimdVelPlan m_simd_plan;
 	mutable math::SimdVec3 m_up = math::SimdVec3::unit_y();
 	mutable bool m_has_gravity = false;
 

@@ -208,9 +208,9 @@ void solve_single_island(
 		(core.step_allow_all_cores && inner_scheduler != nullptr && inner_scheduler->should_use_all_cores(island.contact_count, 64u))
 			? substrate::JobTier::All : substrate::JobTier::Performance;
 
-	auto run_solver_iters = [&](bool parallel_ok) noexcept {
+	auto run_solver_iters = [&](bool parallel_ok, bool fuse_ws) noexcept {
 		if (lc_span.empty()) {
-			work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier);
+			work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier, fuse_ws);
 		} else {
 			for (uint32_t iter = 0u; iter < vel_iters; ++iter) {
 				work.solver.solve_velocity(lb_span, work.compiled_contacts, 1u, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier);
@@ -235,9 +235,13 @@ void solve_single_island(
 	if (local_substeps == 1u) {
 		work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 		rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_f);
-		work.solver.warm_start(lb_span, work.compiled_contacts);
-		rigid::ConstraintSolver::warm_start(lb_span, lc_span);
-		run_solver_iters(use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold);
+		const bool par_ok = use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold;
+		const bool fuse_ws = lc_span.empty() && par_ok;
+		if (!fuse_ws) {
+			work.solver.warm_start(lb_span, work.compiled_contacts);
+			rigid::ConstraintSolver::warm_start(lb_span, lc_span);
+		}
+		run_solver_iters(par_ok, fuse_ws);
 		work.contacts_from_solver_scratch = true;
 		if (core.terrains.empty()) {
 			work.solver.write_back_impulses_only(lm_span, work.compiled_contacts, inner_scheduler, cs_cfg.parallel_threshold, solve_tier);
@@ -251,10 +255,12 @@ void solve_single_island(
 			for (uint32_t b = 0u; b < real_body_count; ++b) work.pos_deltas[b] = lb_span[b].pos;
 			work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 			rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_mini_f);
-			if (s == 0u) {
+			const bool par_ok = use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold;
+			const bool fuse_ws = (s == 0u) && lc_span.empty() && par_ok;
+			if (s == 0u && !fuse_ws) {
 				work.solver.warm_start(lb_span, work.compiled_contacts);
 				rigid::ConstraintSolver::warm_start(lb_span, lc_span);
-			} else {
+			} else if (s > 0u) {
 				for (rigid::CompiledContactConstraint &cc : work.compiled_contacts) {
 					for (uint32_t p = 0u; p < cc.point_count; ++p) cc.normal_impulse[p] = 0.0f;
 					cc.tangent1_impulse = 0.0f;
@@ -262,7 +268,7 @@ void solve_single_island(
 					cc.twist_impulse = 0.0f;
 				}
 			}
-			run_solver_iters(use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold);
+			run_solver_iters(par_ok, fuse_ws);
 			const bool is_last = (s + 1u == local_substeps);
 			if (s == 0u) {
 				work.solver.write_back_impulses_and_impacts(

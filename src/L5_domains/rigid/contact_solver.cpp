@@ -702,15 +702,19 @@ void ContactSolver::solve_velocity(
 	LargeIslandSplitter *splitter,
 	substrate::JobScheduler *scheduler,
 	uint32_t parallel_threshold,
-	substrate::JobTier tier) noexcept
+	substrate::JobTier tier,
+	bool fused_warm_start) noexcept
 {
 	const uint32_t count = static_cast<uint32_t>(compiled.size());
-	if (count == 0u || iterations == 0u) {
+	if (count == 0u || (iterations == 0u && !fused_warm_start)) {
 		return;
 	}
 
 	if (scheduler == nullptr || count < parallel_threshold) {
 		undo_shock_propagation(bodies);
+		if (fused_warm_start) {
+			warm_start(bodies, compiled);
+		}
 		for (uint32_t iter = 0u; iter < iterations; ++iter) {
 			for (uint32_t i = 0u; i < count; ++i) {
 				if (i + 2u < count) {
@@ -743,37 +747,26 @@ void ContactSolver::solve_velocity(
 		hot_ptr = m_ordered_hot.data();
 	}
 
-	struct PhaseCtx {
-		std::span<matter::LocalSolverBody> bodies;
-		CompiledContactConstraint *hot;
-		LargeIslandSplitter::BatchRange serial;
-	} ctx{bodies, hot_ptr, m_cached_serial};
-
-	auto batch_fn = [](void *raw, const LargeIslandSplitter::BatchRange &batch, uint32_t begin, uint32_t end) noexcept {
-		auto *const p = static_cast<PhaseCtx *>(raw);
-		CompiledContactConstraint *const base = p->hot + batch.start;
-		for (uint32_t k = begin; k < end; ++k) {
-			if (k + 2u < end) {
-				const char *const pf = reinterpret_cast<const char *>(&base[k + 2u]);
-				__builtin_prefetch(pf, 0, 1);
-				__builtin_prefetch(pf + BOIL_CACHE_LINE_SIZE, 0, 1);
-			}
-			solve_constraint_velocity(p->bodies, base[k]);
-		}
-	};
-
-	auto serial_fn = [](void *raw) noexcept {
-		auto *const p = static_cast<PhaseCtx *>(raw);
-		CompiledContactConstraint *const base = p->hot + p->serial.start;
-		for (uint32_t k = 0u; k < p->serial.count; ++k) {
-			if (k + 2u < p->serial.count) {
-				__builtin_prefetch(&base[k + 2u], 0, 1);
-			}
-			solve_constraint_velocity(p->bodies, base[k]);
-		}
-	};
-
-	dispatch_color_phases(scheduler, iterations, batch_fn, serial_fn, &ctx, tier);
+	if (iterations >= 2u || fused_warm_start) {
+		const std::span<const LargeIslandSplitter::BatchRange> active_batches(
+			m_cached_batches.data(), m_cached_active_count);
+		solve_velocity_simd(
+			bodies, std::span<CompiledContactConstraint>(hot_ptr, count), iterations,
+			active_batches, m_cached_serial, scheduler, tier, fused_warm_start, m_simd_plan);
+	} else {
+		// Single-iteration joint-interleaved path avoids repacking SIMD bundles per outer iteration.
+		struct PhaseCtx { std::span<matter::LocalSolverBody> b; CompiledContactConstraint *h; LargeIslandSplitter::BatchRange s; } ctx{bodies, hot_ptr, m_cached_serial};
+		auto bf = [](void *raw, const LargeIslandSplitter::BatchRange &br, uint32_t beg, uint32_t end) noexcept {
+			auto *const p = static_cast<PhaseCtx *>(raw);
+			CompiledContactConstraint *const base = p->h + br.start;
+			for (uint32_t k = beg; k < end; ++k) solve_constraint_velocity(p->b, base[k]);
+		};
+		auto sf = [](void *raw) noexcept {
+			auto *const p = static_cast<PhaseCtx *>(raw);
+			for (uint32_t k = 0u; k < p->s.count; ++k) solve_constraint_velocity(p->b, p->h[p->s.start + k]);
+		};
+		dispatch_color_phases(scheduler, iterations, bf, sf, &ctx, tier);
+	}
 
 	if (!in_place) {
 		const uint32_t *const order = m_cached_order.data();

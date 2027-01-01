@@ -5,6 +5,7 @@
 
 #include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/metal_runtime.hpp"
+#include "L3_matter/body_store.hpp"
 #include "L5_domains/rigid/contact_solver.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
 #include "L5_domains/rigid/rigid_metal4.hpp"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -657,5 +659,196 @@ TEST_SUITE("L5_RigidSolver") {
 		CHECK(dp < 1e-2);
 		gpu.release();
 		MetalRuntime::destroy(rt);
+	}
+
+	TEST_CASE("SimdAoSoAVelocitySolverParityAndDeterminism") {
+		using boil::rigid::SimdVelPlan;
+		using boil::rigid::solve_velocity_simd;
+		using boil::substrate::JobSchedulerConfig;
+		using boil::substrate::JobTier;
+
+		auto make_multi_pt = [](
+			uint32_t a, uint32_t b, SimdVec3 pa_center, SimdVec3 pb_center, SimdVec3 n,
+			uint32_t pt_count, float e, float mu_s, float mu_k,
+			float warm_n, float warm_t1, float warm_t2, float roll = 0.0f, float spin = 0.0f)
+		{
+			ContactManifold m{};
+			m.slot_a = a;
+			m.slot_b = b;
+			m.normal = n.normalized();
+			m.point_count = pt_count;
+			m.restitution = e;
+			m.friction_static = mu_s;
+			m.friction_kinetic = mu_k;
+			m.friction_rolling = roll;
+			m.friction_spin = spin;
+			const SimdVec3 t1 = m.normal.perpendicular();
+			const SimdVec3 t2 = SimdVec3::cross(m.normal, t1).normalized();
+			static constexpr float kOff[4][2] = {{-0.35f, -0.30f}, {0.35f, -0.28f}, {0.32f, 0.34f}, {-0.30f, 0.31f}};
+			for (uint32_t p = 0u; p < pt_count; ++p) {
+				const SimdVec3 off = (pt_count == 1u) ? SimdVec3::zero() : (t1 * kOff[p][0] + t2 * kOff[p][1]);
+				m.points[p].local_a = pa_center + off;
+				m.points[p].local_b = pb_center + off;
+				m.points[p].penetration = 0.01f;
+				m.points[p].normal_impulse = warm_n * (0.6f + 0.15f * static_cast<float>(p));
+				m.points[p].tangent1_impulse = warm_t1;
+				m.points[p].tangent2_impulse = warm_t2;
+			}
+			return m;
+		};
+
+		// Build a conflict-free color-0 set covering:
+		//  - 8 dynamic-dynamic manifolds (2 TwoBodyCore4 bundles): mixed 1/2/3/4 pts, stick/slip, e=0/0.6, warm-start
+		//  - 8 dynamic-static/kinematic manifolds (2 OneBodyCore4 bundles): both flipped & unflipped, static & moving kinematic
+		//  - 2 tail TwoBody + 1 tail OneBody + 1 partial-DOF + 1 rolling/spin (FallbackScalar)
+		std::vector<LocalSolverBody> base;
+		std::vector<ContactManifold> manifolds;
+		const uint32_t static_floor = 0u;
+		const uint32_t kin_mover = 1u;
+		base.push_back(make_static_body(static_floor));
+		LocalSolverBody km{};
+		km.pos = SimdVec3(0.0f, 0.0f, 0.0f);
+		km.vel = SimdVec3(1.2f, 0.4f, -0.7f);
+		km.omega = SimdVec3(0.15f, -0.35f, 0.2f);
+		km.body_slot = kin_mover;
+		km.motion_type = 1u;
+		base.push_back(km);
+
+		auto add_dyn = [&](SimdVec3 pos, SimdVec3 vel, SimdVec3 omg, float mass, SimdVec3 he, uint8_t dof = 63u) -> uint32_t {
+			const uint32_t idx = static_cast<uint32_t>(base.size());
+			LocalSolverBody b = make_box_body(idx, pos, mass, he);
+			b.vel = vel;
+			b.omega = omg;
+			b.dof_mask = dof;
+			base.push_back(b);
+			return idx;
+		};
+
+		// 8 dynamic-dynamic pairs (16 distinct dynamic bodies).
+		for (uint32_t k = 0u; k < 8u; ++k) {
+			const uint32_t pts = (k % 4u) + 1u;
+			const bool slip = (k & 1u) != 0u;
+			const float rest = (k & 2u) != 0u ? 0.6f : 0.0f;
+			const SimdVec3 n = (k % 3u == 0u) ? SimdVec3::unit_y()
+				: (k % 3u == 1u) ? SimdVec3(0.3f, 0.9f, -0.2f).normalized()
+				: SimdVec3(0.8f, 0.4f, 0.45f).normalized();
+			const SimdVec3 center(static_cast<float>(k) * 4.0f, 2.0f, 0.0f);
+			const uint32_t a = add_dyn(center - n * 0.5f, SimdVec3(slip ? 4.5f : 0.2f, 2.5f, -0.3f), SimdVec3(0.4f, -0.7f, 0.2f), 1.5f + 0.25f * float(k), SimdVec3(0.5f, 0.5f, 0.5f));
+			const uint32_t b = add_dyn(center + n * 0.5f, SimdVec3(slip ? -4.0f : -0.1f, -3.0f, 0.25f), SimdVec3(-0.3f, 0.5f, -0.4f), 2.0f, SimdVec3(0.6f, 0.45f, 0.55f));
+			manifolds.push_back(make_multi_pt(a, b, center, center, n, pts, rest,
+				slip ? 0.2f : 1.2f, slip ? 0.15f : 1.0f,
+				(k == 4u) ? 0.0f : 0.8f, (k == 4u) ? 0.0f : 0.12f, (k == 4u) ? 0.0f : -0.09f));
+		}
+
+		// 8 dynamic-static/kinematic pairs (8 distinct dynamic bodies; alternate flipped/unflipped & static/kinematic).
+		for (uint32_t k = 0u; k < 8u; ++k) {
+			const uint32_t pts = (k % 4u) + 1u;
+			const bool slip = (k & 1u) != 0u;
+			const bool flipped = (k & 2u) != 0u;
+			const bool use_kin = (k >= 4u);
+			const uint32_t stat = use_kin ? kin_mover : static_floor;
+			const float rest = (k % 3u == 0u) ? 0.55f : 0.0f;
+			const SimdVec3 n = SimdVec3(0.15f * float(k % 3u), 1.0f, -0.1f * float(k % 2u)).normalized();
+			const SimdVec3 center(static_cast<float>(k) * 4.0f, 0.0f, 6.0f);
+			const uint32_t d = add_dyn(center + n * 0.5f, SimdVec3(slip ? 5.0f : 0.15f, -4.0f, slip ? -3.0f : 0.1f), SimdVec3(0.5f, 0.8f, -0.6f), 1.8f, SimdVec3(0.5f, 0.5f, 0.5f));
+			const uint32_t a = flipped ? stat : d;
+			const uint32_t b = flipped ? d : stat;
+			manifolds.push_back(make_multi_pt(a, b, center, center, flipped ? n : -n, pts, rest,
+				slip ? 0.25f : 1.5f, slip ? 0.2f : 1.2f,
+				(k == 7u) ? 0.0f : 0.5f, 0.07f, -0.05f));
+		}
+
+		// Tail & exotic FallbackScalar manifolds (distinct dynamic bodies in the same color).
+		for (uint32_t k = 0u; k < 2u; ++k) {
+			const SimdVec3 c(static_cast<float>(k) * 4.0f, 2.0f, 12.0f);
+			const uint32_t a = add_dyn(c - SimdVec3(0.0f, 0.5f, 0.0f), SimdVec3(0.3f, 1.5f, 0.0f), SimdVec3(0.1f, 0.0f, 0.2f), 1.0f, SimdVec3::splat(0.5f));
+			const uint32_t b = add_dyn(c + SimdVec3(0.0f, 0.5f, 0.0f), SimdVec3(-0.2f, -1.5f, 0.1f), SimdVec3(-0.1f, 0.2f, 0.0f), 1.2f, SimdVec3::splat(0.5f));
+			manifolds.push_back(make_multi_pt(a, b, c, c, SimdVec3::unit_y(), 3u, 0.2f, 0.6f, 0.4f, 0.4f, 0.05f, -0.03f));
+		}
+		{
+			const uint32_t d = add_dyn(SimdVec3(12.0f, 0.5f, 12.0f), SimdVec3(0.4f, -2.0f, 0.2f), SimdVec3::zero(), 1.0f, SimdVec3::splat(0.5f));
+			manifolds.push_back(make_multi_pt(static_floor, d, SimdVec3(12.0f, 0.0f, 12.0f), SimdVec3(12.0f, 0.0f, 12.0f), SimdVec3::unit_y(), 2u, 0.0f, 0.5f, 0.4f, 0.3f, 0.02f, 0.01f));
+		}
+		{
+			const uint32_t d = add_dyn(SimdVec3(16.0f, 0.5f, 12.0f), SimdVec3(2.0f, -2.0f, 0.0f), SimdVec3::zero(), 1.0f, SimdVec3::splat(0.5f),
+				static_cast<uint8_t>(boil::matter::kDofTx | boil::matter::kDofTy));
+			manifolds.push_back(make_multi_pt(static_floor, d, SimdVec3(16.0f, 0.0f, 12.0f), SimdVec3(16.0f, 0.0f, 12.0f), SimdVec3::unit_y(), 4u, 0.0f, 0.5f, 0.4f, 0.5f, 0.03f, -0.02f));
+		}
+		{
+			const uint32_t d = add_dyn(SimdVec3(20.0f, 0.5f, 12.0f), SimdVec3(0.5f, -2.0f, 0.0f), SimdVec3(1.5f, 2.0f, -1.0f), 1.0f, SimdVec3::splat(0.5f));
+			manifolds.push_back(make_multi_pt(static_floor, d, SimdVec3(20.0f, 0.0f, 12.0f), SimdVec3(20.0f, 0.0f, 12.0f), SimdVec3::unit_y(), 4u, 0.0f, 0.5f, 0.4f, 0.5f, 0.04f, 0.02f, 0.1f, 0.15f));
+		}
+
+		// Reference: scalar warm_start + solve_velocity (both with default twist and twist=0).
+		for (float twist_scale : {1.0f, 0.0f}) {
+			boil::rigid::ContactSolverConfig ccfg{};
+			ccfg.twist_friction_scale = twist_scale;
+			ccfg.restitution_velocity_threshold = 0.5f;
+
+			ContactSolver ref_solver;
+			std::vector<LocalSolverBody> ref_bodies = base;
+			std::vector<CompiledContactConstraint> ref_compiled;
+			ref_solver.compile(ref_bodies, manifolds, ref_compiled, boil::matter::SpacePos::origin(), ccfg);
+			ref_solver.warm_start(ref_bodies, ref_compiled);
+			ref_solver.solve_velocity(ref_bodies, ref_compiled, 12u, nullptr, nullptr, UINT32_MAX);
+
+			// Single conflict-free batch for direct 4-wide NEON SIMD execution.
+			const LargeIslandSplitter::BatchRange one_batch{0u, static_cast<uint32_t>(ref_compiled.size())};
+			const LargeIslandSplitter::BatchRange no_serial{};
+
+			auto run_simd = [&](uint32_t p_workers, uint32_t e_workers, bool fused_ws) {
+				std::vector<LocalSolverBody> bodies = base;
+				std::vector<CompiledContactConstraint> compiled;
+				ContactSolver solver;
+				solver.compile(bodies, manifolds, compiled, boil::matter::SpacePos::origin(), ccfg);
+				JobSchedulerConfig scfg{};
+				scfg.perf_workers = p_workers;
+				scfg.eff_workers = e_workers;
+				JobScheduler sched(scfg);
+				sched.set_all_core_burst(e_workers > 0u);
+				if (!fused_ws) {
+					solver.warm_start(bodies, compiled);
+				}
+				SimdVelPlan plan;
+				solve_velocity_simd(bodies, compiled, 12u, std::span(&one_batch, 1u), no_serial,
+					&sched, (e_workers > 0u) ? JobTier::All : JobTier::Performance, fused_ws, plan);
+				return std::pair{bodies, compiled};
+			};
+
+			const auto [b_1, c_1] = run_simd(0u, 0u, true);
+			const auto [b_2p4e, c_2p4e] = run_simd(1u, 4u, true);
+			const auto [b_6p, c_6p] = run_simd(5u, 0u, true);
+			const auto [b_6p12e, c_6p12e] = run_simd(5u, 12u, true);
+			const auto [b_unfused, c_unfused] = run_simd(5u, 0u, false);
+
+			float max_vel_err = 0.0f, max_imp_err = 0.0f, max_unfused_err = 0.0f;
+			for (size_t i = 0u; i < ref_bodies.size(); ++i) {
+				max_vel_err = std::max(max_vel_err, (ref_bodies[i].vel - b_1[i].vel).length());
+				max_vel_err = std::max(max_vel_err, (ref_bodies[i].omega - b_1[i].omega).length());
+				max_unfused_err = std::max(max_unfused_err, (b_1[i].vel - b_unfused[i].vel).length());
+				max_unfused_err = std::max(max_unfused_err, (b_1[i].omega - b_unfused[i].omega).length());
+				CHECK(std::memcmp(&b_1[i].vel, &b_2p4e[i].vel, sizeof(SimdVec3)) == 0);
+				CHECK(std::memcmp(&b_1[i].omega, &b_2p4e[i].omega, sizeof(SimdVec3)) == 0);
+				CHECK(std::memcmp(&b_1[i].vel, &b_6p[i].vel, sizeof(SimdVec3)) == 0);
+				CHECK(std::memcmp(&b_1[i].omega, &b_6p[i].omega, sizeof(SimdVec3)) == 0);
+				CHECK(std::memcmp(&b_1[i].vel, &b_6p12e[i].vel, sizeof(SimdVec3)) == 0);
+				CHECK(std::memcmp(&b_1[i].omega, &b_6p12e[i].omega, sizeof(SimdVec3)) == 0);
+			}
+			for (size_t k = 0u; k < ref_compiled.size(); ++k) {
+				for (uint32_t p = 0u; p < ref_compiled[k].point_count; ++p) {
+					max_imp_err = std::max(max_imp_err, std::fabs(ref_compiled[k].normal_impulse[p] - c_1[k].normal_impulse[p]));
+					CHECK(std::memcmp(&c_1[k].normal_impulse[p], &c_6p12e[k].normal_impulse[p], sizeof(float)) == 0);
+				}
+				max_imp_err = std::max(max_imp_err, std::fabs(ref_compiled[k].tangent1_impulse - c_1[k].tangent1_impulse));
+				max_imp_err = std::max(max_imp_err, std::fabs(ref_compiled[k].tangent2_impulse - c_1[k].tangent2_impulse));
+				max_imp_err = std::max(max_imp_err, std::fabs(ref_compiled[k].twist_impulse - c_1[k].twist_impulse));
+				CHECK(std::memcmp(&c_1[k].tangent1_impulse, &c_2p4e[k].tangent1_impulse, sizeof(float)) == 0);
+				CHECK(std::memcmp(&c_1[k].tangent2_impulse, &c_6p[k].tangent2_impulse, sizeof(float)) == 0);
+				CHECK(std::memcmp(&c_1[k].twist_impulse, &c_6p12e[k].twist_impulse, sizeof(float)) == 0);
+			}
+			CHECK(max_vel_err < 1e-5f);
+			CHECK(max_imp_err < 1e-5f);
+			CHECK(max_unfused_err < 1e-5f);
+		}
 	}
 }

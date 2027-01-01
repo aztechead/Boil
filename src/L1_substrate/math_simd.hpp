@@ -14,6 +14,34 @@
 
 namespace boil::math {
 
+#ifndef BOIL_NEON_EXPLICIT_FMA
+#define BOIL_NEON_EXPLICIT_FMA 1
+#endif
+
+/// Deterministic IEEE 754-2008 ARM64 fused multiply-add: computes `acc + a * b`.
+/// Hardware FMLA is single-rounding and bit-exact across M1-M5 and A15-A19 under identical FPCR.
+[[nodiscard]] BOIL_FORCE_INLINE float32x4_t boil_fmaq_f32(
+	float32x4_t acc, float32x4_t a, float32x4_t b) noexcept
+{
+#if BOIL_NEON_EXPLICIT_FMA
+	return vfmaq_f32(acc, a, b);
+#else
+	return vaddq_f32(acc, vmulq_f32(a, b));
+#endif
+}
+
+/// Deterministic IEEE 754-2008 ARM64 fused multiply-subtract: computes `acc - a * b`.
+/// Hardware FMLS is single-rounding and bit-exact across M1-M5 and A15-A19 under identical FPCR.
+[[nodiscard]] BOIL_FORCE_INLINE float32x4_t boil_fmsq_f32(
+	float32x4_t acc, float32x4_t a, float32x4_t b) noexcept
+{
+#if BOIL_NEON_EXPLICIT_FMA
+	return vfmsq_f32(acc, a, b);
+#else
+	return vsubq_f32(acc, vmulq_f32(a, b));
+#endif
+}
+
 /// 4-lane unsigned 32-bit NEON vector for masks, bit ops, indices, and BVH4 lane compaction.
 struct alignas(BOIL_SIMD_ALIGN) SimdUVec4 {
 	uint32x4_t v;

@@ -124,6 +124,8 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
 	src/L5_domains/rigid/contact_sort_color.cpp
 	src/L5_domains/rigid/contact_solver.cpp
+	src/L5_domains/rigid/contact_solver_simd.cpp
+	src/L5_domains/rigid/contact_solver_simd_pack.cpp
 	src/L5_domains/rigid/contact_solver_pos.cpp
 	src/L5_domains/rigid/contact_shock_prop.cpp
 	src/L5_domains/rigid/relativistic_contact.cpp
