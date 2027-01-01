@@ -3,6 +3,7 @@
 
 #include "L6_world/world_impl.hpp"
 
+#include "L2_geometry/submerged_volume.hpp"
 #include "L3_matter/orbital_rails.hpp"
 #include "L4_spatial/query_engine.hpp"
 #include "L5_domains/fluid/compressible_aero.hpp"
@@ -529,6 +530,43 @@ ClosestPointReport core_closest_point(
 		p, max_radius, qf, core.bodies, core.shapes, cands.span());
 	if (!h.hit) return out;
 	return ClosestPointReport{true, h.distance, h.body, h.sub_shape, h.material_id, to_world_pos(h.point), to_vec3f(h.normal)};
+}
+
+Result<SubmergedVolumeReport> core_compute_shape_submerged_volume(
+	const WorldCore &core, ShapeHandle shape, const WorldPose &pose,
+	const WorldPos &surface_point, Vec3d surface_normal) noexcept {
+	if (!core.shapes.is_alive(shape)) return ErrorCode::InvalidHandle;
+	const matter::SpacePos pos = to_space_pos(pose.position);
+	const matter::SpacePos sp = to_space_pos(surface_point);
+	const math::DQuat rot = to_dquat(pose.rotation);
+	const math::SimdDVec3 n = to_dvec3(surface_normal);
+	const double rot_sq = rot.length_sq(), n_sq = n.length_sq();
+	if (!pos.is_finite() || !sp.is_finite() || !rot.is_finite() || !std::isfinite(rot_sq) || rot_sq <= 0.0 ||
+	    !n.is_finite() || !std::isfinite(n_sq) || n_sq <= 1.0e-24) {
+		return ErrorCode::InvalidArgument;
+	}
+	const geom::SubmergedVolumeResult r = geom::compute_shape_submerged_volume(
+		core.shapes, shape, rot, sp - pos, n);
+	return SubmergedVolumeReport{r.total_volume_m3, r.submerged_volume_m3, to_vec3d(r.cob_rel)};
+}
+
+Result<SubmergedVolumeReport> core_compute_body_submerged_volume(
+	const WorldCore &core, BodyHandle body,
+	const WorldPos &surface_point, Vec3d surface_normal) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const matter::SpacePos sp = to_space_pos(surface_point);
+	const math::SimdDVec3 n = to_dvec3(surface_normal);
+	const double n_sq = n.length_sq();
+	if (!sp.is_finite() || !n.is_finite() || !std::isfinite(n_sq) || n_sq <= 1.0e-24) {
+		return ErrorCode::InvalidArgument;
+	}
+	const ShapeHandle sh = core.bodies.shapes()[slot];
+	const matter::SpacePos pos = core.bodies.positions()[slot];
+	const math::DQuat rot = core.bodies.rotations()[slot];
+	const geom::SubmergedVolumeResult r = geom::compute_shape_submerged_volume(
+		core.shapes, sh, rot, sp - pos, n);
+	return SubmergedVolumeReport{r.total_volume_m3, r.submerged_volume_m3, to_vec3d(r.cob_rel)};
 }
 
 } // namespace boil::world

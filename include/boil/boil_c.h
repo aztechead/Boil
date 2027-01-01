@@ -762,8 +762,16 @@ BOIL_C_API BoilStatus boil_thermal_set_body(BoilWorld *world, const BoilThermalB
 BOIL_C_API BoilStatus boil_thermal_add_star(BoilWorld *world, BoilWorldPos position, double luminosity_w, bool is_directional, BoilVec3d direction_unit, double directional_irradiance_w_m2, uint32_t *out_id);
 BOIL_C_API BoilStatus boil_thermal_add_occluder(BoilWorld *world, BoilWorldPos center, double radius_m, BoilHandle owner, uint32_t *out_id);
 BOIL_C_API BoilStatus boil_thermal_add_link(BoilWorld *world, BoilHandle body_a, BoilHandle body_b, double conductance_w_k);
+typedef struct BoilSubmergedVolumeReport {
+	double total_volume_m3;
+	double submerged_volume_m3;
+	BoilVec3d center_of_buoyancy_rel;
+} BoilSubmergedVolumeReport;
+
 BOIL_C_API double boil_thermal_get_temperature(const BoilWorld *world, BoilHandle body);
 BOIL_C_API bool boil_thermal_is_in_eclipse(const BoilWorld *world, BoilWorldPos pos);
+BOIL_C_API BoilStatus boil_shape_submerged_volume(const BoilWorld *world, BoilHandle shape, BoilWorldPose pose, BoilWorldPos surface_point, BoilVec3d surface_normal, BoilSubmergedVolumeReport *out_report);
+BOIL_C_API BoilStatus boil_body_submerged_volume(const BoilWorld *world, BoilHandle body, BoilWorldPos surface_point, BoilVec3d surface_normal, BoilSubmergedVolumeReport *out_report);
 
 #ifdef __cplusplus
 }

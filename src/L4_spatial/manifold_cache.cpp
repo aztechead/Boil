@@ -706,29 +706,83 @@ const CachedManifold *ManifoldCache::find_write(const ManifoldKey &key) const no
 	return (slot == kInvalidIndex) ? nullptr : &shard.values[slot];
 }
 
+void ManifoldCache::export_read_entries(core::AlignedBuffer<SerializedManifoldEntry> &out) const noexcept {
+	out.clear();
+	const uint32_t expected = read_count();
+	if (expected == 0u || out.try_reserve(expected) != ErrorCode::Ok) return;
+	const Buffer &buf = m_buffers[m_read_idx];
+	for (uint32_t s = 0u; s < kNumShards; ++s) {
+		const Shard &shard = buf.shards[s];
+		if (shard.count == 0u) continue;
+		const SlotState *states = shard.states.data();
+		const ManifoldKey *keys = shard.keys.data();
+		const CachedManifold *values = shard.values.data();
+		for (uint32_t i = 0u; i < shard.capacity; ++i) {
+			if (states[i] == SlotState::Occupied) (void)out.try_push_back(SerializedManifoldEntry{keys[i], values[i]});
+		}
+	}
+	if (out.size() > 1u) {
+		std::sort(out.begin(), out.end(), [](const SerializedManifoldEntry &a, const SerializedManifoldEntry &b) noexcept {
+			if (a.key.slot_a != b.key.slot_a) return a.key.slot_a < b.key.slot_a;
+			if (a.key.slot_b != b.key.slot_b) return a.key.slot_b < b.key.slot_b;
+			if (a.key.sub_a.bits != b.key.sub_a.bits) return a.key.sub_a.bits < b.key.sub_a.bits;
+			return a.key.sub_b.bits < b.key.sub_b.bits;
+		});
+	}
+}
+
+ErrorCode ManifoldCache::reserve_for_entries(std::span<const SerializedManifoldEntry> entries) noexcept {
+	if (entries.size() > std::numeric_limits<uint32_t>::max()) return ErrorCode::OutOfCapacity;
+	uint32_t counts[kNumShards]{};
+	for (const SerializedManifoldEntry &e : entries) ++counts[shard_index(ManifoldKey::hash(e.key))];
+	Buffer &read_buf = m_buffers[m_read_idx];
+	for (uint32_t s = 0u; s < kNumShards; ++s) {
+		if (counts[s] == 0u) continue;
+		const uint64_t need = std::max<uint64_t>(kMinShardCapacity, static_cast<uint64_t>(counts[s]) * 2u + 1u);
+		if (need > (1ull << 30u)) return ErrorCode::OutOfCapacity;
+		const uint32_t cap = std::bit_ceil(static_cast<uint32_t>(need));
+		if (read_buf.shards[s].capacity < cap) {
+			if (const ErrorCode err = rehash_shard(read_buf.shards[s], cap); err != ErrorCode::Ok) return err;
+		}
+	}
+	return ErrorCode::Ok;
+}
+
+ErrorCode ManifoldCache::import_read_entries(std::span<const SerializedManifoldEntry> entries) noexcept {
+	if (entries.size() > std::numeric_limits<uint32_t>::max()) return ErrorCode::OutOfCapacity;
+	for (const SerializedManifoldEntry &e : entries) {
+		if (e.key.slot_a == kInvalidIndex || e.key.slot_b == kInvalidIndex ||
+		    e.value.point_count > ContactManifold::kMaxPoints ||
+		    ManifoldKey::needs_swap(e.key.slot_a, e.key.slot_b, e.key.sub_a, e.key.sub_b)) return ErrorCode::InvalidArgument;
+	}
+	if (!entries.empty()) {
+		if (const ErrorCode err = reserve_for_entries(entries); err != ErrorCode::Ok) return err;
+	}
+	clear();
+	Buffer &read_buf = m_buffers[m_read_idx];
+	for (const SerializedManifoldEntry &e : entries) {
+		const uint64_t hash = ManifoldKey::hash(e.key);
+		if (const ErrorCode err = upsert_locked(read_buf.shards[shard_index(hash)], e.key, hash, e.value); err != ErrorCode::Ok) return err;
+	}
+	return ErrorCode::Ok;
+}
+
 uint32_t ManifoldCache::read_count() const noexcept {
 	uint32_t total = 0u;
 	const Buffer &buf = m_buffers[m_read_idx];
-	for (uint32_t s = 0u; s < kNumShards; ++s) {
-		total += buf.shards[s].count;
-	}
+	for (uint32_t s = 0u; s < kNumShards; ++s) total += buf.shards[s].count;
 	return total;
 }
 
 uint32_t ManifoldCache::write_count() const noexcept {
 	uint32_t total = 0u;
 	const Buffer &buf = m_buffers[m_write_idx];
-	for (uint32_t s = 0u; s < kNumShards; ++s) {
-		total += buf.shards[s].count;
-	}
+	for (uint32_t s = 0u; s < kNumShards; ++s) total += buf.shards[s].count;
 	return total;
 }
 
 uint32_t ManifoldCache::shard_capacity(uint32_t buffer_idx, uint32_t shard_idx) const noexcept {
-	if (buffer_idx >= 2u || shard_idx >= kNumShards) {
-		return 0u;
-	}
-	return m_buffers[buffer_idx].shards[shard_idx].capacity;
+	return (buffer_idx < 2u && shard_idx < kNumShards) ? m_buffers[buffer_idx].shards[shard_idx].capacity : 0u;
 }
 
 uint32_t ManifoldCache::shard_read_count(uint32_t shard_idx) const noexcept {

@@ -130,9 +130,11 @@ ErrorCode SoftBodySim::accumulate_face_forces_cpu(float dt_sub) noexcept {
 	if (m_tris.empty() || (!has_pressure && m_config.air_density <= 0.0f)) {
 		return ErrorCode::Ok;
 	}
-	if (m_force_x.try_resize(nv, 0.0f) != ErrorCode::Ok || m_force_y.try_resize(nv, 0.0f) != ErrorCode::Ok ||
-	    m_force_z.try_resize(nv, 0.0f) != ErrorCode::Ok) {
-		return ErrorCode::OutOfMemory;
+	if (m_force_x.size() != nv || m_force_y.size() != nv || m_force_z.size() != nv) {
+		if (m_force_x.try_resize(nv, 0.0f) != ErrorCode::Ok || m_force_y.try_resize(nv, 0.0f) != ErrorCode::Ok ||
+		    m_force_z.try_resize(nv, 0.0f) != ErrorCode::Ok) {
+			return ErrorCode::OutOfMemory;
+		}
 	}
 	std::memset(m_force_x.data(), 0, nv * sizeof(float));
 	std::memset(m_force_y.data(), 0, nv * sizeof(float));
@@ -140,16 +142,27 @@ ErrorCode SoftBodySim::accumulate_face_forces_cpu(float dt_sub) noexcept {
 	const float eff_pressure = m_config.adiabatic_gas ? compute_adiabatic_overpressure_cpu(dt_sub) : m_config.pressure_pa;
 	const float p_coeff = 0.5f * eff_pressure;
 	const float rho = std::max(0.0f, m_config.air_density);
-	core::AlignedBuffer<float, 64> dk, dx, dy, dz;
+	constexpr uint32_t kStackVerts = 512u;
+	alignas(64) float stack_dk[kStackVerts];
+	alignas(64) float stack_dx[kStackVerts];
+	alignas(64) float stack_dy[kStackVerts];
+	alignas(64) float stack_dz[kStackVerts];
+	core::AlignedBuffer<float, 64> heap_dk, heap_dx, heap_dy, heap_dz;
+	float *dk = nullptr, *dx = nullptr, *dy = nullptr, *dz = nullptr;
 	if (rho > 0.0f) {
-		if (dk.try_resize(nv, 0.0f) != ErrorCode::Ok || dx.try_resize(nv, 0.0f) != ErrorCode::Ok ||
-		    dy.try_resize(nv, 0.0f) != ErrorCode::Ok || dz.try_resize(nv, 0.0f) != ErrorCode::Ok) {
-			return ErrorCode::OutOfMemory;
+		if (nv <= kStackVerts) {
+			dk = stack_dk; dx = stack_dx; dy = stack_dy; dz = stack_dz;
+		} else {
+			if (heap_dk.try_resize(nv, 0.0f) != ErrorCode::Ok || heap_dx.try_resize(nv, 0.0f) != ErrorCode::Ok ||
+			    heap_dy.try_resize(nv, 0.0f) != ErrorCode::Ok || heap_dz.try_resize(nv, 0.0f) != ErrorCode::Ok) {
+				return ErrorCode::OutOfMemory;
+			}
+			dk = heap_dk.data(); dx = heap_dx.data(); dy = heap_dy.data(); dz = heap_dz.data();
 		}
-		std::memset(dk.data(), 0, nv * sizeof(float));
-		std::memset(dx.data(), 0, nv * sizeof(float));
-		std::memset(dy.data(), 0, nv * sizeof(float));
-		std::memset(dz.data(), 0, nv * sizeof(float));
+		std::memset(dk, 0, nv * sizeof(float));
+		std::memset(dx, 0, nv * sizeof(float));
+		std::memset(dy, 0, nv * sizeof(float));
+		std::memset(dz, 0, nv * sizeof(float));
 	}
 	for (const TriangleFace &tri : m_tris.span()) {
 		const math::SimdVec3 p0(m_pos_x[tri.v0], m_pos_y[tri.v0], m_pos_z[tri.v0]);
@@ -267,9 +280,13 @@ void SoftBodySim::solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_d
 }
 
 void SoftBodySim::solve_bends_cpu(float inv_dt_sq) noexcept {
+	if (m_bends.empty()) {
+		return;
+	}
 	sync_torn_bends_cpu();
 	const bool check_disabled = (m_torn_edges > 0u) && (m_bend_disabled.size() == m_bends.size());
-	constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+	constexpr float kPi = std::numbers::pi_v<float>;
+	constexpr float kTwoPi = 2.0f * kPi;
 	for (uint32_t i = 0u; i < static_cast<uint32_t>(m_bends.size()); ++i) {
 		if (check_disabled && m_bend_disabled[i] != 0u) {
 			continue;
@@ -292,11 +309,15 @@ void SoftBodySim::solve_bends_cpu(float inv_dt_sq) noexcept {
 		if (l1 <= 1e-8f || l2 <= 1e-8f) {
 			continue;
 		}
-		const math::SimdVec3 n1 = c1 / l1, n2 = c2 / l2, eh = e / e_len;
+		const float inv_l1 = 1.0f / l1, inv_l2 = 1.0f / l2, inv_e_len = 1.0f / e_len;
+		const math::SimdVec3 n1 = c1 * inv_l1, n2 = c2 * inv_l2, eh = e * inv_e_len;
 		const float theta = std::atan2(math::SimdVec3::dot(math::SimdVec3::cross(n1, n2), eh), math::SimdVec3::dot(n1, n2));
-		const float c = std::remainder(theta - b.rest_angle, kTwoPi);
-		const math::SimdVec3 g3 = n1 * (-e_len / l1), g4 = n2 * (-e_len / l2);
-		const float t3 = math::SimdVec3::dot(eh, p3r) / e_len, t4 = math::SimdVec3::dot(eh, p4r) / e_len;
+		float c = theta - b.rest_angle;
+		if (c > kPi) c -= kTwoPi;
+		else if (c < -kPi) c += kTwoPi;
+		if (c > kPi || c < -kPi) c = std::remainder(theta - b.rest_angle, kTwoPi);
+		const math::SimdVec3 g3 = n1 * (-e_len * inv_l1), g4 = n2 * (-e_len * inv_l2);
+		const float t3 = math::SimdVec3::dot(eh, p3r) * inv_e_len, t4 = math::SimdVec3::dot(eh, p4r) * inv_e_len;
 		const math::SimdVec3 g2 = g3 * (-t3) + g4 * (-t4), g1 = -(g2 + g3 + g4);
 		const float alpha = b.compliance * inv_dt_sq;
 		const float denom = w0 * g1.length_sq() + w1 * g2.length_sq() + w2 * g3.length_sq() + w3 * g4.length_sq() + alpha;
@@ -441,6 +462,103 @@ Result<void> SoftBodySim::build_cable_1d(
 	}
 
 	return build_edge_colors();
+}
+
+void SoftBodySim::reconcile_shared_pins(
+	const matter::BodyStore &bodies,
+	std::span<const uint32_t> pin_share_counts,
+	float dt) noexcept {
+	if (m_pins.empty() || !std::isfinite(dt) || dt <= 1.0e-6f) {
+		return;
+	}
+	const uint32_t nv = vertex_count();
+	const uint32_t bc = static_cast<uint32_t>(bodies.size());
+	const auto mtypes = bodies.motion_types();
+	const auto dofs = bodies.dof_masks();
+	const auto positions = bodies.positions();
+	const auto rotations = bodies.rotations();
+	const auto lin_vels = bodies.linear_velocities();
+	const auto ang_vels = bodies.angular_velocities();
+	const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const double inv_dt_sq = 1.0 / (static_cast<double>(dt) * static_cast<double>(dt));
+
+	bool touched = false;
+	for (const PinConstraint &pin : m_pins.span()) {
+		const uint32_t s = pin.body_slot;
+		if (s >= bc || s >= pin_share_counts.size() || pin_share_counts[s] <= 1u || mtypes[s] != kDyn) {
+			continue;
+		}
+		const uint32_t v = pin.vertex;
+		if (v >= nv) {
+			continue;
+		}
+		const double wv = static_cast<double>(m_inv_mass[v]);
+		if (wv <= 0.0) {
+			continue;
+		}
+		const math::SimdDVec3 r_world = rotations[s].rotate(math::SimdDVec3::from_vec3f(pin.local_anchor));
+		const math::SimdDVec3 anchor_rel = (positions[s] - m_origin) + r_world;
+		const uint8_t dof = dofs[s];
+		const math::SimdDVec3 vb(
+			(dof & matter::kDofTx) ? lin_vels[s].x() : 0.0,
+			(dof & matter::kDofTy) ? lin_vels[s].y() : 0.0,
+			(dof & matter::kDofTz) ? lin_vels[s].z() : 0.0);
+		const math::SimdDVec3 wb(
+			(dof & matter::kDofRx) ? ang_vels[s].x() : 0.0,
+			(dof & matter::kDofRy) ? ang_vels[s].y() : 0.0,
+			(dof & matter::kDofRz) ? ang_vels[s].z() : 0.0);
+		const math::SimdDVec3 v_anchor = vb + math::SimdDVec3::cross(wb, r_world);
+		const math::SimdDVec3 pv(
+			static_cast<double>(m_pos_x[v]),
+			static_cast<double>(m_pos_y[v]),
+			static_cast<double>(m_pos_z[v]));
+		const math::SimdDVec3 vv(
+			static_cast<double>(m_vel_x[v]),
+			static_cast<double>(m_vel_y[v]),
+			static_cast<double>(m_vel_z[v]));
+		const double alpha = std::max(0.0, static_cast<double>(pin.compliance)) * inv_dt_sq;
+		const double scale = wv / (wv + alpha);
+		const math::SimdDVec3 c_vec = pv - anchor_rel;
+
+		if (pin.rest_length <= 0.0f) {
+			const math::SimdDVec3 new_p = pv - c_vec * scale;
+			const math::SimdDVec3 new_v = vv + (v_anchor - vv) * scale;
+			m_pos_x[v] = static_cast<float>(new_p.x());
+			m_pos_y[v] = static_cast<float>(new_p.y());
+			m_pos_z[v] = static_cast<float>(new_p.z());
+			m_vel_x[v] = static_cast<float>(new_v.x());
+			m_vel_y[v] = static_cast<float>(new_v.y());
+			m_vel_z[v] = static_cast<float>(new_v.z());
+			touched = true;
+			continue;
+		}
+		const double d = c_vec.length();
+		const double rest = static_cast<double>(pin.rest_length);
+		if (d <= 1.0e-12) {
+			continue;
+		}
+		const double c = d - rest;
+		if (pin.tension_only && c <= 0.0) {
+			continue;
+		}
+		const math::SimdDVec3 n = c_vec * (1.0 / d);
+		const math::SimdDVec3 new_p = pv - n * (c * scale);
+		const double vn = math::SimdDVec3::dot(vv - v_anchor, n);
+		math::SimdDVec3 new_v = vv;
+		if (!pin.tension_only || vn > 0.0) {
+			new_v = vv - n * (vn * scale);
+		}
+		m_pos_x[v] = static_cast<float>(new_p.x());
+		m_pos_y[v] = static_cast<float>(new_p.y());
+		m_pos_z[v] = static_cast<float>(new_p.z());
+		m_vel_x[v] = static_cast<float>(new_v.x());
+		m_vel_y[v] = static_cast<float>(new_v.y());
+		m_vel_z[v] = static_cast<float>(new_v.z());
+		touched = true;
+	}
+	if (touched) {
+		m_gpu.dirty_verts = true;
+	}
 }
 
 } // namespace boil::soft

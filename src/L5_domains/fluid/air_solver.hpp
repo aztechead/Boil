@@ -20,6 +20,7 @@
 #include <boil/types.hpp>
 #include <boil/units.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -238,6 +239,7 @@ public:
 	[[nodiscard]] bool gpu_ready() const noexcept { return m_wake.has_gpu_pipeline(); }
 	[[nodiscard]] bool using_gpu_path() const noexcept { return m_wake.using_gpu_path(); }
 	[[nodiscard]] double simulation_time() const noexcept { return m_time_sec; }
+	void set_simulation_time(double t) noexcept { if (std::isfinite(t) && t >= 0.0) m_time_sec = t; }
 	[[nodiscard]] const AirWakeGrid &wake_grid() const noexcept { return m_wake; }
 
 private:

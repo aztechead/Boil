@@ -585,5 +585,11 @@ void core_em_sample_field(const WorldCore &core, const WorldPos &pos, Vec3d &out
 	WorldCore &core, BodyHandle body_a, BodyHandle body_b, double conductance_w_k) noexcept;
 [[nodiscard]] double core_thermal_get_temperature(const WorldCore &core, BodyHandle body) noexcept;
 [[nodiscard]] bool core_thermal_is_in_eclipse(const WorldCore &core, const WorldPos &pos) noexcept;
+[[nodiscard]] Result<SubmergedVolumeReport> core_compute_shape_submerged_volume(
+	const WorldCore &core, ShapeHandle shape, const WorldPose &pose,
+	const WorldPos &surface_point, Vec3d surface_normal) noexcept;
+[[nodiscard]] Result<SubmergedVolumeReport> core_compute_body_submerged_volume(
+	const WorldCore &core, BodyHandle body,
+	const WorldPos &surface_point, Vec3d surface_normal) noexcept;
 
 } // namespace boil::world

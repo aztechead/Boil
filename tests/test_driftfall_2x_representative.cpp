@@ -458,12 +458,8 @@ TEST_CASE("Pillar1_SphericalPlanetRotatingFrameCoastalSiteAndCheckpoint") {
 	const auto fws = w->get_frame_world_state(frame).value();
 	CHECK(std::abs(fws.orientation.y) > 0.001);
 
-	// Note: BCK1 v2 checkpoint serializes bodies, constraints, soft bodies, heightfields & spherical terrains
-	// (not AirSolver m_time_sec gust phase). Verify exact state_hash() rewind with steady ambient wind.
-	AtmosphereDesc steady_atmo = atmo;
-	steady_atmo.gust_strength = 0.0f;
-	REQUIRE(w->set_atmosphere(steady_atmo).ok());
-
+	// BCK1 v3 checkpoint serializes bodies, constraints, soft bodies, heightfields, spherical terrains,
+	// ReferenceFrameTree kinematics, AirSolver gust time, WaterSolver waves, and ManifoldCache impulses!
 	const uint32_t ck_sz = w->export_checkpoint({}).value();
 	REQUIRE(ck_sz > 64u);
 	std::vector<uint8_t> ck(ck_sz);
@@ -471,11 +467,17 @@ TEST_CASE("Pillar1_SphericalPlanetRotatingFrameCoastalSiteAndCheckpoint") {
 	const uint64_t h0 = w->state_hash();
 	for (int i = 0; i < 20; ++i) REQUIRE(w->step(kDt120).ok());
 	const uint64_t h1 = w->state_hash();
+	const auto fws1 = w->get_frame_world_state(frame).value();
+	const Vec3f wind_h1 = w->sample_air(WorldPos::from_meters(-20.0, 6.0, 0.0)).wind_velocity;
 	CHECK(h1 != h0);
 	REQUIRE(w->import_checkpoint(ck).ok());
 	CHECK(w->state_hash() == h0);
 	for (int i = 0; i < 20; ++i) REQUIRE(w->step(kDt120).ok());
 	CHECK(w->state_hash() == h1);
+	const auto fws2 = w->get_frame_world_state(frame).value();
+	CHECK(fws2.orientation.y == doctest::Approx(fws1.orientation.y).epsilon(1.0e-12));
+	const Vec3f wind_h2 = w->sample_air(WorldPos::from_meters(-20.0, 6.0, 0.0)).wind_velocity;
+	CHECK(wind_h2.x == doctest::Approx(wind_h1.x).epsilon(1.0e-6));
 }
 
 TEST_CASE("Pillar2_FlagshipHybrid76PartRocketStagingReentryChutesAndSplashdown") {

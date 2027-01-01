@@ -79,6 +79,16 @@ struct SoftStepParams {
 	math::SimdVec3 gravity = math::SimdVec3(0.0f, -9.80665f, 0.0f);
 };
 
+struct PinBodyImpulse {
+	uint32_t slot = kInvalidIndex;
+	math::SimdDVec3 dp = math::SimdDVec3::zero();
+	math::SimdDVec3 dv = math::SimdDVec3::zero();
+	math::SimdDVec3 dw = math::SimdDVec3::zero();
+	math::SimdDVec3 dtheta = math::SimdDVec3::zero();
+	uint8_t dof = 0u;
+	bool changed = false;
+};
+
 struct ClothGridDesc {
 	uint32_t width = 20u, height = 20u;
 	float spacing = 0.1f;
@@ -148,6 +158,20 @@ public:
 	[[nodiscard]] Result<void> build_bend_colors() noexcept;
 	void sync_from_gpu() const noexcept { if (m_gpu_dirty_cpu) sync_from_gpu_slow(); }
 	void detach_metal() noexcept;
+
+	[[nodiscard]] Result<void> prepare_cpu_step() noexcept;
+	[[nodiscard]] Result<void> step_cpu_deferred_pins(
+		float dt,
+		math::SimdVec3 gravity,
+		substrate::JobScheduler *scheduler,
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> pin_share_counts,
+		std::span<PinBodyImpulse> out_impulses,
+		uint32_t &out_impulse_count) noexcept;
+	void reconcile_shared_pins(
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> pin_share_counts,
+		float dt) noexcept;
 
 	[[nodiscard]] Result<void> step(
 		const SoftStepParams &params,
@@ -234,6 +258,11 @@ private:
 
 	[[nodiscard]] Result<void> step_cpu(
 		float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler, matter::BodyStore *bodies) noexcept;
+	[[nodiscard]] Result<void> step_cpu_impl(
+		float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler,
+		const matter::BodyStore *bodies_ro, matter::BodyStore *bodies_rw,
+		std::span<const uint32_t> pin_share_counts,
+		std::span<PinBodyImpulse> out_impulses, uint32_t *out_impulse_count) noexcept;
 	[[nodiscard]] Result<void> step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept;
 	[[nodiscard]] bool ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept;
 	void sync_from_gpu_slow() const noexcept;

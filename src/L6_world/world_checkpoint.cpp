@@ -17,13 +17,13 @@ namespace {
 static_assert(sizeof(float) == 4u && sizeof(double) == 8u);
 
 inline constexpr uint8_t kMagic[4] = {'B', 'C', 'K', '1'};
-inline constexpr uint32_t kCheckpointVersion = 2u;
-inline constexpr uint32_t kHeaderBytes = 48u;
+inline constexpr uint32_t kCheckpointVersion = 3u;
+inline constexpr uint32_t kHeaderBytes = 64u;
 inline constexpr std::size_t kChecksumOffset = 12u;
 inline constexpr uint64_t kFnvOffsetBasis = 0xCBF2'9CE4'8422'2325ull;
 inline constexpr uint64_t kFnvPrime = 0x0000'0100'0000'01B3ull;
 
-inline constexpr uint64_t kGravityBytes = 3u * sizeof(double) + sizeof(uint8_t) + sizeof(double);
+inline constexpr uint64_t kGravityBytes = 3u * sizeof(double) + sizeof(uint8_t) + 2u * sizeof(double);
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kMotorBytes = sizeof(uint8_t) + 5u * sizeof(float);
@@ -38,12 +38,20 @@ inline constexpr uint64_t kSoftHeaderBytes =
 	kHandleBytes + kSpacePosBytes + 3u * sizeof(double) + sizeof(uint8_t) + sizeof(uint32_t);
 inline constexpr uint64_t kSoftVertexBytes = 7u * sizeof(float);
 inline constexpr uint64_t kTerrainHeaderBytes = kHandleBytes + sizeof(uint64_t) + sizeof(uint32_t);
+inline constexpr uint64_t kFrameRecordBytes =
+	2u * kHandleBytes + kSpacePosBytes + 4u * (3u * sizeof(double)) + 4u * sizeof(double);
+inline constexpr uint64_t kWaterHeaderBytes = kHandleBytes + 2u * sizeof(uint32_t);
+inline constexpr uint64_t kManifoldHeaderBytes =
+	2u * sizeof(uint32_t) + 2u * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint8_t) + 6u * sizeof(float);
+inline constexpr uint64_t kManifoldPointBytes = 9u * sizeof(float) + sizeof(uint32_t);
+inline constexpr double kMinFrameQuatLengthSq = 1.0e-24;
 
 struct CheckpointHeader {
 	uint8_t magic[4] = {};
 	uint32_t version = 0u, payload_bytes = 0u;
 	uint64_t fnv1a_checksum = 0u, step_count = 0u;
 	uint32_t body_count = 0u, constraint_count = 0u, soft_count = 0u, terrain_count = 0u, spherical_terrain_count = 0u;
+	uint32_t frame_count = 0u, water_count = 0u, manifold_count = 0u, reserved = 0u;
 };
 
 [[nodiscard]] bool checked_add_u64(uint64_t a, uint64_t b, uint64_t &out) noexcept {
@@ -56,6 +64,14 @@ struct CheckpointHeader {
 	if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
 	out = a * b;
 	return true;
+}
+
+[[nodiscard]] bool water_expected_sizes(
+	uint32_t nx, uint32_t nz, uint64_t &out_eta, uint64_t &out_vx, uint64_t &out_vz) noexcept {
+	if (nx == 0u || nz == 0u) { out_eta = 0u; out_vx = 0u; out_vz = 0u; return true; }
+	return checked_mul_u64(nx, nz, out_eta) &&
+	       checked_mul_u64(static_cast<uint64_t>(nx) + 1u, nz, out_vx) &&
+	       checked_mul_u64(nx, static_cast<uint64_t>(nz) + 1u, out_vz);
 }
 
 [[nodiscard]] uint64_t fnv1a_64(std::span<const uint8_t> data) noexcept {
@@ -162,17 +178,23 @@ struct ByteReader {
 	}
 };
 
-[[nodiscard]] Result<uint64_t> compute_payload_bytes(const WorldCore &core) noexcept {
+[[nodiscard]] Result<uint64_t> compute_payload_bytes(
+	const WorldCore &core, std::span<const spatial::SerializedManifoldEntry> manifolds) noexcept {
 	constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
 	const auto soft_span = core.soft_bodies.dense_span();
 	const auto terrain_span = core.terrains.dense_span();
 	const auto sph_span = core.spherical_terrains.dense_span();
+	const auto water_span = core.waters.dense_span();
 	if (core.bodies.size() > kMaxU32 || core.constraints.size() > kMaxU32 ||
-	    soft_span.size() > kMaxU32 || terrain_span.size() > kMaxU32 || sph_span.size() > kMaxU32) return ErrorCode::OutOfCapacity;
+	    soft_span.size() > kMaxU32 || terrain_span.size() > kMaxU32 || sph_span.size() > kMaxU32 ||
+	    core.frames.frame_count() > kMaxU32 || water_span.size() > kMaxU32 || manifolds.size() > kMaxU32) {
+		return ErrorCode::OutOfCapacity;
+	}
 
 	uint64_t total = kGravityBytes, prod = 0u;
 	if (!checked_mul_u64(core.bodies.size(), kBodyRecordBytes, prod) || !checked_add_u64(total, prod, total) ||
-	    !checked_mul_u64(core.constraints.size(), kConstraintRecordBytes, prod) || !checked_add_u64(total, prod, total)) {
+	    !checked_mul_u64(core.constraints.size(), kConstraintRecordBytes, prod) || !checked_add_u64(total, prod, total) ||
+	    !checked_mul_u64(core.frames.frame_count(), kFrameRecordBytes, prod) || !checked_add_u64(total, prod, total)) {
 		return ErrorCode::OutOfCapacity;
 	}
 	for (const soft::SoftBodySim &sb : soft_span) {
@@ -199,6 +221,28 @@ struct ByteReader {
 		    !checked_mul_u64(st->sample_count(), sizeof(float), prod) ||
 		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
+	for (const fluid::WaterSolver &ws : water_span) {
+		uint64_t exp_eta = 0u, exp_vx = 0u, exp_vz = 0u;
+		if (!water_expected_sizes(ws.shallow_dim_x(), ws.shallow_dim_z(), exp_eta, exp_vx, exp_vz)) {
+			return ErrorCode::OutOfCapacity;
+		}
+		if (ws.shallow_eta().size() != exp_eta || ws.shallow_vx().size() != exp_vx ||
+		    ws.shallow_vz().size() != exp_vz) return ErrorCode::InvalidState;
+		if (!checked_add_u64(total, kWaterHeaderBytes, total) ||
+		    !checked_mul_u64(exp_eta, sizeof(float), prod) || !checked_add_u64(total, prod, total) ||
+		    !checked_mul_u64(exp_vx, sizeof(float), prod) || !checked_add_u64(total, prod, total) ||
+		    !checked_mul_u64(exp_vz, sizeof(float), prod) || !checked_add_u64(total, prod, total)) {
+			return ErrorCode::OutOfCapacity;
+		}
+	}
+	for (const spatial::SerializedManifoldEntry &me : manifolds) {
+		if (me.value.point_count > spatial::ContactManifold::kMaxPoints || me.value.persisted > 1u) {
+			return ErrorCode::InvalidState;
+		}
+		if (!checked_add_u64(total, kManifoldHeaderBytes, total) ||
+		    !checked_mul_u64(me.value.point_count, kManifoldPointBytes, prod) ||
+		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
+	}
 	if (total > kMaxU32 - kHeaderBytes) return ErrorCode::OutOfCapacity;
 	return total;
 }
@@ -209,19 +253,23 @@ void write_header(ByteWriter &w, const CheckpointHeader &h) noexcept {
 	w.put_u64(h.fnv1a_checksum); w.put_u64(h.step_count);
 	w.put_u32(h.body_count); w.put_u32(h.constraint_count); w.put_u32(h.soft_count);
 	w.put_u32(h.terrain_count); w.put_u32(h.spherical_terrain_count);
+	w.put_u32(h.frame_count); w.put_u32(h.water_count); w.put_u32(h.manifold_count); w.put_u32(h.reserved);
 }
 
 [[nodiscard]] bool read_header(ByteReader &r, CheckpointHeader &h) noexcept {
 	return r.get_raw(h.magic, sizeof(h.magic)) && r.get_u32(h.version) && r.get_u32(h.payload_bytes) &&
 	       r.get_u64(h.fnv1a_checksum) && r.get_u64(h.step_count) && r.get_u32(h.body_count) &&
 	       r.get_u32(h.constraint_count) && r.get_u32(h.soft_count) && r.get_u32(h.terrain_count) &&
-	       r.get_u32(h.spherical_terrain_count);
+	       r.get_u32(h.spherical_terrain_count) && r.get_u32(h.frame_count) && r.get_u32(h.water_count) &&
+	       r.get_u32(h.manifold_count) && r.get_u32(h.reserved);
 }
 
-void write_payload(const WorldCore &core, ByteWriter &w) noexcept {
+void write_payload(
+	const WorldCore &core, std::span<const spatial::SerializedManifoldEntry> manifolds, ByteWriter &w) noexcept {
 	w.put_d3(core.gravity.uniform_gravity());
 	w.put_u8(core.enable_relativity ? 1u : 0u);
 	w.put_f64(core.speed_of_light);
+	w.put_f64(core.air.simulation_time());
 	const auto &b = core.bodies;
 	for (std::size_t s = 0u, n = b.size(); s < n; ++s) {
 		w.put_h(b.handle_at_slot(static_cast<uint32_t>(s)));
@@ -296,17 +344,56 @@ void write_payload(const WorldCore &core, ByteWriter &w) noexcept {
 		w.put_h(core.spherical_terrains.handle_at(i)); w.put_u64(st->revision()); w.put_u32(sc);
 		w.put_raw(st->elevations_data(), static_cast<std::size_t>(sc) * sizeof(float));
 	}
+	for (std::size_t i = 0u, n = core.frames.frame_count(); i < n; ++i) {
+		const FrameHandle fh = core.frames.handle_at(i);
+		const Result<matter::FrameDesc> fd_res = core.frames.get_desc(fh);
+		if (!fd_res.ok()) { w.ok = false; return; }
+		const matter::FrameDesc &fd = fd_res.value();
+		w.put_h(fh); w.put_h(fd.parent);
+		w.put_pos(fd.local_origin); w.put_d3(fd.local_velocity); w.put_d3(fd.local_accel);
+		w.put_dq(fd.local_orientation); w.put_d3(fd.local_angular_vel); w.put_d3(fd.local_angular_accel);
+	}
+	const auto water_span = core.waters.dense_span();
+	for (std::size_t i = 0u; i < water_span.size(); ++i) {
+		const fluid::WaterSolver &ws = water_span[i];
+		const auto eta = ws.shallow_eta(), vx = ws.shallow_vx(), vz = ws.shallow_vz();
+		w.put_h(core.waters.handle_at(i));
+		w.put_u32(ws.shallow_dim_x()); w.put_u32(ws.shallow_dim_z());
+		w.put_raw(eta.data(), eta.size() * sizeof(float));
+		w.put_raw(vx.data(), vx.size() * sizeof(float));
+		w.put_raw(vz.data(), vz.size() * sizeof(float));
+	}
+	for (const spatial::SerializedManifoldEntry &me : manifolds) {
+		const uint32_t pc = me.value.point_count;
+		if (pc > spatial::ContactManifold::kMaxPoints) { w.ok = false; return; }
+		w.put_u32(me.key.slot_a); w.put_u32(me.key.slot_b);
+		w.put_u64(me.key.sub_a.bits); w.put_u64(me.key.sub_b.bits);
+		w.put_u32(pc); w.put_u8(me.value.persisted);
+		w.put_v3(me.value.normal); w.put_v3(me.value.total_tangent_impulse);
+		for (uint32_t p = 0u; p < pc; ++p) {
+			w.put_v3(me.value.local_a[p]); w.put_v3(me.value.local_b[p]);
+			w.put_f32(me.value.normal_impulse[p]);
+			w.put_f32(me.value.tangent1_impulse[p]); w.put_f32(me.value.tangent2_impulse[p]);
+			w.put_u32(me.value.feature_ids[p]);
+		}
+	}
 }
 
 template <bool Apply>
-[[nodiscard]] ErrorCode process_payload(WorldCore &core, ByteReader &r) noexcept {
-	math::SimdDVec3 gravity{}; uint8_t rel_en = 0u; double rel_c = 0.0;
-	if (!r.get_d3(gravity) || !fin_d3(gravity) || !r.get_u8(rel_en) || !r.get_f64(rel_c) ||
-	    rel_en > 1u || !fin_d(rel_c) || (rel_en != 0u && rel_c <= 0.0)) return ErrorCode::InvalidArgument;
+[[nodiscard]] ErrorCode process_payload(
+	WorldCore &core, ByteReader &r, uint32_t manifold_count,
+	core::AlignedBuffer<spatial::SerializedManifoldEntry> *out_manifolds) noexcept {
+	math::SimdDVec3 gravity{}; uint8_t rel_en = 0u; double rel_c = 0.0, air_t = 0.0;
+	if (!r.get_d3(gravity) || !fin_d3(gravity) || !r.get_u8(rel_en) || !r.get_f64(rel_c) || !r.get_f64(air_t) ||
+	    rel_en > 1u || !fin_d(rel_c) || (rel_en != 0u && rel_c <= 0.0) || !fin_d(air_t) || air_t < 0.0) {
+		return ErrorCode::InvalidArgument;
+	}
 	if constexpr (Apply) {
+		(void)out_manifolds;
 		core.gravity.set_uniform_gravity(gravity);
 		core.enable_relativity = (rel_en != 0u);
 		core.speed_of_light = rel_c;
+		core.air.set_simulation_time(air_t);
 	}
 
 	auto &b = core.bodies;
@@ -500,13 +587,119 @@ template <bool Apply>
 			core.shapes.refresh_bounds(se.shape);
 		}
 	}
+	for (std::size_t i = 0u, n = core.frames.frame_count(); i < n; ++i) {
+		FrameHandle h{}, parent{}; matter::SpacePos orig{}; math::DQuat ori{};
+		math::SimdDVec3 vel{}, acc{}, om{}, al{};
+		if (!r.get_h(h) || !r.get_h(parent) || !r.get_pos(orig) || !r.get_d3(vel) ||
+		    !r.get_d3(acc) || !r.get_dq(ori) || !r.get_d3(om) || !r.get_d3(al)) {
+			return ErrorCode::InvalidArgument;
+		}
+		if constexpr (!Apply) {
+			const FrameHandle live_h = core.frames.handle_at(i);
+			const Result<FrameHandle> live_parent = core.frames.parent_of(live_h);
+			if (h != live_h || !live_parent.ok() || parent != live_parent.value()) return ErrorCode::InvalidState;
+			if (!fin_pos(orig) || !fin_d3(vel) || !fin_d3(acc) || !valid_dq(ori) ||
+			    ori.length_sq() <= kMinFrameQuatLengthSq || !fin_d3(om) || !fin_d3(al)) {
+				return ErrorCode::InvalidArgument;
+			}
+		} else {
+			(void)core.frames.restore_local_kinematics_exact(h, orig, vel, acc, ori, om, al);
+		}
+	}
+	auto water_span = core.waters.dense_span();
+	for (std::size_t i = 0u; i < water_span.size(); ++i) {
+		fluid::WaterSolver &ws = water_span[i];
+		FluidHandle h{}; uint32_t nx = 0u, nz = 0u;
+		if (!r.get_h(h) || !r.get_u32(nx) || !r.get_u32(nz)) return ErrorCode::InvalidArgument;
+		uint64_t exp_eta = 0u, exp_vx = 0u, exp_vz = 0u;
+		if (!water_expected_sizes(nx, nz, exp_eta, exp_vx, exp_vz)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (h != core.waters.handle_at(i) || nx != ws.shallow_dim_x() || nz != ws.shallow_dim_z() ||
+			    ws.shallow_eta().size() != exp_eta || ws.shallow_vx().size() != exp_vx ||
+			    ws.shallow_vz().size() != exp_vz) return ErrorCode::InvalidState;
+			const uint64_t total_floats = exp_eta + exp_vx + exp_vz;
+			for (uint64_t fi = 0u; fi < total_floats; ++fi) {
+				float val = 0.0f;
+				if (!r.get_f32(val) || !fin_f(val)) return ErrorCode::InvalidArgument;
+			}
+		} else {
+			auto copy_span = [&](std::span<float> dst) noexcept -> bool {
+				const std::size_t bytes = dst.size() * sizeof(float);
+				if (bytes > r.size - r.pos) return false;
+				if (bytes > 0u) std::memcpy(dst.data(), r.src + r.pos, bytes);
+				r.pos += bytes;
+				return true;
+			};
+			if (!copy_span(ws.shallow_eta_mut()) || !copy_span(ws.shallow_vx_mut()) || !copy_span(ws.shallow_vz_mut())) {
+				return ErrorCode::InvalidArgument;
+			}
+		}
+	}
+	if constexpr (!Apply) {
+		uint64_t min_bytes = 0u;
+		if (!checked_mul_u64(manifold_count, kManifoldHeaderBytes, min_bytes) || min_bytes > r.size - r.pos) {
+			return ErrorCode::InvalidArgument;
+		}
+		if (out_manifolds != nullptr) {
+			out_manifolds->clear();
+			if (const ErrorCode err = out_manifolds->try_reserve(manifold_count); err != ErrorCode::Ok) return err;
+		}
+	}
+	for (uint32_t mi = 0u; mi < manifold_count; ++mi) {
+		spatial::SerializedManifoldEntry me{};
+		if (!r.get_u32(me.key.slot_a) || !r.get_u32(me.key.slot_b) ||
+		    !r.get_u64(me.key.sub_a.bits) || !r.get_u64(me.key.sub_b.bits) ||
+		    !r.get_u32(me.value.point_count) || !r.get_u8(me.value.persisted) ||
+		    !r.get_v3(me.value.normal) || !r.get_v3(me.value.total_tangent_impulse)) {
+			return ErrorCode::InvalidArgument;
+		}
+		const uint32_t pc = me.value.point_count;
+		if (pc > spatial::ContactManifold::kMaxPoints) return ErrorCode::InvalidArgument;
+		for (uint32_t p = 0u; p < pc; ++p) {
+			if (!r.get_v3(me.value.local_a[p]) || !r.get_v3(me.value.local_b[p]) ||
+			    !r.get_f32(me.value.normal_impulse[p]) || !r.get_f32(me.value.tangent1_impulse[p]) ||
+			    !r.get_f32(me.value.tangent2_impulse[p]) || !r.get_u32(me.value.feature_ids[p])) {
+				return ErrorCode::InvalidArgument;
+			}
+		}
+		if constexpr (!Apply) {
+			if (me.key.slot_a >= body_count || me.key.slot_b >= body_count ||
+			    me.key.slot_a == kInvalidIndex || me.key.slot_b == kInvalidIndex ||
+			    (me.key.slot_a == me.key.slot_b && me.key.sub_a.bits == me.key.sub_b.bits) ||
+			    spatial::ManifoldKey::needs_swap(me.key.slot_a, me.key.slot_b, me.key.sub_a, me.key.sub_b) ||
+			    me.value.persisted > 1u || !fin_v3(me.value.normal) || !fin_v3(me.value.total_tangent_impulse)) {
+				return ErrorCode::InvalidArgument;
+			}
+			for (uint32_t p = 0u; p < pc; ++p) {
+				if (!fin_v3(me.value.local_a[p]) || !fin_v3(me.value.local_b[p]) || !fin_f(me.value.normal_impulse[p]) ||
+				    !fin_f(me.value.tangent1_impulse[p]) || !fin_f(me.value.tangent2_impulse[p])) {
+					return ErrorCode::InvalidArgument;
+				}
+			}
+			if (out_manifolds != nullptr) {
+				if (!out_manifolds->empty()) {
+					const spatial::ManifoldKey &pk = (*out_manifolds)[out_manifolds->size() - 1u].key;
+					const bool strictly_less = (pk.slot_a != me.key.slot_a) ? (pk.slot_a < me.key.slot_a)
+						: (pk.slot_b != me.key.slot_b) ? (pk.slot_b < me.key.slot_b)
+						: (pk.sub_a.bits != me.key.sub_a.bits) ? (pk.sub_a.bits < me.key.sub_a.bits)
+						: (pk.sub_b.bits < me.key.sub_b.bits);
+					if (!strictly_less) return ErrorCode::InvalidArgument;
+				}
+				if (const ErrorCode err = out_manifolds->try_push_back(me); err != ErrorCode::Ok) return err;
+			}
+		}
+	}
 	return (r.pos == r.size) ? ErrorCode::Ok : ErrorCode::InvalidArgument;
 }
 
 } // namespace
 
 Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t> out_bytes) noexcept {
-	const Result<uint64_t> payload_res = compute_payload_bytes(core);
+	core::AlignedBuffer<spatial::SerializedManifoldEntry> manifolds;
+	core.manifold_cache.export_read_entries(manifolds);
+	if (manifolds.size() != core.manifold_cache.read_count()) return ErrorCode::OutOfMemory;
+
+	const Result<uint64_t> payload_res = compute_payload_bytes(core, manifolds.span());
 	if (!payload_res.ok()) return payload_res.error();
 	const uint64_t payload_bytes = payload_res.value();
 	const uint64_t total_bytes = static_cast<uint64_t>(kHeaderBytes) + payload_bytes;
@@ -523,10 +716,14 @@ Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t
 	h.soft_count = static_cast<uint32_t>(core.soft_bodies.size());
 	h.terrain_count = static_cast<uint32_t>(core.terrains.size());
 	h.spherical_terrain_count = static_cast<uint32_t>(core.spherical_terrains.size());
+	h.frame_count = static_cast<uint32_t>(core.frames.frame_count());
+	h.water_count = static_cast<uint32_t>(core.waters.size());
+	h.manifold_count = static_cast<uint32_t>(manifolds.size());
+	h.reserved = 0u;
 
 	ByteWriter w{out_bytes.data(), static_cast<std::size_t>(total_bytes), 0u, true};
 	write_header(w, h);
-	write_payload(core, w);
+	write_payload(core, manifolds.span(), w);
 	if (!w.ok || w.pos != static_cast<std::size_t>(total_bytes)) return ErrorCode::InvalidState;
 
 	const uint64_t checksum = fnv1a_64(out_bytes.subspan(kHeaderBytes, static_cast<std::size_t>(payload_bytes)));
@@ -539,7 +736,7 @@ Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in
 	ByteReader hr{in_bytes.data(), in_bytes.size(), 0u};
 	CheckpointHeader h{};
 	if (!read_header(hr, h)) return ErrorCode::InvalidArgument;
-	if (std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0 || h.version != kCheckpointVersion) {
+	if (std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0 || h.version != kCheckpointVersion || h.reserved != 0u) {
 		return ErrorCode::InvalidArgument;
 	}
 	if (static_cast<uint64_t>(kHeaderBytes) + h.payload_bytes != in_bytes.size()) {
@@ -549,20 +746,25 @@ Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in
 	if (fnv1a_64(payload) != h.fnv1a_checksum) return ErrorCode::InvalidArgument;
 	if (h.body_count != core.bodies.size() || h.constraint_count != core.constraints.size() ||
 	    h.soft_count != core.soft_bodies.size() || h.terrain_count != core.terrains.size() ||
-	    h.spherical_terrain_count != core.spherical_terrains.size()) {
+	    h.spherical_terrain_count != core.spherical_terrains.size() || h.frame_count != core.frames.frame_count() ||
+	    h.water_count != core.waters.size()) {
 		return ErrorCode::InvalidState;
 	}
 
 	// Pass 1: full structural & numerical validation before mutating any live state.
+	core::AlignedBuffer<spatial::SerializedManifoldEntry> manifolds;
 	ByteReader vr{payload.data(), payload.size(), 0u};
-	if (const ErrorCode err = process_payload<false>(core, vr); err != ErrorCode::Ok) return err;
+	if (const ErrorCode err = process_payload<false>(core, vr, h.manifold_count, &manifolds); err != ErrorCode::Ok) return err;
+	if (!manifolds.empty()) {
+		if (const ErrorCode err = core.manifold_cache.reserve_for_entries(manifolds.span()); err != ErrorCode::Ok) return err;
+	}
 
 	// Pass 2: atomic commit of validated checkpoint state.
 	ByteReader ar{payload.data(), payload.size(), 0u};
-	(void)process_payload<true>(core, ar);
+	(void)process_payload<true>(core, ar, h.manifold_count, nullptr);
 	core.step_count = h.step_count;
 	core.user_wrenches_snapshotted = false;
-	core.manifold_cache.clear();
+	(void)core.manifold_cache.import_read_entries(manifolds.span());
 	core.contact_events.clear();
 	for (std::size_t s = 0u, n = core.bodies.size(); s < n; ++s) {
 		sync_single_body_bounds(core, static_cast<uint32_t>(s));

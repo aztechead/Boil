@@ -78,6 +78,16 @@ public:
 		math::SimdDVec3 local_angular_vel,
 		math::SimdDVec3 local_angular_accel) noexcept;
 
+	/// Bit-exact checkpoint restore for validated kinematics (preserves already-unit quaternion bits).
+	[[nodiscard]] Result<void> restore_local_kinematics_exact(
+		FrameHandle handle,
+		const SpacePos &local_origin,
+		math::SimdDVec3 local_velocity,
+		math::SimdDVec3 local_accel,
+		math::DQuat local_orientation,
+		math::SimdDVec3 local_angular_vel,
+		math::SimdDVec3 local_angular_accel) noexcept;
+
 	/// Updates linear and angular velocities and accelerations of an existing frame (preserving pose and parent).
 	[[nodiscard]] Result<void> set_frame_kinematics(
 		FrameHandle frame,
@@ -122,6 +132,7 @@ public:
 	[[nodiscard]] Result<FrameHandle> parent_of(FrameHandle frame) const noexcept;
 	[[nodiscard]] bool is_alive(FrameHandle frame) const noexcept;
 	[[nodiscard]] std::size_t frame_count() const noexcept { return m_frames.size(); }
+	[[nodiscard]] FrameHandle handle_at(std::size_t dense_index) const noexcept { return m_frames.handle_at(dense_index); }
 	void clear() noexcept { m_frames.clear(); }
 
 private:

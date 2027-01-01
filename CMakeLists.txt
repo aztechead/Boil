@@ -100,6 +100,7 @@ set(BOIL_L2_SOURCES
 	src/L2_geometry/heightfield_tile.cpp
 	src/L2_geometry/spherical_terrain.cpp
 	src/L2_geometry/sdf_volume.cpp
+	src/L2_geometry/submerged_volume.cpp
 )
 set(BOIL_L3_SOURCES
 	src/L3_matter/reference_frame.cpp

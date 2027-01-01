@@ -642,4 +642,10 @@ struct RadiationStarDesc {
 	double directional_irradiance_w_m2 = 1361.0;
 };
 
+struct SubmergedVolumeReport {
+	double total_volume_m3 = 0.0;
+	double submerged_volume_m3 = 0.0;
+	Vec3d center_of_buoyancy_rel{}; // World-axis offset from shape/body origin (COM)
+};
+
 } // namespace boil

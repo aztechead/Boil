@@ -20,6 +20,7 @@
 #include "L5_domains/fluid/fluid_surface.hpp"
 
 #include <cstdint>
+#include <span>
 
 namespace boil::fluid {
 
@@ -192,6 +193,12 @@ public:
 	[[nodiscard]] uint32_t shallow_dim_x() const noexcept { return m_sw_nx; }
 	[[nodiscard]] uint32_t shallow_dim_z() const noexcept { return m_sw_nz; }
 	[[nodiscard]] float shallow_cell_size() const noexcept { return m_sw_dx; }
+	[[nodiscard]] std::span<const float> shallow_eta() const noexcept { return m_eta.span(); }
+	[[nodiscard]] std::span<const float> shallow_vx() const noexcept { return m_vx.span(); }
+	[[nodiscard]] std::span<const float> shallow_vz() const noexcept { return m_vz.span(); }
+	[[nodiscard]] std::span<float> shallow_eta_mut() noexcept { return m_eta.span(); }
+	[[nodiscard]] std::span<float> shallow_vx_mut() noexcept { return m_vx.span(); }
+	[[nodiscard]] std::span<float> shallow_vz_mut() noexcept { return m_vz.span(); }
 	[[nodiscard]] uint64_t gpu_memory_bytes() const noexcept { return m_gpu_total_bytes; }
 
 private:

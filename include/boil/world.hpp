@@ -315,6 +315,10 @@ public:
 		std::span<OverlapHitReport> out_hits) const noexcept;
 	[[nodiscard]] ClosestPointReport closest_point(
 		const WorldPos &probe, double max_radius, const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;
+	[[nodiscard]] Result<SubmergedVolumeReport> compute_shape_submerged_volume(
+		ShapeHandle shape, const WorldPose &pose, const WorldPos &surface_point, Vec3d surface_normal) const noexcept;
+	[[nodiscard]] Result<SubmergedVolumeReport> compute_body_submerged_volume(
+		BodyHandle body, const WorldPos &surface_point, Vec3d surface_normal) const noexcept;
 
 	// ---- Internal Implementation Handle (opaque to public callers) ----
 	struct Impl;

@@ -413,4 +413,34 @@ BOIL_C_API bool boil_thermal_is_in_eclipse(const BoilWorld *world, BoilWorldPos 
 	return world->world->thermal_is_in_eclipse(from_c_pos(pos));
 }
 
+/* Exact Polyhedral Submerged Volume & Center of Buoyancy */
+BOIL_C_API BoilStatus boil_shape_submerged_volume(
+	const BoilWorld *world, BoilHandle shape, BoilWorldPose pose,
+	BoilWorldPos surface_point, BoilVec3d surface_normal, BoilSubmergedVolumeReport *out_report) {
+	if (out_report) *out_report = BoilSubmergedVolumeReport{0.0, 0.0, {0.0, 0.0, 0.0}};
+	if (!valid_world(world) || !out_report) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->compute_shape_submerged_volume(
+		from_c_handle<boil::ShapeTag>(shape), from_c_pose(pose),
+		from_c_pos(surface_point), from_c_vec3d(surface_normal));
+	if (!res.ok()) return to_status(res.error());
+	const boil::SubmergedVolumeReport &r = res.value();
+	*out_report = BoilSubmergedVolumeReport{
+		r.total_volume_m3, r.submerged_volume_m3, to_c_vec3d(r.center_of_buoyancy_rel)};
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_body_submerged_volume(
+	const BoilWorld *world, BoilHandle body,
+	BoilWorldPos surface_point, BoilVec3d surface_normal, BoilSubmergedVolumeReport *out_report) {
+	if (out_report) *out_report = BoilSubmergedVolumeReport{0.0, 0.0, {0.0, 0.0, 0.0}};
+	if (!valid_world(world) || !out_report) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->compute_body_submerged_volume(
+		from_c_handle<boil::BodyTag>(body), from_c_pos(surface_point), from_c_vec3d(surface_normal));
+	if (!res.ok()) return to_status(res.error());
+	const boil::SubmergedVolumeReport &r = res.value();
+	*out_report = BoilSubmergedVolumeReport{
+		r.total_volume_m3, r.submerged_volume_m3, to_c_vec3d(r.center_of_buoyancy_rel)};
+	return BOIL_OK;
+}
+
 } // extern "C"

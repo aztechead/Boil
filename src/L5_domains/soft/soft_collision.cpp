@@ -97,11 +97,22 @@ SoftCollisionStats resolve_soft_body_pair_collisions(
 	const std::size_t table_size = std::bit_ceil(min_buckets);
 	const uint32_t table_mask = static_cast<uint32_t>(table_size - 1u);
 
-	core::AlignedBuffer<uint32_t, 64> cell_head;
-	core::AlignedBuffer<uint32_t, 64> cell_next;
-	if (cell_head.try_resize(table_size, kInvalidIndex) != ErrorCode::Ok ||
-	    cell_next.try_resize(nb, kInvalidIndex) != ErrorCode::Ok) {
-		return stats;
+	constexpr std::size_t kStackBuckets = 1024u, kStackVerts = 512u;
+	alignas(64) uint32_t stack_head[kStackBuckets];
+	alignas(64) uint32_t stack_next[kStackVerts];
+	core::AlignedBuffer<uint32_t, 64> heap_head, heap_next;
+	uint32_t *cell_head = nullptr, *cell_next = nullptr;
+	if (table_size <= kStackBuckets && nb <= kStackVerts) {
+		cell_head = stack_head;
+		cell_next = stack_next;
+		std::fill_n(cell_head, table_size, kInvalidIndex);
+	} else {
+		if (heap_head.try_resize(table_size, kInvalidIndex) != ErrorCode::Ok ||
+		    heap_next.try_resize(nb, kInvalidIndex) != ErrorCode::Ok) {
+			return stats;
+		}
+		cell_head = heap_head.data();
+		cell_next = heap_next.data();
 	}
 
 	auto ax = a.pos_x_mut();
@@ -125,7 +136,7 @@ SoftCollisionStats resolve_soft_body_pair_collisions(
 
 	for (uint32_t iter = 0u; iter < cfg.max_iterations; ++iter) {
 		if (iter > 0u) {
-			std::fill_n(cell_head.data(), table_size, kInvalidIndex);
+			std::fill_n(cell_head, table_size, kInvalidIndex);
 		}
 
 		// Insert in reverse index order so bucket chains traverse ascending vertex index deterministically.
@@ -441,15 +452,28 @@ struct Affine3 {
 		const math::SimdVec3 p_loc = inv.apply_point(p_world);
 		const float loc_pad = query_pad / std::max(min_s, 1e-4f);
 		const geom::LocalBounds qbox{p_loc - math::SimdVec3::splat(loc_pad), p_loc + math::SimdVec3::splat(loc_pad)};
-		core::AlignedBuffer<uint32_t, 64> hit_children;
-		comp->query_aabb(qbox, [&](uint32_t cidx) noexcept { (void)hit_children.try_push_back(cidx); });
-		if (hit_children.empty()) return false;
+		constexpr uint32_t kStackChildren = 32u;
+		uint32_t stack_children[kStackChildren];
+		core::AlignedBuffer<uint32_t, 64> heap_children;
+		uint32_t *ch_ptr = stack_children, ch_count = 0u;
+		bool ch_heap = false;
+		comp->query_aabb(qbox, [&](uint32_t cidx) noexcept {
+			if (!ch_heap && ch_count < kStackChildren) { stack_children[ch_count++] = cidx; return; }
+			if (!ch_heap) {
+				if (heap_children.try_reserve(kStackChildren * 2u) != ErrorCode::Ok) return;
+				for (uint32_t k = 0u; k < ch_count; ++k) (void)heap_children.try_push_back(stack_children[k]);
+				ch_heap = true;
+			}
+			if (heap_children.try_push_back(cidx) == ErrorCode::Ok) { ch_ptr = heap_children.data(); ch_count = static_cast<uint32_t>(heap_children.size()); }
+		});
+		if (ch_count == 0u) return false;
+		std::span<uint32_t> hit_children(ch_ptr, ch_count);
 		std::sort(hit_children.begin(), hit_children.end());
 		bool any = false;
 		float best_sd = 1.0e30f;
 		math::SimdVec3 best_n = math::SimdVec3::unit_y();
 		const auto children = comp->children();
-		for (const uint32_t cidx : hit_children.span()) {
+		for (const uint32_t cidx : hit_children) {
 			const auto &ch = children[cidx];
 			const Affine3 child_to_w = to_world.compose(affine_from_trs(ch.pos, ch.rot, ch.scale));
 			float sd = 0.0f;
@@ -566,24 +590,42 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 	if (!sb_bounds.is_valid()) return stats;
 	sb_bounds.pad(static_cast<double>(thickness) + 0.15);
 
-	core::AlignedBuffer<uint32_t, 64> candidates;
+	constexpr uint32_t kStackCands = 64u;
+	uint32_t stack_cands[kStackCands], stack_valid[kStackCands];
+	core::AlignedBuffer<uint32_t, 64> heap_cands, heap_valid;
+	uint32_t *cand_ptr = stack_cands, cand_count = 0u;
+	bool cand_heap = false;
 	spatial::QueryFilter filter{};
-	broadphase.query_aabb(sb_bounds, filter, [&](uint32_t slot) noexcept { (void)candidates.try_push_back(slot); });
-	if (candidates.empty()) return stats;
+	broadphase.query_aabb(sb_bounds, filter, [&](uint32_t slot) noexcept {
+		if (!cand_heap && cand_count < kStackCands) { stack_cands[cand_count++] = slot; return; }
+		if (!cand_heap) {
+			if (heap_cands.try_reserve(kStackCands * 2u) != ErrorCode::Ok) return;
+			for (uint32_t k = 0u; k < cand_count; ++k) (void)heap_cands.try_push_back(stack_cands[k]);
+			cand_heap = true;
+		}
+		if (heap_cands.try_push_back(slot) == ErrorCode::Ok) { cand_ptr = heap_cands.data(); cand_count = static_cast<uint32_t>(heap_cands.size()); }
+	});
+	if (cand_count == 0u) return stats;
+	std::span<uint32_t> candidates(cand_ptr, cand_count);
 	std::sort(candidates.begin(), candidates.end());
 
 	// Filter to eligible shapes before touching soft vertex buffers (avoids unnecessary GPU readback!).
-	core::AlignedBuffer<uint32_t, 64> valid_slots;
+	uint32_t *valid_ptr = stack_valid, valid_count = 0u;
+	if (cand_count > kStackCands) {
+		if (heap_valid.try_reserve(cand_count) != ErrorCode::Ok) return stats;
+		valid_ptr = heap_valid.data();
+	}
 	const auto sh_col = bodies.shapes();
-	for (const uint32_t slot : candidates.span()) {
+	for (const uint32_t slot : candidates) {
 		if (slot >= bodies.size()) continue;
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
 		    rec->kind == geom::ShapeKind::HeightField || rec->kind == geom::ShapeKind::TriangleMesh ||
 		    rec->kind == geom::ShapeKind::SdfVolume || !rec->local_bounds.is_valid()) continue;
-		(void)valid_slots.try_push_back(slot);
+		valid_ptr[valid_count++] = slot;
 	}
-	if (valid_slots.empty()) return stats;
+	if (valid_count == 0u) return stats;
+	std::span<const uint32_t> valid_slots(valid_ptr, valid_count);
 
 	auto px = soft.pos_x_mut(), py = soft.pos_y_mut(), pz = soft.pos_z_mut();
 	auto vx = soft.vel_x_mut(), vy = soft.vel_y_mut(), vz = soft.vel_z_mut();
@@ -598,7 +640,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 	const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
 	bool modified_soft = false;
 
-	for (const uint32_t slot : valid_slots.span()) {
+	for (const uint32_t slot : valid_slots) {
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		const BodyHandle bh = bodies.handle_at_slot(slot);
 		if (soft.is_ignored_body(bh)) continue;

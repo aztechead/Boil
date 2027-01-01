@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace boil::spatial {
 
@@ -76,6 +77,12 @@ struct alignas(BOIL_SIMD_ALIGN) CachedManifold {
 	uint32_t feature_ids[ContactManifold::kMaxPoints] = {};
 	uint32_t point_count = 0u;
 	uint8_t persisted = 0u;
+};
+
+/// Canonical read-buffer entry snapshot for deterministic binary checkpoints.
+struct SerializedManifoldEntry {
+	ManifoldKey key{};
+	CachedManifold value{};
 };
 
 /// Double-buffered, 64-shard persistent contact manifold cache optimized for Apple Silicon.
@@ -146,6 +153,15 @@ public:
 
 	/// Lookup of a manifold in `m_write` (requires exclusive access relative to `store_impulses`).
 	[[nodiscard]] const CachedManifold *find_write(const ManifoldKey &key) const noexcept;
+
+	/// Exports all occupied entries in `m_read`, sorted canonically for deterministic checkpoints.
+	void export_read_entries(core::AlignedBuffer<SerializedManifoldEntry> &out) const noexcept;
+
+	/// Pre-sizes every shard in `m_read` for exact per-shard occupancy of `entries` (atomic before import).
+	[[nodiscard]] ErrorCode reserve_for_entries(std::span<const SerializedManifoldEntry> entries) noexcept;
+
+	/// Validates canonical keys, clears both buffers, and inserts `entries` into `m_read`.
+	ErrorCode import_read_entries(std::span<const SerializedManifoldEntry> entries) noexcept;
 
 	[[nodiscard]] uint32_t read_count() const noexcept;
 	[[nodiscard]] uint32_t write_count() const noexcept;

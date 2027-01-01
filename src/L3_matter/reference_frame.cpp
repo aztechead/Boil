@@ -367,6 +367,29 @@ Result<void> ReferenceFrameTree::set_local_kinematics(
 	return Result<void>::success();
 }
 
+Result<void> ReferenceFrameTree::restore_local_kinematics_exact(
+	FrameHandle handle,
+	const SpacePos &local_origin,
+	math::SimdDVec3 local_velocity,
+	math::SimdDVec3 local_accel,
+	math::DQuat local_orientation,
+	math::SimdDVec3 local_angular_vel,
+	math::SimdDVec3 local_angular_accel) noexcept {
+	FrameNode *node = m_frames.find(handle);
+	if (node == nullptr) return ErrorCode::InvalidHandle;
+	if (!validate_kinematics(local_origin, local_velocity, local_accel, local_orientation, local_angular_vel, local_angular_accel)) {
+		return ErrorCode::InvalidArgument;
+	}
+	node->local_origin = local_origin;
+	node->local_velocity = local_velocity;
+	node->local_accel = local_accel;
+	node->local_orientation = (std::abs(local_orientation.length_sq() - 1.0) <= 1.0e-9)
+		? local_orientation : local_orientation.normalized();
+	node->local_angular_vel = local_angular_vel;
+	node->local_angular_accel = local_angular_accel;
+	return Result<void>::success();
+}
+
 Result<void> ReferenceFrameTree::set_frame_kinematics(
 	FrameHandle frame,
 	const math::SimdDVec3 &vel,

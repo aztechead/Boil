@@ -488,4 +488,16 @@ bool World::thermal_is_in_eclipse(const WorldPos &pos) const noexcept {
 	return world::core_thermal_is_in_eclipse(*m_impl->core, pos);
 }
 
+Result<SubmergedVolumeReport> World::compute_shape_submerged_volume(
+	ShapeHandle shape, const WorldPose &pose, const WorldPos &surface_point, Vec3d surface_normal) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_compute_shape_submerged_volume(*m_impl->core, shape, pose, surface_point, surface_normal);
+}
+
+Result<SubmergedVolumeReport> World::compute_body_submerged_volume(
+	BodyHandle body, const WorldPos &surface_point, Vec3d surface_normal) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_compute_body_submerged_volume(*m_impl->core, body, surface_point, surface_normal);
+}
+
 } // namespace boil

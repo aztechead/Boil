@@ -45,6 +45,20 @@ inline constexpr uint32_t kMaxColorWords = 4u;
 		(m & matter::kDofTx) ? v.x() : 0.0, (m & matter::kDofTy) ? v.y() : 0.0, (m & matter::kDofTz) ? v.z() : 0.0);
 }
 
+[[nodiscard]] inline math::SimdDVec3 mask_ang_dof(math::SimdDVec3 v, uint8_t m) noexcept {
+	return math::SimdDVec3(
+		(m & matter::kDofRx) ? v.x() : 0.0, (m & matter::kDofRy) ? v.y() : 0.0, (m & matter::kDofRz) ? v.z() : 0.0);
+}
+
+[[nodiscard]] inline math::SimdDVec3 quat_delta_rotvec(const math::DQuat &q_cur, const math::DQuat &q_ref) noexcept {
+	math::DQuat dq = q_cur * q_ref.conjugate();
+	if (dq.w() < 0.0) dq = math::DQuat(vnegq_f64(dq.lo), vnegq_f64(dq.hi));
+	const double sh_sq = dq.imaginary().length_sq();
+	if (sh_sq <= 1e-24) return dq.imaginary() * 2.0;
+	const double sh = std::sqrt(sh_sq);
+	return dq.imaginary() * ((2.0 * std::atan2(sh, dq.w())) / sh);
+}
+
 [[nodiscard]] inline math::SimdDVec3 apply_body_inv_inertia(
 	const math::DQuat &q, const math::SimdVec3 &inv_i, math::SimdDVec3 wv, uint8_t m) noexcept {
 	const math::SimdDVec3 masked(
@@ -527,8 +541,36 @@ Result<void> SoftBodySim::step(
 	return step_cpu(params.dt, params.gravity, scheduler, bodies);
 }
 
+Result<void> SoftBodySim::prepare_cpu_step() noexcept {
+	if (m_colors_dirty) if (const auto cr = build_edge_colors(); !cr.ok()) return cr;
+	if (m_bend_colors_dirty) if (const auto br = build_bend_colors(); !br.ok()) return br;
+	sync_from_gpu();
+	m_last_used_gpu = false; m_last_gpu_ms = 0.0;
+	return Result<void>::success();
+}
+
 Result<void> SoftBodySim::step_cpu(
 	float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler, matter::BodyStore *bodies) noexcept {
+	uint32_t unused = 0u;
+	return step_cpu_impl(dt, gravity, scheduler, bodies, bodies, {}, {}, &unused);
+}
+
+Result<void> SoftBodySim::step_cpu_deferred_pins(
+	float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler,
+	const matter::BodyStore &bodies, std::span<const uint32_t> pin_share_counts,
+	std::span<PinBodyImpulse> out_impulses, uint32_t &out_impulse_count) noexcept {
+	out_impulse_count = 0u;
+	if (!std::isfinite(dt) || dt <= 0.0f || !gravity.is_finite()) return ErrorCode::InvalidArgument;
+	if (vertex_count() == 0u) return Result<void>::success();
+	m_last_used_gpu = false; m_last_gpu_ms = 0.0;
+	return step_cpu_impl(dt, gravity, scheduler, &bodies, nullptr, pin_share_counts, out_impulses, &out_impulse_count);
+}
+
+Result<void> SoftBodySim::step_cpu_impl(
+	float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler,
+	const matter::BodyStore *bodies_ro, matter::BodyStore *bodies_rw,
+	std::span<const uint32_t> pin_share_counts,
+	std::span<PinBodyImpulse> out_impulses, uint32_t *out_impulse_count) noexcept {
 	const uint32_t nv = vertex_count(), substeps = std::max(1u, m_config.substeps), iters = std::max(1u, m_config.iterations);
 	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub, inv_dt_sq = inv_dt * inv_dt;
 	const float damping = std::exp(-std::max(0.0f, m_config.linear_damping) * dt_sub);
@@ -536,37 +578,57 @@ Result<void> SoftBodySim::step_cpu(
 
 	struct SharedPinBody {
 		uint32_t slot = kInvalidIndex;
+		matter::SpacePos orig_pos = matter::SpacePos::origin();
 		math::SimdDVec3 pos_rel{}, pos_start{}, vel{}, vel_init{}, omega{}, omega_init{};
-		math::DQuat q = math::DQuat::identity(), q_start = math::DQuat::identity();
+		math::DQuat orig_rot = math::DQuat::identity(), q = math::DQuat::identity(), q_start = math::DQuat::identity();
 		math::SimdVec3 inv_i = math::SimdVec3::zero();
 		float inv_m = 0.0f;
 		uint8_t dof = 0u;
 		bool dynamic = false, changed = false;
 	};
 	struct PinLink { uint32_t shared_idx = kInvalidIndex; math::SimdDVec3 r_world{}, lambda{}; double lambda_s = 0.0; };
-	core::AlignedBuffer<SharedPinBody, 16> s_bodies;
-	core::AlignedBuffer<PinLink, 16> links;
+	constexpr uint32_t kStackBodies = 8u, kStackLinks = 32u;
+	SharedPinBody stack_sb[kStackBodies]{};
+	PinLink stack_links[kStackLinks]{};
+	core::AlignedBuffer<SharedPinBody, 16> heap_sb;
+	core::AlignedBuffer<PinLink, 16> heap_links;
+	std::span<SharedPinBody> s_bodies{stack_sb, 0u};
+	std::span<PinLink> links{};
+	bool sb_on_heap = false;
 	const double dt_d = static_cast<double>(dt), dt_sub_d = static_cast<double>(dt_sub), inv_dt_d = static_cast<double>(inv_dt);
-	if (!m_pins.empty() && bodies != nullptr) {
-		(void)prune_dead_pins(*bodies);
-		if (links.try_resize(m_pins.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	if (!m_pins.empty() && bodies_ro != nullptr) {
+		if (bodies_rw != nullptr) (void)prune_dead_pins(*bodies_rw);
+		if (m_pins.size() <= kStackLinks) links = std::span<PinLink>(stack_links, m_pins.size());
+		else { if (heap_links.try_resize(m_pins.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory; links = heap_links.span(); }
 		for (uint32_t p = 0u; p < static_cast<uint32_t>(m_pins.size()); ++p) {
 			const uint32_t slot = m_pins[p].body_slot;
-			if (slot >= bodies->size()) continue;
+			if (slot >= bodies_ro->size()) continue;
 			uint32_t sidx = kInvalidIndex;
 			for (uint32_t k = 0u; k < static_cast<uint32_t>(s_bodies.size()); ++k) if (s_bodies[k].slot == slot) { sidx = k; break; }
 			if (sidx == kInvalidIndex) {
 				SharedPinBody sb{}; sb.slot = slot;
-				sb.dynamic = static_cast<matter::MotionType>(bodies->motion_types()[slot]) == matter::MotionType::Dynamic;
-				sb.vel = sb.vel_init = bodies->linear_velocities()[slot]; sb.omega = sb.omega_init = bodies->angular_velocities()[slot];
-				sb.q = sb.dynamic ? bodies->rotations()[slot].integrate_angular_velocity(-sb.omega, dt_d) : bodies->rotations()[slot];
-				const math::SimdDVec3 rel_pos = bodies->positions()[slot] - m_origin;
-				sb.pos_rel = sb.dynamic ? (rel_pos - sb.vel * dt_d) : rel_pos;
-				sb.inv_m = sb.dynamic ? bodies->inv_masses()[slot] : 0.0f;
-				sb.inv_i = sb.dynamic ? bodies->inv_inertia_diags()[slot] : math::SimdVec3::zero();
-				sb.dof = bodies->dof_masks()[slot];
+				sb.orig_pos = bodies_ro->positions()[slot]; sb.orig_rot = bodies_ro->rotations()[slot];
+				sb.dof = bodies_ro->dof_masks()[slot];
+				sb.dynamic = static_cast<matter::MotionType>(bodies_ro->motion_types()[slot]) == matter::MotionType::Dynamic;
+				sb.vel = sb.vel_init = bodies_ro->linear_velocities()[slot]; sb.omega = sb.omega_init = bodies_ro->angular_velocities()[slot];
+				sb.q = sb.dynamic ? sb.orig_rot.integrate_angular_velocity(-mask_ang_dof(sb.omega, sb.dof), dt_d) : sb.orig_rot;
+				const math::SimdDVec3 rel_pos = sb.orig_pos - m_origin;
+				sb.pos_rel = sb.dynamic ? (rel_pos - mask_lin_dof(sb.vel, sb.dof) * dt_d) : rel_pos;
+				const float share_f = (bodies_rw == nullptr && slot < pin_share_counts.size() && pin_share_counts[slot] > 0u)
+					? static_cast<float>(pin_share_counts[slot]) : 1.0f;
+				sb.inv_m = sb.dynamic ? (bodies_ro->inv_masses()[slot] * share_f) : 0.0f;
+				sb.inv_i = sb.dynamic ? (bodies_ro->inv_inertia_diags()[slot] * share_f) : math::SimdVec3::zero();
 				sidx = static_cast<uint32_t>(s_bodies.size());
-				if (s_bodies.try_push_back(sb) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+				if (!sb_on_heap && sidx < kStackBodies) { stack_sb[sidx] = sb; s_bodies = {stack_sb, sidx + 1u}; }
+				else {
+					if (!sb_on_heap) {
+						if (heap_sb.try_reserve(kStackBodies * 2u) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+						for (uint32_t k = 0u; k < sidx; ++k) (void)heap_sb.try_push_back(stack_sb[k]);
+						sb_on_heap = true;
+					}
+					if (heap_sb.try_push_back(sb) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+					s_bodies = heap_sb.span();
+				}
 			}
 			links[p].shared_idx = sidx;
 		}
@@ -613,27 +675,19 @@ Result<void> SoftBodySim::step_cpu(
 		if (!m_bend_lambda.empty()) std::memset(m_bend_lambda.data(), 0, m_bend_lambda.size() * sizeof(float));
 		if (!m_vol_lambda.empty()) std::memset(m_vol_lambda.data(), 0, m_vol_lambda.size() * sizeof(float));
 		const double back_dt = (s + 1u == substeps) ? 0.0 : (1.0 - static_cast<double>(s + 1u) / static_cast<double>(substeps)) * dt_d;
-		for (SharedPinBody &sb : s_bodies.span()) {
+		for (SharedPinBody &sb : s_bodies) {
 			sb.pos_start = sb.pos_rel; sb.q_start = sb.q;
-			if (sb.dynamic) {
-				sb.pos_rel += mask_lin_dof(sb.vel * dt_sub_d, sb.dof);
-				sb.q = sb.q.integrate_angular_velocity(math::SimdDVec3((sb.dof & matter::kDofRx) ? sb.omega.x() : 0.0, (sb.dof & matter::kDofRy) ? sb.omega.y() : 0.0, (sb.dof & matter::kDofRz) ? sb.omega.z() : 0.0), dt_sub_d);
-			} else {
-				const math::DQuat q_end = bodies->rotations()[sb.slot];
-				sb.q = (back_dt > 0.0) ? q_end.integrate_angular_velocity(-bodies->angular_velocities()[sb.slot], back_dt) : q_end;
-				sb.pos_rel = (bodies->positions()[sb.slot] - m_origin) - bodies->linear_velocities()[sb.slot] * back_dt;
+			if (sb.dynamic) { sb.pos_rel += mask_lin_dof(sb.vel * dt_sub_d, sb.dof); sb.q = sb.q.integrate_angular_velocity(mask_ang_dof(sb.omega, sb.dof), dt_sub_d); }
+			else {
+				const math::DQuat q_end = bodies_ro->rotations()[sb.slot];
+				sb.q = (back_dt > 0.0) ? q_end.integrate_angular_velocity(-bodies_ro->angular_velocities()[sb.slot], back_dt) : q_end;
+				sb.pos_rel = (bodies_ro->positions()[sb.slot] - m_origin) - bodies_ro->linear_velocities()[sb.slot] * back_dt;
 			}
 		}
-		for (PinLink &pl : links.span()) { pl.lambda = math::SimdDVec3::zero(); pl.lambda_s = 0.0; }
-
+		for (PinLink &pl : links) { pl.lambda = math::SimdDVec3::zero(); pl.lambda_s = 0.0; }
 		for (uint32_t it = 0u; it < iters; ++it) {
-			if (m_has_breakable_edges) {
-				for (const ColorRange &cr : m_color_ranges.span())
-					solve_edge_range_cpu(cr.offset, cr.offset + cr.count, inv_dt_sq, it == 0u);
-			} else {
-				for (const ColorRange &cr : m_color_ranges.span())
-					maybe_par(scheduler, cr.count, [&](uint32_t b, uint32_t e) noexcept { solve_edge_range_cpu(cr.offset + b, cr.offset + e, inv_dt_sq, it == 0u); });
-			}
+			if (m_has_breakable_edges) for (const ColorRange &cr : m_color_ranges.span()) solve_edge_range_cpu(cr.offset, cr.offset + cr.count, inv_dt_sq, it == 0u);
+			else for (const ColorRange &cr : m_color_ranges.span()) maybe_par(scheduler, cr.count, [&](uint32_t b, uint32_t e) noexcept { solve_edge_range_cpu(cr.offset + b, cr.offset + e, inv_dt_sq, it == 0u); });
 			if (!m_bends.empty()) solve_bends_cpu(inv_dt_sq);
 			if (!m_volumes.empty()) solve_volumes_cpu(inv_dt_sq);
 			for (uint32_t p = 0u; p < static_cast<uint32_t>(links.size()); ++p) {
@@ -667,14 +721,10 @@ Result<void> SoftBodySim::step_cpu(
 			}
 		}
 
-		for (SharedPinBody &sb : s_bodies.span()) {
+		for (SharedPinBody &sb : s_bodies) {
 			if (!sb.dynamic) continue;
 			sb.vel = (sb.pos_rel - sb.pos_start) * inv_dt_d;
-			math::DQuat dq = sb.q * sb.q_start.conjugate();
-			if (dq.w() < 0.0) dq = math::DQuat(vnegq_f64(dq.lo), vnegq_f64(dq.hi));
-			const double sh_sq = dq.imaginary().length_sq();
-			const math::SimdDVec3 theta = (sh_sq > 1e-24) ? (dq.imaginary() * ((2.0 * std::atan2(std::sqrt(sh_sq), dq.w())) / std::sqrt(sh_sq))) : (dq.imaginary() * 2.0);
-			sb.omega = theta * inv_dt_d;
+			sb.omega = quat_delta_rotvec(sb.q, sb.q_start) * inv_dt_d;
 		}
 
 		maybe_par(scheduler, nv, [&](uint32_t begin, uint32_t end) noexcept {
@@ -704,29 +754,27 @@ Result<void> SoftBodySim::step_cpu(
 			}
 		});
 	}
-	for (const SharedPinBody &sb : s_bodies.span()) {
-		if (!sb.dynamic || !sb.changed || bodies == nullptr) continue;
-		const BodyHandle bh = bodies->handle_at_slot(sb.slot);
-		// Commit both solved pose and velocity so multi-canopy & soft-rigid stages see exact pin alignment.
-		if ((sb.dof & matter::kDofTranslationMask) != 0u) {
-			const matter::SpacePos old_p = bodies->positions()[sb.slot];
-			const math::SimdDVec3 dp = mask_lin_dof((m_origin.translated(sb.pos_rel)) - old_p, sb.dof);
-			bodies->positions()[sb.slot] = old_p.translated(dp);
+	uint32_t written = 0u;
+	for (const SharedPinBody &sb : s_bodies) {
+		if (!sb.dynamic) continue;
+		if (bodies_rw == nullptr) {
+			if (written >= out_impulses.size()) continue;
+			PinBodyImpulse imp{}; imp.slot = sb.slot; imp.dof = sb.dof; imp.changed = sb.changed;
+			if (sb.changed) {
+				imp.dp = mask_lin_dof(m_origin.translated(sb.pos_rel) - sb.orig_pos, sb.dof); imp.dv = mask_lin_dof(sb.vel - sb.vel_init, sb.dof);
+				imp.dw = mask_ang_dof(sb.omega - sb.omega_init, sb.dof); imp.dtheta = mask_ang_dof(quat_delta_rotvec(sb.q, sb.orig_rot), sb.dof);
+			}
+			out_impulses[written++] = imp; continue;
 		}
-		if ((sb.dof & matter::kDofRotationMask) != 0u) {
-			bodies->rotations()[sb.slot] = sb.q.normalized();
-		}
-		if (sb.inv_m > 0.0f) {
-			auto &lv = bodies->linear_velocities()[sb.slot];
-			lv = math::SimdDVec3((sb.dof & matter::kDofTx) ? sb.vel.x() : lv.x(), (sb.dof & matter::kDofTy) ? sb.vel.y() : lv.y(), (sb.dof & matter::kDofTz) ? sb.vel.z() : lv.z());
-			(void)bodies->activate(bh);
-		}
-		if ((sb.omega - sb.omega_init).length_sq() > 0.0) {
-			auto &av = bodies->angular_velocities()[sb.slot];
-			av = math::SimdDVec3((sb.dof & matter::kDofRx) ? sb.omega.x() : av.x(), (sb.dof & matter::kDofRy) ? sb.omega.y() : av.y(), (sb.dof & matter::kDofRz) ? sb.omega.z() : av.z());
-			(void)bodies->activate(bh);
-		}
+		if (!sb.changed) continue;
+		const BodyHandle bh = bodies_rw->handle_at_slot(sb.slot);
+		if ((sb.dof & matter::kDofTranslationMask) != 0u) bodies_rw->positions()[sb.slot] = sb.orig_pos.translated(mask_lin_dof(m_origin.translated(sb.pos_rel) - sb.orig_pos, sb.dof));
+		if ((sb.dof & matter::kDofRotationMask) == matter::kDofRotationMask) bodies_rw->rotations()[sb.slot] = sb.q.normalized();
+		else if ((sb.dof & matter::kDofRotationMask) != 0u) bodies_rw->rotations()[sb.slot] = sb.orig_rot.integrate_angular_velocity(mask_ang_dof(quat_delta_rotvec(sb.q, sb.orig_rot), sb.dof), 1.0).normalized();
+		if (sb.inv_m > 0.0f) { auto &lv = bodies_rw->linear_velocities()[sb.slot]; lv = math::SimdDVec3((sb.dof & matter::kDofTx) ? sb.vel.x() : lv.x(), (sb.dof & matter::kDofTy) ? sb.vel.y() : lv.y(), (sb.dof & matter::kDofTz) ? sb.vel.z() : lv.z()); (void)bodies_rw->activate(bh); }
+		if ((sb.omega - sb.omega_init).length_sq() > 0.0) { auto &av = bodies_rw->angular_velocities()[sb.slot]; av = math::SimdDVec3((sb.dof & matter::kDofRx) ? sb.omega.x() : av.x(), (sb.dof & matter::kDofRy) ? sb.omega.y() : av.y(), (sb.dof & matter::kDofRz) ? sb.omega.z() : av.z()); (void)bodies_rw->activate(bh); }
 	}
+	if (out_impulse_count != nullptr) *out_impulse_count = written;
 	m_gpu.dirty_verts = true;
 	return Result<void>::success();
 }
