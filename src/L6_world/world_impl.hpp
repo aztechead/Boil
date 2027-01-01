@@ -25,11 +25,14 @@
 #include "L5_actors/character/character_controller.hpp"
 #include "L5_actors/ragdoll/ragdoll_rig.hpp"
 #include "L5_actors/vehicle/vehicle_controller.hpp"
+#include "L5_domains/fields/em_solver.hpp"
+#include "L5_domains/fields/thermal_radiation.hpp"
 #include "L5_domains/fluid/air_solver.hpp"
 #include "L5_domains/fluid/water_solver.hpp"
 #include "L5_domains/rigid/constraint_solver.hpp"
 #include "L5_domains/rigid/contact_solver.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
+#include "L5_domains/soft/fem_solid.hpp"
 #include "L5_domains/soft/hair_sim.hpp"
 #include "L5_domains/soft/soft_body.hpp"
 #include "L2_geometry/spherical_terrain.hpp"
@@ -163,11 +166,16 @@ struct WorldCore {
 	bool user_wrenches_snapshotted = false;
 	core::AlignedBuffer<AeroSurfaceMeta> aero_meta;
 	core::SlotMap<SoftBodyHandle, soft::SoftBodySim> soft_bodies;
+	core::SlotMap<FemSolidHandle, soft::FemSolidSim> fem_solids;
 	core::SlotMap<HairHandle, soft::HairSim> hairs;
 	actors::CharacterSystem characters;
 	core::SlotMap<VehicleHandle, actors::VehicleController> vehicles;
 	core::SlotMap<RagdollHandle, RagdollEntry> ragdolls;
 	core::AlignedBuffer<FrameBodyAttach> frame_attachments;
+	fields::EmSolver em;
+	fields::ThermalRadiationSolver thermal_rad;
+	core::AlignedBuffer<fields::RadiationStarDesc, BOIL_SIMD_ALIGN> thermal_stars;
+	uint32_t auto_ejecta_count = 0u;
 
 	IslandBuilder islands;
 	IslandBuildConfig island_config{};
@@ -197,9 +205,15 @@ struct WorldCore {
 	core::AlignedBuffer<math::SimdDVec3> scratch_verlet_grav;
 	core::AlignedBuffer<math::DQuat> scratch_prev_rot;
 	core::AlignedBuffer<float> scratch_submerged;
+	core::AlignedBuffer<float> scratch_surf_exposures;
+	core::AlignedBuffer<float> scratch_surf_clearances;
+	core::AlignedBuffer<fluid::WakeReactionImpulse, 16> scratch_wake_reactions;
 	core::AlignedBuffer<uint32_t> scratch_wake_queue;
 	core::AlignedBuffer<uint8_t> scratch_free_body_flags;
 	core::AlignedBuffer<uint8_t> scratch_ground_joint_flags;
+	core::AlignedBuffer<uint64_t> scratch_thermal_pairs;
+	core::AlignedBuffer<uint64_t> scratch_ablation_seen;
+	core::AlignedBuffer<matter::ContactEvent> scratch_ablation_events;
 	std::vector<matter::ImpactEvent> scratch_impacts;
 	std::vector<IslandScratch> scratch_island_work;
 
@@ -300,6 +314,7 @@ bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept;
 [[nodiscard]] Result<BodyHandle> core_create_body(WorldCore &core, const BodyDesc &desc) noexcept;
 [[nodiscard]] Result<void> core_create_bodies_batch(
 	WorldCore &core, std::span<const BodyDesc> descs, std::span<BodyHandle> out_handles) noexcept;
+void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept;
 bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept;
 [[nodiscard]] Result<void> core_set_body_pose(
 	WorldCore &core, BodyHandle body, const WorldPose &pose, bool activate) noexcept;
@@ -517,5 +532,58 @@ void integrate_rotation_with_rotor(
 	WorldCore &core, FluidHandle water, BodyHandle body, float displaced_volume_m3, float ballast_mass_kg,
 	Vec3f cob_offset_local, Vec3f added_mass_diag) noexcept;
 [[nodiscard]] uint64_t core_world_state_hash(const WorldCore &core) noexcept;
+
+// ---- Universal Physics Operations (world_universal_ops.cpp) ----
+
+[[nodiscard]] Result<void> core_set_material_rolling_spin(
+	WorldCore &core, MaterialId mat, float friction_rolling, float friction_spin) noexcept;
+[[nodiscard]] Result<uint32_t> core_add_aero_surface_ex(WorldCore &core, const AeroSurfaceDesc &surface) noexcept;
+[[nodiscard]] AeroSurfaceDiagReport core_get_aero_surface_diag(const WorldCore &core, uint32_t surface_index) noexcept;
+[[nodiscard]] Result<void> core_set_body_air_params(
+	WorldCore &core, BodyHandle body, const AirBodyParamsDesc &params) noexcept;
+[[nodiscard]] Result<void> core_configure_air_physics(
+	WorldCore &core, uint8_t model, double lapse_rate, double tropopause_m, double surface_g,
+	bool wake_proj, bool comp_drag, bool two_way_wake, bool air_buoyancy) noexcept;
+[[nodiscard]] Result<void> core_measure_air_wake_divergence(
+	const WorldCore &core, float &out_pre_rms, float &out_post_rms) noexcept;
+[[nodiscard]] Result<void> core_set_water_auto_added_mass(WorldCore &core, FluidHandle water, bool enabled) noexcept;
+[[nodiscard]] Result<void> core_set_body_added_inertia(
+	WorldCore &core, FluidHandle water, BodyHandle body, Vec3f added_inertia_diag, bool use_auto) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_adiabatic_gas(
+	WorldCore &core, SoftBodyHandle sb, bool enabled, float gamma, float base_pressure_pa, float ambient_pa) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_tear_strain(
+	WorldCore &core, SoftBodyHandle sb, float break_strain) noexcept;
+[[nodiscard]] uint32_t core_soft_body_torn_edge_count(const WorldCore &core, SoftBodyHandle sb) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_water_buoyancy(
+	WorldCore &core, SoftBodyHandle sb, float vol_per_kg, float water_drag) noexcept;
+[[nodiscard]] Result<FemSolidHandle> core_create_fem_box(
+	WorldCore &core, const WorldPos &origin, uint32_t nx, uint32_t ny, uint32_t nz,
+	Vec3f half_extents, const FemSolidDesc &desc) noexcept;
+[[nodiscard]] Result<void> core_fem_apply_impulse_sphere(
+	WorldCore &core, FemSolidHandle fem, Vec3f local_center, float radius, Vec3f impulse) noexcept;
+[[nodiscard]] Result<uint32_t> core_fem_get_vertices(
+	const WorldCore &core, FemSolidHandle fem, std::span<Vec3f> out_local_pos) noexcept;
+[[nodiscard]] Result<FemSolidStatsReport> core_fem_get_stats(const WorldCore &core, FemSolidHandle fem) noexcept;
+bool core_destroy_fem_solid(WorldCore &core, FemSolidHandle fem) noexcept;
+[[nodiscard]] Result<void> core_set_terrain_auto_ablation(
+	WorldCore &core, TerrainHandle terrain, bool enabled, float threshold_j, float efficiency) noexcept;
+[[nodiscard]] uint32_t core_terrain_auto_ejecta_count(const WorldCore &core) noexcept;
+void process_auto_ablation(
+	WorldCore &core,
+	std::span<const matter::ContactEvent> events,
+	std::span<const matter::ImpactEvent> ccd_impacts) noexcept;
+[[nodiscard]] Result<void> core_em_set_body(WorldCore &core, const EmBodyDesc &desc) noexcept;
+[[nodiscard]] Result<uint32_t> core_em_add_field_region(
+	WorldCore &core, const EmFieldRegionDesc &region) noexcept;
+void core_em_sample_field(const WorldCore &core, const WorldPos &pos, Vec3d &out_e, Vec3d &out_b) noexcept;
+[[nodiscard]] Result<void> core_thermal_set_body(WorldCore &core, const ThermalBodyDesc &desc) noexcept;
+[[nodiscard]] Result<uint32_t> core_thermal_add_star(
+	WorldCore &core, const RadiationStarDesc &star) noexcept;
+[[nodiscard]] Result<uint32_t> core_thermal_add_occluder(
+	WorldCore &core, const WorldPos &center, double radius_m, BodyHandle owner) noexcept;
+[[nodiscard]] Result<void> core_thermal_add_link(
+	WorldCore &core, BodyHandle body_a, BodyHandle body_b, double conductance_w_k) noexcept;
+[[nodiscard]] double core_thermal_get_temperature(const WorldCore &core, BodyHandle body) noexcept;
+[[nodiscard]] bool core_thermal_is_in_eclipse(const WorldCore &core, const WorldPos &pos) noexcept;
 
 } // namespace boil::world

@@ -206,6 +206,38 @@ void step_domains_and_actors(
 				(void)sb.prune_dead_pins(core.bodies);
 				sb.refresh_pin_slots(core.bodies);
 				sb.recenter_origin_if_far();
+				if (!core.waters.empty()) {
+					soft::SoftBodyConfig cfg = sb.config();
+					bool in_water = false;
+					bool have_min_y = false;
+					float min_local_y = 0.0f;
+					for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+						if (!ws.is_initialized()) continue;
+						const fluid::WaterVolumeDesc &wd = ws.desc();
+						const double hx = 0.5 * static_cast<double>(ws.shallow_dim_x()) * static_cast<double>(ws.shallow_cell_size());
+						const double hz = 0.5 * static_cast<double>(ws.shallow_dim_z()) * static_cast<double>(ws.shallow_cell_size());
+						const math::SimdDVec3 lp = sb.origin() - wd.origin;
+						if (!lp.is_finite() || std::abs(lp.x()) > hx || std::abs(lp.z()) > hz) continue;
+						const fluid::WaterSample smp = ws.sample_water(sb.origin(), &core.gravity);
+						const double wy_local = (wd.origin.translated(math::SimdDVec3(0.0, static_cast<double>(smp.surface_y), 0.0)) - sb.origin()).y();
+						if (!have_min_y) {
+							const auto py = sb.pos_y();
+							if (py.empty()) break;
+							min_local_y = py[0];
+							for (std::size_t vi = 1u; vi < py.size(); ++vi) min_local_y = std::min(min_local_y, py[vi]);
+							have_min_y = true;
+						}
+						if (!std::isfinite(wy_local) || !std::isfinite(min_local_y) ||
+						    static_cast<double>(min_local_y) > wy_local + 2.0) continue;
+						cfg.has_water_surface = true;
+						cfg.water_surface_y_local = static_cast<float>(wy_local);
+						cfg.water_density = wd.density_kg_m3;
+						in_water = true;
+						break;
+					}
+					if (!in_water) cfg.has_water_surface = false;
+					sb.set_config(cfg);
+				}
 			}
 			const math::SimdVec3 g_f32 = core.gravity.acceleration_at(sb.origin()).to_vec3f();
 			soft::SoftStepParams sp{dt_sub_f, g_f32};
@@ -292,6 +324,56 @@ void step_domains_and_actors(
 			(void)hair.step(hp, &core.scheduler, hair_gpu);
 			if (hair.last_used_gpu()) {
 				core.telemetry.add_gpu_dispatch();
+			}
+		}
+		if (!core.fem_solids.empty()) {
+			const auto positions = core.bodies.positions();
+			auto lin_vels = core.bodies.linear_velocities();
+			const auto inv_masses = core.bodies.inv_masses();
+			const auto mtypes = core.bodies.motion_types();
+			const auto active_flags = core.bodies.active_flags();
+			const auto dofs = core.bodies.dof_masks();
+			const auto shapes = core.bodies.shapes();
+			const auto materials = core.bodies.materials();
+			const std::size_t body_count = core.bodies.size();
+			const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+			const spatial::QueryFilter dyn_filter{kAllLayersMask, BodyHandle::invalid(), false, true, false};
+			for (soft::FemSolidSim &fem : core.fem_solids.dense_span()) {
+				soft::FemSolidConfig fcfg = fem.config();
+				fcfg.gravity = core.gravity.acceleration_at(fem.origin()).to_vec3f();
+				fem.set_config(fcfg);
+				(void)fem.step(dt_sub_f);
+				const soft::FemBounds fb = fem.bounds();
+				if (!fb.valid) continue;
+				const math::SimdVec3 he_local = (fb.max_pt - fb.min_pt) * 0.5f;
+				const math::SimdVec3 c_local = (fb.min_pt + fb.max_pt) * 0.5f;
+				const spatial::SpaceBounds fem_world_b{
+					fem.origin().translated(math::SimdDVec3::from_vec3f(c_local)),
+					math::SimdDVec3::from_vec3f(he_local) + math::SimdDVec3::splat(0.5)};
+				core.broadphase.query_aabb(fem_world_b, dyn_filter, [&](uint32_t slot) noexcept {
+					if (slot >= body_count || mtypes[slot] != kDynamic || active_flags[slot] == 0u || inv_masses[slot] <= 0.0f) return;
+					const geom::ShapeRecord *rec = core.shapes.find(shapes[slot]);
+					if (rec == nullptr || rec->kind != geom::ShapeKind::Sphere) return;
+					const float radius = rec->primitive.data.sphere.radius;
+					if (!(radius > 0.0f)) return;
+					const math::SimdVec3 center_local = (positions[slot] - fem.origin()).to_vec3f();
+					if (center_local.x() + radius < fb.min_pt.x() || center_local.x() - radius > fb.max_pt.x() ||
+					    center_local.y() + radius < fb.min_pt.y() || center_local.y() - radius > fb.max_pt.y() ||
+					    center_local.z() + radius < fb.min_pt.z() || center_local.z() - radius > fb.max_pt.z()) return;
+					const float raw_e = core.materials.get(materials[slot]).restitution;
+					const float restitution = std::isfinite(raw_e) ? std::clamp(raw_e, 0.0f, 1.0f) : 0.0f;
+					math::SimdVec3 imp_on_sphere = math::SimdVec3::zero();
+					const uint32_t hits = fem.collide_sphere(
+						center_local, radius, lin_vels[slot].to_vec3f(), restitution, imp_on_sphere, inv_masses[slot]);
+					if (hits > 0u && imp_on_sphere.length_sq() > 0.0f && imp_on_sphere.is_finite()) {
+						const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(imp_on_sphere) * static_cast<double>(inv_masses[slot]);
+						const uint8_t dof = dofs[slot];
+						lin_vels[slot] += math::SimdDVec3(
+							(dof & matter::kDofTx) ? dv.x() : 0.0,
+							(dof & matter::kDofTy) ? dv.y() : 0.0,
+							(dof & matter::kDofTz) ? dv.z() : 0.0);
+					}
+				});
 			}
 		}
 	}

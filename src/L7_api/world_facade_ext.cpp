@@ -322,4 +322,170 @@ ClosestPointReport World::closest_point(
 	return world::core_closest_point(*m_impl->core, probe, max_radius, filter);
 }
 
+// ---- Universal Physics Extensions (Materials, Aero, Air, Water, Soft, FEM, Terrain, EM, Thermal) ----
+
+Result<void> World::set_material_rolling_spin(
+	MaterialId mat, float friction_rolling, float friction_spin) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_material_rolling_spin(*m_impl->core, mat, friction_rolling, friction_spin);
+}
+
+Result<uint32_t> World::add_aero_surface_ex(const AeroSurfaceDesc &surface) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_add_aero_surface_ex(*m_impl->core, surface);
+}
+
+AeroSurfaceDiagReport World::get_aero_surface_diag(uint32_t surface_index) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return AeroSurfaceDiagReport{};
+	return world::core_get_aero_surface_diag(*m_impl->core, surface_index);
+}
+
+Result<void> World::set_body_air_params(BodyHandle body, const AirBodyParamsDesc &params) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_body_air_params(*m_impl->core, body, params);
+}
+
+Result<void> World::configure_air_physics(
+	uint8_t model, double lapse_rate, double tropopause_m, double surface_g,
+	bool wake_proj, bool comp_drag, bool two_way_wake, bool air_buoyancy) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_configure_air_physics(
+		*m_impl->core, model, lapse_rate, tropopause_m, surface_g,
+		wake_proj, comp_drag, two_way_wake, air_buoyancy);
+}
+
+Result<void> World::measure_air_wake_divergence(float &out_pre_rms, float &out_post_rms) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) {
+		out_pre_rms = 0.0f;
+		out_post_rms = 0.0f;
+		return ErrorCode::InvalidState;
+	}
+	return world::core_measure_air_wake_divergence(*m_impl->core, out_pre_rms, out_post_rms);
+}
+
+Result<void> World::set_water_auto_added_mass(FluidHandle water, bool enabled) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_water_auto_added_mass(*m_impl->core, water, enabled);
+}
+
+Result<void> World::set_body_added_inertia(
+	FluidHandle water, BodyHandle body, Vec3f added_inertia_diag, bool use_auto) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_body_added_inertia(*m_impl->core, water, body, added_inertia_diag, use_auto);
+}
+
+Result<void> World::set_soft_body_adiabatic_gas(
+	SoftBodyHandle sb, bool enabled, float gamma, float base_pressure_pa, float ambient_pa) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_adiabatic_gas(
+		*m_impl->core, sb, enabled, gamma, base_pressure_pa, ambient_pa);
+}
+
+Result<void> World::set_soft_body_tear_strain(SoftBodyHandle sb, float break_strain) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_tear_strain(*m_impl->core, sb, break_strain);
+}
+
+uint32_t World::soft_body_torn_edge_count(SoftBodyHandle sb) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return 0u;
+	return world::core_soft_body_torn_edge_count(*m_impl->core, sb);
+}
+
+Result<void> World::set_soft_body_water_buoyancy(
+	SoftBodyHandle sb, float vol_per_kg, float water_drag) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_water_buoyancy(*m_impl->core, sb, vol_per_kg, water_drag);
+}
+
+Result<FemSolidHandle> World::create_fem_box(
+	const WorldPos &origin, uint32_t nx, uint32_t ny, uint32_t nz,
+	Vec3f half_extents, const FemSolidDesc &desc) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_create_fem_box(*m_impl->core, origin, nx, ny, nz, half_extents, desc);
+}
+
+Result<void> World::fem_apply_impulse_sphere(
+	FemSolidHandle fem, Vec3f local_center, float radius, Vec3f impulse) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_fem_apply_impulse_sphere(*m_impl->core, fem, local_center, radius, impulse);
+}
+
+Result<uint32_t> World::fem_get_vertices(
+	FemSolidHandle fem, std::span<Vec3f> out_local_pos) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_fem_get_vertices(*m_impl->core, fem, out_local_pos);
+}
+
+Result<FemSolidStatsReport> World::fem_get_stats(FemSolidHandle fem) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_fem_get_stats(*m_impl->core, fem);
+}
+
+bool World::destroy_fem_solid(FemSolidHandle fem) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return false;
+	return world::core_destroy_fem_solid(*m_impl->core, fem);
+}
+
+Result<void> World::set_terrain_auto_ablation(
+	TerrainHandle terrain, bool enabled, float threshold_j, float efficiency) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_terrain_auto_ablation(*m_impl->core, terrain, enabled, threshold_j, efficiency);
+}
+
+uint32_t World::terrain_auto_ejecta_count() const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return 0u;
+	return world::core_terrain_auto_ejecta_count(*m_impl->core);
+}
+
+Result<void> World::em_set_body(const EmBodyDesc &desc) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_em_set_body(*m_impl->core, desc);
+}
+
+Result<uint32_t> World::em_add_field_region(const EmFieldRegionDesc &region) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_em_add_field_region(*m_impl->core, region);
+}
+
+void World::em_sample_field(const WorldPos &pos, Vec3d &out_e, Vec3d &out_b) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) {
+		out_e = Vec3d::zero();
+		out_b = Vec3d::zero();
+		return;
+	}
+	world::core_em_sample_field(*m_impl->core, pos, out_e, out_b);
+}
+
+Result<void> World::thermal_set_body(const ThermalBodyDesc &desc) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_thermal_set_body(*m_impl->core, desc);
+}
+
+Result<uint32_t> World::thermal_add_star(const RadiationStarDesc &star) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_thermal_add_star(*m_impl->core, star);
+}
+
+Result<uint32_t> World::thermal_add_occluder(
+	const WorldPos &center, double radius_m, BodyHandle owner) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_thermal_add_occluder(*m_impl->core, center, radius_m, owner);
+}
+
+Result<void> World::thermal_add_link(
+	BodyHandle body_a, BodyHandle body_b, double conductance_w_k) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_thermal_add_link(*m_impl->core, body_a, body_b, conductance_w_k);
+}
+
+double World::thermal_get_temperature(BodyHandle body) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return 0.0;
+	return world::core_thermal_get_temperature(*m_impl->core, body);
+}
+
+bool World::thermal_is_in_eclipse(const WorldPos &pos) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return false;
+	return world::core_thermal_is_in_eclipse(*m_impl->core, pos);
+}
+
 } // namespace boil

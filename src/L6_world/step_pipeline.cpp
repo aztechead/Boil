@@ -3,6 +3,7 @@
 
 #include "L6_world/step_pipeline.hpp"
 
+#include "L5_domains/rigid/relativistic_contact.hpp"
 #include "L6_world/ccd_stage.hpp"
 #include "L6_world/domain_stage.hpp"
 #include "L6_world/frame_integration_stage.hpp"
@@ -36,31 +37,57 @@ inline constexpr uint32_t kHashSlotThreshold = 16u;
 inline constexpr uint32_t kLargeIslandContactThreshold = 256u;
 inline constexpr std::size_t kMaxContactEventsPerStep = 16384u;
 
+[[nodiscard]] bool can_rel_dyn(uint8_t dof, const math::SimdDVec3 &n) noexcept {
+	const uint8_t lin = dof & matter::kDofTranslationMask;
+	if (lin == matter::kDofTranslationMask) return true;
+	if (lin == 0u) return false;
+	const double free_sq = mask_linear_dof(n, lin).length_sq();
+	const double locked_sq = std::max(0.0, n.length_sq() - free_sq);
+	return free_sq > 1.0e-12 && locked_sq <= 1.0e-10;
+}
+
+void record_thermal_contact_pair(
+	WorldCore &core, uint32_t slot_a, uint32_t slot_b, BodyHandle body_a, BodyHandle body_b,
+	double dissipated_j, double dt_sub) noexcept {
+	if (dissipated_j > 0.0) core.thermal_rad.record_frictional_heat_pair(body_a, body_b, dissipated_j, &core.bodies);
+	if (!body_a.is_valid() || !body_b.is_valid() || body_a == body_b) return;
+	if (core.thermal_rad.get_temperature(body_a) <= 0.0 || core.thermal_rad.get_temperature(body_b) <= 0.0) return;
+	const uint64_t key = (static_cast<uint64_t>(std::min(slot_a, slot_b)) << 32u) | static_cast<uint64_t>(std::max(slot_a, slot_b));
+	for (const uint64_t prev : core.scratch_thermal_pairs.span()) if (prev == key) return;
+	(void)core.scratch_thermal_pairs.try_push_back(key);
+	core.thermal_rad.conduct_contact_pair(body_a, body_b, dt_sub, &core.bodies);
+}
+
 void append_solved_contacts(
 	WorldCore &core,
-	std::span<const rigid::SolvedContactRecord> records) noexcept {
-	if (records.empty() || core.contact_events.size() >= kMaxContactEventsPerStep) return;
+	std::span<const rigid::SolvedContactRecord> records,
+	double dt_sub,
+	bool do_ablation) noexcept {
+	const bool do_thermal = !core.thermal_rad.is_empty();
+	if (records.empty() || (!do_thermal && !do_ablation && core.contact_events.size() >= kMaxContactEventsPerStep)) return;
 	const auto mats = core.bodies.materials();
 	const std::size_t body_count = core.bodies.size();
 	for (const rigid::SolvedContactRecord &r : records) {
-		if (core.contact_events.size() >= kMaxContactEventsPerStep) break;
+		const BodyHandle body_a = (r.slot_a < body_count) ? core.bodies.handle_at_slot(r.slot_a) : BodyHandle::invalid();
+		const BodyHandle body_b = (r.slot_b < body_count) ? core.bodies.handle_at_slot(r.slot_b) : BodyHandle::invalid();
+		if (do_thermal) record_thermal_contact_pair(core, r.slot_a, r.slot_b, body_a, body_b, static_cast<double>(r.dissipated_energy_j), dt_sub);
+		const bool want_ev = (core.contact_events.size() < kMaxContactEventsPerStep);
+		const bool want_abl = do_ablation && (r.closing_speed > 5.0f);
+		if (!want_ev && !want_abl) {
+			if (!do_thermal && !do_ablation) break;
+			continue;
+		}
 		matter::ContactEvent ev{};
-		ev.world_point = r.world_point;
-		ev.world_normal = r.world_normal;
-		ev.body_a = (r.slot_a < body_count) ? core.bodies.handle_at_slot(r.slot_a) : BodyHandle::invalid();
-		ev.body_b = (r.slot_b < body_count) ? core.bodies.handle_at_slot(r.slot_b) : BodyHandle::invalid();
-		ev.sub_shape_a = r.sub_shape_a;
-		ev.sub_shape_b = r.sub_shape_b;
+		ev.world_point = r.world_point; ev.world_normal = r.world_normal;
+		ev.body_a = body_a; ev.body_b = body_b;
+		ev.sub_shape_a = r.sub_shape_a; ev.sub_shape_b = r.sub_shape_b;
 		ev.material_a = (r.slot_a < body_count) ? mats[r.slot_a] : kDefaultMaterialId;
 		ev.material_b = (r.slot_b < body_count) ? mats[r.slot_b] : kDefaultMaterialId;
-		ev.normal_impulse = r.normal_impulse;
-		ev.tangent_impulse = r.tangent_impulse;
-		ev.dissipated_energy_j = r.dissipated_energy_j;
-		ev.penetration_depth = r.penetration_depth;
-		ev.closing_speed = r.closing_speed;
-		ev.is_sensor = false;
-		ev.is_new = r.is_new;
-		(void)core.contact_events.try_push_back(ev);
+		ev.normal_impulse = r.normal_impulse; ev.tangent_impulse = r.tangent_impulse;
+		ev.dissipated_energy_j = r.dissipated_energy_j; ev.penetration_depth = r.penetration_depth;
+		ev.closing_speed = r.closing_speed; ev.is_sensor = false; ev.is_new = r.is_new;
+		if (want_ev) (void)core.contact_events.try_push_back(ev);
+		if (want_abl) (void)core.scratch_ablation_events.try_push_back(ev);
 	}
 }
 
@@ -172,17 +199,11 @@ void solve_single_island(
 			const matter::SpacePos ground_world = meta.has_world_anchor ? meta.world_anchor : matter::SpacePos::origin();
 			const uint32_t v_idx = virtual_cursor++;
 			matter::LocalSolverBody g{};
-			g.pos = (ground_world - island.origin_pos).to_vec3f();
-			g.vel = (-proj_island.origin_vel).to_vec3f();
-			g.omega = math::SimdVec3::zero();
-			g.grav_delta_v = math::SimdVec3::zero();
-			g.rot = math::SimdQuat::identity();
-			g.world_inv_inertia = math::SimdMat44::zero();
-			g.inv_inertia_diag = math::SimdVec3::zero();
-			g.inv_mass = 0.0f;
-			g.body_slot = kInvalidIndex;
-			g.motion_type = 0u;
-			g.dof_mask = 63u;
+			g.pos = (ground_world - island.origin_pos).to_vec3f(); g.vel = (-proj_island.origin_vel).to_vec3f();
+			g.omega = math::SimdVec3::zero(); g.grav_delta_v = math::SimdVec3::zero();
+			g.rot = math::SimdQuat::identity(); g.world_inv_inertia = math::SimdMat44::zero();
+			g.inv_inertia_diag = math::SimdVec3::zero(); g.inv_mass = 0.0f;
+			g.body_slot = kInvalidIndex; g.motion_type = 0u; g.dof_mask = 63u;
 			work.local_bodies[v_idx] = g;
 			local_e.desc.body_a = a_ground ? v_idx : find_local_body_index(work, real_lb_span, src->desc.body_a);
 			local_e.desc.body_b = b_ground ? v_idx : find_local_body_index(work, real_lb_span, src->desc.body_b);
@@ -280,9 +301,17 @@ void solve_single_island(
 				work.solver.write_back_impulses_and_impacts(
 					lb_span, lm_span, work.compiled_contacts, 10.0f, work.impacts, island.origin_pos, &work.solved_contacts);
 			}
+			const double c_lim_sub = core.enable_relativity ? (core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq)) : 0.0;
 			for (uint32_t b = 0u; b < real_body_count; ++b) {
 				matter::LocalSolverBody &lb = lb_span[b];
-				const math::SimdVec3 v_step = lb.is_dynamic() ? mask_lin_f32(lb.vel, lb.dof_mask) : lb.vel;
+				math::SimdVec3 v_step = lb.is_dynamic() ? mask_lin_f32(lb.vel, lb.dof_mask) : lb.vel;
+				if (core.enable_relativity && lb.is_dynamic()) {
+					const math::SimdDVec3 vw = proj_island.origin_vel + math::SimdDVec3::from_vec3f(v_step);
+					if (const double vw_sq = vw.length_sq(); vw_sq >= c_lim_sub * c_lim_sub) {
+						v_step = mask_lin_f32((vw * (c_lim_sub / std::sqrt(vw_sq)) - proj_island.origin_vel).to_vec3f(), lb.dof_mask);
+						lb.vel = v_step;
+					}
+				}
 				const math::SimdVec3 w_step = lb.is_dynamic() ? mask_ang_f32(lb.omega, lb.dof_mask) : lb.omega;
 				lb.pos += v_step * dt_mini_f;
 				if (w_step.length_sq() > 0.0f) {
@@ -309,6 +338,7 @@ void solve_single_island(
 	auto body_rotations = core.bodies.rotations();
 	auto body_lin_vels = core.bodies.linear_velocities();
 	auto body_ang_vels = core.bodies.angular_velocities();
+	const auto body_inv_masses = core.bodies.inv_masses();
 	const auto body_inv_inertias = core.bodies.inv_inertia_diags();
 	const auto body_inertia_rots = core.bodies.inertia_rots();
 	const auto body_internal_ang_moms = core.bodies.internal_ang_moms();
@@ -317,6 +347,8 @@ void solve_single_island(
 	const auto staged_deltas = core.scratch_pos_deltas.span();
 	const auto staged_flags = core.scratch_has_pos_delta.span();
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const bool rel_on = core.enable_relativity;
+	const double c_light = core.speed_of_light;
 
 	for (uint32_t b = 0u; b < dyn_count; ++b) {
 		const matter::LocalSolverBody &local = lb_span[b];
@@ -325,16 +357,31 @@ void solve_single_island(
 		const uint8_t dof = body_dofs[slot];
 		const math::SimdVec3 dv_f32 = local.vel - (body_lin_vels[slot] - proj_island.origin_vel).to_vec3f();
 		const math::SimdVec3 dw_f32 = local.omega - body_ang_vels[slot].to_vec3f();
-		const math::SimdDVec3 new_vel = mask_linear_dof(dv_f32.length_sq() > 0.0f ? (body_lin_vels[slot] + math::SimdDVec3::from_vec3f(dv_f32)) : body_lin_vels[slot], dof);
+		math::SimdDVec3 raw_vel = body_lin_vels[slot];
+		if (dv_f32.length_sq() > 0.0f) {
+			const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(dv_f32);
+			if (rel_on && body_inv_masses[slot] > 0.0f) {
+				const double m_kg = 1.0 / static_cast<double>(body_inv_masses[slot]);
+				raw_vel = matter::relativity::apply_relativistic_impulse(body_lin_vels[slot], dv * m_kg, m_kg, c_light);
+			} else {
+				raw_vel = body_lin_vels[slot] + dv;
+			}
+		}
+		const math::SimdDVec3 new_vel = mask_linear_dof(raw_vel, dof);
 		const math::SimdDVec3 new_omega = mask_angular_dof(dw_f32.length_sq() > 0.0f ? (body_ang_vels[slot] + math::SimdDVec3::from_vec3f(dw_f32)) : body_ang_vels[slot], dof);
 		const math::SimdVec3 pos_corr_f32 = local.pos - work.init_pos[b];
 		body_lin_vels[slot] = new_vel;
 		body_ang_vels[slot] = new_omega;
 		work.pos_deltas[b] = (local_substeps > 1u) ? (proj_island.origin_vel.to_vec3f() * dt_f + pos_corr_f32) : (local.vel * dt_f + pos_corr_f32);
 		if (slot < staged_deltas.size() && slot < staged_flags.size()) {
-			staged_deltas[slot] = (local_substeps > 1u)
+			math::SimdDVec3 delta = (local_substeps > 1u)
 				? mask_linear_dof(proj_island.origin_vel * dt_sub + math::SimdDVec3::from_vec3f(pos_corr_f32), dof)
 				: mask_linear_dof(new_vel * dt_sub + math::SimdDVec3::from_vec3f(pos_corr_f32), dof);
+			if (rel_on) {
+				const double max_d = c_light * std::sqrt(matter::relativity::kMaxBetaSq) * dt_sub;
+				if (const double d_sq = delta.length_sq(); d_sq >= max_d * max_d && d_sq > 0.0) delta *= (max_d / std::sqrt(d_sq));
+			}
+			staged_deltas[slot] = delta;
 			staged_flags[slot] = 1u;
 		}
 		if (local_substeps == 1u) {
@@ -381,19 +428,13 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 	if (!cfg.allow_sleep || !std::isfinite(dt_sub_f) || dt_sub_f <= 0.0f) return;
 	const double lin_sq = static_cast<double>(cfg.sleep_linear_threshold) * cfg.sleep_linear_threshold;
 	const double ang_sq = static_cast<double>(cfg.sleep_angular_threshold) * cfg.sleep_angular_threshold;
-	const auto positions = core.bodies.positions();
-	const auto lin_vels = core.bodies.linear_velocities();
-	const auto ang_vels = core.bodies.angular_velocities();
-	const auto inv_masses = core.bodies.inv_masses();
-	const auto mtypes = core.bodies.motion_types();
-	const auto body_frames = core.bodies.frames();
-	const auto can_sleep_flags = core.bodies.can_sleep_flags();
-	auto sleep_timers = core.bodies.sleep_timers();
-	auto island_ids = core.bodies.island_ids();
-	const auto all_slots = core.islands.body_slots();
+	const auto positions = core.bodies.positions(); const auto lin_vels = core.bodies.linear_velocities();
+	const auto ang_vels = core.bodies.angular_velocities(); const auto inv_masses = core.bodies.inv_masses();
+	const auto mtypes = core.bodies.motion_types(); const auto body_frames = core.bodies.frames();
+	const auto can_sleep_flags = core.bodies.can_sleep_flags(); auto sleep_timers = core.bodies.sleep_timers();
+	auto island_ids = core.bodies.island_ids(); const auto all_slots = core.islands.body_slots();
 	const auto gj_flags = core.scratch_ground_joint_flags.span();
-	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
-	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
+	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static), kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
 	bool any_slept = false;
 
 	for (uint32_t ii = 0u; ii < static_cast<uint32_t>(core.islands.islands().size()); ++ii) {
@@ -412,10 +453,8 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 		}
 		bool has_ground_joint = false;
 		if (!core.scratch_ground_joints.empty()) {
-			for (uint32_t k = 0u; k < dyn_count && !has_ground_joint; ++k) {
-				const uint32_t s = all_slots[isl.body_offset + k];
-				if (s < gj_flags.size() && gj_flags[s] != 0u) has_ground_joint = true;
-			}
+			for (uint32_t k = 0u; k < dyn_count && !has_ground_joint; ++k)
+				if (const uint32_t s = all_slots[isl.body_offset + k]; s < gj_flags.size() && gj_flags[s] != 0u) has_ground_joint = true;
 		}
 		if (!cfg.allow_free_body_sleep && !has_ground_joint && isl.contact_count == 0u && isl.constraint_count == 0u) {
 			for (uint32_t k = 0u; k < dyn_count; ++k) sleep_timers[all_slots[isl.body_offset + k]] = 0.0f;
@@ -426,8 +465,7 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 		for (uint32_t k = 0u; k < dyn_count; ++k) {
 			const uint32_t s = all_slots[isl.body_offset + k];
 			sum_v += lin_vels[s];
-			const double im = static_cast<double>(inv_masses[s]);
-			if (im > 0.0) { const double m = 1.0 / im; sum_p += lin_vels[s] * m; sum_m += m; }
+			if (const double im = static_cast<double>(inv_masses[s]); im > 0.0) { const double m = 1.0 / im; sum_p += lin_vels[s] * m; sum_m += m; }
 		}
 		const math::SimdDVec3 post_ov = (sum_m > 0.0) ? (sum_p / sum_m) : (sum_v / static_cast<double>(dyn_count));
 		const uint32_t non_dyn_count = isl.body_count - dyn_count, non_dyn_begin = isl.body_offset + dyn_count;
@@ -455,13 +493,9 @@ void update_post_solve_island_sleep(WorldCore &core, float dt_sub_f) noexcept {
 				bool matched_support = false;
 				for (uint32_t j = 0u; j < non_dyn_count; ++j) {
 					const uint32_t nd = all_slots[non_dyn_begin + j];
-					if ((mtypes[nd] == kKinematic || mtypes[nd] == kStatic) &&
-					    (ang_vels[nd].length_sq() > 0.0 || lin_vels[nd].length_sq() > 0.0)) {
+					if ((mtypes[nd] == kKinematic || mtypes[nd] == kStatic) && (ang_vels[nd].length_sq() > 0.0 || lin_vels[nd].length_sq() > 0.0)) {
 						const math::SimdDVec3 ref_v = lin_vels[nd] + math::SimdDVec3::cross(ang_vels[nd], positions[s] - positions[nd]);
-						if ((v - ref_v).length_sq() <= lin_sq && (w - ang_vels[nd]).length_sq() <= ang_sq) {
-							matched_support = true;
-							break;
-						}
+						if ((v - ref_v).length_sq() <= lin_sq && (w - ang_vels[nd]).length_sq() <= ang_sq) { matched_support = true; break; }
 					}
 				}
 				if (!matched_support) { all_quiet = false; break; }
@@ -549,15 +583,26 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 			core::ScopedTimer timer(core.telemetry, core::StepPhase::Broadphase);
 			core.broadphase.find_overlapping_pairs(core.bodies, core.scratch_pairs, &core.scheduler);
 		}
+		bool any_auto_ablation = false;
+		for (const TerrainEntry &te : core.terrains.dense_span()) if (te.terrain.auto_ablation_enabled()) { any_auto_ablation = true; break; }
+		core.scratch_thermal_pairs.clear();
+		core.scratch_ablation_events.clear();
 		{
 			core::ScopedTimer timer(core.telemetry, core::StepPhase::Narrowphase);
 			core.narrowphase.collide_pairs(core.scratch_pairs.span(), core.bodies, core.shapes,
 				core.materials, core.scratch_manifolds, &core.scheduler, core.scratch_np);
 			const auto is_sensor = core.bodies.is_sensor_flags();
 			const auto body_mats = core.bodies.materials();
-			const auto body_vels = core.bodies.linear_velocities();
+			auto body_vels = core.bodies.linear_velocities();
+			const auto mtypes = core.bodies.motion_types();
+			const auto inv_masses = core.bodies.inv_masses();
+			const auto dof_masks = core.bodies.dof_masks();
 			const std::size_t bc = core.bodies.size();
 			const bool has_joints = !core.constraints.empty();
+			const bool rel_on = core.enable_relativity;
+			const double rel_v_thr_sq = rel_on ? (0.01 * core.speed_of_light) * (0.01 * core.speed_of_light) : 0.0;
+			const double rel_abs_thr_sq = rel_on ? (0.1 * core.speed_of_light) * (0.1 * core.speed_of_light) : 0.0;
+			const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
 			uint32_t raw_count = static_cast<uint32_t>(core.scratch_manifolds.size());
 			uint32_t write = 0u;
 			for (uint32_t i = 0u; i < raw_count; ++i) {
@@ -569,32 +614,56 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 				if (sensor_pair) {
 					if (core.contact_events.size() < kMaxContactEventsPerStep) {
 						uint32_t best_pt = 0u;
-						for (uint32_t p = 1u; p < m.point_count; ++p) {
-							if (m.points[p].penetration > m.points[best_pt].penetration) best_pt = p;
-						}
+						for (uint32_t p = 1u; p < m.point_count; ++p) if (m.points[p].penetration > m.points[best_pt].penetration) best_pt = p;
 						const spatial::ContactPoint &cp = m.points[best_pt];
 						matter::ContactEvent ev{};
 						ev.world_point = m.base_origin.translated(math::SimdDVec3::from_vec3f((cp.local_a + cp.local_b) * 0.5f));
 						ev.world_normal = m.normal;
 						ev.body_a = (m.slot_a < bc) ? core.bodies.handle_at_slot(m.slot_a) : BodyHandle::invalid();
 						ev.body_b = (m.slot_b < bc) ? core.bodies.handle_at_slot(m.slot_b) : BodyHandle::invalid();
-						ev.sub_shape_a = m.sub_a;
-						ev.sub_shape_b = m.sub_b;
+						ev.sub_shape_a = m.sub_a; ev.sub_shape_b = m.sub_b;
 						ev.material_a = (m.slot_a < bc) ? body_mats[m.slot_a] : kDefaultMaterialId;
 						ev.material_b = (m.slot_b < bc) ? body_mats[m.slot_b] : kDefaultMaterialId;
-						ev.normal_impulse = 0.0f;
-						ev.tangent_impulse = 0.0f;
-						ev.dissipated_energy_j = 0.0f;
-						ev.penetration_depth = cp.penetration;
+						ev.penetration_depth = cp.penetration; ev.is_sensor = true; ev.is_new = true;
 						ev.closing_speed = (m.slot_a < bc && m.slot_b < bc)
-							? std::max(0.0f, static_cast<float>(math::SimdDVec3::dot(
-								body_vels[m.slot_a] - body_vels[m.slot_b], math::SimdDVec3::from_vec3f(m.normal))))
-							: 0.0f;
-						ev.is_sensor = true;
-						ev.is_new = true;
+							? std::max(0.0f, static_cast<float>(math::SimdDVec3::dot(body_vels[m.slot_a] - body_vels[m.slot_b], math::SimdDVec3::from_vec3f(m.normal)))) : 0.0f;
 						(void)core.contact_events.try_push_back(ev);
 					}
 					continue;
+				}
+				if (rel_on) {
+					const bool a_ok = (m.slot_a < bc), b_ok = (m.slot_b < bc);
+					const math::SimdDVec3 va = a_ok ? body_vels[m.slot_a] : math::SimdDVec3::zero();
+					const math::SimdDVec3 vb = b_ok ? body_vels[m.slot_b] : math::SimdDVec3::zero();
+					if ((va - vb).length_sq() > rel_v_thr_sq || va.length_sq() > rel_abs_thr_sq || vb.length_sq() > rel_abs_thr_sq) {
+						const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(m.normal).normalized_or(math::SimdDVec3::unit_y());
+						const bool da = a_ok && mtypes[m.slot_a] == kDyn && inv_masses[m.slot_a] > 0.0f && can_rel_dyn(dof_masks[m.slot_a], n);
+						const bool db = b_ok && mtypes[m.slot_b] == kDyn && inv_masses[m.slot_b] > 0.0f && can_rel_dyn(dof_masks[m.slot_b], n);
+						const rigid::RelativisticCollisionResult rel = rigid::resolve_relativistic_pair_collision(
+							va, da ? (1.0 / static_cast<double>(inv_masses[m.slot_a])) : 0.0, da,
+							vb, db ? (1.0 / static_cast<double>(inv_masses[m.slot_b])) : 0.0, db,
+							n, static_cast<double>(m.restitution), core.speed_of_light);
+						if (rel.resolved) {
+							if (da) body_vels[m.slot_a] = mask_linear_dof(rel.new_vel_a, dof_masks[m.slot_a]);
+							if (db) body_vels[m.slot_b] = mask_linear_dof(rel.new_vel_b, dof_masks[m.slot_b]);
+							const BodyHandle ha = a_ok ? core.bodies.handle_at_slot(m.slot_a) : BodyHandle::invalid();
+							const BodyHandle hb = b_ok ? core.bodies.handle_at_slot(m.slot_b) : BodyHandle::invalid();
+							if (!core.thermal_rad.is_empty()) {
+								record_thermal_contact_pair(core, m.slot_a, m.slot_b, ha, hb, std::max(0.0, rel.energy_before_j - rel.energy_after_j), dt_sub);
+							}
+							if (any_auto_ablation) {
+								if (const double vn = math::SimdDVec3::dot(va - vb, n); vn > 5.0) {
+									const spatial::ContactPoint &cp = m.points[0u];
+									matter::ContactEvent aev{};
+									aev.world_point = m.base_origin.translated(math::SimdDVec3::from_vec3f((cp.local_a + cp.local_b) * 0.5f));
+									aev.world_normal = m.normal; aev.body_a = ha; aev.body_b = hb;
+									aev.closing_speed = static_cast<float>(vn); aev.is_new = true;
+									(void)core.scratch_ablation_events.try_push_back(aev);
+								}
+							}
+							continue;
+						}
+					}
 				}
 				if (write != i) core.scratch_manifolds[write] = m;
 				++write;
@@ -669,66 +738,46 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 			}
 			const uint32_t large_count = static_cast<uint32_t>(core.scratch_large_islands.size());
 			const uint32_t small_count = static_cast<uint32_t>(core.scratch_small_islands.size());
-			const std::size_t work_needed = std::max<std::size_t>(1u, static_cast<std::size_t>(large_count) + static_cast<std::size_t>(small_count));
+			const std::size_t work_needed = std::max<std::size_t>(1u, static_cast<std::size_t>(large_count) + small_count);
 			if (core.scratch_island_work.size() < work_needed) core.scratch_island_work.resize(work_needed);
-			for (uint32_t idx = 0u; idx < large_count; ++idx) {
-				const uint32_t ii = core.scratch_large_islands[idx];
-				solve_single_island(core, ii, core.scratch_island_work[idx], dt_sub, last_budget, &core.scheduler);
-			}
+			for (uint32_t idx = 0u; idx < large_count; ++idx)
+				solve_single_island(core, core.scratch_large_islands[idx], core.scratch_island_work[idx], dt_sub, last_budget, &core.scheduler);
 			if (small_count >= 2u) {
 				core.scheduler.parallel_for(small_count, 1u, [&](uint32_t begin, uint32_t end) noexcept {
-					for (uint32_t idx = begin; idx < end; ++idx) {
-						const uint32_t ii = core.scratch_small_islands[idx];
-						solve_single_island(core, ii, core.scratch_island_work[large_count + idx], dt_sub, last_budget, nullptr);
-					}
+					for (uint32_t idx = begin; idx < end; ++idx)
+						solve_single_island(core, core.scratch_small_islands[idx], core.scratch_island_work[large_count + idx], dt_sub, last_budget, nullptr);
 				}, substrate::JobTier::Performance);
 			} else if (small_count == 1u) {
-				const uint32_t ii = core.scratch_small_islands[0u];
-				solve_single_island(core, ii, core.scratch_island_work[large_count], dt_sub, last_budget, &core.scheduler);
+				solve_single_island(core, core.scratch_small_islands[0u], core.scratch_island_work[large_count], dt_sub, last_budget, &core.scheduler);
 			}
-
 			// Restore start-of-step orientation q(t) during CCD; commit q(t + dt) right after CCD completes.
 			const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-			{
-				auto rots = core.bodies.rotations();
-				const auto mtypes = core.bodies.motion_types();
-				for (const uint32_t s : core.bodies.active_slots()) {
-					if (s < body_count && mtypes[s] == kDynamic) std::swap(rots[s], core.scratch_prev_rot[s]);
-				}
-			}
+			{ auto rots = core.bodies.rotations(); const auto mt = core.bodies.motion_types();
+			  for (const uint32_t s : core.bodies.active_slots()) if (s < body_count && mt[s] == kDynamic) std::swap(rots[s], core.scratch_prev_rot[s]); }
 			apply_ccd_and_positions(core, dt_sub);
-			{
-				auto rots = core.bodies.rotations();
-				const auto mtypes = core.bodies.motion_types();
-				for (const uint32_t s : core.bodies.active_slots()) {
-					if (s < body_count && mtypes[s] == kDynamic) rots[s] = core.scratch_prev_rot[s];
-				}
-			}
+			{ auto rots = core.bodies.rotations(); const auto mt = core.bodies.motion_types();
+			  for (const uint32_t s : core.bodies.active_slots()) if (s < body_count && mt[s] == kDynamic) rots[s] = core.scratch_prev_rot[s]; }
 			advance_unattached_kinematics_post_ccd(core, dt_sub, core.scratch_ccd_handled.span());
 			(void)core.frames.advance_frames(dt_sub);
 			sync_frame_attached_bodies(core);
 			finish_free_body_verlet_kicks(core, dt_sub);
-
 			core.scratch_impacts.clear();
-			for (uint32_t idx = 0u; idx < large_count; ++idx) {
+			for (uint32_t idx = 0u; idx < large_count + small_count; ++idx) {
 				const auto &work = core.scratch_island_work[idx];
 				core.scratch_impacts.insert(core.scratch_impacts.end(), work.impacts.begin(), work.impacts.end());
-				append_solved_contacts(core, work.solved_contacts.span());
-			}
-			for (uint32_t idx = 0u; idx < small_count; ++idx) {
-				const auto &work = core.scratch_island_work[large_count + idx];
-				core.scratch_impacts.insert(core.scratch_impacts.end(), work.impacts.begin(), work.impacts.end());
-				append_solved_contacts(core, work.solved_contacts.span());
+				append_solved_contacts(core, work.solved_contacts.span(), dt_sub, any_auto_ablation);
 			}
 			update_post_solve_island_sleep(core, dt_sub_f);
 		}
-
 		core.manifold_cache.finalize_and_swap();
 		core.scratch_broken_joints.clear();
 		(void)rigid::ConstraintSolver::check_breakage(core.constraints.dense_span(), dt_sub_f, core.scratch_broken_joints);
 		core.scratch_dirty_terrain.clear();
 		route_terrain_impacts(core, core.scratch_ccd_impacts.span());
 		route_terrain_impacts(core, core.scratch_impacts);
+		if (any_auto_ablation && (!core.scratch_ablation_events.empty() || !core.scratch_ccd_impacts.empty())) {
+			process_auto_ablation(core, core.scratch_ablation_events.span(), core.scratch_ccd_impacts.span());
+		}
 		{ core::ScopedTimer timer(core.telemetry, core::StepPhase::Broadphase); sync_active_body_bounds(core); }
 		step_domains_and_actors(core, dt_sub, last_budget);
 	}

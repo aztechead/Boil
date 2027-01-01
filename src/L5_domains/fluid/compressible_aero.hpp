@@ -59,8 +59,9 @@ struct GasProperties {
 /// adiabatic reference-temperature compressibility reduction.
 [[nodiscard]] BOIL_EXPORT double compressible_skin_friction_cf(double reynolds, double mach, double gamma) noexcept;
 
-/// Smooth bluff-body drag coefficient spanning subsonic -> transonic drag rise -> supersonic/hypersonic
-/// modified-Newtonian Rayleigh-Pitot + base suction -> rarefied free-molecular Knudsen bridge.
+/// Smooth bluff-body drag coefficient spanning Schiller-Naumann low-Re -> subsonic -> transonic
+/// drag rise -> supersonic/hypersonic modified-Newtonian Rayleigh-Pitot + base suction -> rarefied
+/// free-molecular Knudsen bridge. Returns 0.0 when cd_subsonic <= 0.0.
 [[nodiscard]] BOIL_EXPORT double bluff_body_drag_coeff(
 	double mach,
 	double reynolds,
@@ -69,7 +70,8 @@ struct GasProperties {
 	const GasProperties &gas) noexcept;
 
 /// Geometric aerodynamic shielding / wake occlusion via a 5-ray upwind bundle cast from the target
-/// body's projected cross-section against the broadphase/query engine.
+/// body's projected cross-section against the broadphase/query engine, with exponential upwind
+/// wake recovery toward 1.0 over distance.
 /// Returns open fraction in [0, 1] (0 = fully shielded upwind, 1 = fully exposed to freestream).
 [[nodiscard]] BOIL_EXPORT float evaluate_body_wake_occlusion(
 	uint32_t target_slot,

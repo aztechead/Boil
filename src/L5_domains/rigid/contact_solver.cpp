@@ -92,6 +92,8 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	c.b_dynamic = b_dyn ? 1u : 0u;
 	c.friction_static = std::max(0.0f, m.friction_static);
 	c.friction_kinetic = std::max(0.0f, m.friction_kinetic);
+	c.friction_rolling = std::max(0.0f, m.friction_rolling);
+	c.friction_spin = std::max(0.0f, m.friction_spin);
 
 	cold.manifold_index = mi;
 	cold.local_a = m.slot_a;
@@ -253,11 +255,23 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 
 	float inv_k_twist = 0.0f;
 	float twist_radius = 0.0f;
-	if (config.twist_friction_scale > 0.0f && avg_radius > 1e-4f) {
+	if (c.friction_spin <= 0.0f && config.twist_friction_scale > 0.0f && avg_radius > 1e-4f) {
 		const float k_twist = (a_dyn ? math::SimdVec3::dot(u_an, n) : 0.0f)
 			+ (b_dyn ? math::SimdVec3::dot(u_bn, n) : 0.0f);
 		inv_k_twist = (k_twist > kMinEffectiveMass) ? (1.0f / k_twist) : 0.0f;
 		twist_radius = avg_radius * (0.55f * config.twist_friction_scale);
+	}
+	if (c.friction_rolling > 0.0f || c.friction_spin > 0.0f) {
+		if (c.friction_spin > 0.0f) {
+			const float k_n = math::SimdVec3::dot(u_an + u_bn, n);
+			c.spin_mass = (k_n > kMinEffectiveMass) ? (1.0f / k_n) : 0.0f;
+		}
+		if (c.friction_rolling > 0.0f) {
+			const float k_t1 = math::SimdVec3::dot(u_a1 + u_b1, t1);
+			const float k_t2 = math::SimdVec3::dot(u_a2 + u_b2, t2);
+			c.roll_mass_1 = (k_t1 > kMinEffectiveMass) ? (1.0f / k_t1) : 0.0f;
+			c.roll_mass_2 = (k_t2 > kMinEffectiveMass) ? (1.0f / k_t2) : 0.0f;
+		}
 	}
 
 	store_vec3_scalar(c.normal, n, kt00);
@@ -623,6 +637,33 @@ void ContactSolver::solve_constraint_velocity(
 		}
 	}
 
+	// 4. Optional torsional (spin) friction about n and circular-cone rolling resistance about t1, t2.
+	if (c.friction_rolling > 0.0f || c.friction_spin > 0.0f) {
+		if (c.friction_spin > 0.0f && c.spin_mass > 0.0f) {
+			const float max_s = c.friction_spin * sum_lambda_n;
+			const float new_s = std::clamp(c.lambda_spin - math::SimdVec3::dot(w_b - w_a, n) * c.spin_mass, -max_s, max_s);
+			const float ds = new_s - c.lambda_spin;
+			c.lambda_spin = new_s;
+			if (ds != 0.0f) { if (a_dyn) { w_a -= u_an * ds; } if (b_dyn) { w_b += u_bn * ds; } }
+		}
+		if (c.friction_rolling > 0.0f && (c.roll_mass_1 > 0.0f || c.roll_mass_2 > 0.0f)) {
+			const math::SimdVec3 dw = w_b - w_a;
+			float new_r1 = c.lambda_roll_1 - math::SimdVec3::dot(dw, t1) * c.roll_mass_1;
+			float new_r2 = c.lambda_roll_2 - math::SimdVec3::dot(dw, t2) * c.roll_mass_2;
+			const float max_r = c.friction_rolling * sum_lambda_n, r_sq = new_r1 * new_r1 + new_r2 * new_r2;
+			if (r_sq > max_r * max_r) {
+				const float mag = std::sqrt(r_sq), scale = (mag > 1e-12f) ? (max_r / mag) : 0.0f;
+				new_r1 *= scale; new_r2 *= scale;
+			}
+			const float dr1 = new_r1 - c.lambda_roll_1, dr2 = new_r2 - c.lambda_roll_2;
+			c.lambda_roll_1 = new_r1; c.lambda_roll_2 = new_r2;
+			if (dr1 != 0.0f || dr2 != 0.0f) {
+				if (a_dyn) { w_a -= u_a1 * dr1 + u_a2 * dr2; }
+				if (b_dyn) { w_b += u_b1 * dr1 + u_b2 * dr2; }
+			}
+		}
+	}
+
 	if (a_dyn) { ba.vel = v_a; ba.omega = w_a; }
 	if (b_dyn) { bb.vel = v_b; bb.omega = w_b; }
 }
@@ -738,6 +779,9 @@ void ContactSolver::solve_velocity(
 		dst.tangent1_impulse = src.tangent1_impulse;
 		dst.tangent2_impulse = src.tangent2_impulse;
 		dst.twist_impulse = src.twist_impulse;
+		dst.lambda_spin = src.lambda_spin;
+		dst.lambda_roll_1 = src.lambda_roll_1;
+		dst.lambda_roll_2 = src.lambda_roll_2;
 		vst1q_f32(dst.normal_impulse, vld1q_f32(src.normal_impulse));
 	}
 	if (m_has_gravity && iterations > 1u) {

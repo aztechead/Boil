@@ -26,6 +26,8 @@ struct PhysicsMaterial {
 	float compaction = 0.2f;
 	float angle_of_repose_rad = 0.55f;
 	float drag_coeff = 0.47f;
+	float friction_rolling = 0.0f; ///< Length-scaled rolling resistance coefficient (m): tau_roll_max = friction_rolling * lambda_n_total
+	float friction_spin = 0.0f;    ///< Torsional/drilling friction lever arm (m): tau_spin_max = friction_spin * lambda_n_total
 
 	[[nodiscard]] constexpr bool operator==(const PhysicsMaterial &) const noexcept = default;
 };
@@ -34,6 +36,8 @@ struct CombinedMaterial {
 	float friction_static = 0.5f;
 	float friction_kinetic = 0.45f;
 	float restitution = 0.0f;
+	float friction_rolling = 0.0f;
+	float friction_spin = 0.0f;
 
 	[[nodiscard]] constexpr bool operator==(const CombinedMaterial &) const noexcept = default;
 };
@@ -47,11 +51,14 @@ struct CombinedMaterial {
 		std::isfinite(desc.hardness) &&
 		std::isfinite(desc.compaction) &&
 		std::isfinite(desc.angle_of_repose_rad) &&
-		std::isfinite(desc.drag_coeff);
+		std::isfinite(desc.drag_coeff) &&
+		std::isfinite(desc.friction_rolling) &&
+		std::isfinite(desc.friction_spin);
 	if (!all_finite) {
 		return false;
 	}
-	if (desc.friction_static < 0.0f || desc.friction_kinetic < 0.0f) {
+	if (desc.friction_static < 0.0f || desc.friction_kinetic < 0.0f ||
+	    desc.friction_rolling < 0.0f || desc.friction_spin < 0.0f) {
 		return false;
 	}
 	if (desc.restitution < 0.0f || desc.restitution > 1.0f) {
@@ -147,6 +154,8 @@ public:
 			mu_s,
 			mu_k,
 			(ma.restitution >= mb.restitution) ? ma.restitution : mb.restitution,
+			std::max(ma.friction_rolling, mb.friction_rolling),
+			std::max(ma.friction_spin, mb.friction_spin),
 		};
 	}
 

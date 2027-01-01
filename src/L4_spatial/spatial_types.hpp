@@ -131,6 +131,8 @@ struct alignas(16) ContactManifold {
 	float friction_static = 0.5f;
 	float friction_kinetic = 0.45f;
 	float restitution = 0.0f;
+	float friction_rolling = 0.0f;
+	float friction_spin = 0.0f;
 };
 
 struct SpaceRay {

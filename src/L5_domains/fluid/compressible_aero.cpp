@@ -146,24 +146,28 @@ double bluff_body_drag_coeff(
 	double knudsen,
 	double cd_subsonic,
 	const GasProperties &gas) noexcept {
+	if (std::isfinite(cd_subsonic) && cd_subsonic <= 0.0) {
+		return 0.0;
+	}
 	const double g = safe_gamma(gas.gamma);
 	const double m = (std::isfinite(mach) && mach > 0.0) ? mach : 0.0;
-	const double cd0 = (std::isfinite(cd_subsonic) && cd_subsonic >= 0.0) ? cd_subsonic : 0.47;
+	const double cd0 = std::isfinite(cd_subsonic) ? cd_subsonic : 0.47;
 
-	// Low-Re Stokes excess vanishes automatically in high-Re continuum flow.
-	double low_re_excess = 0.0;
+	// Exact Schiller-Naumann drag at low Re, smoothly blending to high-Re cd_subsonic without double-counting.
+	double cd_sub = cd0;
 	if (std::isfinite(reynolds) && reynolds > 0.0) {
-		const double re_safe = std::max(reynolds, 1.0e-2);
-		low_re_excess = std::min(240.0, 24.0 / (re_safe * (1.0 + 0.015 * re_safe)));
+		const double re_safe = std::max(reynolds, 1.0e-3);
+		const double cd_stokes = std::min(240.0, (24.0 / re_safe) * (1.0 + 0.15 * std::pow(re_safe, 0.687)));
+		const double w_high_re = smoothstep01(200.0, 1000.0, re_safe);
+		cd_sub = std::max(cd_stokes, cd0) * (1.0 - w_high_re) + cd0 * w_high_re;
 	}
-	const double cd_sub = cd0 + low_re_excess;
 
 	// Modified-Newtonian Rayleigh-Pitot forebody drag + leeward base suction.
 	const double cp_max = rayleigh_pitot_cp_max(m, g);
 	const double cp_base = leeward_base_suction_cp(m, g);
 	const double shape_scale = (cd0 > 0.47) ? std::clamp(cd0 / 0.47, 1.0, 2.2) : 1.0;
 	const double cd_fore = std::min(cp_max, 0.5 * cp_max * shape_scale);
-	const double cd_sup = std::max(cd_sub * 0.5, cd_fore - cp_base) + low_re_excess * 0.25;
+	const double cd_sup = std::max(cd_sub * 0.5, cd_fore - cp_base);
 
 	// Smooth subsonic -> transonic drag rise -> supersonic/hypersonic transition.
 	const double w_sup = smoothstep01(0.65, 1.25, m);
@@ -211,7 +215,9 @@ float evaluate_body_wake_occlusion(
 	const math::SimdDVec3 he = math::SimdDVec3::max(sb.half_extents, math::SimdDVec3::splat(0.01));
 	const double ru = std::abs(u_axis.x()) * he.x() + std::abs(u_axis.y()) * he.y() + std::abs(u_axis.z()) * he.z();
 	const double rv = std::abs(v_axis.x()) * he.x() + std::abs(v_axis.y()) * he.y() + std::abs(v_axis.z()) * he.z();
-	const double max_dist = std::clamp(std::max(ru, rv) * 16.0, 20.0, 500.0);
+	const double body_radius = std::max(ru, rv);
+	const double recovery_len = 20.0 * std::max(body_radius, 0.5);
+	const double max_dist = std::clamp(body_radius * 16.0, 20.0, 500.0);
 
 	constexpr double kSpread = 0.6;
 	const double offsets[5][2] = {
@@ -228,7 +234,7 @@ float evaluate_body_wake_occlusion(
 	filter.include_dynamic = true;
 	filter.include_kinematic = true;
 
-	uint32_t open_count = 0u;
+	double open_sum = 0.0;
 	for (uint32_t i = 0u; i < 5u; ++i) {
 		const math::SimdDVec3 off = u_axis * offsets[i][0] + v_axis * offsets[i][1];
 		const spatial::SpaceRay ray{sb.center.translated(off), upwind, max_dist};
@@ -237,16 +243,18 @@ float evaluate_body_wake_occlusion(
 		col.target_slot = target_slot;
 		broadphase.query_ray(ray, filter, &collect_ray_candidate, &col);
 		if (col.count == 0u) {
-			++open_count;
+			open_sum += 1.0;
 			continue;
 		}
 		const std::span<const uint32_t> cand_span(col.slots, col.count);
 		const spatial::SpaceRayHit hit = spatial::QueryEngine::ray_cast_closest(ray, filter, bodies, shapes, cand_span);
 		if (!hit.hit) {
-			++open_count;
+			open_sum += 1.0;
+		} else {
+			open_sum += 1.0 - std::exp(-std::max(0.0, hit.t) / recovery_len);
 		}
 	}
-	return static_cast<float>(open_count) * 0.2f;
+	return static_cast<float>(std::clamp(open_sum * 0.2, 0.0, 1.0));
 }
 
 } // namespace boil::fluid

@@ -8,21 +8,29 @@
 #include "L1_substrate/math_simd.hpp"
 #include "L3_matter/space_coord.hpp"
 
+#include <boil/handles.hpp>
 #include <boil/platform.hpp>
 #include <boil/result.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace boil::matter {
+
+class BodyStore;
 
 /// Extended spherical or softened point-mass gravitational source (ORB-01..06, ORB-12..13).
 struct GravitySource {
 	SpacePos center = SpacePos::origin();
-	double mu_gm = 0.0;          // Standard gravitational parameter G * M (m^3 / s^2)
-	double surface_radius = 0.0; // Uniform-density sphere radius R (m); 0 = point source
-	double softening = 0.0;      // Plummer softening length eps (m)
+	double mu_gm = 0.0;                                    // Standard gravitational parameter G * M (m^3 / s^2)
+	double surface_radius = 0.0;                           // Uniform-density sphere radius R (m); 0 = point source
+	double softening = 0.0;                                // Plummer softening length eps (m)
 	bool active = true;
+	double j2 = 0.0;                                       // Dimensionless J2 zonal harmonic (e.g. Earth 1.08262668e-3)
+	double equatorial_radius = 0.0;                        // Equatorial radius R_e (m); if <= 0, falls back to surface_radius
+	math::SimdDVec3 spin_axis = math::SimdDVec3::unit_y(); // Unit planetary spin axis
+	BodyHandle owner_body = BodyHandle::invalid();         // Optional dynamic body handle owning this source (mutual N-body)
 };
 
 /// State pair for symplectic Velocity-Verlet orbital integration.
@@ -46,10 +54,25 @@ public:
 	[[nodiscard]] Result<void> set_source_active(uint32_t index, bool active) noexcept;
 	[[nodiscard]] Result<GravitySource> source(uint32_t index) const noexcept;
 	[[nodiscard]] uint32_t source_count() const noexcept { return static_cast<uint32_t>(m_sources.size()); }
-	void clear_sources() noexcept { m_sources.clear(); }
+	[[nodiscard]] bool has_owned_sources() const noexcept { return m_owned_source_count != 0u; }
+	void clear_sources() noexcept {
+		m_sources.clear();
+		m_owned_source_count = 0u;
+	}
+
+	/// Synchronizes active owned source centers from `bodies` (deactivates if owner is dead).
+	void sync_owned_sources(const BodyStore &bodies) noexcept;
+
+	/// Accumulates active source gravity onto active dynamic bodies (skipping self-gravity, excluding uniform gravity).
+	void accumulate_mutual_body_gravity(
+		const BodyStore &bodies, std::span<math::SimdDVec3> out_accel) const noexcept;
 
 	/// Total gravitational acceleration at `pos` (superposition of uniform + active sources, ORB-01/03/04/05).
 	[[nodiscard]] math::SimdDVec3 acceleration_at(const SpacePos &pos) const noexcept;
+
+	/// Total gravitational acceleration at `pos`, skipping any source owned by `self_body` (zero self-gravity).
+	[[nodiscard]] math::SimdDVec3 acceleration_at_for_body(
+		const SpacePos &pos, BodyHandle self_body) const noexcept;
 
 	/// Total gravitational potential phi(pos) such that -grad(phi) == acceleration_at(pos) (ORB-02).
 	[[nodiscard]] double potential_at(const SpacePos &pos) const noexcept;
@@ -87,6 +110,8 @@ public:
 
 private:
 	[[nodiscard]] static bool validate_source(const GravitySource &source) noexcept;
+	[[nodiscard]] static math::SimdDVec3 source_j2_acceleration(
+		const GravitySource &src, const math::SimdDVec3 &r_vec, double r) noexcept;
 	[[nodiscard]] static math::SimdDVec3 source_acceleration(
 		const GravitySource &src, const SpacePos &pos) noexcept;
 	[[nodiscard]] static double source_potential(
@@ -96,6 +121,7 @@ private:
 
 	math::SimdDVec3 m_uniform_gravity = math::SimdDVec3::zero();
 	core::AlignedBuffer<GravitySource, BOIL_SIMD_ALIGN> m_sources;
+	uint32_t m_owned_source_count = 0u;
 };
 
 } // namespace boil::matter

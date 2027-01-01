@@ -4,6 +4,7 @@
 #include "L6_world/ccd_stage.hpp"
 
 #include "L4_spatial/swept_ccd.hpp"
+#include "L5_domains/rigid/relativistic_contact.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -217,6 +218,59 @@ void emit_ccd_impact_event(
 	}
 }
 
+[[nodiscard]] bool can_rel_dyn(uint8_t dof, const math::SimdDVec3 &n) noexcept {
+	const uint8_t lin = dof & matter::kDofTranslationMask;
+	if (lin == matter::kDofTranslationMask) return true;
+	if (lin == 0u) return false;
+	const double free_sq = mask_linear_dof(n, lin).length_sq();
+	const double locked_sq = std::max(0.0, n.length_sq() - free_sq);
+	return free_sq > 1.0e-12 && locked_sq <= 1.0e-10;
+}
+
+void apply_ccd_linear_response(
+	WorldCore &core,
+	uint32_t slot_a, bool upd_a,
+	uint32_t slot_b, bool upd_b,
+	const math::SimdDVec3 &n_ab,
+	double e,
+	const math::SimdDVec3 &va,
+	const math::SimdDVec3 &vb) noexcept {
+	const auto dofs = core.bodies.dof_masks();
+	const auto inv_masses = core.bodies.inv_masses();
+	auto lin_vels = core.bodies.linear_velocities();
+	const uint8_t dof_a = dofs[slot_a];
+	const uint8_t dof_b = upd_b ? dofs[slot_b] : uint8_t{0u};
+
+	if (core.enable_relativity) {
+		const bool a_has = upd_a && inv_masses[slot_a] > 0.0f;
+		const bool b_has = upd_b && inv_masses[slot_b] > 0.0f;
+		bool da = a_has && can_rel_dyn(dof_a, n_ab);
+		bool db = b_has && can_rel_dyn(dof_b, n_ab);
+		if (a_has && !b_has && !da && mask_linear_dof(n_ab, dof_a).length_sq() > 1.0e-12) da = true;
+		else if (!a_has && b_has && !db && mask_linear_dof(n_ab, dof_b).length_sq() > 1.0e-12) db = true;
+		const rigid::RelativisticCollisionResult rel = rigid::resolve_relativistic_pair_collision(
+			va, da ? (1.0 / static_cast<double>(inv_masses[slot_a])) : 0.0, da,
+			vb, db ? (1.0 / static_cast<double>(inv_masses[slot_b])) : 0.0, db,
+			n_ab, e, core.speed_of_light);
+		if (rel.resolved) {
+			if (da) lin_vels[slot_a] = mask_linear_dof(rel.new_vel_a, dof_a);
+			if (db) lin_vels[slot_b] = mask_linear_dof(rel.new_vel_b, dof_b);
+		}
+		return;
+	}
+
+	const double vn = math::SimdDVec3::dot(va - vb, n_ab);
+	if (vn <= 0.0) return;
+	const double inv_a = upd_a ? (static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n_ab, dof_a).length_sq()) : 0.0;
+	const double inv_b = upd_b ? (static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n_ab, dof_b).length_sq()) : 0.0;
+	const double inv_sum = inv_a + inv_b;
+	if (inv_sum > 1.0e-12) {
+		const double j = (1.0 + e) * vn / inv_sum;
+		if (upd_a) lin_vels[slot_a] -= mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+		if (upd_b) lin_vels[slot_b] += mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
+	}
+}
+
 void resolve_ccd_pair_hit(
 	WorldCore &core,
 	uint32_t slot_a,
@@ -230,9 +284,7 @@ void resolve_ccd_pair_hit(
 	const std::size_t body_count = core.bodies.size();
 	const auto mtypes = core.bodies.motion_types();
 	const auto dofs = core.bodies.dof_masks();
-	const auto inv_masses = core.bodies.inv_masses();
 	auto positions = core.bodies.positions();
-	auto lin_vels = core.bodies.linear_velocities();
 	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
 	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
@@ -243,40 +295,21 @@ void resolve_ccd_pair_hit(
 	const bool a_kin = (mtypes[slot_a] == kKinematic);
 	const bool b_dyn = (b_valid && mtypes[slot_b] == kDynamic);
 	const uint8_t dof_a = dofs[slot_a];
-	const uint8_t dof_b = b_valid ? dofs[slot_b] : uint8_t{0u};
 
-	// Frame-attached moving Static walls, Kinematic pistons, or extreme-speed FP64 sweeps advance using exact double safe_t.
+	// Frame-attached moving Static walls, Kinematic pistons, extreme-speed FP64 sweeps, and
+	// relativistic collisions advance using exact double safe_t.
 	const bool high_speed_exact = ((va - vb).length() * dt > 1.0e4);
-	if ((b_stat && vb.length_sq() > 0.0) || a_kin || high_speed_exact) {
+	if ((b_stat && vb.length_sq() > 0.0) || a_kin || high_speed_exact || core.enable_relativity) {
 		if (safe_t > 0.0) {
 			positions[slot_a].advance(mask_linear_dof(va * (dt * safe_t), dof_a));
 		}
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(hit.normal).normalized_or(math::SimdDVec3::unit_y());
-		const double vn = math::SimdDVec3::dot(va - vb, n);
+		const math::SimdDVec3 n_ab = (slot_a == hit.slot_b) ? -n : n;
 		const double e = std::clamp(static_cast<double>(restitution), 0.0, 1.0);
-		if (vn > 0.0) {
-			if (a_dyn && b_dyn && high_speed_exact) {
-				const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
-				const double inv_b = static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq();
-				const double inv_sum = inv_a + inv_b;
-				if (inv_sum > 1.0e-12) {
-					const double j = (1.0 + e) * vn / inv_sum;
-					lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
-					lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
-				}
-			} else if (a_dyn) {
-				const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
-				if (inv_a > 1.0e-12) {
-					const double j = (1.0 + e) * vn / inv_a;
-					lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
-				}
-			} else if (a_kin && b_dyn) {
-				const double inv_b = static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dof_b).length_sq();
-				if (inv_b > 1.0e-12) {
-					const double j = (1.0 + e) * vn / inv_b;
-					lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
-				}
-			}
+		const bool upd_a = a_dyn;
+		const bool upd_b = (high_speed_exact || core.enable_relativity) ? b_dyn : (!a_dyn && a_kin && b_dyn);
+		if (upd_a || upd_b) {
+			apply_ccd_linear_response(core, slot_a, upd_a, slot_b, upd_b, n_ab, e, va, vb);
 		}
 		return;
 	}
@@ -307,7 +340,6 @@ void advance_remaining_continuous_ccd(
 	const auto masks = core.bodies.masks();
 	const auto materials = core.bodies.materials();
 	const auto dofs = core.bodies.dof_masks();
-	const auto inv_masses = core.bodies.inv_masses();
 	auto lin_vels = core.bodies.linear_velocities();
 	auto positions = core.bodies.positions();
 	const uint8_t dof_a = dofs[slot_a];
@@ -368,19 +400,8 @@ void advance_remaining_continuous_ccd(
 			if (safe_t > 0.0) positions[slot_a].advance(mask_linear_dof(v_cur * (rem_dt * safe_t), dof_a));
 			emit_ccd_impact_event(core, slot_a, slot_b, hit, v_cur, vb, mat_b, 0.0f);
 			if (a_dyn) {
-				const double vn_in = math::SimdDVec3::dot(v_cur - vb, n);
-				if (vn_in > 0.0) {
-					const double inv_a = static_cast<double>(inv_masses[slot_a]) * mask_linear_dof(n, dof_a).length_sq();
-					const double inv_b = b_dyn ? (static_cast<double>(inv_masses[slot_b]) * mask_linear_dof(n, dofs[slot_b]).length_sq()) : 0.0;
-					const double inv_sum = inv_a + inv_b;
-					if (inv_sum > 1.0e-12) {
-						const double j = vn_in / inv_sum;
-						lin_vels[slot_a] -= mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
-						if (b_dyn) {
-							lin_vels[slot_b] += mask_linear_dof(n * (j * static_cast<double>(inv_masses[slot_b])), dofs[slot_b]);
-						}
-					}
-				}
+				const math::SimdDVec3 n_ab = (slot_a == hit.slot_b) ? -n : n;
+				apply_ccd_linear_response(core, slot_a, true, slot_b, b_dyn, n_ab, 0.0, v_cur, vb);
 			} else if (a_kin) {
 				// Scripted kinematic pistons always complete their full step displacement.
 				positions[slot_a].advance(mask_linear_dof(v_cur * (rem_dt * (1.0 - safe_t)), dof_a));

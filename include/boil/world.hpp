@@ -53,6 +53,7 @@ public:
 	// ---- Materials & Immutable Geometry Shapes ----
 
 	[[nodiscard]] Result<MaterialId> register_material(const MaterialDesc &desc) noexcept;
+	Result<void> set_material_rolling_spin(MaterialId mat, float friction_rolling, float friction_spin) noexcept;
 
 	[[nodiscard]] Result<ShapeHandle> create_sphere_shape(float radius) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_box_shape(Vec3f half_extents, float convex_radius = 0.02f) noexcept;
@@ -171,6 +172,9 @@ public:
 		TerrainHandle terrain, const WorldPos &world_pos) const noexcept;
 	[[nodiscard]] Result<CraterReport> apply_spherical_terrain_crater(
 		TerrainHandle terrain, const WorldPos &world_point, float kinetic_energy_j, float footprint_radius) noexcept;
+	Result<void> set_terrain_auto_ablation(
+		TerrainHandle terrain, bool enabled, float threshold_j = 1.0e4f, float efficiency = 0.15f) noexcept;
+	[[nodiscard]] uint32_t terrain_auto_ejecta_count() const noexcept;
 	[[nodiscard]] float evaluate_wake_occlusion(BodyHandle target, Vec3f flow_dir_world) const noexcept;
 	[[nodiscard]] Result<FrozenCoastReport> freeze_body_to_rails(
 		BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel) const noexcept;
@@ -185,7 +189,17 @@ public:
 	Result<void> set_atmosphere(const AtmosphereDesc &desc) noexcept;
 	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
+	[[nodiscard]] Result<uint32_t> add_aero_surface_ex(const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] Result<void> set_aero_surface_deflection(uint32_t surface_index, float deflection_rad) noexcept;
+	[[nodiscard]] AeroSurfaceDiagReport get_aero_surface_diag(uint32_t surface_index) const noexcept;
+	Result<void> set_body_air_params(BodyHandle body, const AirBodyParamsDesc &params) noexcept;
+	Result<void> configure_air_physics(
+		uint8_t model, double lapse_rate, double tropopause_m, double surface_g,
+		bool wake_proj, bool comp_drag, bool two_way_wake, bool air_buoyancy) noexcept;
+	[[nodiscard]] Result<void> measure_air_wake_divergence(float &out_pre_rms, float &out_post_rms) const noexcept;
+	Result<void> set_water_auto_added_mass(FluidHandle water, bool enabled) noexcept;
+	Result<void> set_body_added_inertia(
+		FluidHandle water, BodyHandle body, Vec3f added_inertia_diag, bool use_auto) noexcept;
 	[[nodiscard]] Result<uint32_t> add_hydro_surface(FluidHandle water, const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] Result<void> set_hydro_surface_deflection(
 		FluidHandle water, uint32_t surface_index, float deflection_rad) noexcept;
@@ -212,6 +226,11 @@ public:
 	Result<void> set_soft_body_params(
 		SoftBodyHandle sb, float bend_compliance, float stretch_compliance,
 		float drag_coeff, float linear_damping, uint32_t substeps = 0u, uint32_t iterations = 0u) noexcept;
+	Result<void> set_soft_body_adiabatic_gas(
+		SoftBodyHandle sb, bool enabled, float gamma, float base_pressure_pa, float ambient_pa = 101325.0f) noexcept;
+	Result<void> set_soft_body_tear_strain(SoftBodyHandle sb, float break_strain) noexcept;
+	[[nodiscard]] uint32_t soft_body_torn_edge_count(SoftBodyHandle sb) const noexcept;
+	Result<void> set_soft_body_water_buoyancy(SoftBodyHandle sb, float vol_per_kg, float water_drag) noexcept;
 	Result<void> set_soft_body_velocity(SoftBodyHandle sb, Vec3f velocity) noexcept;
 	Result<void> set_soft_body_sleeping(SoftBodyHandle sb, bool sleeping) noexcept;
 	[[nodiscard]] bool is_soft_body_sleeping(SoftBodyHandle sb) const noexcept;
@@ -255,6 +274,27 @@ public:
 	[[nodiscard]] Result<RagdollHandle> create_ragdoll_humanoid_16(const RagdollDesc &desc) noexcept;
 	[[nodiscard]] Result<uint32_t> get_ragdoll_bones(RagdollHandle ragdoll, std::span<BodyHandle> out_bodies) const noexcept;
 	bool destroy_ragdoll(RagdollHandle ragdoll) noexcept;
+
+	// ---- Universal Physics: FEM Solids, Electromagnetism & Thermal Radiation ----
+
+	[[nodiscard]] Result<FemSolidHandle> create_fem_box(
+		const WorldPos &origin, uint32_t nx, uint32_t ny, uint32_t nz, Vec3f half_extents, const FemSolidDesc &desc) noexcept;
+	Result<void> fem_apply_impulse_sphere(FemSolidHandle fem, Vec3f local_center, float radius, Vec3f impulse) noexcept;
+	[[nodiscard]] Result<uint32_t> fem_get_vertices(FemSolidHandle fem, std::span<Vec3f> out_local_pos) const noexcept;
+	[[nodiscard]] Result<FemSolidStatsReport> fem_get_stats(FemSolidHandle fem) const noexcept;
+	bool destroy_fem_solid(FemSolidHandle fem) noexcept;
+
+	Result<void> em_set_body(const EmBodyDesc &desc) noexcept;
+	[[nodiscard]] Result<uint32_t> em_add_field_region(const EmFieldRegionDesc &region) noexcept;
+	void em_sample_field(const WorldPos &pos, Vec3d &out_e, Vec3d &out_b) const noexcept;
+
+	Result<void> thermal_set_body(const ThermalBodyDesc &desc) noexcept;
+	[[nodiscard]] Result<uint32_t> thermal_add_star(const RadiationStarDesc &star) noexcept;
+	[[nodiscard]] Result<uint32_t> thermal_add_occluder(
+		const WorldPos &center, double radius_m, BodyHandle owner = BodyHandle::invalid()) noexcept;
+	Result<void> thermal_add_link(BodyHandle body_a, BodyHandle body_b, double conductance_w_k) noexcept;
+	[[nodiscard]] double thermal_get_temperature(BodyHandle body) const noexcept;
+	[[nodiscard]] bool thermal_is_in_eclipse(const WorldPos &pos) const noexcept;
 
 	// ---- Lock-Free Interstellar Spatial Queries ----
 

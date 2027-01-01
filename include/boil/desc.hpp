@@ -78,6 +78,10 @@ struct GravitySourceDesc {
 	double surface_radius = 0.0;
 	double softening = 0.0;
 	bool active = true;
+	double j2 = 0.0;
+	double equatorial_radius = 0.0;
+	Vec3d spin_axis = Vec3d{0.0, 1.0, 0.0};
+	BodyHandle owner_body = BodyHandle::invalid();
 };
 
 struct MaterialDesc {
@@ -89,6 +93,8 @@ struct MaterialDesc {
 	float compaction = 0.2f;
 	float angle_of_repose_rad = 0.55f;
 	float drag_coeff = 0.47f;
+	float friction_rolling = 0.0f;
+	float friction_spin = 0.0f;
 };
 
 enum class MotionType : uint8_t {
@@ -275,6 +281,7 @@ struct WaterDesc {
 	float density = static_cast<float>(units::kWaterDensity);
 	float viscosity = 0.01f;
 	bool enable_3d_gpu = true;
+	bool auto_added_mass = false;
 };
 
 struct AtmosphereDesc {
@@ -296,6 +303,16 @@ struct AtmosphereDesc {
 	double temperature_k = 288.15;
 	double adiabatic_index = 1.4;
 	double sea_level_pressure = 101325.0;
+	uint8_t model = 0u;
+	double lapse_rate_k_per_m = 0.0065;
+	double tropopause_altitude_m = 11000.0;
+	double surface_gravity_m_s2 = units::kGravityEarth;
+	bool enable_wake_pressure_projection = false;
+	uint32_t wake_jacobi_iterations = 8u;
+	bool enable_compressible_bluff_drag = false;
+	bool enable_two_way_wake_reaction = false;
+	bool enable_air_buoyancy = false;
+	float default_magnus_coeff = 0.0f;
 };
 
 struct AeroSurfaceDesc {
@@ -313,6 +330,12 @@ struct AeroSurfaceDesc {
 	float control_effectiveness = 0.6f;
 	float cm0 = 0.0f;
 	float chord_len = 1.0f;
+	float cd_flat_plate = 1.28f;
+	float alpha0_rad = 0.0f;
+	float cmq = 0.0f;
+	bool cl_slope_is_section_2d = false;
+	uint32_t downwash_source_surface = kInvalidIndex;
+	float downwash_factor = 0.5f;
 };
 
 struct CharacterDesc {
@@ -540,6 +563,83 @@ struct FrozenCoastReport {
 	Vec3d rel_vel{};
 	Quatd rotation = Quatd::identity();
 	Vec3d angular_velocity{};
+};
+
+struct AirBodyParamsDesc {
+	float fuselage_bluff_drag_scale = 0.0f;
+	float magnus_coeff = 0.0f;
+	float buoyancy_volume_m3 = 0.0f;
+	bool use_compressible_drag = false;
+};
+
+struct AeroSurfaceDiagReport {
+	Vec3d force_world{};
+	Vec3d lift_world{};
+	Vec3d drag_world{};
+	float cl = 0.0f;
+	float cd = 0.0f;
+	float aoa_rad = 0.0f;
+	float q_dyn = 0.0f;
+	bool valid = false;
+};
+
+struct FemSolidDesc {
+	float youngs_modulus_pa = 2.0e6f;
+	float poissons_ratio = 0.30f;
+	float density_kg_m3 = 2700.0f;
+	float yield_stress_pa = 0.0f;
+	float hardening_modulus = 0.1f;
+	float damping = 0.04f;
+	float max_plastic_strain = 0.45f;
+	uint32_t substeps = 8u;
+	bool has_floor = false;
+	float floor_y = 0.0f;
+	bool pin_min_x = false;
+};
+
+struct FemSolidStatsReport {
+	uint32_t vertex_count = 0u;
+	uint32_t tet_count = 0u;
+	float max_plastic_strain = 0.0f;
+	float mean_plastic_strain = 0.0f;
+	double elastic_energy_j = 0.0;
+};
+
+struct EmBodyDesc {
+	BodyHandle body = BodyHandle::invalid();
+	double charge_c = 0.0;
+	Vec3f magnetic_dipole_local{};
+	double eddy_conductivity = 0.0;
+};
+
+struct EmFieldRegionDesc {
+	WorldPos center{};
+	double radius_m = 0.0;
+	Vec3d electric_e{};
+	Vec3d magnetic_b{};
+	bool active = true;
+};
+
+struct ThermalBodyDesc {
+	BodyHandle body = BodyHandle::invalid();
+	double heat_capacity_j_k = 5000.0;
+	double emissivity = 0.85;
+	double absorptivity = 0.85;
+	double reflectivity = 0.0;
+	double radiative_area_m2 = 1.0;
+	double sail_area_m2 = 0.0;
+	Vec3f sail_normal_local = Vec3f{0.0f, 1.0f, 0.0f};
+	double conductivity_w_k = 0.0;
+	double temperature_k = 293.15;
+	double skid_heating_fraction = 0.5;
+};
+
+struct RadiationStarDesc {
+	WorldPos position{};
+	double luminosity_w = 3.828e26;
+	bool is_directional = false;
+	Vec3d direction_unit = Vec3d{1.0, 0.0, 0.0};
+	double directional_irradiance_w_m2 = 1361.0;
 };
 
 } // namespace boil

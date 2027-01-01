@@ -725,7 +725,7 @@ Result<FluidHandle> core_create_water_volume(WorldCore &core, const WaterDesc &d
 	wd.dim_x = desc.dim_x; wd.dim_y = desc.dim_y; wd.dim_z = desc.dim_z;
 	wd.surface_y = desc.surface_y; wd.rest_depth = desc.rest_depth;
 	wd.density_kg_m3 = desc.density; wd.viscosity = desc.viscosity;
-	wd.enable_3d_gpu = desc.enable_3d_gpu && (core.metal != nullptr);
+	wd.enable_3d_gpu = desc.enable_3d_gpu && (core.metal != nullptr); wd.auto_added_mass = desc.auto_added_mass;
 	fluid::WaterSolver solver;
 	Result<void> res = solver.init(wd, core.metal, core.has_metallib_path ? core.metallib_path : nullptr);
 	if (!res.ok() && wd.enable_3d_gpu) { wd.enable_3d_gpu = false; res = solver.init(wd, nullptr, nullptr); }
@@ -741,6 +741,11 @@ Result<void> core_set_atmosphere(WorldCore &core, const AtmosphereDesc &desc) no
 	ad.gust_strength = desc.gust_strength; ad.gust_frequency = desc.gust_frequency_hz;
 	ad.gas_constant_r = desc.gas_constant_r; ad.temperature_k = desc.temperature_k;
 	ad.adiabatic_index = desc.adiabatic_index; ad.sea_level_pressure = desc.sea_level_pressure;
+	ad.model = static_cast<fluid::AtmosphereModel>(desc.model); ad.lapse_rate_k_per_m = desc.lapse_rate_k_per_m;
+	ad.tropopause_altitude_m = desc.tropopause_altitude_m; ad.surface_gravity_m_s2 = desc.surface_gravity_m_s2;
+	ad.enable_wake_pressure_projection = desc.enable_wake_pressure_projection; ad.wake_jacobi_iterations = desc.wake_jacobi_iterations;
+	ad.enable_compressible_bluff_drag = desc.enable_compressible_bluff_drag; ad.enable_two_way_wake_reaction = desc.enable_two_way_wake_reaction;
+	ad.enable_air_buoyancy = desc.enable_air_buoyancy; ad.default_magnus_coeff = desc.default_magnus_coeff;
 	if (desc.enable_3d_wake_grid && desc.wake_dim > 0u) {
 		ad.grid_origin = to_space_pos(desc.wake_origin); ad.grid_nx = ad.grid_ny = ad.grid_nz = desc.wake_dim;
 		ad.cell_size = desc.wake_cell_size;
@@ -771,8 +776,14 @@ Result<void> core_add_aero_surface(WorldCore &core, const AeroSurfaceDesc &surfa
 	as.control_deflection_rad = surface.control_deflection_rad;
 	as.control_effectiveness = surface.control_effectiveness;
 	as.cm0 = surface.cm0; as.chord_len = surface.chord_len;
+	as.cd_flat_plate = surface.cd_flat_plate; as.alpha0_rad = surface.alpha0_rad; as.cmq = surface.cmq;
+	as.cl_slope_is_section_2d = surface.cl_slope_is_section_2d;
+	as.downwash_source_surface = surface.downwash_source_surface; as.downwash_factor = surface.downwash_factor;
 	auto res = core.air.add_aero_surface(as);
-	return res.ok() ? core.aero_meta.try_push_back(AeroSurfaceMeta{res.value(), surface.body}) : Result<void>(res.error());
+	if (!res.ok()) return res.error();
+	const Result<void> meta_res = core.aero_meta.try_push_back(AeroSurfaceMeta{res.value(), surface.body});
+	if (!meta_res.ok()) core.air.deactivate_aero_surface(res.value());
+	return meta_res;
 }
 
 } // namespace boil::world

@@ -121,6 +121,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
 	src/L5_domains/rigid/contact_solver.cpp
 	src/L5_domains/rigid/contact_solver_pos.cpp
+	src/L5_domains/rigid/relativistic_contact.cpp
 	src/L5_domains/rigid/rigid_metal4.cpp
 	src/L5_domains/rigid/constraint_solver.cpp
 	src/L5_domains/rigid/constraint_joints_ext.cpp
@@ -128,16 +129,21 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/soft/soft_body_ext.cpp
 	src/L5_domains/soft/soft_body_gpu.cpp
 	src/L5_domains/soft/soft_collision.cpp
+	src/L5_domains/soft/fem_solid.cpp
 	src/L5_domains/soft/hair_sim.cpp
 	src/L5_domains/terrain/deformable_terrain.cpp
 	src/L5_domains/terrain/terrain_ablation.cpp
 	src/L5_domains/terrain/terrain_metal4.cpp
 	src/L5_domains/terrain/soil_and_scour.cpp
 	src/L5_domains/fluid/fluid_surface.cpp
+	src/L5_domains/fluid/fluid_added_mass.cpp
 	src/L5_domains/fluid/thermal_heating.cpp
 	src/L5_domains/fluid/compressible_aero.cpp
 	src/L5_domains/fluid/water_solver.cpp
+	src/L5_domains/fluid/air_wake_grid.cpp
 	src/L5_domains/fluid/air_solver.cpp
+	src/L5_domains/fields/em_solver.cpp
+	src/L5_domains/fields/thermal_radiation.cpp
 )
 set(BOIL_L5_ACTORS_SOURCES
 	src/L5_actors/character/character_controller.cpp
@@ -151,6 +157,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/world_impl.cpp
 	src/L6_world/world_ext_ops.cpp
 	src/L6_world/world_ext_queries.cpp
+	src/L6_world/world_universal_ops.cpp
 	src/L6_world/world_checkpoint.cpp
 	src/L6_world/actor_world_ops.cpp
 	src/L6_world/frame_integration_stage.cpp
@@ -164,6 +171,7 @@ set(BOIL_L7_SOURCES
 	src/L7_api/boil_c_api.cpp
 	src/L7_api/boil_c_api_ext.cpp
 	src/L7_api/boil_c_api_v2.cpp
+	src/L7_api/boil_c_api_v3.cpp
 )
 
 set_source_files_properties(
@@ -263,6 +271,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_generational_primitives.cpp
 		tests/test_emergent_physics_litmus.cpp
 		tests/test_driftfall_parity_proofs.cpp
+		tests/test_universal_physics_proofs.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

@@ -45,6 +45,7 @@ struct WaterVolumeDesc {
 	float drag_coefficient = 1.05f;
 	float angular_drag = 0.8f;
 	float buoyancy_accel = 0.0f;    ///< Optional 3D passive-scalar vertical buoyancy acceleration.
+	bool auto_added_mass = false;   ///< Auto-estimate geometry-derived added mass/inertia via Lamb (1932).
 };
 
 /// Read-only hydrodynamic sample at a world-space point.
@@ -69,6 +70,8 @@ struct BuoyancyBodyParams {
 	float ballast_mass_kg = 0.0f;
 	math::SimdVec3 cob_offset_local = math::SimdVec3::zero();
 	math::SimdVec3 added_mass_diag = math::SimdVec3::zero();
+	math::SimdVec3 added_inertia_diag = math::SimdVec3::zero();
+	bool use_auto_added_mass = false;
 };
 
 /// Per-step execution telemetry for adaptive-budget and GPU profiling validation.
@@ -158,6 +161,8 @@ public:
 
 	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.
 	[[nodiscard]] Result<void> set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept;
+	[[nodiscard]] const BuoyancyBodyParams *body_buoyancy_params(BodyHandle body) const noexcept { return find_buoyancy_params(body); }
+	void set_auto_added_mass(bool enabled) noexcept { m_desc.auto_added_mass = enabled; }
 
 	/// Read-only water surface, depth, velocity, and pressure query at world_p.
 	[[nodiscard]] WaterSample sample_water(

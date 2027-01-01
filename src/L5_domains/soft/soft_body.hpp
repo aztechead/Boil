@@ -24,6 +24,8 @@ struct EdgeConstraint {
 	uint32_t v0 = 0u, v1 = 0u;
 	float rest_len = 0.0f, compliance = 0.0f;
 	bool tension_only = false; // slack cable / parachute cord: zero compression force (FLX-03)
+	float break_strain = 0.0f; // 0 = unbreakable; e.g. 0.35 tears when len > rest_len * 1.35
+	bool torn = false;
 };
 
 struct BendConstraint {
@@ -58,9 +60,18 @@ struct SoftBodyConfig {
 	float floor_restitution = 0.0f;
 	float floor_friction = 0.5f;
 	float pressure_pa = 0.0f; // closed-mesh / membrane pressure (FLX-14, FLX-21)
+	bool adiabatic_gas = false;
+	float gas_gamma = 1.4f;
+	float gas_rest_volume = 0.0f; // <= 0 auto-captures initial closed-mesh signed volume
+	float gas_ambient_pressure_pa = 101325.0f;
 	math::SimdVec3 wind_vel = math::SimdVec3::zero();
 	float air_density = 0.0f; // kg/m^3; 0 disables aerodynamic drag/wind pressure
 	float drag_coeff = 1.0f;
+	bool has_water_surface = false;
+	float water_surface_y_local = 0.0f; // soft-body local Y, shifted on recenter_origin_if_far
+	float water_density = 1000.0f;
+	float water_drag = 6.0f;
+	float buoyancy_volume_per_kg = 0.0018f; // m^3/kg (~555 kg/m^3 floats; denser sinks slowly)
 };
 
 struct SoftStepParams {
@@ -128,6 +139,8 @@ public:
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
 	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
 	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
+	void set_edge_tear_strain(float strain) noexcept;
+	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
 	void enforce_floor_cpu() noexcept;
 	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
 
@@ -229,6 +242,9 @@ private:
 	void solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_dt_sq, bool first_iter) noexcept;
 	void solve_bends_cpu(float inv_dt_sq) noexcept;
 	void solve_volumes_cpu(float inv_dt_sq) noexcept;
+	void sync_torn_bends_cpu() noexcept;
+	void apply_water_buoyancy_cpu(float dt_sub, math::SimdVec3 gravity) noexcept;
+	[[nodiscard]] float compute_adiabatic_overpressure_cpu(float dt_sub) noexcept;
 	[[nodiscard]] ErrorCode accumulate_face_forces_cpu(float dt_sub) noexcept;
 
 	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
@@ -248,10 +264,15 @@ private:
 	core::AlignedBuffer<TriangleFace, 16> m_tris;
 	core::AlignedBuffer<SphereCollider, 16> m_spheres;
 	core::AlignedBuffer<BodyHandle, 16> m_ignored_bodies;
+	core::AlignedBuffer<uint64_t, 16> m_torn_edge_keys;
+	core::AlignedBuffer<uint8_t, 16> m_bend_disabled;
 
 	SoftBodyConfig m_config{};
 	matter::SpacePos m_origin = matter::SpacePos::origin();
 	math::SimdDVec3 m_origin_vel = math::SimdDVec3::zero();
+	float m_gas_rest_vol = 0.0f;
+	uint32_t m_torn_edges = 0u;
+	bool m_has_breakable_edges = false, m_bend_torn_dirty = false;
 	bool m_colors_dirty = false, m_bend_colors_dirty = false, m_last_used_gpu = false;
 	bool m_sleeping = false;
 	mutable bool m_gpu_dirty_cpu = false;

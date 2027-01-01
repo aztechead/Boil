@@ -450,6 +450,7 @@ void destroy_world_core(WorldCore *core) noexcept {
 	for (soft::SoftBodySim &sb : core->soft_bodies.dense_span()) sb.detach_metal();
 	for (soft::HairSim &hair : core->hairs.dense_span()) hair.detach_metal();
 	core->hairs.clear(); core->vehicles.clear(); core->ragdolls.clear();
+	core->fem_solids.clear(); core->em.clear(); core->thermal_rad.clear(); core->thermal_stars.clear();
 	for (fluid::WaterSolver &ws : core->waters.dense_span()) ws.shutdown();
 	core->air.shutdown();
 	if (core->metal != nullptr) { gpu::MetalRuntime::destroy(core->metal); core->metal = nullptr; }
@@ -531,14 +532,17 @@ Result<FrameHandle> core_create_frame(WorldCore &core, const FrameDesc &desc) no
 }
 
 Result<uint32_t> core_add_gravity_source(WorldCore &core, const GravitySourceDesc &src) noexcept {
+	if (src.owner_body.is_valid() && !core.bodies.is_alive(src.owner_body)) return ErrorCode::InvalidHandle;
 	return core.gravity.add_source(matter::GravitySource{
-		to_space_pos(src.center), src.mu_gm, src.surface_radius, src.softening, src.active});
+		to_space_pos(src.center), src.mu_gm, src.surface_radius, src.softening, src.active,
+		src.j2, src.equatorial_radius, to_dvec3(src.spin_axis), src.owner_body});
 }
 
 Result<MaterialId> core_register_material(WorldCore &core, const MaterialDesc &desc) noexcept {
 	return core.materials.register_material(matter::PhysicsMaterial{
 		desc.friction_static, desc.friction_kinetic, desc.restitution, desc.density,
-		desc.hardness, desc.compaction, desc.angle_of_repose_rad, desc.drag_coeff});
+		desc.hardness, desc.compaction, desc.angle_of_repose_rad, desc.drag_coeff,
+		desc.friction_rolling, desc.friction_spin});
 }
 
 bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept {
@@ -645,6 +649,24 @@ Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc>
 	return Result<void>::success();
 }
 
+void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept {
+	if (!body.is_valid()) return;
+	core.em.remove_body(body);
+	core.thermal_rad.remove_body(body);
+	core.air.remove_body_air_params(body);
+	if (core.gravity.has_owned_sources()) {
+		const uint32_t sc = core.gravity.source_count();
+		for (uint32_t i = 0u; i < sc; ++i) {
+			const Result<matter::GravitySource> sr = core.gravity.source(i);
+			if (!sr.ok() || sr.value().owner_body != body) continue;
+			matter::GravitySource dead = sr.value();
+			dead.active = false;
+			dead.owner_body = BodyHandle::invalid();
+			(void)core.gravity.set_source(i, dead);
+		}
+	}
+}
+
 bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	const uint32_t dead_slot = core.bodies.slot_of(handle);
 	if (dead_slot == kInvalidIndex) return false;
@@ -670,6 +692,7 @@ bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	swap_remove_if(core.frame_attachments, [&](const FrameBodyAttach &fa) noexcept { return fa.body == handle; });
 	const uint32_t last_slot = static_cast<uint32_t>(core.bodies.size() - 1u);
 	if (!core.bodies.destroy(handle)) return false;
+	cleanup_body_universal_domains(core, handle);
 	core.manifold_cache.invalidate_slot(dead_slot);
 	if (dead_slot != last_slot) {
 		for (const JointMeta &jm : core.joint_meta.span()) {

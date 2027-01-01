@@ -536,6 +536,7 @@ void emit_patch(
 		m.points[i].feature_id = hash_feature(sub_a, sub_b, m.points[i].local_a, m.points[i].local_b);
 	}
 	m.friction_static = mat.friction_static; m.friction_kinetic = mat.friction_kinetic; m.restitution = mat.restitution;
+	m.friction_rolling = mat.friction_rolling; m.friction_spin = mat.friction_spin;
 	(void)ctx.out->try_push_back(m);
 }
 

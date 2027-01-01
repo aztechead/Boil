@@ -5,6 +5,7 @@
 
 #include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/math_simd.hpp"
+#include "L2_geometry/spherical_terrain.hpp"
 #include "L4_spatial/spatial_types.hpp"
 
 #include <algorithm>
@@ -483,6 +484,65 @@ struct Affine3 {
 	return false;
 }
 
+void resolve_soft_vs_spherical_terrain(
+	const SoftBodySim &soft,
+	const geom::SphericalHeightField &st,
+	const matter::SpacePos &body_pos,
+	const math::DQuat &body_rot,
+	const math::SimdDVec3 &body_vel,
+	const math::SimdDVec3 &body_omega,
+	std::span<float> px, std::span<float> py, std::span<float> pz,
+	std::span<float> vx, std::span<float> vy, std::span<float> vz,
+	std::span<const float> inv_m_v,
+	float thickness, float stiffness, float friction,
+	bool &io_modified_soft,
+	SoftCollisionStats &io_stats) noexcept
+{
+	if (!st.is_initialized()) return;
+	const uint32_t nv = static_cast<uint32_t>(inv_m_v.size());
+	const double radius_d = static_cast<double>(thickness);
+	const double max_r = st.max_radius_m() + radius_d;
+	const double max_r_sq = max_r * max_r;
+	const matter::SpacePos origin = soft.origin();
+
+	for (uint32_t i = 0u; i < nv; ++i) {
+		if (inv_m_v[i] <= 0.0f) continue;
+		math::SimdVec3 p_v(px[i], py[i], pz[i]);
+		const matter::SpacePos v_world = origin.translated(math::SimdDVec3::from_vec3f(p_v));
+		const math::SimdDVec3 r_arm_d = v_world - body_pos;
+		const math::SimdDVec3 p_rel = body_rot.inv_rotate(r_arm_d);
+		if (p_rel.length_sq() > max_r_sq) continue;
+
+		const geom::SphericalContact hit = st.collide_sphere(p_rel, radius_d);
+		if (!hit.hit || hit.penetration <= 0.0) continue;
+
+		const math::SimdVec3 n_w = body_rot.rotate(hit.normal).to_vec3f().normalized_or(math::SimdVec3::unit_y());
+		const float pen = static_cast<float>(hit.penetration);
+		p_v += n_w * (stiffness * pen);
+		px[i] = p_v.x(); py[i] = p_v.y(); pz[i] = p_v.z();
+		io_modified_soft = true;
+
+		const math::SimdVec3 v_pt = (body_vel + math::SimdDVec3::cross(body_omega, r_arm_d)).to_vec3f();
+		math::SimdVec3 vv(vx[i], vy[i], vz[i]);
+		const math::SimdVec3 v_rel = vv - v_pt;
+		const float vn = math::SimdVec3::dot(v_rel, n_w);
+		if (vn < 0.0f) {
+			const float j_n = -vn;
+			math::SimdVec3 dv = n_w * j_n;
+			const math::SimdVec3 v_t = v_rel - n_w * vn;
+			const float vt_len = v_t.length();
+			if (friction > 0.0f && vt_len > kMinNormalLen) {
+				dv -= (v_t / vt_len) * std::min(vt_len, friction * j_n);
+			}
+			vv += dv;
+			vx[i] = vv.x(); vy[i] = vv.y(); vz[i] = vv.z();
+		}
+
+		++io_stats.contact_pairs;
+		io_stats.max_penetration = std::max(io_stats.max_penetration, pen);
+	}
+}
+
 } // namespace
 
 SoftCollisionStats resolve_soft_body_rigid_collisions(
@@ -520,7 +580,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
 		    rec->kind == geom::ShapeKind::HeightField || rec->kind == geom::ShapeKind::TriangleMesh ||
-		    rec->kind == geom::ShapeKind::SdfVolume || rec->kind == geom::ShapeKind::SphericalTerrain || !rec->local_bounds.is_valid()) continue;
+		    rec->kind == geom::ShapeKind::SdfVolume || !rec->local_bounds.is_valid()) continue;
 		(void)valid_slots.try_push_back(slot);
 	}
 	if (valid_slots.empty()) return stats;
@@ -540,6 +600,19 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 
 	for (const uint32_t slot : valid_slots.span()) {
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
+		const BodyHandle bh = bodies.handle_at_slot(slot);
+		if (soft.is_ignored_body(bh)) continue;
+		if (rec->kind == geom::ShapeKind::SphericalTerrain) {
+			const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+			if (st != nullptr) {
+				resolve_soft_vs_spherical_terrain(
+					soft, *st, pos_col[slot], rot_col[slot],
+					bodies.linear_velocities()[slot], bodies.angular_velocities()[slot],
+					px, py, pz, vx, vy, vz, inv_m_v,
+					thickness, stiffness, friction, modified_soft, stats);
+			}
+			continue;
+		}
 		const math::SimdDVec3 rel_d = pos_col[slot] - soft.origin();
 		if (!rel_d.is_finite()) continue;
 		const math::SimdVec3 rel_b = rel_d.to_vec3f();
@@ -549,8 +622,6 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const float wb_lin = is_dyn ? invm_col[slot] : 0.0f;
 		const math::SimdVec3 inv_i = is_dyn ? invi_col[slot] : math::SimdVec3::zero();
 		const uint8_t dof = dof_col[slot];
-		const BodyHandle bh = bodies.handle_at_slot(slot);
-		if (soft.is_ignored_body(bh)) continue;
 
 		const float bound_r = rec->local_bounds.half_extents().length() + rec->local_bounds.center().length() + thickness + 0.05f;
 		const float r_sq_max = bound_r * bound_r;

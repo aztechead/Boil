@@ -620,6 +620,30 @@ size_t DeformableTerrain::process_impacts(
 	return deformed_count;
 }
 
+AblationResult DeformableTerrain::evaluate_impact_ablation(
+	const matter::SpacePos &world_pos,
+	const math::SimdDVec3 &surface_normal,
+	const math::SimdDVec3 &impactor_vel,
+	double impactor_mass_kg,
+	double impactor_radius_m,
+	MaterialId mat_id,
+	uint64_t seed,
+	std::span<matter::EjectaSpawn> out_ejecta) const noexcept {
+	if (!m_auto_ablation) {
+		return AblationResult{};
+	}
+	const AblationInput input{
+		.impact_world_pos = world_pos,
+		.surface_normal = surface_normal,
+		.impactor_velocity = impactor_vel,
+		.impactor_mass_kg = impactor_mass_kg,
+		.impactor_radius_m = impactor_radius_m,
+		.terrain_material = mat_id,
+		.deterministic_seed = seed,
+	};
+	return KineticAblationModel::evaluate_impact(m_ablation_cfg, input, out_ejecta);
+}
+
 size_t DeformableTerrain::relax_talus_patch(
 	int32_t gx_min, int32_t gx_max, int32_t gy_min, int32_t gy_max,
 	float max_slope, uint32_t iterations,

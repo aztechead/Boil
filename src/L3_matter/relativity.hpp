@@ -62,19 +62,32 @@ inline constexpr double kMaxBetaSq = 1.0 - 1.0e-14;
 	const math::SimdDVec3 p_over_c = p / c;
 	const double p_over_c_sq = p_over_c.length_sq();
 	const double m_sq = mass * mass;
+	math::SimdDVec3 v = math::SimdDVec3::zero();
 	if (!std::isfinite(p_over_c_sq) || !std::isfinite(m_sq)) {
 		const math::SimdDVec3 ap = p.abs();
 		const double max_p = std::max(ap.x(), std::max(ap.y(), ap.z()));
 		const math::SimdDVec3 ps = p / max_p;
 		const double mc_scaled = (mass / max_p) * c;
 		const double denom_s = std::sqrt(mc_scaled * mc_scaled + ps.length_sq());
-		return ps * (c / denom_s);
+		if (!std::isfinite(denom_s) || denom_s <= 0.0) {
+			return math::SimdDVec3::zero();
+		}
+		v = ps * (c / denom_s);
+	} else {
+		const double denom = std::sqrt(m_sq + p_over_c_sq);
+		if (!std::isfinite(denom) || denom <= 0.0) {
+			return math::SimdDVec3::zero();
+		}
+		v = p / denom;
 	}
-	const double denom = std::sqrt(m_sq + p_over_c_sq);
-	if (!std::isfinite(denom) || denom <= 0.0) {
-		return math::SimdDVec3::zero();
+	// Guard IEEE-754 rounding at extreme |p| >> m*c so |v| remains strictly < c and gamma stays finite.
+	const double c_lim = c * std::sqrt(kMaxBetaSq);
+	const double v_sq = v.length_sq();
+	if (!std::isfinite(v_sq) || v_sq >= c_lim * c_lim) {
+		const double v_len = std::sqrt(v_sq);
+		v = (std::isfinite(v_len) && v_len > 0.0) ? (v * (c_lim / v_len)) : math::SimdDVec3::zero();
 	}
-	return p / denom;
+	return v;
 }
 
 /// Computes Lorentz factor from proper momentum: gamma = sqrt(1 + |p|^2 / (m * c)^2).

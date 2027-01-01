@@ -278,6 +278,7 @@ void integrate_rotation_conserving_angular_momentum(
 void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	const float dt_f = static_cast<float>(dt_sub);
 	const std::size_t body_count = core.bodies.size();
+	if (core.gravity.has_owned_sources()) core.gravity.sync_owned_sources(core.bodies);
 
 	// 1. Restore user wrenches across substeps, then run vehicles on the same substep.
 	restore_user_wrenches(core);
@@ -318,10 +319,98 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 				(void)core.air.set_aero_surface(meta.index, updated);
 			}
 		}
-		if (core.air.compute_body_wrenches(core.bodies, core.shapes, core.scratch_wrenches, dt_f).ok()) {
+		bool any_active_aero = false;
+		for (const fluid::AeroSurface &sf : surfaces) {
+			if (sf.body_slot < body_count && sf.area > 0.0f) { any_active_aero = true; break; }
+		}
+		std::span<const float> exp_span{};
+		std::span<const float> clr_span{};
+		if (any_active_aero) {
+			const std::size_t s_count = surfaces.size();
+			const bool have_exp = (core.scratch_surf_exposures.try_resize(s_count, 1.0f) == ErrorCode::Ok);
+			const bool have_clr = (core.scratch_surf_clearances.try_resize(s_count, -1.0f) == ErrorCode::Ok);
+			if (have_exp) std::fill(core.scratch_surf_exposures.begin(), core.scratch_surf_exposures.end(), 1.0f);
+			if (have_clr) std::fill(core.scratch_surf_clearances.begin(), core.scratch_surf_clearances.end(), -1.0f);
+			const auto bp = core.bodies.positions();
+			const auto br = core.bodies.rotations();
+			const auto bmt = core.bodies.motion_types();
+			const auto bsh = core.bodies.shapes();
+			const uint8_t kSt = static_cast<uint8_t>(matter::MotionType::Static);
+			uint32_t plane_slots[16]{};
+			uint32_t plane_count = 0u;
+			if (have_clr) {
+				for (uint32_t ps = 0u; ps < static_cast<uint32_t>(body_count) && plane_count < 16u; ++ps) {
+					if (bmt[ps] != kSt) continue;
+					const geom::ShapeRecord *rec = core.shapes.find(bsh[ps]);
+					if (rec != nullptr && rec->kind == geom::ShapeKind::Plane) plane_slots[plane_count++] = ps;
+				}
+			}
+			for (std::size_t si = 0u; si < s_count; ++si) {
+				const fluid::AeroSurface &sf = surfaces[si];
+				if (sf.body_slot >= body_count || sf.area <= 0.0f) continue;
+				const matter::SpacePos cp_w = bp[sf.body_slot].translated(br[sf.body_slot].rotate(math::SimdDVec3(sf.local_cp)));
+				float exp_i = 1.0f;
+				if (!core.waters.empty()) {
+					for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+						if (ws.sample_water(cp_w, &core.gravity).submerged) { exp_i = 0.0f; break; }
+					}
+				}
+				if (have_exp) core.scratch_surf_exposures[si] = exp_i;
+				if (have_clr && exp_i > 0.0f) {
+					double best_clr = 1.0e30;
+					bool has_clr = false;
+					for (const TerrainEntry &te : core.terrains.dense_span()) {
+						const geom::HeightFieldGrid *hf = core.shapes.heightfield(te.hf_payload);
+						if (hf == nullptr || !hf->is_initialized()) continue;
+						const math::SimdDVec3 rel = cp_w - te.origin;
+						const geom::HeightSample hs = hf->sample_height(static_cast<float>(rel.x()), static_cast<float>(rel.z()));
+						if (!hs.valid) continue;
+						const double clr = rel.y() - static_cast<double>(hs.height);
+						if (clr >= 0.0 && clr < best_clr) { best_clr = clr; has_clr = true; }
+					}
+					for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
+						const geom::SphericalHeightField *shf = core.shapes.spherical_terrain(se.payload_index);
+						if (shf == nullptr || !shf->is_initialized()) continue;
+						const math::SimdDVec3 rel = cp_w - se.center;
+						const double dist = rel.length();
+						if (dist <= 1.0e-6) continue;
+						const double clr = dist - shf->sample_radius(rel / dist);
+						if (clr >= 0.0 && clr < best_clr) { best_clr = clr; has_clr = true; }
+					}
+					if (plane_count > 0u) {
+						const math::SimdDVec3 g_here = core.gravity.acceleration_at(cp_w);
+						const double g_len = g_here.length();
+						for (uint32_t pi = 0u; pi < plane_count; ++pi) {
+							const uint32_t ps = plane_slots[pi];
+							const geom::PlaneDesc &pl = core.shapes.find(bsh[ps])->primitive.data.plane;
+							const math::SimdDVec3 n_raw = br[ps].rotate(math::SimdDVec3::from_vec3f(pl.normal));
+							const double n_len = n_raw.length();
+							if (n_len <= 1.0e-6) continue;
+							const math::SimdDVec3 n_w = n_raw / n_len;
+							if (g_len > 1.0e-6 && math::SimdDVec3::dot(n_w, g_here) >= -0.5 * g_len) continue;
+							const double clr = math::SimdDVec3::dot(cp_w - bp[ps], n_w) + static_cast<double>(pl.constant) / n_len;
+							if (clr >= 0.0 && clr < best_clr) { best_clr = clr; has_clr = true; }
+						}
+					}
+					core.scratch_surf_clearances[si] = has_clr ? static_cast<float>(best_clr) : -1.0f;
+				}
+			}
+			if (have_exp) exp_span = core.scratch_surf_exposures.span();
+			if (have_clr) clr_span = core.scratch_surf_clearances.span();
+		}
+		auto body_has_aero = [&](uint32_t slot) noexcept -> bool {
+			if (!any_active_aero) return false;
+			for (const fluid::AeroSurface &sf : surfaces) {
+				if (sf.body_slot == slot && sf.area > 0.0f) return true;
+			}
+			return false;
+		};
+		core::AlignedBuffer<fluid::WakeReactionImpulse, 16> *rx_ptr =
+			core.air.atmosphere().enable_two_way_wake_reaction ? &core.scratch_wake_reactions : nullptr;
+		if (core.air.compute_body_wrenches(core.bodies, core.shapes, core.scratch_wrenches, dt_f, &core.gravity, exp_span, clr_span, rx_ptr).ok()) {
 			if (have_submerged) {
 				for (matter::FluidWrench &w : core.scratch_wrenches.span()) {
-					if (w.body_slot < submerged.size()) {
+					if (w.body_slot < submerged.size() && !body_has_aero(w.body_slot)) {
 						const float air_frac = 1.0f - submerged[w.body_slot];
 						w.force *= air_frac;
 						w.torque *= air_frac;
@@ -329,11 +418,12 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 				}
 			}
 			apply_fluid_wrenches(core.bodies, core.scratch_wrenches.span());
+			if (rx_ptr != nullptr && !core.scratch_wake_reactions.empty()) {
+				core.air.inject_wake_reactions(core.scratch_wake_reactions.span());
+			}
 		}
-		const float g_mag = static_cast<float>(core.gravity.acceleration_at(matter::SpacePos::origin()).length());
-		const float wind_min_a = (g_mag > 1.0e-3f) ? (0.12f * g_mag) : 0.0f;
 		if (core.waters.empty()) {
-			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 1.0f, wind_min_a);
+			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 0.25f, 0.05f, &core.gravity);
 		} else {
 			// Snapshot sleeping bodies so wind never wakes bodies that are fully submerged underwater.
 			const bool track_sleep = (core.scratch_free_body_flags.try_resize(body_count, 0u) == ErrorCode::Ok);
@@ -345,7 +435,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 					core.scratch_free_body_flags[s] = (act_before[s] == 0u && mt_before[s] == kDyn) ? 1u : 0u;
 				}
 			}
-			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 1.0f, wind_min_a);
+			(void)core.air.wake_bodies_in_wind(core.bodies, core.shapes, 0.25f, 0.05f, &core.gravity);
 			if (track_sleep) {
 				const auto act_after = core.bodies.active_flags();
 				const auto pos_col = core.bodies.positions();
@@ -450,7 +540,12 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		std::fill(core.scratch_free_body_flags.begin(), core.scratch_free_body_flags.end(), uint8_t{0u});
 	}
 
-	// 4. Wake sleeping dynamics near moving kinematics/frames and kick dynamic velocities in inertial world space.
+	// 4. Apply optional sparse EM/thermal fields, wake sleeping dynamics near moving kinematics/frames, and kick Verlet.
+	if (!core.em.is_empty()) core.em.step_and_apply(core.bodies, dt_sub);
+	if (!core.thermal_rad.is_empty()) {
+		core.thermal_rad.sync_owned_occluders(core.bodies);
+		core.thermal_rad.step_and_apply(core.bodies, dt_sub);
+	}
 	auto positions = core.bodies.positions();
 	auto rotations = core.bodies.rotations();
 	auto lin_vels = core.bodies.linear_velocities();
@@ -505,7 +600,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			continue;
 		}
 
-		const math::SimdDVec3 g_acc = core.gravity.acceleration_at(positions[s]);
+		const math::SimdDVec3 g_acc = core.gravity.acceleration_at_for_body(positions[s], core.bodies.handle_at_slot(s));
 		if (s < verlet_grav.size()) verlet_grav[s] = g_acc;
 
 		math::SimdDVec3 ext_torque = torques[s];
@@ -653,6 +748,7 @@ void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_s
 
 void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
 	if (core.gravity.source_count() == 0u || dt_sub <= 0.0) return;
+	if (core.gravity.has_owned_sources()) core.gravity.sync_owned_sources(core.bodies);
 	const auto free_flags = core.scratch_free_body_flags.span();
 	const auto positions = core.bodies.positions();
 	auto lin_vels = core.bodies.linear_velocities();
@@ -664,12 +760,14 @@ void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
 
 	for (const uint32_t s : core.bodies.active_slots()) {
 		if (s >= free_flags.size() || free_flags[s] == 0u || mtypes[s] != kDynamic) continue;
+		const BodyHandle bh = core.bodies.handle_at_slot(s);
+		const math::SimdDVec3 g_acc = core.gravity.acceleration_at_for_body(positions[s], bh);
 		if (core.enable_relativity && inv_masses[s] > 0.0f) {
 			const double m = 1.0 / static_cast<double>(inv_masses[s]);
 			lin_vels[s] = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
-				lin_vels[s], core.gravity.acceleration_at(positions[s]) * (m * half_dt), m, core.speed_of_light), dofs[s]);
+				lin_vels[s], g_acc * (m * half_dt), m, core.speed_of_light), dofs[s]);
 		} else {
-			lin_vels[s] = mask_linear_dof(lin_vels[s] + core.gravity.acceleration_at(positions[s]) * half_dt, dofs[s]);
+			lin_vels[s] = mask_linear_dof(lin_vels[s] + g_acc * half_dt, dofs[s]);
 		}
 	}
 }

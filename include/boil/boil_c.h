@@ -683,6 +683,88 @@ BOIL_C_API BoilStatus boil_world_set_relativity(BoilWorld *world, bool enabled, 
 BOIL_C_API BoilStatus boil_body_get_proper_time(const BoilWorld *world, BoilHandle body, double *out_proper_time_s);
 BOIL_C_API BoilStatus boil_world_get_gpu_status(const BoilWorld *world, bool *out_metal_ready, bool *out_library_loaded);
 
+/* ---- Additive ABI v2: Universal Physics (Aero, Hydro, Soft, FEM, Terrain, EM, Thermal) ---- */
+typedef struct BoilAeroSurfaceExDesc {
+	BoilHandle body;
+	BoilVec3f local_cp, local_normal, local_chord;
+	float area, cl_slope, stall_angle_rad, cd0, aspect_ratio, oswald_efficiency;
+	float control_deflection_rad, control_effectiveness, cm0, chord_len;
+	float cd_flat_plate, alpha0_rad, cmq;
+	bool cl_slope_is_section_2d;
+	uint32_t downwash_source_surface;
+	float downwash_factor;
+} BoilAeroSurfaceExDesc;
+
+typedef struct BoilAeroSurfaceDiag {
+	BoilVec3d force_world, lift_world, drag_world;
+	float cl, cd, aoa_rad, q_dyn;
+	bool valid;
+} BoilAeroSurfaceDiag;
+
+typedef struct BoilFemSolidDesc {
+	float youngs_modulus_pa, poissons_ratio, density_kg_m3, yield_stress_pa;
+	float hardening_modulus, damping, max_plastic_strain;
+	uint32_t substeps;
+	bool has_floor;
+	float floor_y;
+	bool pin_min_x;
+} BoilFemSolidDesc;
+
+typedef struct BoilFemSolidStats {
+	uint32_t vertex_count, tet_count;
+	float max_plastic_strain, mean_plastic_strain;
+	double elastic_energy_j;
+} BoilFemSolidStats;
+
+typedef struct BoilEmBodyDesc {
+	BoilHandle body;
+	double charge_c;
+	BoilVec3f magnetic_dipole_local;
+	double eddy_conductivity;
+} BoilEmBodyDesc;
+
+typedef struct BoilThermalBodyDesc {
+	BoilHandle body;
+	double heat_capacity_j_k, emissivity, absorptivity, reflectivity, radiative_area_m2;
+	double sail_area_m2;
+	BoilVec3f sail_normal_local;
+	double conductivity_w_k, temperature_k, skid_heating_fraction;
+} BoilThermalBodyDesc;
+
+BOIL_C_API BoilAeroSurfaceExDesc boil_aero_surface_ex_desc_default(void);
+BOIL_C_API BoilFemSolidDesc boil_fem_solid_desc_default(void);
+BOIL_C_API BoilThermalBodyDesc boil_thermal_body_desc_default(void);
+BOIL_C_API BoilStatus boil_material_set_rolling_spin(BoilWorld *world, uint32_t material_id, float friction_rolling, float friction_spin);
+BOIL_C_API BoilStatus boil_gravity_add_source_ex(BoilWorld *world, BoilWorldPos center, double mu_gm, double surface_radius, double softening, double j2, double equatorial_radius, BoilVec3d spin_axis, BoilHandle owner_body, uint32_t *out_id);
+BOIL_C_API BoilStatus boil_aero_add_surface_ex(BoilWorld *world, const BoilAeroSurfaceExDesc *surface, uint32_t *out_surface_index);
+BOIL_C_API BoilStatus boil_aero_set_surface_deflection(BoilWorld *world, uint32_t surface_index, float deflection_rad);
+BOIL_C_API BoilStatus boil_aero_get_surface_diag(const BoilWorld *world, uint32_t surface_index, BoilAeroSurfaceDiag *out_diag);
+BOIL_C_API BoilStatus boil_aero_set_body_params(BoilWorld *world, BoilHandle body, float fuselage_bluff_drag_scale, float magnus_coeff, float buoyancy_volume_m3, bool use_compressible_drag);
+BOIL_C_API BoilStatus boil_air_configure_physics(BoilWorld *world, uint8_t model, double lapse_rate, double tropopause_m, double surface_g, bool wake_proj, bool comp_drag, bool two_way_wake, bool air_buoyancy);
+BOIL_C_API BoilStatus boil_air_measure_wake_divergence(const BoilWorld *world, float *out_pre_rms, float *out_post_rms);
+BOIL_C_API BoilStatus boil_water_set_auto_added_mass(BoilWorld *world, BoilHandle water, bool enabled);
+BOIL_C_API BoilStatus boil_water_set_body_added_inertia(BoilWorld *world, BoilHandle water, BoilHandle body, BoilVec3f added_inertia_diag, bool use_auto);
+BOIL_C_API BoilStatus boil_soft_set_adiabatic_gas(BoilWorld *world, BoilHandle sb, bool enabled, float gamma, float base_pressure_pa, float ambient_pa);
+BOIL_C_API BoilStatus boil_soft_set_tear_strain(BoilWorld *world, BoilHandle sb, float break_strain);
+BOIL_C_API uint32_t boil_soft_get_torn_edge_count(const BoilWorld *world, BoilHandle sb);
+BOIL_C_API BoilStatus boil_soft_set_water_buoyancy(BoilWorld *world, BoilHandle sb, float vol_per_kg, float water_drag);
+BOIL_C_API BoilStatus boil_fem_create_box(BoilWorld *world, BoilWorldPos origin, uint32_t nx, uint32_t ny, uint32_t nz, BoilVec3f half_extents, const BoilFemSolidDesc *desc, BoilHandle *out_fem);
+BOIL_C_API BoilStatus boil_fem_apply_impulse_sphere(BoilWorld *world, BoilHandle fem, BoilVec3f local_center, float radius, BoilVec3f impulse);
+BOIL_C_API BoilStatus boil_fem_get_vertices(const BoilWorld *world, BoilHandle fem, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_fem_get_stats(const BoilWorld *world, BoilHandle fem, BoilFemSolidStats *out_stats);
+BOIL_C_API bool boil_fem_destroy(BoilWorld *world, BoilHandle fem);
+BOIL_C_API BoilStatus boil_terrain_set_auto_ablation(BoilWorld *world, BoilHandle terrain, bool enabled, float threshold_j, float efficiency);
+BOIL_C_API uint32_t boil_world_get_auto_ejecta_count(const BoilWorld *world);
+BOIL_C_API BoilStatus boil_em_set_body(BoilWorld *world, const BoilEmBodyDesc *desc);
+BOIL_C_API BoilStatus boil_em_add_field_region(BoilWorld *world, BoilWorldPos center, double radius_m, BoilVec3d electric_e, BoilVec3d magnetic_b, bool active, uint32_t *out_id);
+BOIL_C_API BoilStatus boil_em_sample_field(const BoilWorld *world, BoilWorldPos pos, BoilVec3d *out_e, BoilVec3d *out_b);
+BOIL_C_API BoilStatus boil_thermal_set_body(BoilWorld *world, const BoilThermalBodyDesc *desc);
+BOIL_C_API BoilStatus boil_thermal_add_star(BoilWorld *world, BoilWorldPos position, double luminosity_w, bool is_directional, BoilVec3d direction_unit, double directional_irradiance_w_m2, uint32_t *out_id);
+BOIL_C_API BoilStatus boil_thermal_add_occluder(BoilWorld *world, BoilWorldPos center, double radius_m, BoilHandle owner, uint32_t *out_id);
+BOIL_C_API BoilStatus boil_thermal_add_link(BoilWorld *world, BoilHandle body_a, BoilHandle body_b, double conductance_w_k);
+BOIL_C_API double boil_thermal_get_temperature(const BoilWorld *world, BoilHandle body);
+BOIL_C_API bool boil_thermal_is_in_eclipse(const BoilWorld *world, BoilWorldPos pos);
+
 #ifdef __cplusplus
 }
 #endif

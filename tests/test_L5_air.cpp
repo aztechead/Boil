@@ -293,10 +293,14 @@ TEST_SUITE("L5_AirAerodynamics") {
 		AlignedBuffer<FluidWrench, 16> wrenches;
 		REQUIRE(solver.compute_body_wrenches(bodies, shapes, wrenches).ok());
 		REQUIRE(wrenches.size() == 1u);
+		const double mach_40 = 40.0 / static_cast<double>(solver.sample_air(SpacePos::origin()).speed_of_sound);
+		const double pg_40 = 1.0 / std::sqrt(1.0 - mach_40 * mach_40);
+		const double cl_10_pg = static_cast<double>(cl_10) * pg_40;
+		const double cd_10_pg = static_cast<double>(wing.cd0) + (cl_10_pg * cl_10_pg) / (boil::units::kPi * static_cast<double>(wing.aspect_ratio) * static_cast<double>(wing.oswald_efficiency));
 		const float q_expected = 0.5f * 1.225f * 40.0f * 40.0f;
 		CHECK(wrenches[0].dynamic_pressure == doctest::Approx(q_expected).epsilon(1e-3f));
-		CHECK(wrenches[0].force.y() == doctest::Approx(static_cast<double>(q_expected * cl_10 * wing.area)).epsilon(1e-2));
-		CHECK(wrenches[0].force.z() == doctest::Approx(static_cast<double>(-q_expected * cd_10 * wing.area)).epsilon(1e-2));
+		CHECK(wrenches[0].force.y() == doctest::Approx(static_cast<double>(q_expected) * cl_10_pg * static_cast<double>(wing.area)).epsilon(1e-2));
+		CHECK(wrenches[0].force.z() == doctest::Approx(-static_cast<double>(q_expected) * cd_10_pg * static_cast<double>(wing.area)).epsilon(1e-2));
 		// r_cp = (0, 0, -1.5) rotated; r x F gives positive X torque pitching the nose back down.
 		CHECK(wrenches[0].torque.x() > 1000.0);
 	}
@@ -321,7 +325,8 @@ TEST_SUITE("L5_AirAerodynamics") {
 		// Inject strong downward rotor wash at (0, 4, 0).
 		solver.inject_wake_impulse(SpacePos::from_dvec3(SimdDVec3(0.0, 4.0, 0.0)), SimdVec3(0.0f, -20.0f, 0.0f), 4.0f);
 
-		const AdaptiveBudget cpu_budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::CpuOnly);
+		AdaptiveBudget cpu_budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::CpuOnly);
+		cpu_budget.fluid_grid_max_dim = 32u;
 		for (int i = 0; i < 6; ++i) {
 			REQUIRE(solver.step(1.0 / 60.0, cpu_budget).ok());
 			CHECK(!solver.using_gpu_path());

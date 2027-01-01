@@ -3,10 +3,322 @@
 
 #include "L5_domains/soft/soft_body.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <numbers>
 
 namespace boil::soft {
+namespace {
+
+inline constexpr float kWaterSurfaceLayerM = 0.15f;
+
+[[nodiscard]] inline uint64_t pack_edge_key(uint32_t a, uint32_t b) noexcept {
+	const uint32_t lo = std::min(a, b);
+	const uint32_t hi = std::max(a, b);
+	return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+}
+
+} // namespace
+
+void SoftBodySim::set_edge_tear_strain(float strain) noexcept {
+	if (!std::isfinite(strain) || strain < 0.0f) {
+		return;
+	}
+	for (EdgeConstraint &e : m_edges_raw.span()) {
+		e.break_strain = strain;
+	}
+	for (EdgeConstraint &e : m_edges_colored.span()) {
+		e.break_strain = strain;
+	}
+	m_has_breakable_edges = (strain > 0.0f) && !m_edges_raw.empty();
+	m_gpu.dirty_edges = true;
+}
+
+void SoftBodySim::apply_water_buoyancy_cpu(float dt_sub, math::SimdVec3 gravity) noexcept {
+	const uint32_t nv = vertex_count();
+	const float wy = m_config.water_surface_y_local;
+	const float rho = std::max(0.0f, m_config.water_density);
+	const float drag = std::max(0.0f, m_config.water_drag);
+	const float vol_per_kg = std::max(0.0f, m_config.buoyancy_volume_per_kg);
+	const float buoy_coeff = vol_per_kg * rho * (-gravity.y());
+	const float inv_layer = 1.0f / kWaterSurfaceLayerM;
+	for (uint32_t i = 0u; i < nv; ++i) {
+		if (m_inv_mass[i] <= 0.0f || m_pos_y[i] >= wy) {
+			continue;
+		}
+		const float sub_frac = std::clamp((wy - m_pos_y[i]) * inv_layer, 0.0f, 1.0f);
+		const float damp = std::exp(-drag * dt_sub * sub_frac);
+		m_vel_x[i] *= damp;
+		m_vel_y[i] = m_vel_y[i] * damp + (buoy_coeff * sub_frac) * dt_sub;
+		m_vel_z[i] *= damp;
+	}
+}
+
+float SoftBodySim::compute_adiabatic_overpressure_cpu(float dt_sub) noexcept {
+	double vol_sum = 0.0, dvol_dt = 0.0, area_sum = 0.0, inv_m_sum = 0.0;
+	for (const TriangleFace &tri : m_tris.span()) {
+		const math::SimdDVec3 p0(m_pos_x[tri.v0], m_pos_y[tri.v0], m_pos_z[tri.v0]);
+		const math::SimdDVec3 p1(m_pos_x[tri.v1], m_pos_y[tri.v1], m_pos_z[tri.v1]);
+		const math::SimdDVec3 p2(m_pos_x[tri.v2], m_pos_y[tri.v2], m_pos_z[tri.v2]);
+		const math::SimdDVec3 cn = math::SimdDVec3::cross(p1 - p0, p2 - p0);
+		vol_sum += math::SimdDVec3::dot(p0, math::SimdDVec3::cross(p1, p2));
+		const math::SimdDVec3 v_avg(
+			(m_vel_x[tri.v0] + m_vel_x[tri.v1] + m_vel_x[tri.v2]) * (1.0 / 3.0),
+			(m_vel_y[tri.v0] + m_vel_y[tri.v1] + m_vel_y[tri.v2]) * (1.0 / 3.0),
+			(m_vel_z[tri.v0] + m_vel_z[tri.v1] + m_vel_z[tri.v2]) * (1.0 / 3.0));
+		dvol_dt += 0.5 * math::SimdDVec3::dot(cn, v_avg);
+		area_sum += 0.5 * cn.length();
+	}
+	for (uint32_t v = 0u, nv = vertex_count(); v < nv; ++v) inv_m_sum += static_cast<double>(m_inv_mass[v]);
+	const double vol = vol_sum * (1.0 / 6.0);
+	double v0 = static_cast<double>(m_config.gas_rest_volume);
+	if (v0 <= 0.0) {
+		if (m_gas_rest_vol <= 0.0f) m_gas_rest_vol = static_cast<float>(std::max(vol, 1.0e-4));
+		v0 = static_cast<double>(m_gas_rest_vol);
+	}
+	const double p_amb = std::max(0.0, static_cast<double>(m_config.gas_ambient_pressure_pa));
+	const double gamma = std::max(0.1, static_cast<double>(m_config.gas_gamma));
+	const double p0_abs = std::max(0.0, p_amb + static_cast<double>(m_config.pressure_pa));
+	const double v_clamped = std::max(vol, 0.1 * v0);
+	const double raw_dp = p0_abs * std::pow(v0 / v_clamped, gamma) - p_amb;
+	if (!std::isfinite(raw_dp)) return 0.0f;
+	// Implicit acoustic-CFL stabilization: effective stiffness K_v = -dP/dV = gamma * P_abs / V;
+	// denominator (1 + dt^2 * K_v * A^2 * avg_inv_m / N) + critical bulk viscosity prevents acoustic overshoot.
+	const double p_abs_cur = p_amb + raw_dp;
+	const double k_vol = (v_clamped > 1.0e-6) ? (gamma * std::max(p_abs_cur, 1.0) / v_clamped) : 0.0;
+	const double nv_d = std::max(1.0, static_cast<double>(vertex_count()));
+	const double eff_c = (area_sum * area_sum * (inv_m_sum / (nv_d * nv_d)));
+	const double dt_d = std::max(1.0e-5, static_cast<double>(dt_sub));
+	const double denom = 1.0 + dt_d * dt_d * k_vol * eff_c;
+	const double damp_dp = (eff_c > 1.0e-12 && k_vol > 0.0) ? (std::sqrt(k_vol / eff_c) * 0.8 * dvol_dt / nv_d) : 0.0;
+	const double dp_stab = (raw_dp - damp_dp) / denom;
+	return static_cast<float>(std::clamp(dp_stab, -p_amb, std::max(25.0 * std::max(p0_abs, 1.0), 1.0e6)));
+}
+
+void SoftBodySim::sync_torn_bends_cpu() noexcept {
+	if (m_torn_edges == 0u || m_bends.empty()) {
+		return;
+	}
+	if (!m_bend_torn_dirty && m_bend_disabled.size() == m_bends.size()) {
+		return;
+	}
+	if (m_bend_disabled.try_resize(m_bends.size(), 0u) != ErrorCode::Ok) {
+		return;
+	}
+	std::sort(m_torn_edge_keys.begin(), m_torn_edge_keys.end());
+	auto is_torn = [&](uint32_t a, uint32_t b) noexcept {
+		return std::binary_search(m_torn_edge_keys.begin(), m_torn_edge_keys.end(), pack_edge_key(a, b));
+	};
+	for (uint32_t i = 0u; i < static_cast<uint32_t>(m_bends.size()); ++i) {
+		if (m_bend_disabled[i] != 0u) {
+			continue;
+		}
+		const BendConstraint &b = m_bends[i];
+		if (is_torn(b.v0, b.v1) || is_torn(b.v0, b.v2) || is_torn(b.v1, b.v2) ||
+		    is_torn(b.v0, b.v3) || is_torn(b.v1, b.v3)) {
+			m_bend_disabled[i] = 1u;
+		}
+	}
+	m_bend_torn_dirty = false;
+}
+
+ErrorCode SoftBodySim::accumulate_face_forces_cpu(float dt_sub) noexcept {
+	const uint32_t nv = vertex_count();
+	const bool has_pressure = (m_config.pressure_pa != 0.0f) || m_config.adiabatic_gas;
+	if (m_tris.empty() || (!has_pressure && m_config.air_density <= 0.0f)) {
+		return ErrorCode::Ok;
+	}
+	if (m_force_x.try_resize(nv, 0.0f) != ErrorCode::Ok || m_force_y.try_resize(nv, 0.0f) != ErrorCode::Ok ||
+	    m_force_z.try_resize(nv, 0.0f) != ErrorCode::Ok) {
+		return ErrorCode::OutOfMemory;
+	}
+	std::memset(m_force_x.data(), 0, nv * sizeof(float));
+	std::memset(m_force_y.data(), 0, nv * sizeof(float));
+	std::memset(m_force_z.data(), 0, nv * sizeof(float));
+	const float eff_pressure = m_config.adiabatic_gas ? compute_adiabatic_overpressure_cpu(dt_sub) : m_config.pressure_pa;
+	const float p_coeff = 0.5f * eff_pressure;
+	const float rho = std::max(0.0f, m_config.air_density);
+	core::AlignedBuffer<float, 64> dk, dx, dy, dz;
+	if (rho > 0.0f) {
+		if (dk.try_resize(nv, 0.0f) != ErrorCode::Ok || dx.try_resize(nv, 0.0f) != ErrorCode::Ok ||
+		    dy.try_resize(nv, 0.0f) != ErrorCode::Ok || dz.try_resize(nv, 0.0f) != ErrorCode::Ok) {
+			return ErrorCode::OutOfMemory;
+		}
+		std::memset(dk.data(), 0, nv * sizeof(float));
+		std::memset(dx.data(), 0, nv * sizeof(float));
+		std::memset(dy.data(), 0, nv * sizeof(float));
+		std::memset(dz.data(), 0, nv * sizeof(float));
+	}
+	for (const TriangleFace &tri : m_tris.span()) {
+		const math::SimdVec3 p0(m_pos_x[tri.v0], m_pos_y[tri.v0], m_pos_z[tri.v0]);
+		const math::SimdVec3 cn = math::SimdVec3::cross(
+			math::SimdVec3(m_pos_x[tri.v1], m_pos_y[tri.v1], m_pos_z[tri.v1]) - p0,
+			math::SimdVec3(m_pos_x[tri.v2], m_pos_y[tri.v2], m_pos_z[tri.v2]) - p0);
+		const float twice_a = cn.length();
+		if (twice_a <= 1e-8f) {
+			continue;
+		}
+		const math::SimdVec3 fp3 = cn * (p_coeff * (1.0f / 3.0f));
+		for (uint32_t v : {tri.v0, tri.v1, tri.v2}) {
+			m_force_x[v] += fp3.x();
+			m_force_y[v] += fp3.y();
+			m_force_z[v] += fp3.z();
+		}
+		if (rho > 0.0f) {
+			const math::SimdVec3 n = cn / twice_a;
+			const math::SimdVec3 v_avg = (math::SimdVec3(m_vel_x[tri.v0], m_vel_y[tri.v0], m_vel_z[tri.v0]) +
+				math::SimdVec3(m_vel_x[tri.v1], m_vel_y[tri.v1], m_vel_z[tri.v1]) +
+				math::SimdVec3(m_vel_x[tri.v2], m_vel_y[tri.v2], m_vel_z[tri.v2])) * (1.0f / 3.0f);
+			const float vn = math::SimdVec3::dot(m_config.wind_vel - v_avg, n);
+			const float c3 = (0.25f * rho * m_config.drag_coeff * std::abs(vn) * twice_a) * (1.0f / 3.0f);
+			const math::SimdVec3 fd3 = n * (c3 * vn);
+			for (uint32_t v : {tri.v0, tri.v1, tri.v2}) {
+				dk[v] += c3;
+				dx[v] += fd3.x();
+				dy[v] += fd3.y();
+				dz[v] += fd3.z();
+			}
+		}
+	}
+	if (has_pressure && dt_sub > 1.0e-6f) {
+		for (uint32_t v = 0u; v < nv; ++v) {
+			const float inv_m = m_inv_mass[v];
+			if (inv_m <= 0.0f) continue;
+			const float f_sq = m_force_x[v] * m_force_x[v] + m_force_y[v] * m_force_y[v] + m_force_z[v] * m_force_z[v];
+			const float max_f = 30.0f / (inv_m * dt_sub);
+			if (f_sq > max_f * max_f) {
+				const float sc = max_f / std::sqrt(f_sq);
+				m_force_x[v] *= sc; m_force_y[v] *= sc; m_force_z[v] *= sc;
+			}
+		}
+	}
+	if (rho > 0.0f) {
+		for (uint32_t v = 0u; v < nv; ++v) {
+			const float denom = 1.0f + dk[v] * m_inv_mass[v] * dt_sub;
+			const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 1.0f;
+			m_force_x[v] += dx[v] * inv_d;
+			m_force_y[v] += dy[v] * inv_d;
+			m_force_z[v] += dz[v] * inv_d;
+		}
+	}
+	return ErrorCode::Ok;
+}
+
+void SoftBodySim::solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_dt_sq, bool first_iter) noexcept {
+	for (uint32_t i = begin; i < end; ++i) {
+		EdgeConstraint &e = m_edges_colored[i];
+		if (e.torn) {
+			m_edge_lambda[i] = 0.0f;
+			continue;
+		}
+		const float w0 = m_inv_mass[e.v0], w1 = m_inv_mass[e.v1], ws = w0 + w1;
+		if (ws <= 0.0f) {
+			m_edge_lambda[i] = 0.0f;
+			continue;
+		}
+		const math::SimdVec3 p0(m_pos_x[e.v0], m_pos_y[e.v0], m_pos_z[e.v0]);
+		const math::SimdVec3 d = math::SimdVec3(m_pos_x[e.v1], m_pos_y[e.v1], m_pos_z[e.v1]) - p0;
+		const float lsq = d.length_sq(), lp = first_iter ? 0.0f : m_edge_lambda[i];
+		if (lsq <= 1e-16f) {
+			m_edge_lambda[i] = lp;
+			continue;
+		}
+		const float len = std::sqrt(lsq);
+		if (e.break_strain > 0.0f && e.rest_len > 0.0f && len > e.rest_len * (1.0f + e.break_strain)) {
+			e.torn = true;
+			m_edge_lambda[i] = 0.0f;
+			++m_torn_edges;
+			const uint64_t edge_key = pack_edge_key(e.v0, e.v1);
+			if (m_torn_edge_keys.try_push_back(edge_key) == ErrorCode::Ok) {
+				m_bend_torn_dirty = true;
+			} else {
+				for (EdgeConstraint &raw_e : m_edges_raw.span()) {
+					if (!raw_e.torn && pack_edge_key(raw_e.v0, raw_e.v1) == edge_key) {
+						raw_e.torn = true;
+					}
+				}
+			}
+			continue;
+		}
+		const float alpha = e.compliance * inv_dt_sq;
+		float dl = -((len - e.rest_len) + alpha * lp) / (ws + alpha), ln = lp + dl;
+		if (e.tension_only && ln > 0.0f) {
+			ln = 0.0f;
+			dl = ln - lp;
+		}
+		m_edge_lambda[i] = ln;
+		if (dl == 0.0f) {
+			continue;
+		}
+		const math::SimdVec3 corr = d * (dl / len);
+		if (w0 > 0.0f) {
+			m_pos_x[e.v0] -= w0 * corr.x();
+			m_pos_y[e.v0] -= w0 * corr.y();
+			m_pos_z[e.v0] -= w0 * corr.z();
+		}
+		if (w1 > 0.0f) {
+			m_pos_x[e.v1] += w1 * corr.x();
+			m_pos_y[e.v1] += w1 * corr.y();
+			m_pos_z[e.v1] += w1 * corr.z();
+		}
+	}
+}
+
+void SoftBodySim::solve_bends_cpu(float inv_dt_sq) noexcept {
+	sync_torn_bends_cpu();
+	const bool check_disabled = (m_torn_edges > 0u) && (m_bend_disabled.size() == m_bends.size());
+	constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+	for (uint32_t i = 0u; i < static_cast<uint32_t>(m_bends.size()); ++i) {
+		if (check_disabled && m_bend_disabled[i] != 0u) {
+			continue;
+		}
+		const BendConstraint &b = m_bends[i];
+		const float w0 = m_inv_mass[b.v0], w1 = m_inv_mass[b.v1], w2 = m_inv_mass[b.v2], w3 = m_inv_mass[b.v3];
+		if (w0 + w1 + w2 + w3 <= 0.0f) {
+			continue;
+		}
+		const math::SimdVec3 p1(m_pos_x[b.v0], m_pos_y[b.v0], m_pos_z[b.v0]);
+		const math::SimdVec3 e = math::SimdVec3(m_pos_x[b.v1], m_pos_y[b.v1], m_pos_z[b.v1]) - p1;
+		const float e_len = e.length();
+		if (e_len <= 1e-7f) {
+			continue;
+		}
+		const math::SimdVec3 p3r = math::SimdVec3(m_pos_x[b.v2], m_pos_y[b.v2], m_pos_z[b.v2]) - p1;
+		const math::SimdVec3 p4r = math::SimdVec3(m_pos_x[b.v3], m_pos_y[b.v3], m_pos_z[b.v3]) - p1;
+		const math::SimdVec3 c1 = math::SimdVec3::cross(e, p3r), c2 = math::SimdVec3::cross(p4r, e);
+		const float l1 = c1.length(), l2 = c2.length();
+		if (l1 <= 1e-8f || l2 <= 1e-8f) {
+			continue;
+		}
+		const math::SimdVec3 n1 = c1 / l1, n2 = c2 / l2, eh = e / e_len;
+		const float theta = std::atan2(math::SimdVec3::dot(math::SimdVec3::cross(n1, n2), eh), math::SimdVec3::dot(n1, n2));
+		const float c = std::remainder(theta - b.rest_angle, kTwoPi);
+		const math::SimdVec3 g3 = n1 * (-e_len / l1), g4 = n2 * (-e_len / l2);
+		const float t3 = math::SimdVec3::dot(eh, p3r) / e_len, t4 = math::SimdVec3::dot(eh, p4r) / e_len;
+		const math::SimdVec3 g2 = g3 * (-t3) + g4 * (-t4), g1 = -(g2 + g3 + g4);
+		const float alpha = b.compliance * inv_dt_sq;
+		const float denom = w0 * g1.length_sq() + w1 * g2.length_sq() + w2 * g3.length_sq() + w3 * g4.length_sq() + alpha;
+		if (denom <= 1e-12f) {
+			continue;
+		}
+		const float dl = -(c + alpha * m_bend_lambda[i]) / denom;
+		m_bend_lambda[i] += dl;
+		auto ap = [&](uint32_t v, float w, math::SimdVec3 g) noexcept {
+			if (w > 0.0f) {
+				const math::SimdVec3 dp = g * (w * dl);
+				m_pos_x[v] += dp.x();
+				m_pos_y[v] += dp.y();
+				m_pos_z[v] += dp.z();
+			}
+		};
+		ap(b.v0, w0, g1);
+		ap(b.v1, w1, g2);
+		ap(b.v2, w2, g3);
+		ap(b.v3, w3, g4);
+	}
+}
 
 Result<void> SoftBodySim::add_ignored_body(BodyHandle body) noexcept {
 	if (!body.is_valid()) {

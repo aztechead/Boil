@@ -32,7 +32,7 @@ struct ContactSolverConfig {
 };
 
 /// Cold per-manifold data used exclusively during position projection and impulse/impact writeback.
-/// Stored separately on ContactSolver so the hot velocity loop streams only 288 B per manifold.
+/// Stored separately on ContactSolver so the hot velocity loop streams only 320 B per manifold.
 struct alignas(16) CompiledContactCold {
 	static constexpr uint32_t kMaxPoints = spatial::ContactManifold::kMaxPoints;
 
@@ -63,7 +63,7 @@ struct alignas(16) CompiledContactCold {
 };
 static_assert(sizeof(CompiledContactCold) == 192u);
 
-/// Hot velocity-only compiled manifold (288 B, packed 16 B rows for single-cycle NEON loads).
+/// Hot velocity-only compiled manifold (320 B, packed 16 B rows for single-cycle NEON loads).
 /// Exploits the exact orthonormal basis (n, t1, t2) with t2 = n x t1:
 ///   r_a_i x n = alpha1[i] * t1 + alpha2[i] * t2   (alpha1 = dot(r_a_i, t2), alpha2 = -dot(r_a_i, t1))
 ///   r_b_i x n = beta1[i]  * t1 + beta2[i]  * t2   (beta1  = dot(r_b_i, t2), beta2  = -dot(r_b_i, t1))
@@ -111,8 +111,17 @@ struct alignas(16) CompiledContactConstraint {
 	float inv_k_n[kMaxPoints] = {};
 	float restitution_bias[kMaxPoints] = {};
 	float normal_impulse[kMaxPoints] = {};
+
+	float friction_rolling = 0.0f;
+	float friction_spin = 0.0f;
+	float spin_mass = 0.0f;
+	float roll_mass_1 = 0.0f;
+	float roll_mass_2 = 0.0f;
+	float lambda_spin = 0.0f;
+	float lambda_roll_1 = 0.0f;
+	float lambda_roll_2 = 0.0f;
 };
-static_assert(sizeof(CompiledContactConstraint) == 288u);
+static_assert(sizeof(CompiledContactConstraint) == 320u);
 
 /// Per-contact-point solved telemetry emitted when an output buffer is supplied to write_back_impulses_and_impacts().
 struct SolvedContactRecord {

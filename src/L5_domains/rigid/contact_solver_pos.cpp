@@ -680,8 +680,20 @@ void ContactSolver::write_back_impulses_and_impacts(
 				const math::SimdVec3 rb = bb.rot.rotate(math::SimdVec3::load3(cold.r_b_local[i]));
 				const math::SimdVec3 va_after = ba.vel + math::SimdVec3::cross(ba.omega, ra);
 				const math::SimdVec3 vb_after = bb.vel + math::SimdVec3::cross(bb.omega, rb);
-				const float vn_after = math::SimdVec3::dot(vb_after - va_after, normal);
+				const math::SimdVec3 dv_after = vb_after - va_after;
+				const float vn_after = math::SimdVec3::dot(dv_after, normal);
+				const float vt_slip = std::hypot(
+					math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent1)),
+					math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent2)));
 				const float u_before = -cold.initial_vn[i];
+				const math::SimdVec3 grav_a = (c.a_dynamic != 0u) ? ba.grav_delta_v : math::SimdVec3::zero();
+				const math::SimdVec3 grav_b = (c.b_dynamic != 0u) ? bb.grav_delta_v : math::SimdVec3::zero();
+				const float vn_grav = math::SimdVec3::dot(grav_b - grav_a, normal);
+				const float u_impact = -(cold.initial_vn[i] - vn_grav);
+				const float normal_thr = std::max(cold.restitution_threshold, 0.35f);
+				const float e_normal = (u_before > normal_thr && u_impact > normal_thr)
+					? (0.5f * c.normal_impulse[i] * std::max(0.0f, u_before - vn_after)) : 0.0f;
+				const float e_skid = (vt_slip > 0.05f) ? (t_share_mag * vt_slip) : 0.0f;
 				const math::SimdVec3 pt_rel = (m.points[i].local_a + m.points[i].local_b) * 0.5f + base_offset;
 				SolvedContactRecord rec{};
 				rec.slot_a = slot_a;
@@ -694,7 +706,7 @@ void ContactSolver::write_back_impulses_and_impacts(
 				rec.world_normal = normal;
 				rec.normal_impulse = c.normal_impulse[i];
 				rec.tangent_impulse = t_share_mag;
-				rec.dissipated_energy_j = 0.5f * c.normal_impulse[i] * std::max(0.0f, u_before - vn_after);
+				rec.dissipated_energy_j = e_normal + e_skid;
 				rec.penetration_depth = m.points[i].penetration;
 				rec.closing_speed = std::max(0.0f, u_before);
 				rec.is_new = (cold.is_new_mask & static_cast<uint8_t>(1u << i)) != 0u;

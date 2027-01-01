@@ -230,6 +230,9 @@ Result<void> core_set_body_buoyancy_params(
 	if (ws == nullptr) return ErrorCode::InvalidHandle;
 	if (!core.bodies.is_alive(body)) return ErrorCode::InvalidHandle;
 	fluid::BuoyancyBodyParams p{};
+	if (const fluid::BuoyancyBodyParams *prev = ws->body_buoyancy_params(body)) {
+		p = *prev;
+	}
 	p.displaced_volume_m3 = displaced_volume_m3;
 	p.ballast_mass_kg = ballast_mass_kg;
 	p.cob_offset_local = to_vec3(cob_offset_local);
@@ -372,6 +375,7 @@ Result<SplitBodyReport> core_split_body_conserving(
 	if (!res.ok()) return res.error();
 
 	cleanup_body_attachments(core, parent, true);
+	cleanup_body_universal_domains(core, parent);
 	core.manifold_cache.invalidate_slot(parent_slot);
 	core.broadphase.remove_body(parent_slot);
 	core.broadphase.remove_body(static_cast<uint32_t>(core.bodies.size()));
@@ -398,6 +402,7 @@ Result<void> core_weld_bodies_conserving(
 	if (!res.ok()) return res.error();
 
 	cleanup_body_attachments(core, body_b, true);
+	cleanup_body_universal_domains(core, body_b);
 	core.manifold_cache.invalidate_slot(old_sa);
 	core.manifold_cache.invalidate_slot(old_sb);
 	if (old_sb != old_last) {
@@ -424,6 +429,7 @@ uint32_t core_destroy_bodies_batch(
 		cleanup_body_attachments(core, handle, !quiet_no_wake);
 		const uint32_t last_slot = static_cast<uint32_t>(core.bodies.size() - 1u);
 		if (!core.bodies.destroy(handle)) continue;
+		cleanup_body_universal_domains(core, handle);
 		core.manifold_cache.invalidate_slot(dead_slot);
 		if (dead_slot != last_slot) {
 			remap_constraint_slots(core, last_slot, dead_slot);
