@@ -210,22 +210,45 @@ struct WorldCore {
 		bool unbounded = false;
 		spatial::SpaceBounds swept = spatial::SpaceBounds::empty();
 	};
-	struct CcdFastHot {
-		float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+	struct alignas(32) CcdFastHot {
+		float cx = 0.0f, cy = 0.0f, cz = 0.0f, r_eff = 0.0f;
 		float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-		float r = 0.0f, mc = 0.0f;
 		uint32_t slot = kInvalidIndex;
+	};
+	static_assert(sizeof(CcdFastHot) == 32u, "CcdFastHot must be exactly 32 bytes");
+	struct alignas(32) CellFastHot {
+		float cx = 0.0f, cy = 0.0f, cz = 0.0f, r_eff = 0.0f;
+		float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+		uint32_t fi = kInvalidIndex;
+	};
+	static_assert(sizeof(CellFastHot) == 32u, "CellFastHot must be exactly 32 bytes (4 per 128B line)");
+	struct CcdVoxelExt {
+		float ex = 0.0f, ey = 0.0f, ez = 0.0f, pad = 0.0f;
+	};
+	struct CcdGridPair {
+		uint32_t cell = 0u;
+		uint32_t fi = 0u;
+	};
+	static constexpr uint32_t kCcdGridMaxChunks = 64u;
+	static constexpr uint32_t kCcdGridMaxBuckets = 32u;
+	struct alignas(128) CcdGridCoarseRow {
+		uint32_t counts[kCcdGridMaxBuckets] = {};
 	};
 	geom::Bvh4Tree scratch_ccd_bvh;
 	geom::Bvh4BuildScratch scratch_ccd_bvh_scratch;
 	core::AlignedBuffer<geom::LocalBounds> scratch_ccd_bvh_bounds;
 	core::AlignedBuffer<CcdFastEntry> scratch_ccd_local_fast;
 	core::AlignedBuffer<CcdFastEntry> scratch_ccd_far_fast;
-	core::AlignedBuffer<CcdFastHot> scratch_ccd_hot;
-	core::AlignedBuffer<uint32_t> scratch_ccd_grid_counts;
+	core::AlignedBuffer<CcdFastHot, 32> scratch_ccd_hot;
+	core::AlignedBuffer<CcdVoxelExt, 16> scratch_ccd_vox_ext;
 	core::AlignedBuffer<uint32_t> scratch_ccd_grid_offsets;
-	core::AlignedBuffer<uint32_t> scratch_ccd_grid_items;
+	core::AlignedBuffer<CellFastHot, 128> scratch_ccd_grid_cell_hot;
 	core::AlignedBuffer<uint32_t> scratch_ccd_grid_overflow;
+	core::AlignedBuffer<CcdGridPair> scratch_ccd_grid_chunk_pairs[kCcdGridMaxChunks];
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_chunk_overflow[kCcdGridMaxChunks];
+	core::AlignedBuffer<CcdGridPair> scratch_ccd_grid_coarse_pairs;
+	core::AlignedBuffer<CcdGridCoarseRow, 128> scratch_ccd_grid_coarse_counts;
+	core::AlignedBuffer<CcdGridCoarseRow, 128> scratch_ccd_grid_coarse_dst;
 	core::AlignedBuffer<double> scratch_ccd_hit_tois;
 	core::AlignedBuffer<uint32_t> scratch_ccd_hit_order;
 	core::AlignedBuffer<uint8_t> scratch_ccd_in_fast;

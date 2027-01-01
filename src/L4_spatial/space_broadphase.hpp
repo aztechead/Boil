@@ -316,6 +316,13 @@ public:
 	[[nodiscard]] uint32_t body_count() const noexcept { return m_body_count; }
 	[[nodiscard]] uint32_t dynamic_body_count() const noexcept { return m_dynamic_body_count; }
 
+	/// Returns cached start-of-step bounds for a finite, in-use body slot, or nullptr otherwise.
+	[[nodiscard]] const SpaceBounds *cached_body_bounds(uint32_t slot) const noexcept {
+		if (slot >= m_records.size()) return nullptr;
+		const BodyRecord &rec = m_records[slot];
+		return (rec.in_use != 0u && rec.is_unbounded == 0u) ? &rec.bounds : nullptr;
+	}
+
 private:
 	struct SectorKey {
 		int64_t sx = 0;

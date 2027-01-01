@@ -170,6 +170,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/frame_integration_stage.cpp
 	src/L6_world/domain_stage.cpp
 	src/L6_world/ccd_stage.cpp
+	src/L6_world/ccd_grid.cpp
 	src/L6_world/ccd_wave_resolver.cpp
 	src/L6_world/contact_event_lazy.cpp
 	src/L6_world/step_pipeline.cpp

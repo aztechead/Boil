@@ -291,6 +291,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 	const auto all_tier = core.step_allow_all_cores ? substrate::JobTier::All : substrate::JobTier::Performance;
 
 	if (core.scratch_ccd_swept_vels.try_resize(ccd_count) != ErrorCode::Ok ||
+	    core.scratch_bounds.try_resize(body_count) != ErrorCode::Ok ||
 	    core.scratch_ccd_candidates.try_resize(body_count, kInvalidIndex) != ErrorCode::Ok ||
 	    core.scratch_ccd_hit_order.try_resize(ccd_count) != ErrorCode::Ok ||
 	    core.scratch_ccd_t_cur.try_resize(body_count, 0.0) != ErrorCode::Ok ||
@@ -346,6 +347,10 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 	} else core.scratch_ccd_moved_head.clear();
 
 	const bool use_fg = (ctx.fg_ptr != nullptr);
+	const auto get_wave_bounds = [&](uint32_t s) noexcept -> spatial::SpaceBounds {
+		if (s < ctx.handled.size() && ctx.handled[s] >= 2u) return core.scratch_bounds[s];
+		return ccd_get_body_bounds(core, s);
+	};
 	const auto resweep_one = [&](uint32_t idx) noexcept {
 		const uint32_t slot_a = core.scratch_ccd_slots[idx];
 		core.scratch_ccd_hits[idx] = spatial::CcdHit{}; core.scratch_ccd_hit_tois[idx] = 1.0; core.scratch_ccd_hit_t_start[idx] = 0.0;
@@ -357,7 +362,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 		const math::SimdDVec3 v_cur = ccd_mask_linear_dof(lin_vels[slot_a], dofs[slot_a]), disp = v_cur * rem_dt_a;
 		if (disp.length() <= 1.0e-6) return;
 		const geom::ShapeRecord *rec_a = core.shapes.find(shapes[slot_a]); if (rec_a == nullptr) return;
-		const spatial::SpaceBounds bounds_a = ctx.have_cached_bounds ? ctx.cached_bounds[slot_a] : compute_body_space_bounds(core, slot_a);
+		const spatial::SpaceBounds bounds_a = get_wave_bounds(slot_a);
 		if (!bounds_a.is_valid()) return;
 		const bool has_ra = (rec_a->local_bounds.is_valid() && !ccd_is_rec_unbounded(core, slot_a, rec_a));
 		const double r_a = has_ra ? ccd_body_bound_radius(*rec_a) : 0.0;
@@ -381,7 +386,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 			const math::SimdDVec3 vb = b_stopped ? math::SimdDVec3::zero() : lin_vels[slot_b];
 			const geom::ShapeRecord *rec_b = core.shapes.find(shapes[slot_b]);
 			if (!ccd_pair_needs_rel_vel(core, slot_b, rec_a, rec_b, v_cur, vb, (1.0 - t_s) * dt_sub)) return;
-			const spatial::SpaceBounds bounds_b = ctx.have_cached_bounds ? ctx.cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
+			const spatial::SpaceBounds bounds_b = get_wave_bounds(slot_b);
 			if (has_ra && rec_b != nullptr && rec_b->local_bounds.is_valid() && bounds_b.is_valid() && !ccd_is_rec_unbounded(core, slot_b, rec_b)) {
 				const math::SimdDVec3 dp = (bounds_a.center.to_dvec3() + v_cur * ((t_s - t_cur_a) * dt_sub)) - (bounds_b.center.to_dvec3() + vb * ((t_s - t_cur_b) * dt_sub));
 				const math::SimdDVec3 dv = (v_cur - vb) * ((1.0 - t_s) * dt_sub);
@@ -544,7 +549,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				}
 				spatial::SpaceBounds b_live{};
 				ev.moved_a = make_moved_entry(core, slot_a, dt_sub, core.scratch_ccd_t_cur[slot_a], core.scratch_ccd_vel_ver[slot_a], ev.a_stop != 0u, ctx.fg_ptr, b_live);
-				if (ctx.have_cached_bounds) core.scratch_bounds[slot_a] = b_live;
+				core.scratch_bounds[slot_a] = b_live;
 				ev.a_moved = 1u;
 			} else if (a_kin && ev.a_frame_kin == 0u) {
 				core.scratch_ccd_t_cur[slot_a] = safe_t_global;
@@ -552,7 +557,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				if (a_final) { core.scratch_ccd_stopped[slot_a] = 1u; ev.a_stop = 1u; }
 				spatial::SpaceBounds b_live{};
 				ev.moved_a = make_moved_entry(core, slot_a, dt_sub, core.scratch_ccd_t_cur[slot_a], core.scratch_ccd_vel_ver[slot_a], ev.a_stop != 0u, ctx.fg_ptr, b_live);
-				if (ctx.have_cached_bounds) core.scratch_bounds[slot_a] = b_live;
+				core.scratch_bounds[slot_a] = b_live;
 				ev.a_moved = 1u;
 			}
 			if (b_dyn) {
@@ -574,7 +579,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				}
 				spatial::SpaceBounds b_live{};
 				ev.moved_b = make_moved_entry(core, slot_b, dt_sub, core.scratch_ccd_t_cur[slot_b], core.scratch_ccd_vel_ver[slot_b], ev.b_stop != 0u, ctx.fg_ptr, b_live);
-				if (ctx.have_cached_bounds) core.scratch_bounds[slot_b] = b_live;
+				core.scratch_bounds[slot_b] = b_live;
 				ev.b_moved = 1u;
 			}
 		};
@@ -655,7 +660,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 							for (int x = x0; x <= x1; ++x) {
 								const uint32_t ci = row + static_cast<uint32_t>(x);
 								for (uint32_t j = ctx.fg_ptr->offsets[ci], je = ctx.fg_ptr->offsets[ci + 1u]; j < je; ++j) {
-									const uint32_t fi = ctx.fg_ptr->items[j], u = ctx.fg_ptr->hot_fast[fi].slot;
+									const uint32_t fi = ctx.fg_ptr->cell_hot[j].fi, u = ctx.fg_ptr->hot_fast[fi].slot;
 									if (u != me.slot && (u >= ctx.handled.size() || ctx.handled[u] != 3u) && me.lb.overlaps(ctx.fg_ptr->bvh_bounds[fi])) mark_slot_dirty(u);
 								}
 								if (!head.empty()) for (uint32_t ni = head[ci]; ni != kInvalidIndex; ni = nodes[ni].next) {
@@ -678,7 +683,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				for (uint32_t ui = 0u; ui < ccd_count; ++ui) {
 					const uint32_t u = core.scratch_ccd_slots[ui];
 					if (u == me.slot || core.scratch_ccd_stopped[u] != 0u || core.scratch_ccd_t_cur[u] >= 1.0 - kDoneTimeEps) continue;
-					const spatial::SpaceBounds bu = ctx.have_cached_bounds ? ctx.cached_bounds[u] : compute_body_space_bounds(core, u);
+					const spatial::SpaceBounds bu = get_wave_bounds(u);
 					const spatial::SpaceBounds su = ccd_fast_swept_bounds(core, u, bu, core.shapes.find(shapes[u]), (1.0 - core.scratch_ccd_t_cur[u]) * dt_sub);
 					if (!me.swept.is_valid() || !su.is_valid() || me.swept.overlaps(su)) mark_slot_dirty(u);
 				}

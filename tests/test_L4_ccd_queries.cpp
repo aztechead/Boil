@@ -20,11 +20,13 @@
 #include "L4_spatial/spatial_types.hpp"
 #include "L4_spatial/swept_ccd.hpp"
 #include "L4_spatial/swept_ccd_analytic.hpp"
+#include "L6_world/ccd_grid.hpp"
 
 #include <boil/units.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <span>
 #include <vector>
@@ -799,5 +801,273 @@ TEST_SUITE("L4_CcdAndQueries") {
 		CHECK(hit_px);
 		CHECK(hits >= 1u);
 		CHECK(max_t == doctest::Approx(9.3 / 20.0).epsilon(1e-9));
+	}
+
+	TEST_CASE("H3 CcdGrid: zero false negatives, capsule voxelizer, NEON sphere reject, bitset dedup & canonical order") {
+		using boil::world::CcdGridBuildParams;
+		using boil::world::CcdVisitedBitset;
+		using boil::world::FastGridView;
+		using boil::world::WorldCore;
+		using boil::world::build_ccd_fast_grid;
+		using boil::world::ccd_for_each_capsule_cell;
+		using boil::world::ccd_grid_cidx;
+		using boil::world::ccd_pack_effective_radius;
+		using boil::world::ccd_query_fast_grid_with_bitset;
+		using boil::world::ccd_sphere_pass4_neon;
+		using boil::world::ccd_sphere_reject_scalar;
+
+		std::mt19937 rng(0xC0DE5EEDu);
+		auto urand = [&](float lo, float hi) noexcept {
+			return std::uniform_real_distribution<float>(lo, hi)(rng);
+		};
+
+		// 1) Direct proof of ccd_grid_cidx against std::floor clamp (including negative, edge, inf, NaN).
+		CHECK(ccd_grid_cidx(-10.0f, 0.0f, 0.25f, 16) == 0);
+		CHECK(ccd_grid_cidx(-0.0f, 0.0f, 0.25f, 16) == 0);
+		CHECK(ccd_grid_cidx(0.0f, 0.0f, 0.25f, 16) == 0);
+		CHECK(ccd_grid_cidx(3.9999f, 0.0f, 0.25f, 16) == 0);
+		CHECK(ccd_grid_cidx(4.0f, 0.0f, 0.25f, 16) == 1);
+		CHECK(ccd_grid_cidx(63.99f, 0.0f, 0.25f, 16) == 15);
+		CHECK(ccd_grid_cidx(1000.0f, 0.0f, 0.25f, 16) == 15);
+		CHECK(ccd_grid_cidx(std::numeric_limits<float>::infinity(), 0.0f, 0.25f, 16) == 15);
+		CHECK(ccd_grid_cidx(-std::numeric_limits<float>::infinity(), 0.0f, 0.25f, 16) == 0);
+		CHECK(ccd_grid_cidx(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.25f, 16) == 0);
+
+		// 2) CcdVisitedBitset proof: >64 neighbors, heap fallback (>8192), and >256 touched words clear fallback.
+		{
+			CcdVisitedBitset bs;
+			bs.prepare(5000u);
+			for (uint32_t i = 0u; i < 120u; ++i) CHECK(bs.try_mark(i * 7u));
+			for (uint32_t i = 0u; i < 120u; ++i) CHECK_FALSE(bs.try_mark(i * 7u));
+			bs.clear();
+			for (uint32_t i = 0u; i < 120u; ++i) CHECK(bs.try_mark(i * 7u));
+			bs.clear();
+
+			// Force overflow_touched (> 256 distinct 64-bit words) using heap fallback for N = 24,000.
+			bs.prepare(24000u);
+			for (uint32_t w = 0u; w < 300u; ++w) CHECK(bs.try_mark(w * 64u + (w & 7u)));
+			CHECK(bs.overflow_touched);
+			bs.clear();
+			CHECK_FALSE(bs.overflow_touched);
+			for (uint32_t w = 0u; w < 300u; ++w) CHECK(bs.try_mark(w * 64u + (w & 7u)));
+			bs.clear();
+		}
+
+		// 3) Randomized 4-wide NEON vs scalar vs exact FP64 swept bounding-sphere proof (1,024 pairs).
+		{
+			uint32_t rejected_cnt = 0u;
+			for (int batch = 0; batch < 256; ++batch) {
+				const float ax = urand(-40.0f, 40.0f), ay = urand(-40.0f, 40.0f), az = urand(-40.0f, 40.0f);
+				const float adx = urand(-12.0f, 12.0f), ady = urand(-12.0f, 12.0f), adz = urand(-12.0f, 12.0f);
+				const float ra = urand(0.1f, 2.0f);
+				const float mc_a = std::max({std::abs(ax), std::abs(ay), std::abs(az), std::abs(adx), std::abs(ady), std::abs(adz)});
+				const float ra_eff = ra + boil::world::kCcdSpherePadCoord * mc_a;
+				const double best_t = (batch % 5 == 0) ? static_cast<double>(urand(0.05f, 0.95f)) : 1.0;
+				const float bt_f = std::min(1.0f, static_cast<float>(best_t) + 1.0e-6f);
+				const float bt_sq = bt_f * bt_f;
+				const float t_cur = (batch % 3 == 0) ? urand(0.0f, 0.5f) : 0.0f;
+				const float rem = 1.0f - t_cur;
+				WorldCore::CellFastHot ch[4]{};
+				double rb_raw[4]{};
+				for (int k = 0; k < 4; ++k) {
+					const float cx = ax + urand(-15.0f, 15.0f), cy = ay + urand(-15.0f, 15.0f), cz = az + urand(-15.0f, 15.0f);
+					const float bdx = urand(-12.0f, 12.0f), bdy = urand(-12.0f, 12.0f), bdz = urand(-12.0f, 12.0f);
+					const float rb = urand(0.1f, 2.0f);
+					const float mc_b = std::max({std::abs(cx), std::abs(cy), std::abs(cz), std::abs(bdx), std::abs(bdy), std::abs(bdz)});
+					ch[k] = WorldCore::CellFastHot{cx, cy, cz, ccd_pack_effective_radius(rb, mc_b), bdx, bdy, bdz, static_cast<uint32_t>(k)};
+					rb_raw[k] = static_cast<double>(rb);
+				}
+				const bool shifted = (t_cur > 0.0f);
+				const uint32_t mask = ccd_sphere_pass4_neon(
+					ch, vdupq_n_f32(ax), vdupq_n_f32(ay), vdupq_n_f32(az),
+					vdupq_n_f32(adx), vdupq_n_f32(ady), vdupq_n_f32(adz),
+					vdupq_n_f32(ra_eff), vdupq_n_f32(bt_f), vdupq_n_f32(bt_sq),
+					vdupq_n_f32(t_cur), vdupq_n_f32(rem), shifted);
+				for (int k = 0; k < 4; ++k) {
+					const float bcx = shifted ? (ch[k].cx + ch[k].dx * t_cur) : ch[k].cx;
+					const float bcy = shifted ? (ch[k].cy + ch[k].dy * t_cur) : ch[k].cy;
+					const float bcz = shifted ? (ch[k].cz + ch[k].dz * t_cur) : ch[k].cz;
+					const float bdx = shifted ? (ch[k].dx * rem) : ch[k].dx;
+					const float bdy = shifted ? (ch[k].dy * rem) : ch[k].dy;
+					const float bdz = shifted ? (ch[k].dz * rem) : ch[k].dz;
+					const bool scalar_pass = !ccd_sphere_reject_scalar(ax, ay, az, adx, ady, adz, ra_eff, bcx, bcy, bcz, bdx, bdy, bdz, ch[k].r_eff, bt_f, bt_sq);
+					const bool neon_pass = ((mask >> k) & 1u) != 0u;
+					CHECK(neon_pass == scalar_pass);
+					// Exact FP64 ground truth: if spheres overlap anywhere on [0, best_t], neon MUST pass.
+					const double px = static_cast<double>(ax) - static_cast<double>(bcx);
+					const double py = static_cast<double>(ay) - static_cast<double>(bcy);
+					const double pz = static_cast<double>(az) - static_cast<double>(bcz);
+					const double vx = static_cast<double>(adx) - static_cast<double>(bdx);
+					const double vy = static_cast<double>(ady) - static_cast<double>(bdy);
+					const double vz = static_cast<double>(adz) - static_cast<double>(bdz);
+					const double vv = vx * vx + vy * vy + vz * vz;
+					const double ts = (vv > 1.0e-18) ? std::clamp(-(px * vx + py * vy + pz * vz) / vv, 0.0, best_t) : 0.0;
+					const double qx = px + vx * ts, qy = py + vy * ts, qz = pz + vz * ts;
+					const double r_sum = static_cast<double>(ra) + rb_raw[k];
+					if (qx * qx + qy * qy + qz * qz <= r_sum * r_sum) {
+						CHECK(neon_pass);
+					}
+					if (!neon_pass) ++rejected_cnt;
+				}
+			}
+			CHECK(rejected_cnt > 200u);
+		}
+
+		// 4) Randomized slab-tightened capsule voxelizer zero-false-negative & zero-duplicate proof.
+		{
+			const float gmin = -20.0f, gmax = 20.0f, cell = 4.0f, inv_cell = 1.0f / cell;
+			const int gdim = 10;
+			const uint32_t gxy = 100u;
+			for (int i = 0; i < 300; ++i) {
+				const float p0x = urand(-18.0f, 18.0f), p0y = urand(-18.0f, 18.0f), p0z = urand(-18.0f, 18.0f);
+				const float dx = urand(-14.0f, 14.0f), dy = urand(-14.0f, 14.0f), dz = urand(-14.0f, 14.0f);
+				const float ex = urand(0.05f, 1.5f), ey = urand(0.05f, 1.5f), ez = urand(0.05f, 1.5f);
+				const float t_lim = (i % 4 == 0) ? urand(0.1f, 0.9f) : 1.0f;
+				std::vector<uint8_t> visited(1000u, 0u);
+				uint32_t prev_c = 0u;
+				bool first = true;
+				(void)ccd_for_each_capsule_cell(
+					p0x, p0y, p0z, dx, dy, dz, ex, ey, ez,
+					gmin, gmin, gmin, gmax, gmax, gmax,
+					cell, inv_cell, gdim, gdim, gdim, gxy,
+					t_lim, false, 0u,
+					[&](uint32_t c, float) noexcept -> bool {
+						REQUIRE(c < 1000u);
+						CHECK(visited[c] == 0u); // Never revisits a cell!
+						if (!first) CHECK(c > prev_c); // Strictly ascending (z, y, x) order!
+						first = false;
+						prev_c = c;
+						visited[c] = 1u;
+						return true;
+					});
+				// Sample 64 points along [0, t_lim] with all 8 corners of [-e, +e] inside [gmin, gmax].
+				for (int s = 0; s <= 32; ++s) {
+					const float t = t_lim * (static_cast<float>(s) / 32.0f);
+					const float cx = p0x + dx * t, cy = p0y + dy * t, cz = p0z + dz * t;
+					for (int corner = 0; corner < 8; ++corner) {
+						const float qx = cx + ((corner & 1) ? ex : -ex);
+						const float qy = cy + ((corner & 2) ? ey : -ey);
+						const float qz = cz + ((corner & 4) ? ez : -ez);
+						if (qx < gmin || qx > gmax || qy < gmin || qy > gmax || qz < gmin || qz > gmax) continue;
+						const int ix = ccd_grid_cidx(qx, gmin, inv_cell, gdim);
+						const int iy = ccd_grid_cidx(qy, gmin, inv_cell, gdim);
+						const int iz = ccd_grid_cidx(qz, gmin, inv_cell, gdim);
+						const uint32_t ci = static_cast<uint32_t>(iz) * gxy + static_cast<uint32_t>(iy * gdim + ix);
+						CHECK(visited[ci] == 1u);
+					}
+				}
+			}
+		}
+
+		// 5) Full 2-level parallel CSR grid build (n = 640 incl. dense >80-body cell & edge/overflow bodies)
+		//    and single-chunk serial path (n = 160) vs O(N^2) brute-force swept sphere overlap!
+		auto run_grid_proof = [&](uint32_t n) {
+			boil::substrate::JobSchedulerConfig scfg{};
+			WorldCore core(scfg);
+			REQUIRE(core.scratch_ccd_local_fast.try_resize(n) == boil::ErrorCode::Ok);
+			REQUIRE(core.scratch_ccd_bvh_bounds.try_resize(n) == boil::ErrorCode::Ok);
+			REQUIRE(core.scratch_ccd_hot.try_resize(n) == boil::ErrorCode::Ok);
+			REQUIRE(core.scratch_ccd_vox_ext.try_resize(n) == boil::ErrorCode::Ok);
+			REQUIRE(core.scratch_ccd_in_fast.try_resize(n, 1u) == boil::ErrorCode::Ok);
+
+			CcdGridBuildParams params{};
+			struct TruthBody { double cx, cy, cz, dx, dy, dz, r; };
+			std::vector<TruthBody> truth(n);
+			for (uint32_t fi = 0u; fi < n; ++fi) {
+				float cx, cy, cz, dx, dy, dz, r;
+				if (fi < 84u) {
+					// Dense cluster guaranteeing >64 genuinely overlapping neighbors inside one grid cell (breaks old seen[64]!).
+					cx = urand(-0.6f, 0.6f); cy = urand(-0.6f, 0.6f); cz = urand(-0.6f, 0.6f);
+					dx = urand(-0.4f, 0.4f); dy = urand(-0.4f, 0.4f); dz = urand(-0.4f, 0.4f);
+					r = urand(0.6f, 1.0f);
+				} else if (fi < 96u) {
+					// Edge-of-grid and far outlier bodies (exercises g.overflow path).
+					cx = (fi & 1u) ? urand(48.0f, 120.0f) : urand(-120.0f, -48.0f);
+					cy = urand(-45.0f, 45.0f); cz = urand(-45.0f, 45.0f);
+					dx = urand(-20.0f, 20.0f); dy = urand(-20.0f, 20.0f); dz = urand(-20.0f, 20.0f);
+					r = urand(0.4f, 1.2f);
+				} else if (fi % 17u == 0u) {
+					// Static bodies inside the grid.
+					cx = urand(-42.0f, 42.0f); cy = urand(-42.0f, 42.0f); cz = urand(-42.0f, 42.0f);
+					dx = dy = dz = 0.0f;
+					r = urand(0.3f, 0.9f);
+				} else {
+					// Hypervelocity diagonal trajectories.
+					cx = urand(-44.0f, 44.0f); cy = urand(-44.0f, 44.0f); cz = urand(-44.0f, 44.0f);
+					dx = urand(-8.0f, 8.0f); dy = urand(-8.0f, 8.0f); dz = urand(-8.0f, 8.0f);
+					r = urand(0.25f, 1.1f);
+				}
+				truth[fi] = TruthBody{cx, cy, cz, dx, dy, dz, r};
+				const float mc = std::max({std::abs(cx), std::abs(cy), std::abs(cz), std::abs(dx), std::abs(dy), std::abs(dz)});
+				core.scratch_ccd_hot[fi] = WorldCore::CcdFastHot{cx, cy, cz, ccd_pack_effective_radius(r, mc), dx, dy, dz, fi};
+				core.scratch_ccd_vox_ext[fi] = WorldCore::CcdVoxelExt{r + 0.02f, r + 0.02f, r + 0.02f, 0.0f};
+				core.scratch_ccd_local_fast[fi].slot = fi;
+				const float bx0 = std::min(cx, cx + dx) - r, bx1 = std::max(cx, cx + dx) + r;
+				const float by0 = std::min(cy, cy + dy) - r, by1 = std::max(cy, cy + dy) + r;
+				const float bz0 = std::min(cz, cz + dz) - r, bz1 = std::max(cz, cz + dz) + r;
+				core.scratch_ccd_bvh_bounds[fi] = LocalBounds{SimdVec3(bx0, by0, bz0), SimdVec3(bx1, by1, bz1)};
+				const double mx = 0.5 * (bx0 + bx1), my = 0.5 * (by0 + by1), mz = 0.5 * (bz0 + bz1);
+				params.sx += mx; params.sy += my; params.sz += mz;
+				params.sx2 += mx * mx; params.sy2 += my * my; params.sz2 += mz * mz;
+				params.sum_ext += static_cast<double>((bx1 - bx0) + (by1 - by0) + (bz1 - bz0));
+				if (fi == 0u) {
+					params.minx = bx0; params.miny = by0; params.minz = bz0;
+					params.maxx = bx1; params.maxy = by1; params.maxz = bz1;
+				} else {
+					params.minx = std::min(params.minx, bx0); params.miny = std::min(params.miny, by0); params.minz = std::min(params.minz, bz0);
+					params.maxx = std::max(params.maxx, bx1); params.maxy = std::max(params.maxy, by1); params.maxz = std::max(params.maxz, bz1);
+				}
+			}
+			FastGridView gv{};
+			REQUIRE(build_ccd_fast_grid(core, params, gv));
+			// Verify canonical ascending fi order inside EVERY grid cell.
+			const uint32_t total_cells = gv.gxy * static_cast<uint32_t>(gv.gz);
+			for (uint32_t c = 0u; c < total_cells; ++c) {
+				for (uint32_t j = gv.offsets[c], je = gv.offsets[c + 1u]; j + 1u < je; ++j) {
+					CHECK(gv.cell_hot[j].fi < gv.cell_hot[j + 1u].fi);
+				}
+			}
+			// Query every body and verify zero false negatives and zero duplicates against O(N^2) brute force!
+			CcdVisitedBitset seen_bs;
+			std::vector<uint8_t> hit_flags(n, 0u);
+			uint32_t max_neighbors_seen = 0u;
+			uint64_t total_true_pairs = 0ull;
+			for (uint32_t a = 0u; a < n; ++a) {
+				std::fill(hit_flags.begin(), hit_flags.end(), uint8_t{0u});
+				const TruthBody &ta = truth[a];
+				const auto &ve = core.scratch_ccd_vox_ext[a];
+				const double best_t = 1.0;
+				uint32_t emit_cnt = 0u;
+				ccd_query_fast_grid_with_bitset(
+					gv, a, SimdDVec3(ta.cx, ta.cy, ta.cz), SimdDVec3(ta.dx, ta.dy, ta.dz),
+					SimdDVec3(ve.ex, ve.ey, ve.ez), true, ta.r, best_t, 0.0f, 1.0f,
+					seen_bs, nullptr,
+					[&](uint32_t fi) noexcept {
+						REQUIRE(fi < n);
+						CHECK(hit_flags[fi] == 0u); // Zero duplicates even past 64 neighbors!
+						hit_flags[fi] = 1u;
+						++emit_cnt;
+					});
+				max_neighbors_seen = std::max(max_neighbors_seen, emit_cnt);
+				for (uint32_t b = 0u; b < n; ++b) {
+					if (b == a) continue;
+					const TruthBody &tb = truth[b];
+					const double px = ta.cx - tb.cx, py = ta.cy - tb.cy, pz = ta.cz - tb.cz;
+					const double vx = ta.dx - tb.dx, vy = ta.dy - tb.dy, vz = ta.dz - tb.dz;
+					const double vv = vx * vx + vy * vy + vz * vz;
+					const double ts = (vv > 1.0e-18) ? std::clamp(-(px * vx + py * vy + pz * vz) / vv, 0.0, 1.0) : 0.0;
+					const double qx = px + vx * ts, qy = py + vy * ts, qz = pz + vz * ts;
+					const double r_sum = ta.r + tb.r;
+					if (qx * qx + qy * qy + qz * qz <= r_sum * r_sum) {
+						++total_true_pairs;
+						CHECK(hit_flags[b] == 1u);
+					}
+				}
+			}
+			CHECK(max_neighbors_seen > 64u);
+			CHECK(total_true_pairs > 5000ull);
+		};
+		run_grid_proof(640u); // Parallel 2-level Pass 1 / Pass 2 / Pass 3
+		run_grid_proof(160u); // Single-chunk serial path
 	}
 }

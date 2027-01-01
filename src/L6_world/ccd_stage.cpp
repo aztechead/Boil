@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/ccd_stage.hpp"
+#include "L6_world/ccd_grid.hpp"
 #include "L6_world/ccd_wave_resolver.hpp"
 
 #include <algorithm>
@@ -24,18 +25,46 @@ namespace {
 	out_enter = t0; out_exit = t1; return true;
 }
 
-void refresh_cached_bounds(WorldCore &core) noexcept {
-	const std::size_t body_count = core.bodies.size();
-	if (core.scratch_bounds.try_resize(body_count) != ErrorCode::Ok) return;
-	auto fill_range = [&](uint32_t begin, uint32_t end) noexcept {
-		for (uint32_t s = begin; s < end; ++s) core.scratch_bounds[s] = compute_body_space_bounds(core, s);
-	};
-	if (body_count >= 512u) {
-		core.scheduler.parallel_for(
-			static_cast<uint32_t>(body_count), 128u, fill_range,
-			(core.step_allow_all_cores && body_count >= 1024u) ? substrate::JobTier::All : substrate::JobTier::Performance);
+struct alignas(64) PackChunkStats {
+	double sx = 0.0, sy = 0.0, sz = 0.0;
+	double sx2 = 0.0, sy2 = 0.0, sz2 = 0.0;
+	double sum_ext = 0.0, max_slow_disp = 0.0;
+	float minx = 0.0f, miny = 0.0f, minz = 0.0f;
+	float maxx = 0.0f, maxy = 0.0f, maxz = 0.0f;
+	uint32_t count = 0u;
+	uint32_t nonstatic_count = 0u;
+	uint8_t all_kind1 = 1u;
+};
+
+BOIL_FORCE_INLINE void acc_pack_stat(PackChunkStats &st, const geom::LocalBounds &lb) noexcept {
+	const double cx = 0.5 * static_cast<double>(lb.min.x() + lb.max.x());
+	const double cy = 0.5 * static_cast<double>(lb.min.y() + lb.max.y());
+	const double cz = 0.5 * static_cast<double>(lb.min.z() + lb.max.z());
+	st.sx += cx; st.sy += cy; st.sz += cz;
+	st.sx2 += cx * cx; st.sy2 += cy * cy; st.sz2 += cz * cz;
+	st.sum_ext += static_cast<double>((lb.max.x() - lb.min.x()) + (lb.max.y() - lb.min.y()) + (lb.max.z() - lb.min.z()));
+	if (st.count == 0u) {
+		st.minx = lb.min.x(); st.miny = lb.min.y(); st.minz = lb.min.z();
+		st.maxx = lb.max.x(); st.maxy = lb.max.y(); st.maxz = lb.max.z();
 	} else {
-		fill_range(0u, static_cast<uint32_t>(body_count));
+		st.minx = std::min(st.minx, lb.min.x()); st.miny = std::min(st.miny, lb.min.y()); st.minz = std::min(st.minz, lb.min.z());
+		st.maxx = std::max(st.maxx, lb.max.x()); st.maxy = std::max(st.maxy, lb.max.y()); st.maxz = std::max(st.maxz, lb.max.z());
+	}
+	++st.count;
+}
+
+BOIL_FORCE_INLINE void merge_pack_stat(CcdGridBuildParams &dst, bool &have_any, const PackChunkStats &st) noexcept {
+	if (st.count == 0u) return;
+	dst.sx += st.sx; dst.sy += st.sy; dst.sz += st.sz;
+	dst.sx2 += st.sx2; dst.sy2 += st.sy2; dst.sz2 += st.sz2;
+	dst.sum_ext += st.sum_ext;
+	if (!have_any) {
+		dst.minx = st.minx; dst.miny = st.miny; dst.minz = st.minz;
+		dst.maxx = st.maxx; dst.maxy = st.maxy; dst.maxz = st.maxz;
+		have_any = true;
+	} else {
+		dst.minx = std::min(dst.minx, st.minx); dst.miny = std::min(dst.miny, st.miny); dst.minz = std::min(dst.minz, st.minz);
+		dst.maxx = std::max(dst.maxx, st.maxx); dst.maxy = std::max(dst.maxy, st.maxy); dst.maxz = std::max(dst.maxz, st.maxz);
 	}
 }
 
@@ -122,9 +151,6 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 	std::fill(core.scratch_ccd_handled.begin(), core.scratch_ccd_handled.end(), uint8_t{0u});
 	for (const uint32_t slot_a : core.scratch_ccd_slots.span()) core.scratch_ccd_handled[slot_a] = 1u;
 
-	refresh_cached_bounds(core);
-	const auto cached_bounds = core.scratch_bounds.span();
-	const bool have_cached_bounds = (cached_bounds.size() == body_count);
 	const auto lin_vels = core.bodies.linear_velocities(), ang_vels = core.bodies.angular_velocities();
 	const auto shapes = core.bodies.shapes();
 	const auto layers = core.bodies.layers();
@@ -138,20 +164,29 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 	core.scratch_ccd_bvh_bounds.clear();
 	core.scratch_ccd_far_fast.clear();
 	core.scratch_ccd_hot.clear();
+	core.scratch_ccd_vox_ext.clear();
 	matter::SpacePos fast_origin = matter::SpacePos::origin();
 	const bool include_all_active_in_fast = (ccd_count >= 64u && active_slots.size() >= core.bodies.nonstatic_count());
 	bool have_fast_origin = false;
 	double max_slow_disp = 0.0;
 	uint32_t nonstatic_in_fast = 0u;
 
-	const auto pack_fast_entry = [&](uint32_t s, WorldCore::CcdFastEntry &fe, geom::LocalBounds &lb, WorldCore::CcdFastHot &fh) noexcept -> int {
-		const spatial::SpaceBounds b0 = have_cached_bounds ? cached_bounds[s] : compute_body_space_bounds(core, s);
+	// Reuse broadphase cached start-of-step bounds directly (eliminating redundant refresh_cached_bounds pass).
+	const auto pack_fast_entry = [&](
+		uint32_t s, WorldCore::CcdFastEntry &fe, geom::LocalBounds &lb,
+		WorldCore::CcdFastHot &fh, WorldCore::CcdVoxelExt &ve) noexcept -> int {
+		const spatial::SpaceBounds b0 = ccd_get_body_bounds(core, s);
 		const geom::ShapeRecord *rec = core.shapes.find(shapes[s]);
-		const spatial::SpaceBounds sw = ccd_fast_swept_bounds(core, s, b0, rec, dt_sub);
+		const math::SimdDVec3 lv = lin_vels[s], av = ang_vels[s];
+		const spatial::SpaceBounds sw = (!b0.is_valid() || rec == nullptr) ? spatial::SpaceBounds::empty()
+			: ((rec->kind == geom::ShapeKind::Sphere || av.length_sq() == 0.0)
+				? spatial::SpaceBounds{b0.center.translated((lv * dt_sub) * 0.5), b0.half_extents + (lv * dt_sub).abs() * 0.5}
+				: spatial::SweptCcd::compute_swept_bounds(core.bodies.positions()[s], core.bodies.rotations()[s], lv, av, dt_sub, rec->local_bounds));
 		if (!sw.is_valid()) return 0;
-		const math::SimdDVec3 dv = lin_vels[s] * dt_sub;
+		const math::SimdDVec3 dv = lv * dt_sub;
 		const bool unb = ccd_is_rec_unbounded(core, s, rec);
-		fe = WorldCore::CcdFastEntry{s, dv.x(), dv.y(), dv.z(), unb ? 0.0 : ccd_body_bound_radius(*rec), unb, sw};
+		const double r_bound = unb ? 0.0 : ccd_body_bound_radius(*rec);
+		fe = WorldCore::CcdFastEntry{s, dv.x(), dv.y(), dv.z(), r_bound, unb, sw};
 		if (!unb) {
 			if (!have_fast_origin) { fast_origin = sw.center; have_fast_origin = true; }
 			const math::SimdDVec3 rc = sw.center - fast_origin;
@@ -167,8 +202,10 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 						std::abs(dv.x()), std::abs(dv.y()), std::abs(dv.z())}));
 					fh = WorldCore::CcdFastHot{
 						static_cast<float>(sc_rel.x()), static_cast<float>(sc_rel.y()), static_cast<float>(sc_rel.z()),
-						static_cast<float>(dv.x()), static_cast<float>(dv.y()), static_cast<float>(dv.z()),
-						static_cast<float>(fe.bound_r), mc_f, s};
+						ccd_pack_effective_radius(static_cast<float>(r_bound), mc_f),
+						static_cast<float>(dv.x()), static_cast<float>(dv.y()), static_cast<float>(dv.z()), s};
+					const bool has_r = (rec != nullptr && rec->local_bounds.is_valid());
+					ve = ccd_compute_voxel_ext(b0, rec, has_r, av, dv, dt_sub, sc_rel);
 					return 1;
 				}
 			}
@@ -181,16 +218,17 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 			if (disp_len <= 0.0) return;
 			if (disp_len <= 0.25) { if (disp_len > max_slow_disp) max_slow_disp = disp_len; return; }
 		}
-		WorldCore::CcdFastEntry fe{};
-		geom::LocalBounds lb{};
-		WorldCore::CcdFastHot fh{};
-		const int kind = pack_fast_entry(s, fe, lb, fh);
+		WorldCore::CcdFastEntry fe{}; geom::LocalBounds lb{}; WorldCore::CcdFastHot fh{}; WorldCore::CcdVoxelExt ve{};
+		const int kind = pack_fast_entry(s, fe, lb, fh, ve);
 		if (kind == 1 && core.scratch_ccd_local_fast.try_push_back(fe) == ErrorCode::Ok) {
 			if (core.scratch_ccd_bvh_bounds.try_push_back(lb) == ErrorCode::Ok) {
 				if (core.scratch_ccd_hot.try_push_back(fh) == ErrorCode::Ok) {
-					in_fast[s] = 1u;
-					if (mtypes[s] != kStatic) ++nonstatic_in_fast;
-					return;
+					if (core.scratch_ccd_vox_ext.try_push_back(ve) == ErrorCode::Ok) {
+						in_fast[s] = 1u;
+						if (mtypes[s] != kStatic) ++nonstatic_in_fast;
+						return;
+					}
+					core.scratch_ccd_hot.pop_back();
 				}
 				core.scratch_ccd_bvh_bounds.pop_back();
 			}
@@ -202,32 +240,16 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		}
 	};
 
-	double sx = 0.0, sy = 0.0, sz = 0.0, sx2 = 0.0, sy2 = 0.0, sz2 = 0.0, sum_ext = 0.0;
-	float minx = 0.0f, miny = 0.0f, minz = 0.0f, maxx = 0.0f, maxy = 0.0f, maxz = 0.0f;
+	CcdGridBuildParams grid_params{};
 	bool have_stats = false;
-	const auto acc_stat = [&](const geom::LocalBounds &lb, bool first) noexcept {
-		const double cx = 0.5 * static_cast<double>(lb.min.x() + lb.max.x());
-		const double cy = 0.5 * static_cast<double>(lb.min.y() + lb.max.y());
-		const double cz = 0.5 * static_cast<double>(lb.min.z() + lb.max.z());
-		sx += cx; sy += cy; sz += cz;
-		sx2 += cx * cx; sy2 += cy * cy; sz2 += cz * cz;
-		sum_ext += static_cast<double>((lb.max.x() - lb.min.x()) + (lb.max.y() - lb.min.y()) + (lb.max.z() - lb.min.z()));
-		if (first) {
-			minx = lb.min.x(); miny = lb.min.y(); minz = lb.min.z();
-			maxx = lb.max.x(); maxy = lb.max.y(); maxz = lb.max.z();
-		} else {
-			minx = std::min(minx, lb.min.x()); miny = std::min(miny, lb.min.y()); minz = std::min(minz, lb.min.z());
-			maxx = std::max(maxx, lb.max.x()); maxy = std::max(maxy, lb.max.y()); maxz = std::max(maxz, lb.max.z());
-		}
-	};
-
 	const std::size_t ac = active_slots.size();
 	if (include_all_active_in_fast && ac >= 512u &&
 	    core.scratch_ccd_local_fast.try_resize(ac) == ErrorCode::Ok &&
 	    core.scratch_ccd_bvh_bounds.try_resize(ac) == ErrorCode::Ok &&
-	    core.scratch_ccd_hot.try_resize(ac) == ErrorCode::Ok) {
+	    core.scratch_ccd_hot.try_resize(ac) == ErrorCode::Ok &&
+	    core.scratch_ccd_vox_ext.try_resize(ac) == ErrorCode::Ok) {
 		for (const uint32_t s : active_slots) {
-			const spatial::SpaceBounds b0 = have_cached_bounds ? cached_bounds[s] : compute_body_space_bounds(core, s);
+			const spatial::SpaceBounds b0 = ccd_get_body_bounds(core, s);
 			if (b0.is_valid()) { fast_origin = b0.center; have_fast_origin = true; break; }
 		}
 	}
@@ -235,49 +257,90 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		auto local_buf = core.scratch_ccd_local_fast.span();
 		auto bvh_buf = core.scratch_ccd_bvh_bounds.span();
 		auto hot_buf = core.scratch_ccd_hot.span();
-		const auto all_tier = core.step_allow_all_cores ? substrate::JobTier::All : substrate::JobTier::Performance;
-		core.scheduler.parallel_for(static_cast<uint32_t>(ac), 64u, [&](uint32_t begin, uint32_t end) noexcept {
-			for (uint32_t i = begin; i < end; ++i) {
-				const uint32_t s = active_slots[i];
-				if (mtypes[s] == kStatic && lin_vels[s].length() * dt_sub <= 0.25) { local_buf[i].slot = kInvalidIndex; continue; }
-				const int kind = pack_fast_entry(s, local_buf[i], bvh_buf[i], hot_buf[i]);
-				if (kind == 0) local_buf[i].slot = kInvalidIndex;
-				else if (kind == 2) hot_buf[i].slot = kInvalidIndex;
-			}
-		}, all_tier);
-		std::size_t write = 0u;
-		for (std::size_t i = 0u; i < ac; ++i) {
-			const WorldCore::CcdFastEntry fe = local_buf[i];
-			if (fe.slot == kInvalidIndex) {
-				const uint32_t s = active_slots[i];
-				if (mtypes[s] == kStatic) {
-					const double dl = lin_vels[s].length() * dt_sub;
-					if (dl <= 0.25 && dl > max_slow_disp) max_slow_disp = dl;
+		auto vox_buf = core.scratch_ccd_vox_ext.span();
+		const uint32_t ac_u32 = static_cast<uint32_t>(ac);
+		const uint32_t chunk_count = std::clamp<uint32_t>((ac_u32 + 127u) / 128u, 1u, WorldCore::kCcdGridMaxChunks);
+		PackChunkStats chunk_stats[WorldCore::kCcdGridMaxChunks] = {};
+		const substrate::JobTier pack_tier =
+			(core.step_allow_all_cores && core.scheduler.should_use_all_cores(chunk_count, 2u))
+				? substrate::JobTier::All : substrate::JobTier::Performance;
+
+		// Fused parallel pack + per-chunk bounding/variance stats (eliminates serial stats pass and skips copy when all kind==1).
+		core.scheduler.parallel_for(chunk_count, 1u, [&](uint32_t cb, uint32_t ce) noexcept {
+			for (uint32_t ch = cb; ch < ce; ++ch) {
+				const uint32_t begin = static_cast<uint32_t>((static_cast<uint64_t>(ch) * ac_u32) / chunk_count);
+				const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(ch + 1u) * ac_u32) / chunk_count);
+				PackChunkStats st{};
+				for (uint32_t i = begin; i < end; ++i) {
+					const uint32_t s = active_slots[i];
+					if (mtypes[s] == kStatic) {
+						const double dl = lin_vels[s].length() * dt_sub;
+						if (dl <= 0.25) {
+							if (dl > st.max_slow_disp) st.max_slow_disp = dl;
+							local_buf[i].slot = kInvalidIndex;
+							st.all_kind1 = 0u;
+							continue;
+						}
+					}
+					const int kind = pack_fast_entry(s, local_buf[i], bvh_buf[i], hot_buf[i], vox_buf[i]);
+					if (kind == 1) {
+						in_fast[s] = 1u;
+						if (mtypes[s] != kStatic) ++st.nonstatic_count;
+						acc_pack_stat(st, bvh_buf[i]);
+					} else if (kind == 0) {
+						local_buf[i].slot = kInvalidIndex;
+						st.all_kind1 = 0u;
+					} else {
+						hot_buf[i].slot = kInvalidIndex;
+						st.all_kind1 = 0u;
+					}
 				}
-				continue;
+				chunk_stats[ch] = st;
 			}
-			if (hot_buf[i].slot == kInvalidIndex) {
-				if (core.scratch_ccd_far_fast.try_push_back(fe) == ErrorCode::Ok) {
-					in_fast[fe.slot] = 1u;
-					if (mtypes[fe.slot] != kStatic) ++nonstatic_in_fast;
-				}
-				continue;
-			}
-			const geom::LocalBounds lb = bvh_buf[i];
-			if (write != i) { local_buf[write] = fe; bvh_buf[write] = lb; hot_buf[write] = hot_buf[i]; }
-			in_fast[fe.slot] = 1u;
-			if (mtypes[fe.slot] != kStatic) ++nonstatic_in_fast;
-			acc_stat(lb, write == 0u);
-			++write;
+		}, pack_tier);
+
+		bool all_k1 = true;
+		bool any_merged = false;
+		for (uint32_t ch = 0u; ch < chunk_count; ++ch) {
+			const PackChunkStats &st = chunk_stats[ch];
+			max_slow_disp = std::max(max_slow_disp, st.max_slow_disp);
+			nonstatic_in_fast += st.nonstatic_count;
+			if (st.all_kind1 == 0u) all_k1 = false;
+			merge_pack_stat(grid_params, any_merged, st);
 		}
-		(void)core.scratch_ccd_local_fast.try_resize(write);
-		(void)core.scratch_ccd_bvh_bounds.try_resize(write);
-		(void)core.scratch_ccd_hot.try_resize(write);
-		have_stats = (write > 0u);
+		if (!all_k1) {
+			std::size_t write = 0u;
+			for (std::size_t i = 0u; i < ac; ++i) {
+				const WorldCore::CcdFastEntry fe = local_buf[i];
+				if (fe.slot == kInvalidIndex) continue;
+				if (hot_buf[i].slot == kInvalidIndex) {
+					if (core.scratch_ccd_far_fast.try_push_back(fe) == ErrorCode::Ok) {
+						in_fast[fe.slot] = 1u;
+						if (mtypes[fe.slot] != kStatic) ++nonstatic_in_fast;
+					}
+					continue;
+				}
+				if (write != i) {
+					local_buf[write] = fe;
+					bvh_buf[write] = bvh_buf[i];
+					hot_buf[write] = hot_buf[i];
+					vox_buf[write] = vox_buf[i];
+				}
+				++write;
+			}
+			(void)core.scratch_ccd_local_fast.try_resize(write);
+			(void)core.scratch_ccd_bvh_bounds.try_resize(write);
+			(void)core.scratch_ccd_hot.try_resize(write);
+			(void)core.scratch_ccd_vox_ext.try_resize(write);
+			have_stats = (write > 0u) && any_merged;
+		} else {
+			have_stats = any_merged;
+		}
 	} else {
 		core.scratch_ccd_local_fast.clear();
 		core.scratch_ccd_bvh_bounds.clear();
 		core.scratch_ccd_hot.clear();
+		core.scratch_ccd_vox_ext.clear();
 		for (const uint32_t s : active_slots) register_moving(s);
 	}
 	const std::size_t pre_att_local = core.scratch_ccd_bvh_bounds.size();
@@ -289,97 +352,30 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 
 	const auto local_fast = core.scratch_ccd_local_fast.span(), far_fast = core.scratch_ccd_far_fast.span();
 	const auto bvh_bounds = core.scratch_ccd_bvh_bounds.span();
-	const auto hot_fast = core.scratch_ccd_hot.span();
-	core.scratch_ccd_grid_overflow.clear();
-	bool use_fast_grid = false;
-	float gmin_x = 0.0f, gmin_y = 0.0f, gmin_z = 0.0f, gmax_x = 0.0f, gmax_y = 0.0f, gmax_z = 0.0f, inv_cell = 0.0f;
-	int gx = 0, gy = 0, gz = 0;
-	uint32_t gxy = 0u;
-	if (local_fast.size() >= 128u) {
-		const double inv_n = 1.0 / static_cast<double>(bvh_bounds.size());
-		if (!have_stats) {
-			sx = sy = sz = sx2 = sy2 = sz2 = sum_ext = 0.0;
-			for (std::size_t i = 0u; i < bvh_bounds.size(); ++i) acc_stat(bvh_bounds[i], i == 0u);
-		}
-		// Clamp grid domain to 3-sigma core so far-flying outliers never blow up cell size for the cluster.
-		const double mx = sx * inv_n, my = sy * inv_n, mz = sz * inv_n;
-		const float avg_he = std::max(0.25f, static_cast<float>(sum_ext / (6.0 * static_cast<double>(bvh_bounds.size()))));
-		const float rx = std::max(avg_he * 4.0f, static_cast<float>(3.0 * std::sqrt(std::max(0.0, sx2 * inv_n - mx * mx))) + avg_he * 2.0f);
-		const float ry = std::max(avg_he * 4.0f, static_cast<float>(3.0 * std::sqrt(std::max(0.0, sy2 * inv_n - my * my))) + avg_he * 2.0f);
-		const float rz = std::max(avg_he * 4.0f, static_cast<float>(3.0 * std::sqrt(std::max(0.0, sz2 * inv_n - mz * mz))) + avg_he * 2.0f);
-		minx = std::max(minx, static_cast<float>(mx) - rx); maxx = std::min(maxx, static_cast<float>(mx) + rx);
-		miny = std::max(miny, static_cast<float>(my) - ry); maxy = std::min(maxy, static_cast<float>(my) + ry);
-		minz = std::max(minz, static_cast<float>(mz) - rz); maxz = std::min(maxz, static_cast<float>(mz) + rz);
-		const float span_x = maxx - minx, span_y = maxy - miny, span_z = maxz - minz, span_max = std::max({span_x, span_y, span_z});
-		if (std::isfinite(span_max) && span_max > 1.0e-3f && span_max <= 2.0e6f) {
-			const float cell = std::max(span_max / 24.0f, std::max(avg_he * 2.0f, 0.25f));
-			inv_cell = 1.0f / cell;
-			gmin_x = minx; gmin_y = miny; gmin_z = minz;
-			gmax_x = maxx; gmax_y = maxy; gmax_z = maxz;
-			gx = std::clamp(static_cast<int>(std::ceil(span_x * inv_cell)), 1, 24);
-			gy = std::clamp(static_cast<int>(std::ceil(span_y * inv_cell)), 1, 24);
-			gz = std::clamp(static_cast<int>(std::ceil(span_z * inv_cell)), 1, 24);
-			gxy = static_cast<uint32_t>(gx * gy);
-			const uint32_t total_cells = gxy * static_cast<uint32_t>(gz);
-			if (total_cells <= 13824u &&
-			    core.scratch_ccd_grid_counts.try_resize(total_cells, 0u) == ErrorCode::Ok &&
-			    core.scratch_ccd_grid_offsets.try_resize(total_cells + 1u, 0u) == ErrorCode::Ok) {
-				auto g_cnt = core.scratch_ccd_grid_counts.span();
-				auto g_off = core.scratch_ccd_grid_offsets.span();
-				std::fill(g_cnt.begin(), g_cnt.end(), 0u);
-				bool ok = true;
-				auto for_each_lb_cell = [&](const geom::LocalBounds &lb, auto &&fn) noexcept {
-					if (lb.min.x() < gmin_x || lb.max.x() > gmax_x || lb.min.y() < gmin_y || lb.max.y() > gmax_y || lb.min.z() < gmin_z || lb.max.z() > gmax_z) return false;
-					const int x0 = ccd_grid_cidx(lb.min.x(), gmin_x, inv_cell, gx), x1 = ccd_grid_cidx(lb.max.x(), gmin_x, inv_cell, gx);
-					const int y0 = ccd_grid_cidx(lb.min.y(), gmin_y, inv_cell, gy), y1 = ccd_grid_cidx(lb.max.y(), gmin_y, inv_cell, gy);
-					const int z0 = ccd_grid_cidx(lb.min.z(), gmin_z, inv_cell, gz), z1 = ccd_grid_cidx(lb.max.z(), gmin_z, inv_cell, gz);
-					if ((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64) return false;
-					for (int z = z0; z <= z1; ++z) for (int y = y0; y <= y1; ++y) {
-						const uint32_t row = static_cast<uint32_t>(z) * gxy + static_cast<uint32_t>(y * gx);
-						for (int x = x0; x <= x1; ++x) fn(row + static_cast<uint32_t>(x));
-					}
-					return true;
-				};
-				for (uint32_t fi = 0u; fi < static_cast<uint32_t>(bvh_bounds.size()); ++fi) {
-					if (!for_each_lb_cell(bvh_bounds[fi], [&](uint32_t c) noexcept { ++g_cnt[c]; }) &&
-					    core.scratch_ccd_grid_overflow.try_push_back(fi) != ErrorCode::Ok) { ok = false; break; }
-				}
-				uint64_t total_refs = 0ull;
-				g_off[0] = 0u;
-				for (uint32_t c = 0u; ok && c < total_cells; ++c) {
-					const uint32_t cnt = g_cnt[c];
-					g_cnt[c] = static_cast<uint32_t>(total_refs);
-					total_refs += cnt;
-					g_off[c + 1u] = static_cast<uint32_t>(total_refs);
-				}
-				if (ok && total_refs <= 262144ull && core.scratch_ccd_grid_items.try_resize(static_cast<std::size_t>(total_refs)) == ErrorCode::Ok) {
-					auto g_items = core.scratch_ccd_grid_items.span();
-					for (uint32_t fi = 0u; fi < static_cast<uint32_t>(bvh_bounds.size()); ++fi) {
-						(void)for_each_lb_cell(bvh_bounds[fi], [&](uint32_t c) noexcept { g_items[g_cnt[c]++] = fi; });
-					}
-					use_fast_grid = true;
-				}
-			}
-		}
+	if (!have_stats && bvh_bounds.size() >= 128u) {
+		PackChunkStats st{};
+		for (const geom::LocalBounds &lb : bvh_bounds) acc_pack_stat(st, lb);
+		bool any_merged = false;
+		grid_params = CcdGridBuildParams{};
+		merge_pack_stat(grid_params, any_merged, st);
 	}
 
+	const bool all_nonstatic_in_fast = (nonstatic_in_fast == core.broadphase.dynamic_body_count() && nonstatic_in_fast == core.bodies.nonstatic_count());
+	FastGridView fast_grid_view{};
+	fast_grid_view.origin = fast_origin;
+	fast_grid_view.all_nonstatic = all_nonstatic_in_fast;
+	const bool use_fast_grid = (bvh_bounds.size() >= 128u) && build_ccd_fast_grid(core, grid_params, fast_grid_view);
 	const bool have_fast_bvh = !use_fast_grid && (local_fast.size() >= 16u) &&
 	                           core.scratch_ccd_bvh.build_fast_dynamic(bvh_bounds, core.scratch_ccd_bvh_scratch).ok();
-	const auto g_offsets = core.scratch_ccd_grid_offsets.span();
-	const auto g_items = core.scratch_ccd_grid_items.span();
-	const auto g_overflow = core.scratch_ccd_grid_overflow.span();
-	const bool all_nonstatic_in_fast = (nonstatic_in_fast == core.broadphase.dynamic_body_count() && nonstatic_in_fast == core.bodies.nonstatic_count());
-	const FastGridView fast_grid_view{
-		fast_origin, gmin_x, gmin_y, gmin_z, gmax_x, gmax_y, gmax_z, inv_cell,
-		gx, gy, gz, gxy, g_offsets, g_items, g_overflow, local_fast, far_fast, bvh_bounds, hot_fast, in_fast, all_nonstatic_in_fast};
 	const FastGridView *fg_ptr = (all_nonstatic_in_fast && use_fast_grid) ? &fast_grid_view : nullptr;
 
 	// Pass 0: parallel earliest-TOI sweep per fast body against start-of-step positions.
 	auto sweep_range = [&](uint32_t begin, uint32_t end) noexcept {
+		thread_local CcdVisitedBitset tl_sweep_seen;
 		for (uint32_t idx = begin; idx < end; ++idx) {
 			const uint32_t slot_a = core.scratch_ccd_slots[idx];
 			spatial::CcdHit best{};
-			const spatial::SpaceBounds bounds_a = have_cached_bounds ? cached_bounds[slot_a] : compute_body_space_bounds(core, slot_a);
+			const spatial::SpaceBounds bounds_a = ccd_get_body_bounds(core, slot_a);
 			if (!bounds_a.is_valid()) { core.scratch_ccd_hits[idx] = best; continue; }
 			const bool a_kin = (mtypes[slot_a] == kKinematic), bp_dyn = !all_nonstatic_in_fast;
 			const math::SimdDVec3 disp = lin_vels[slot_a] * dt_sub;
@@ -390,15 +386,15 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 			const double r_a = has_ra ? ccd_body_bound_radius(*rec_a) : 0.0;
 			double best_t = 1.0, query_max_t = 1.0, best_toi_f64 = 1.0;
 
-			auto test_candidate = [&](uint32_t slot_b, double &io_max_t, bool sphere_ok) noexcept {
+			auto test_candidate = [&](uint32_t slot_b, double &io_max_t, const spatial::SpaceBounds *pre_bounds_b) noexcept {
 				if (slot_b == slot_a || slot_b >= body_count || (a_kin && mtypes[slot_b] != kDynamic)) return;
 				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
 				const math::SimdDVec3 vb = lin_vels[slot_b];
 				const geom::ShapeRecord *rec_b = core.shapes.find(shapes[slot_b]);
 				if (!ccd_pair_needs_rel_vel(core, slot_b, rec_a, rec_b, lin_vels[slot_a], vb, dt_sub)) return;
-				const spatial::SpaceBounds bounds_b = have_cached_bounds ? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
-				if (!sphere_ok && has_ra && rec_b != nullptr && rec_b->local_bounds.is_valid() && bounds_b.is_valid() && !ccd_is_rec_unbounded(core, slot_b, rec_b)) {
+				const spatial::SpaceBounds bounds_b = (pre_bounds_b != nullptr) ? *pre_bounds_b : ccd_get_body_bounds(core, slot_b);
+				if (pre_bounds_b == nullptr && has_ra && rec_b != nullptr && rec_b->local_bounds.is_valid() && bounds_b.is_valid() && !ccd_is_rec_unbounded(core, slot_b, rec_b)) {
 					const math::SimdDVec3 dp = bounds_a.center - bounds_b.center, dv = (lin_vels[slot_a] - vb) * dt_sub;
 					const double vv = dv.length_sq(), t_star = (vv > 1.0e-18) ? std::clamp(-math::SimdDVec3::dot(dp, dv) / vv, 0.0, best_t) : 0.0;
 					const double r_sum = r_a + ccd_body_bound_radius(*rec_b) + 0.05;
@@ -419,7 +415,7 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				core.broadphase.query_swept_aabb(bp_start, disp, filter, query_max_t,
 					[&](uint32_t slot_b, double &io_max_t) noexcept {
 						if (slot_b < body_count && in_fast[slot_b] != 0u) return;
-						test_candidate(slot_b, io_max_t, false);
+						test_candidate(slot_b, io_max_t, nullptr);
 					});
 			}
 			if (!local_fast.empty() || !far_fast.empty()) {
@@ -428,15 +424,19 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 					const double da_x = disp.x(), da_y = disp.y(), da_z = disp.z();
 					auto test_fast = [&](const WorldCore::CcdFastEntry &fe) noexcept {
 						if (fe.slot == slot_a || (!fe.unbounded && !swept_a.overlaps(fe.swept))) return;
-						if (has_ra && !fe.unbounded && have_cached_bounds) {
-							const math::SimdDVec3 dp = bounds_a.center - cached_bounds[fe.slot].center;
+						const spatial::SpaceBounds *pre_bb = nullptr;
+						spatial::SpaceBounds bb_val{};
+						if (has_ra && !fe.unbounded) {
+							bb_val = ccd_get_body_bounds(core, fe.slot);
+							const math::SimdDVec3 dp = bounds_a.center - bb_val.center;
 							const double px = dp.x(), py = dp.y(), pz = dp.z();
 							const double vx = da_x - fe.d_x, vy = da_y - fe.d_y, vz = da_z - fe.d_z, vv = vx * vx + vy * vy + vz * vz;
 							const double t_star = (vv > 1.0e-18) ? std::clamp(-(px * vx + py * vy + pz * vz) / vv, 0.0, best_t) : 0.0;
 							const double cx = px + vx * t_star, cy = py + vy * t_star, cz = pz + vz * t_star, r_sum = r_a + fe.bound_r + 0.05;
 							if (cx * cx + cy * cy + cz * cz > r_sum * r_sum) return;
+							pre_bb = &bb_val;
 						}
-						test_candidate(fe.slot, query_max_t, has_ra && !fe.unbounded && have_cached_bounds);
+						test_candidate(fe.slot, query_max_t, pre_bb);
 					};
 					if (!local_fast.empty()) {
 						const math::SimdDVec3 rc = swept_a.center - fast_origin;
@@ -446,9 +446,8 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 							const math::SimdDVec3 s_rc = bounds_a.center - fast_origin;
 							const math::SimdDVec3 ext = ccd_compute_fast_query_ext(bounds_a, rec_a, has_ra, ang_vels[slot_a], disp, dt_sub, s_rc);
 							if (use_fast_grid) {
-								ccd_query_fast_grid(fast_grid_view, slot_a, s_rc, disp, ext, has_ra, r_a, best_t, 0.0f, 1.0f, [&](uint32_t fi) noexcept {
-									test_fast(local_fast[fi]);
-								});
+								ccd_query_fast_grid_with_bitset(fast_grid_view, slot_a, s_rc, disp, ext, has_ra, r_a, best_t, 0.0f, 1.0f,
+									tl_sweep_seen, nullptr, [&](uint32_t fi) noexcept { test_fast(local_fast[fi]); });
 							} else {
 								float local_max_t = static_cast<float>(best_t * (1.0 + 1.0e-5) + 1.0e-5);
 								core.scratch_ccd_bvh.query_swept_aabb((s_rc - ext).to_vec3f(), (s_rc + ext).to_vec3f(), disp.to_vec3f(), local_max_t,
@@ -480,8 +479,8 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 
 	CcdWaveContext wave_ctx{
 		core, dt_sub, ccd_count, fg_ptr, fast_grid_view, use_fast_grid, have_fast_bvh,
-		all_nonstatic_in_fast, have_cached_bounds, fast_origin, max_slow_disp,
-		cached_bounds, core.scratch_ccd_handled.span(), in_fast};
+		all_nonstatic_in_fast, fast_origin, max_slow_disp,
+		core.scratch_ccd_handled.span(), in_fast};
 	resolve_ccd_waves(wave_ctx);
 }
 
