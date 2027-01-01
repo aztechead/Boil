@@ -282,13 +282,14 @@ struct alignas(BOIL_SIMD_ALIGN) DQuat {
 		return DQuat(vmulq_n_f64(u.lo, s), vsetq_lane_f64(c, vmulq_n_f64(u.hi, s), 1));
 	}
 
-	/// Exponential map `exp(0.5 * rot_vec)` with high-precision Taylor expansion for tiny angles.
+	/// Exponential map `exp(0.5 * rot_vec)` with full-FP64 Horner polynomial for `|theta| <= 0.25 rad`.
 	[[nodiscard]] BOIL_FORCE_INLINE static DQuat from_rotation_vector(const SimdDVec3 &rot_vec) noexcept {
 		const double theta_sq = rot_vec.length_sq();
-		if (theta_sq < 1e-16) {
-			const double c = 1.0 - theta_sq * (1.0 / 8.0) + (theta_sq * theta_sq) * (1.0 / 384.0);
-			const double k = 0.5 - theta_sq * (1.0 / 48.0);
-			return DQuat(vmulq_n_f64(rot_vec.lo, k), vsetq_lane_f64(c, vmulq_n_f64(rot_vec.hi, k), 1)).normalized();
+		if (theta_sq <= 0.0625) {
+			const double u2 = 0.25 * theta_sq;
+			const double c = 1.0 + u2 * (-0.5 + u2 * ((1.0 / 24.0) + u2 * ((-1.0 / 720.0) + u2 * (1.0 / 40320.0))));
+			const double k = 0.5 * (1.0 + u2 * ((-1.0 / 6.0) + u2 * ((1.0 / 120.0) + u2 * ((-1.0 / 5040.0) + u2 * (1.0 / 362880.0)))));
+			return DQuat(vmulq_n_f64(rot_vec.lo, k), vsetq_lane_f64(c, vmulq_n_f64(rot_vec.hi, k), 1));
 		}
 		const double theta = std::sqrt(theta_sq);
 		const double half = 0.5 * theta;

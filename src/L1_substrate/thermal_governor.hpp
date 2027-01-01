@@ -55,6 +55,7 @@ struct AdaptiveBudget {
 	bool allow_gpu_offload = true;
 	bool allow_sme2 = true;
 	bool prefer_ecores_for_light_work = true;
+	bool allow_all_core_fanout = false;
 	ThermalLevel thermal_level = ThermalLevel::Nominal;
 	PowerMode power_mode = PowerMode::Balanced;
 	bool low_power_mode = false;
@@ -93,6 +94,13 @@ struct AdaptiveBudget {
 		low_power_mode ||
 		(thermal == ThermalLevel::Serious) ||
 		(thermal == ThermalLevel::Critical);
+
+	// Dual-pool fanout across Performance + Efficiency cores is allowed only in Performance mode
+	// when thermals are Nominal/Fair and Low Power Mode is disabled.
+	budget.allow_all_core_fanout =
+		(mode == PowerMode::Performance) &&
+		!low_power_mode &&
+		(thermal == ThermalLevel::Nominal || thermal == ThermalLevel::Fair);
 
 	// Velocity & position solver iteration budgets.
 	// Keep rigid-body solver iterations deterministic across live thermal states in

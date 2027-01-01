@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <tuple>
+#include <utility>
 
 namespace boil::matter {
 
@@ -112,6 +114,9 @@ struct WeldBodyResult {
 class BodyStore {
 public:
 	BodyStore() noexcept = default;
+	BodyStore(BodyStore &&other) noexcept;
+	BodyStore &operator=(BodyStore &&other) noexcept;
+	~BodyStore() noexcept = default;
 
 	[[nodiscard]] ErrorCode reserve(std::size_t new_capacity) noexcept;
 
@@ -139,6 +144,7 @@ public:
 	[[nodiscard]] bool is_active(BodyHandle handle) const noexcept;
 	[[nodiscard]] std::span<const uint32_t> active_slots() const noexcept { return m_active_slots.span(); }
 	[[nodiscard]] std::size_t active_count() const noexcept { return m_active_slots.size(); }
+	[[nodiscard]] uint32_t nonstatic_count() const noexcept { return m_nonstatic_count; }
 
 	/// Accumulates world-space force (N) on a Dynamic body, respecting locked translation DOFs (DYN-16).
 	bool apply_force(BodyHandle handle, math::SimdDVec3 force, bool wake = true) noexcept;
@@ -364,55 +370,24 @@ private:
 		return (next == 0u) ? 1u : next;
 	}
 
+	auto dense_columns() noexcept {
+		return std::tie(
+			m_pos, m_rot, m_lin_vel, m_ang_vel, m_force, m_torque,
+			m_inv_mass, m_inv_inertia_diag, m_inertia_rot, m_linear_damping, m_angular_damping,
+			m_motion_type, m_motion_quality, m_dof_mask, m_active, m_can_sleep, m_is_sensor,
+			m_world_bounds, m_shape, m_frame, m_material, m_layer, m_mask,
+			m_collision_group, m_collision_subgroup, m_solid_id, m_part_tag,
+			m_internal_ang_mom, m_proper_time, m_surface_temp_k, m_dynamic_pressure_pa,
+			m_heat_dose_j_m2, m_thermal_enabled, m_nose_radius_m, m_ablation_temp_k,
+			m_heat_of_ablation, m_thermal_area_m2, m_specific_heat_j_kg_k, m_emissivity,
+			m_min_dry_mass_kg, m_total_ablated_kg, m_solver_overrides,
+			m_user_data, m_sleep_timer, m_island_id,
+			m_dense_to_sparse, m_active_index_in_list);
+	}
+
 	template <typename Fn>
 	void for_each_dense_column(Fn &&fn) noexcept {
-		fn(m_pos);
-		fn(m_rot);
-		fn(m_lin_vel);
-		fn(m_ang_vel);
-		fn(m_force);
-		fn(m_torque);
-		fn(m_inv_mass);
-		fn(m_inv_inertia_diag);
-		fn(m_inertia_rot);
-		fn(m_linear_damping);
-		fn(m_angular_damping);
-		fn(m_motion_type);
-		fn(m_motion_quality);
-		fn(m_dof_mask);
-		fn(m_active);
-		fn(m_can_sleep);
-		fn(m_is_sensor);
-		fn(m_world_bounds);
-		fn(m_shape);
-		fn(m_frame);
-		fn(m_material);
-		fn(m_layer);
-		fn(m_mask);
-		fn(m_collision_group);
-		fn(m_collision_subgroup);
-		fn(m_solid_id);
-		fn(m_part_tag);
-		fn(m_internal_ang_mom);
-		fn(m_proper_time);
-		fn(m_surface_temp_k);
-		fn(m_dynamic_pressure_pa);
-		fn(m_heat_dose_j_m2);
-		fn(m_thermal_enabled);
-		fn(m_nose_radius_m);
-		fn(m_ablation_temp_k);
-		fn(m_heat_of_ablation);
-		fn(m_thermal_area_m2);
-		fn(m_specific_heat_j_kg_k);
-		fn(m_emissivity);
-		fn(m_min_dry_mass_kg);
-		fn(m_total_ablated_kg);
-		fn(m_solver_overrides);
-		fn(m_user_data);
-		fn(m_sleep_timer);
-		fn(m_island_id);
-		fn(m_dense_to_sparse);
-		fn(m_active_index_in_list);
+		std::apply([&](auto &...cols) noexcept { (fn(cols), ...); }, dense_columns());
 	}
 
 	[[nodiscard]] ErrorCode ensure_capacity(std::size_t needed) noexcept;
@@ -475,6 +450,7 @@ private:
 	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_active_slots;
 	core::AlignedBuffer<SparseSlot, BOIL_CACHE_LINE_SIZE> m_sparse_slots;
 	uint32_t m_free_head = kInvalidIndex;
+	uint32_t m_nonstatic_count = 0u;
 };
 
 } // namespace boil::matter

@@ -10,6 +10,7 @@
 #include <boil/platform.hpp>
 #include <boil/result.hpp>
 
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -120,6 +121,8 @@ public:
 		const math::SimdVec4 q_max_y = math::SimdVec4::splat(box.max.y());
 		const math::SimdVec4 q_max_z = math::SimdVec4::splat(box.max.z());
 		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+		static constexpr uint32_t kLaneBits[4] = {1u, 2u, 4u, 8u};
+		const uint32x4_t lane_bits = vld1q_u32(kLaneBits);
 
 		uint32_t stack[kMaxTraversalStack];
 		uint32_t sp = 0u;
@@ -142,13 +145,10 @@ public:
 				bmin_z.cmp_le(q_max_z) & bmax_z.cmp_ge(q_min_z) &
 				~ch_vec.cmp_eq(k_invalid);
 
-			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
-			const uint32_t hit_count = math::SimdUVec4::sort4_true(hit, lane_ids);
-			alignas(16) uint32_t sorted_lanes[4];
-			lane_ids.store4(sorted_lanes);
-
-			for (uint32_t i = 0u; i < hit_count; ++i) {
-				const uint32_t lane = sorted_lanes[i];
+			uint32_t hit_mask = vaddvq_u32(vandq_u32(hit.v, lane_bits));
+			while (hit_mask != 0u) {
+				const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hit_mask));
+				hit_mask &= (hit_mask - 1u);
 				const uint32_t child = node.children[lane];
 				const uint32_t count = node.counts[lane];
 				if (count > 0u) {
@@ -183,6 +183,8 @@ public:
 		const math::SimdVec4 zero = math::SimdVec4::zero();
 		const math::SimdVec4 r_sq = math::SimdVec4::splat(radius * radius);
 		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
+		static constexpr uint32_t kLaneBits[4] = {1u, 2u, 4u, 8u};
+		const uint32x4_t lane_bits = vld1q_u32(kLaneBits);
 
 		uint32_t stack[kMaxTraversalStack];
 		uint32_t sp = 0u;
@@ -207,13 +209,10 @@ public:
 				bmin_x.cmp_le(bmax_x) & bmin_y.cmp_le(bmax_y) & bmin_z.cmp_le(bmax_z) &
 				dist_sq.cmp_le(r_sq) & ~ch_vec.cmp_eq(k_invalid);
 
-			math::SimdUVec4 lane_ids(0u, 1u, 2u, 3u);
-			const uint32_t hit_count = math::SimdUVec4::sort4_true(hit, lane_ids);
-			alignas(16) uint32_t sorted_lanes[4];
-			lane_ids.store4(sorted_lanes);
-
-			for (uint32_t i = 0u; i < hit_count; ++i) {
-				const uint32_t lane = sorted_lanes[i];
+			uint32_t hit_mask = vaddvq_u32(vandq_u32(hit.v, lane_bits));
+			while (hit_mask != 0u) {
+				const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hit_mask));
+				hit_mask &= (hit_mask - 1u);
 				const uint32_t child = node.children[lane];
 				const uint32_t count = node.counts[lane];
 				if (count > 0u) {

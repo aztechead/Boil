@@ -132,8 +132,10 @@ TEST_SUITE("L4_CcdAndQueries") {
 		const SpaceBounds rb = SweptCcd::compute_swept_bounds(
 			rod_pos, DQuat::identity(), rod_vel, rod_omega, dt, rod_lb);
 		const double r_max = std::sqrt(4.0 + 0.01 + 0.01);
-		// Start/end both lie along X after 180 deg turn, so Y extent comes purely from arc inflation.
-		CHECK(rb.half_extents.y() >= doctest::Approx(0.1 + r_max * omega * dt).epsilon(1e-6));
+		// Start/end both lie along X after 180 deg turn, so Y extent comes purely from arc inflation,
+		// bounded tightly by the body's rotating bounding sphere radius r_max (never unphysical r_max * omega * dt bloat).
+		CHECK(rb.half_extents.y() >= doctest::Approx(r_max).epsilon(1e-6));
+		CHECK(rb.half_extents.y() <= doctest::Approx(r_max * 1.05).epsilon(1e-6));
 		for (int i = 0; i <= 10; ++i) {
 			const double t = static_cast<double>(i) * 0.1;
 			const SpacePos pt = rod_pos.translated(rod_vel * t);

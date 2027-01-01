@@ -141,6 +141,7 @@ struct WorldCore {
 	PowerProfile power_profile = PowerProfile::Balanced;
 	bool enable_metal_gpu = true;
 	bool gpu_render_active = false;
+	bool step_allow_all_cores = false;
 	bool enable_relativity = false;
 	double speed_of_light = units::kSpeedOfLight;
 
@@ -197,6 +198,45 @@ struct WorldCore {
 	core::AlignedBuffer<spatial::CcdHit> scratch_ccd_hits;
 	core::AlignedBuffer<math::SimdDVec3> scratch_ccd_swept_vels;
 	core::AlignedBuffer<matter::ImpactEvent> scratch_ccd_impacts;
+	struct CcdFastEntry {
+		uint32_t slot = kInvalidIndex;
+		double d_x = 0.0, d_y = 0.0, d_z = 0.0;
+		double bound_r = 0.0;
+		bool unbounded = false;
+		spatial::SpaceBounds swept = spatial::SpaceBounds::empty();
+	};
+	struct CcdFastHot {
+		float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+		float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+		float r = 0.0f, mc = 0.0f;
+		uint32_t slot = kInvalidIndex;
+	};
+	geom::Bvh4Tree scratch_ccd_bvh;
+	geom::Bvh4BuildScratch scratch_ccd_bvh_scratch;
+	core::AlignedBuffer<geom::LocalBounds> scratch_ccd_bvh_bounds;
+	core::AlignedBuffer<CcdFastEntry> scratch_ccd_local_fast;
+	core::AlignedBuffer<CcdFastEntry> scratch_ccd_far_fast;
+	core::AlignedBuffer<CcdFastHot> scratch_ccd_hot;
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_counts;
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_offsets;
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_items;
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_overflow;
+	core::AlignedBuffer<double> scratch_ccd_hit_tois;
+	core::AlignedBuffer<uint32_t> scratch_ccd_hit_order;
+	core::AlignedBuffer<uint8_t> scratch_ccd_in_fast;
+	struct CcdMovedEntry {
+		uint32_t slot = kInvalidIndex;
+		float cx = 0.0f, cy = 0.0f, cz = 0.0f, dx = 0.0f, dy = 0.0f, dz = 0.0f, r = 0.0f, mc = 0.0f;
+		bool has_hot = false;
+		geom::LocalBounds lb = geom::LocalBounds::empty();
+		spatial::SpaceBounds swept = spatial::SpaceBounds::empty();
+	};
+	struct CcdMovedNode { uint32_t entry = 0u, next = kInvalidIndex; };
+	core::AlignedBuffer<CcdMovedEntry> scratch_ccd_moved;
+	core::AlignedBuffer<uint32_t> scratch_ccd_moved_head;
+	core::AlignedBuffer<CcdMovedNode> scratch_ccd_moved_nodes;
+	core::AlignedBuffer<uint32_t> scratch_ccd_moved_overflow;
+	core::AlignedBuffer<uint32_t> scratch_rot_saved_slots;
 	core::AlignedBuffer<matter::FluidWrench, 16> scratch_wrenches;
 	core::AlignedBuffer<matter::DirtyTerrainRegion> scratch_dirty_terrain;
 	core::AlignedBuffer<ConstraintHandle> scratch_broken_joints;

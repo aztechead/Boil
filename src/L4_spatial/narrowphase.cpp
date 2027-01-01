@@ -25,7 +25,7 @@ void collide_convex_vs_nonconvex(
 	const geom::ShapeStore &shapes, const matter::MaterialTable &materials, const NarrowphaseConfig &cfg,
 	core::AlignedBuffer<ContactManifold> &out, const geom::ShapeRecord &rec_a, const math::SimdMat44 &tf_a_mat,
 	bool tf_a_is_rigid, const geom::ConvexPrimitive &baked_a, const math::SimdMat44 &baked_tf_a, bool has_baked_a,
-	const geom::LocalBounds &bounds_a, SubShapeId sub_a, const geom::ShapeRecord &rec_b, const math::SimdMat44 &tf_b_mat,
+	const geom::LocalBounds &bounds_a, SubShapeId sub_a, const geom::ShapeRecord &rec_b, const math::SimdMat44 &tf_b_mat, bool tf_b_is_rigid,
 	const math::SimdMat44 &tf_b_inv_mat, const math::SimdMat44 &tf_b_normal_mat,
 	const geom::CompoundLayout *const *b_layouts, const uint32_t *b_children, uint32_t b_depth) noexcept;
 
@@ -551,7 +551,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 			*ctx.shapes, *ctx.materials, *ctx.cfg, *ctx.out,
 			*a.record, a.tf.mat, a.tf.is_rigid, a.baked_prim, a.baked_tf, a.has_baked_prim,
 			a.world_bounds, a.path.encode(),
-			*b.record, b.tf.mat, b.tf.inv_mat(), b.tf.normal_mat(),
+			*b.record, b.tf.mat, b.tf.is_rigid, b.tf.inv_mat(), b.tf.normal_mat(),
 			b.path.layouts, b.path.children, b.path.depth);
 	} else if (is_non_convex_kind(ka) && is_convex_kind(kb) && kb != ShapeKind::Plane) {
 		const std::size_t start = ctx.out->size();
@@ -619,10 +619,14 @@ void sort_manifolds_canonical(core::AlignedBuffer<ContactManifold> &out) noexcep
 			std::sort(data, data + n, manifold_less);
 			return;
 		}
-		if (i - run_start > 1u) std::sort(data + run_start, data + i, manifold_less);
+		const std::size_t run_len = i - run_start;
+		if (run_len == 2u) { if (manifold_less(data[run_start + 1u], data[run_start])) std::swap(data[run_start], data[run_start + 1u]); }
+		else if (run_len > 2u) std::sort(data + run_start, data + i, manifold_less);
 		run_start = i;
 	}
-	if (n - run_start > 1u) std::sort(data + run_start, data + n, manifold_less);
+	const std::size_t tail = n - run_start;
+	if (tail == 2u) { if (manifold_less(data[run_start + 1u], data[run_start])) std::swap(data[run_start], data[run_start + 1u]); }
+	else if (tail > 2u) std::sort(data + run_start, data + n, manifold_less);
 }
 
 } // namespace
@@ -723,7 +727,8 @@ void Narrowphase::collide_pair(
 	const SimdMat44 root_b = SimdMat44::from_rotation_translation(q_b.to_quat_f32(), rel_b.to_vec3f());
 	const LocalBounds bounds_a = compute_world_bounds(rec_a->local_bounds, root_a);
 	const LocalBounds bounds_b = compute_world_bounds(rec_b->local_bounds, root_b);
-	const bool unb_a = is_unbounded_shape(shapes, sh_a), unb_b = is_unbounded_shape(shapes, sh_b);
+	const bool unb_a = is_composite_kind(rec_a->kind) ? is_unbounded_shape(shapes, sh_a) : is_unbounded_kind(rec_a->kind);
+	const bool unb_b = is_composite_kind(rec_b->kind) ? is_unbounded_shape(shapes, sh_b) : is_unbounded_kind(rec_b->kind);
 	const bool sph_pair = (rec_a->kind == ShapeKind::SphericalTerrain || rec_b->kind == ShapeKind::SphericalTerrain);
 	if (!sph_pair && !unb_a && !unb_b && (!bounds_a.is_valid() || !bounds_b.is_valid() || !pad_bounds(bounds_a, m_config.contact_slop).overlaps(bounds_b))) return;
 
@@ -749,7 +754,7 @@ void Narrowphase::collide_pair(
 void Narrowphase::collide_pairs(
 	std::span<const BroadPhasePair> pairs, const matter::BodyStore &bodies, const ShapeStore &shapes,
 	const matter::MaterialTable &materials, core::AlignedBuffer<ContactManifold> &out_manifolds,
-	substrate::JobScheduler *scheduler, NarrowphaseScratch &scratch) const noexcept {
+	substrate::JobScheduler *scheduler, NarrowphaseScratch &scratch, substrate::JobTier tier) const noexcept {
 	out_manifolds.clear();
 	if (pairs.empty()) return;
 	const uint32_t grain = std::max(1u, m_config.parallel_grain_size);
@@ -764,9 +769,10 @@ void Narrowphase::collide_pairs(
 					const uint32_t p0 = c * grain, p1 = std::min(p0 + grain, pair_count);
 					for (uint32_t pi = p0; pi < p1; ++pi) collide_pair(pairs[pi], bodies, shapes, materials, cm);
 				}
-			});
+			}, tier);
 			std::size_t total = 0u;
 			for (uint32_t c = 0u; c < num_chunks; ++c) total += scratch.chunks[c].manifolds.size();
+			if (total == 0u) return;
 			(void)out_manifolds.try_reserve(total);
 			for (uint32_t c = 0u; c < num_chunks; ++c) {
 				for (const ContactManifold &m : scratch.chunks[c].manifolds) (void)out_manifolds.try_push_back(m);

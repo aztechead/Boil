@@ -179,6 +179,25 @@ Result<void> validate_mass_properties(
 	return Result<void>::success();
 }
 
+BodyStore::BodyStore(BodyStore &&other) noexcept {
+	*this = std::move(other);
+}
+
+BodyStore &BodyStore::operator=(BodyStore &&other) noexcept {
+	if (this != &other) {
+		auto dst = dense_columns();
+		auto src = other.dense_columns();
+		[&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+			((std::get<Is>(dst) = std::move(std::get<Is>(src))), ...);
+		}(std::make_index_sequence<std::tuple_size_v<decltype(dst)>>{});
+		m_active_slots = std::move(other.m_active_slots);
+		m_sparse_slots = std::move(other.m_sparse_slots);
+		m_free_head = std::exchange(other.m_free_head, kInvalidIndex);
+		m_nonstatic_count = std::exchange(other.m_nonstatic_count, 0u);
+	}
+	return *this;
+}
+
 ErrorCode BodyStore::reserve(std::size_t new_capacity) noexcept {
 	if (new_capacity > kInvalidIndex) {
 		return ErrorCode::OutOfCapacity;
@@ -295,8 +314,11 @@ BodyHandle BodyStore::create_unchecked_reserved(const BodyCreateDesc &desc) noex
 	SparseSlot &sparse = m_sparse_slots[sparse_idx];
 	sparse.dense = slot;
 
-	if (desc.start_active && !is_static) {
-		(void)activate_slot(slot);
+	if (!is_static) {
+		++m_nonstatic_count;
+		if (desc.start_active) {
+			(void)activate_slot(slot);
+		}
 	}
 
 	return BodyHandle::make(sparse_idx, sparse.generation);
@@ -348,6 +370,9 @@ bool BodyStore::destroy(BodyHandle handle) noexcept {
 	const uint32_t last_slot = static_cast<uint32_t>(m_pos.size() - 1u);
 
 	deactivate_slot(dead_slot);
+	if (m_motion_type[dead_slot] != static_cast<uint8_t>(MotionType::Static)) {
+		--m_nonstatic_count;
+	}
 
 	if (dead_slot != last_slot) {
 		for_each_dense_column([dead_slot, last_slot](auto &buf) noexcept {
@@ -372,6 +397,7 @@ bool BodyStore::destroy(BodyHandle handle) noexcept {
 void BodyStore::clear() noexcept {
 	for_each_dense_column([](auto &buf) noexcept { buf.clear(); });
 	m_active_slots.clear();
+	m_nonstatic_count = 0u;
 
 	m_free_head = kInvalidIndex;
 	for (std::size_t i = m_sparse_slots.size(); i > 0u; --i) {

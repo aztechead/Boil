@@ -27,10 +27,10 @@ namespace bp_detail {
 
 inline constexpr float kBvhLocalMinPad = 0.02f;
 inline constexpr float kBvhLocalRelPad = 1.0e-5f;
-inline constexpr float kDynamicSahBloatThreshold = 1.5f;
+inline constexpr float kDynamicSahBloatThreshold = 2.0f;
 inline constexpr double kMaxLocalQueryRange = 1.0e5;
 inline constexpr double kUnboundedHalfExtent = 1.0e15;
-inline constexpr uint32_t kParallelGrainSize = 64u;
+inline constexpr uint32_t kParallelGrainSize = 32u;
 inline constexpr uint32_t kTlasMaxStack = 128u;
 
 [[nodiscard]] inline CollisionMask layer_bit(CollisionLayer layer) noexcept {
@@ -65,6 +65,11 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 [[nodiscard]] inline geom::LocalBounds to_padded_local_bounds(
 	const SpaceBounds &b, const matter::SpacePos &origin_ref) noexcept {
 	const math::SimdDVec3 rel = b.center - origin_ref;
+	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
+}
+
+[[nodiscard]] inline geom::LocalBounds to_padded_local_bounds_same_cell(const SpaceBounds &b) noexcept {
+	const math::SimdDVec3 rel(b.center.lx, b.center.ly, b.center.lz);
 	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
 }
 
@@ -201,6 +206,22 @@ public:
 		const matter::BodyStore &bodies,
 		std::span<const SpaceBounds> bounds) noexcept;
 
+	/// Returns a reusable scratch buffer of size `count` for parallel callers caching unbounded flags.
+	[[nodiscard]] std::span<uint8_t> acquire_unbounded_scratch(std::size_t count) noexcept;
+
+	/// Batch-updates active body slots from a precomputed bounds array and optional unbounded flags.
+	/// Parallel dispatch requires `slots` to contain unique slot indices; callers must pass
+	/// `slots_guaranteed_unique = true` to opt in. When false, updates execute serially to
+	/// preserve exact last-write semantics even if `slots` contains duplicates.
+	void update_active_bounds_batch(
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> slots,
+		std::span<const SpaceBounds> bounds,
+		std::span<const uint8_t> unbounded = {},
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance,
+		bool slots_guaranteed_unique = false) noexcept;
+
 	/// Flushes dirty dynamic sectors/TLAS (refit or rebuild) and dirty static sectors/TLAS (if any).
 	/// Calling `optimize()` when nothing is dirty performs zero rebuilds.
 	void optimize() noexcept;
@@ -211,7 +232,8 @@ public:
 	void find_overlapping_pairs(
 		const matter::BodyStore &bodies,
 		core::AlignedBuffer<BroadPhasePair> &out_pairs,
-		substrate::JobScheduler *scheduler = nullptr) noexcept;
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 
 	void query_aabb(
 		const SpaceBounds &box,
@@ -292,6 +314,7 @@ public:
 	[[nodiscard]] uint32_t static_sector_count() const noexcept;
 	[[nodiscard]] uint32_t overflow_body_count() const noexcept;
 	[[nodiscard]] uint32_t body_count() const noexcept { return m_body_count; }
+	[[nodiscard]] uint32_t dynamic_body_count() const noexcept { return m_dynamic_body_count; }
 
 private:
 	struct SectorKey {
@@ -368,8 +391,11 @@ private:
 	TreeLayer *m_dynamic = nullptr;
 	core::AlignedBuffer<BodyRecord, BOIL_SIMD_ALIGN> m_records;
 	core::AlignedBuffer<core::AlignedBuffer<BroadPhasePair>, BOIL_SIMD_ALIGN> m_pair_chunks;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_unbounded_scratch;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_slow_flags_scratch;
 	uint64_t m_static_rebuild_count = 0u;
 	uint32_t m_body_count = 0u;
+	uint32_t m_dynamic_body_count = 0u;
 };
 
 } // namespace boil::spatial

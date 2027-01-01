@@ -188,6 +188,9 @@ ErrorCode IslandBuilder::build(
 	auto check_err = [&](ErrorCode err) noexcept -> bool {
 		return err == ErrorCode::Ok;
 	};
+	auto find_root_fast = [&](uint32_t node) noexcept -> uint32_t {
+		return (m_dsu_parent[node] == node) ? node : find_root(node);
+	};
 
 	const auto motion_types = bodies.motion_types();
 	const auto active_flags = bodies.active_flags();
@@ -199,11 +202,22 @@ ErrorCode IslandBuilder::build(
 	auto island_ids = bodies.island_ids();
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
 
-	// 1. Seed DSU nodes strictly for active dynamic bodies.
+	// 1. Seed DSU nodes strictly for active dynamic bodies (pre-reserved to avoid per-body checks/reallocs).
+	const std::size_t seed_cap = active_slots.size();
+	if (const ErrorCode err = m_dsu_parent.try_reserve(seed_cap); err != ErrorCode::Ok) return fail(err);
+	if (const ErrorCode err = m_dsu_rank.try_reserve(seed_cap); err != ErrorCode::Ok) return fail(err);
+	if (const ErrorCode err = m_dsu_slot.try_reserve(seed_cap); err != ErrorCode::Ok) return fail(err);
+	if (const ErrorCode err = m_dsu_awake.try_reserve(seed_cap); err != ErrorCode::Ok) return fail(err);
 	for (const uint32_t slot : active_slots) {
-		if (slot < body_count && motion_types[slot] == kDynamic) {
-			const Result<uint32_t> node_res = get_or_create_node(slot, true);
-			if (!node_res.ok()) return fail(node_res.error());
+		if (slot < body_count && motion_types[slot] == kDynamic && m_slot_stamp[slot] != m_stamp) {
+			const uint32_t node = static_cast<uint32_t>(m_dsu_parent.size());
+			if (node >= kInvalidIndex) return fail(ErrorCode::OutOfCapacity);
+			(void)m_dsu_parent.try_push_back(node);
+			(void)m_dsu_rank.try_push_back(0u);
+			(void)m_dsu_slot.try_push_back(slot);
+			(void)m_dsu_awake.try_push_back(1u);
+			m_slot_stamp[slot] = m_stamp;
+			m_slot_node[slot] = node;
 		}
 	}
 
@@ -274,12 +288,14 @@ ErrorCode IslandBuilder::build(
 
 	// 3. Wake sleeping dynamic bodies attached to awake roots and count dynamic bodies per raw island.
 	std::size_t total_awake_dyn = 0u;
+	auto active_flags_mut = bodies.active_flags();
 	for (uint32_t node = 0u; node < static_cast<uint32_t>(node_count); ++node) {
-		const uint32_t root = find_root(node);
+		const uint32_t root = find_root_fast(node);
 		if (m_dsu_awake[root] == 0u) continue;
 		const uint32_t slot = m_dsu_slot[node];
-		if (bodies.active_flags()[slot] == 0u) {
+		if (active_flags_mut[slot] == 0u) {
 			(void)bodies.activate(bodies.handle_at_slot(slot));
+			active_flags_mut = bodies.active_flags();
 			if (const ErrorCode err = m_woken_slots.try_push_back(slot); err != ErrorCode::Ok) return fail(err);
 		}
 		uint32_t raw_idx = m_root_to_raw[root];
@@ -301,9 +317,13 @@ ErrorCode IslandBuilder::build(
 
 	// 4. Assign pending contacts and constraints to raw islands via counting-sort CSR.
 	auto count_edges = [&](const auto &pending, auto &raw_out, bool is_contact, std::size_t &total_out) noexcept -> ErrorCode {
+		if (pending.empty()) {
+			raw_out.clear();
+			return ErrorCode::Ok;
+		}
 		if (const ErrorCode err = raw_out.try_resize(pending.size(), kInvalidIndex); err != ErrorCode::Ok) return err;
 		for (std::size_t i = 0u; i < pending.size(); ++i) {
-			const uint32_t raw_idx = m_root_to_raw[find_root(pending[i].node)];
+			const uint32_t raw_idx = m_root_to_raw[find_root_fast(pending[i].node)];
 			raw_out[i] = raw_idx;
 			if (raw_idx != kInvalidIndex) {
 				if (is_contact) ++m_raw_islands[raw_idx].contact_count;
@@ -336,10 +356,11 @@ ErrorCode IslandBuilder::build(
 
 	for (std::size_t i = 0u; i < raw_count; ++i) m_raw_cursors[i] = m_raw_islands[i].dyn_offset;
 	for (uint32_t node = 0u; node < static_cast<uint32_t>(node_count); ++node) {
-		const uint32_t raw_idx = m_root_to_raw[find_root(node)];
+		const uint32_t raw_idx = m_root_to_raw[m_dsu_parent[node]];
 		if (raw_idx != kInvalidIndex) m_raw_dyn_slots[m_raw_cursors[raw_idx]++] = m_dsu_slot[node];
 	}
 	auto scatter_edges = [&](const auto &raw_ids, auto &out_edges, auto get_offset) noexcept {
+		if (out_edges.empty()) return;
 		for (std::size_t i = 0u; i < raw_count; ++i) m_raw_cursors[i] = get_offset(m_raw_islands[i]);
 		for (std::size_t i = 0u; i < raw_ids.size(); ++i) {
 			const uint32_t raw_idx = raw_ids[i];
@@ -349,22 +370,51 @@ ErrorCode IslandBuilder::build(
 	scatter_edges(m_pending_contact_raw, m_raw_contact_edges, [](const RawIsland &r) noexcept { return r.contact_offset; });
 	scatter_edges(m_pending_constraint_raw, m_raw_constraint_edges, [](const RawIsland &r) noexcept { return r.constraint_offset; });
 
-	// 5. Sort raw islands deterministically by size descending (LPT scheduling for P-cores).
+	// 5. Partition connected/constrained islands ahead of free singletons, then sort deterministically.
+	//    Avoids O(N log N) random-access sort across thousands of single-body free islands.
 	if (const ErrorCode err = m_island_order.try_resize(raw_count); err != ErrorCode::Ok) return fail(err);
-	for (std::size_t i = 0u; i < raw_count; ++i) m_island_order[i] = static_cast<uint32_t>(i);
-	std::sort(m_island_order.begin(), m_island_order.end(), [&](uint32_t a, uint32_t b) noexcept {
-		const RawIsland &ia = m_raw_islands[a];
-		const RawIsland &ib = m_raw_islands[b];
-		if (ia.dynamic_count != ib.dynamic_count) return ia.dynamic_count > ib.dynamic_count;
-		const uint64_t wa = static_cast<uint64_t>(ia.contact_count) + static_cast<uint64_t>(ia.constraint_count);
-		const uint64_t wb = static_cast<uint64_t>(ib.contact_count) + static_cast<uint64_t>(ib.constraint_count);
-		if (wa != wb) return wa > wb;
-		return ia.min_dynamic_slot < ib.min_dynamic_slot;
-	});
+	std::size_t head = 0u;
+	std::size_t tail = raw_count;
+	bool free_sorted = true;
+	uint32_t prev_free_slot = 0u;
+	bool have_free = false;
+	for (std::size_t i = 0u; i < raw_count; ++i) {
+		const RawIsland &r = m_raw_islands[i];
+		if (r.dynamic_count == 1u && r.contact_count == 0u && r.constraint_count == 0u) {
+			if (have_free && r.min_dynamic_slot < prev_free_slot) free_sorted = false;
+			prev_free_slot = r.min_dynamic_slot;
+			have_free = true;
+			m_island_order[--tail] = static_cast<uint32_t>(i);
+		} else {
+			m_island_order[head++] = static_cast<uint32_t>(i);
+		}
+	}
+	if (head > 1u) {
+		std::sort(m_island_order.begin(), m_island_order.begin() + static_cast<std::ptrdiff_t>(head), [&](uint32_t a, uint32_t b) noexcept {
+			const RawIsland &ia = m_raw_islands[a];
+			const RawIsland &ib = m_raw_islands[b];
+			if (ia.dynamic_count != ib.dynamic_count) return ia.dynamic_count > ib.dynamic_count;
+			const uint64_t wa = static_cast<uint64_t>(ia.contact_count) + static_cast<uint64_t>(ia.constraint_count);
+			const uint64_t wb = static_cast<uint64_t>(ib.contact_count) + static_cast<uint64_t>(ib.constraint_count);
+			if (wa != wb) return wa > wb;
+			return ia.min_dynamic_slot < ib.min_dynamic_slot;
+		});
+	}
+	const std::size_t free_count = raw_count - head;
+	if (free_count > 1u) {
+		auto free_begin = m_island_order.begin() + static_cast<std::ptrdiff_t>(head);
+		if (free_sorted) {
+			std::reverse(free_begin, m_island_order.end());
+		} else {
+			std::sort(free_begin, m_island_order.end(), [&](uint32_t a, uint32_t b) noexcept {
+				return m_raw_islands[a].min_dynamic_slot < m_raw_islands[b].min_dynamic_slot;
+			});
+		}
+	}
 
 	// 6. Emit contiguous IslandSlices with deterministic internal order and exact FP64 local frames.
-	if (const ErrorCode err = m_islands.try_reserve(raw_count); err != ErrorCode::Ok) return fail(err);
-	if (const ErrorCode err = m_island_meta.try_reserve(raw_count); err != ErrorCode::Ok) return fail(err);
+	if (const ErrorCode err = m_islands.try_resize(raw_count); err != ErrorCode::Ok) return fail(err);
+	if (const ErrorCode err = m_island_meta.try_resize(raw_count); err != ErrorCode::Ok) return fail(err);
 	if (const ErrorCode err = m_body_slots.try_reserve(total_awake_dyn); err != ErrorCode::Ok) return fail(err);
 	if (const ErrorCode err = m_contact_indices.try_reserve(total_contacts); err != ErrorCode::Ok) return fail(err);
 	if (const ErrorCode err = m_constraint_indices.try_reserve(total_constraints); err != ErrorCode::Ok) return fail(err);
@@ -383,26 +433,52 @@ ErrorCode IslandBuilder::build(
 		const uint32_t contact_offset = static_cast<uint32_t>(m_contact_indices.size());
 		const uint32_t constraint_offset = static_cast<uint32_t>(m_constraint_indices.size());
 
+		if (raw.dynamic_count == 1u && raw.contact_count == 0u && raw.constraint_count == 0u) {
+			const uint32_t slot = m_raw_dyn_slots[raw.dyn_offset];
+			if (const ErrorCode err = m_body_slots.try_push_back(slot); err != ErrorCode::Ok) return fail(err);
+			island_ids[slot] = out_id;
+			matter::IslandSlice &slice = m_islands[out_id];
+			slice.island_id = out_id;
+			slice.body_offset = body_offset;
+			slice.body_count = 1u;
+			slice.contact_offset = contact_offset;
+			slice.contact_count = 0u;
+			slice.constraint_offset = constraint_offset;
+			slice.constraint_count = 0u;
+			slice.origin_pos = positions[slot];
+			slice.origin_vel = lin_vels[slot];
+			m_island_meta[out_id] = IslandMeta{1u};
+			continue;
+		}
+
 		for (uint32_t k = 0u; k < raw.dynamic_count; ++k) {
 			if (const ErrorCode err = m_body_slots.try_push_back(m_raw_dyn_slots[raw.dyn_offset + k]); err != ErrorCode::Ok) return fail(err);
 		}
-		std::sort(m_body_slots.begin() + body_offset, m_body_slots.begin() + body_offset + raw.dynamic_count);
+		if (raw.dynamic_count > 1u) {
+			std::sort(m_body_slots.begin() + body_offset, m_body_slots.begin() + body_offset + raw.dynamic_count);
+		}
 
-		advance_non_dyn_stamp();
-		m_island_non_dyn_scratch.clear();
-		for (uint32_t k = 0u; k < raw.contact_count; ++k) {
-			const PendingEdge &pe = m_pending_contacts[m_raw_contact_edges[raw.contact_offset + k]];
-			if (const ErrorCode err = track_non_dyn(pe.non_dyn_slot); err != ErrorCode::Ok) return fail(err);
-			if (const ErrorCode err = m_contact_indices.try_push_back(pe.edge_index); err != ErrorCode::Ok) return fail(err);
-		}
-		for (uint32_t k = 0u; k < raw.constraint_count; ++k) {
-			const PendingEdge &pe = m_pending_constraints[m_raw_constraint_edges[raw.constraint_offset + k]];
-			if (const ErrorCode err = track_non_dyn(pe.non_dyn_slot); err != ErrorCode::Ok) return fail(err);
-			if (const ErrorCode err = m_constraint_indices.try_push_back(constraints[pe.edge_index].constraint_index); err != ErrorCode::Ok) return fail(err);
-		}
-		std::sort(m_island_non_dyn_scratch.begin(), m_island_non_dyn_scratch.end());
-		for (const uint32_t nd_slot : m_island_non_dyn_scratch) {
-			if (const ErrorCode err = m_body_slots.try_push_back(nd_slot); err != ErrorCode::Ok) return fail(err);
+		uint32_t non_dyn_count = 0u;
+		if (raw.contact_count > 0u || raw.constraint_count > 0u) {
+			advance_non_dyn_stamp();
+			m_island_non_dyn_scratch.clear();
+			for (uint32_t k = 0u; k < raw.contact_count; ++k) {
+				const PendingEdge &pe = m_pending_contacts[m_raw_contact_edges[raw.contact_offset + k]];
+				if (const ErrorCode err = track_non_dyn(pe.non_dyn_slot); err != ErrorCode::Ok) return fail(err);
+				if (const ErrorCode err = m_contact_indices.try_push_back(pe.edge_index); err != ErrorCode::Ok) return fail(err);
+			}
+			for (uint32_t k = 0u; k < raw.constraint_count; ++k) {
+				const PendingEdge &pe = m_pending_constraints[m_raw_constraint_edges[raw.constraint_offset + k]];
+				if (const ErrorCode err = track_non_dyn(pe.non_dyn_slot); err != ErrorCode::Ok) return fail(err);
+				if (const ErrorCode err = m_constraint_indices.try_push_back(constraints[pe.edge_index].constraint_index); err != ErrorCode::Ok) return fail(err);
+			}
+			if (m_island_non_dyn_scratch.size() > 1u) {
+				std::sort(m_island_non_dyn_scratch.begin(), m_island_non_dyn_scratch.end());
+			}
+			non_dyn_count = static_cast<uint32_t>(m_island_non_dyn_scratch.size());
+			for (const uint32_t nd_slot : m_island_non_dyn_scratch) {
+				if (const ErrorCode err = m_body_slots.try_push_back(nd_slot); err != ErrorCode::Ok) return fail(err);
+			}
 		}
 
 		// Exact FP64 island frame: anchor SpacePos + mean relative offset, mass-weighted origin_vel.
@@ -414,7 +490,7 @@ ErrorCode IslandBuilder::build(
 		for (uint32_t k = 0u; k < raw.dynamic_count; ++k) {
 			const uint32_t slot = m_body_slots[body_offset + k];
 			island_ids[slot] = out_id;
-			sum_rel_pos += positions[slot] - anchor_pos;
+			if (k > 0u) sum_rel_pos += positions[slot] - anchor_pos;
 			const math::SimdDVec3 v = lin_vels[slot];
 			sum_vel += v;
 			const double inv_m = static_cast<double>(inv_masses[slot]);
@@ -426,19 +502,17 @@ ErrorCode IslandBuilder::build(
 		}
 
 		const double inv_dyn_count = 1.0 / static_cast<double>(raw.dynamic_count);
-		matter::IslandSlice slice{};
+		matter::IslandSlice &slice = m_islands[out_id];
 		slice.island_id = out_id;
 		slice.body_offset = body_offset;
-		slice.body_count = raw.dynamic_count + static_cast<uint32_t>(m_island_non_dyn_scratch.size());
+		slice.body_count = raw.dynamic_count + non_dyn_count;
 		slice.contact_offset = contact_offset;
 		slice.contact_count = raw.contact_count;
 		slice.constraint_offset = constraint_offset;
 		slice.constraint_count = raw.constraint_count;
-		slice.origin_pos = anchor_pos.translated(sum_rel_pos * inv_dyn_count);
+		slice.origin_pos = (raw.dynamic_count > 1u) ? anchor_pos.translated(sum_rel_pos * inv_dyn_count) : anchor_pos;
 		slice.origin_vel = (sum_mass > 0.0) ? (sum_momentum / sum_mass) : (sum_vel * inv_dyn_count);
-
-		if (const ErrorCode err = m_islands.try_push_back(slice); err != ErrorCode::Ok) return fail(err);
-		if (const ErrorCode err = m_island_meta.try_push_back(IslandMeta{raw.dynamic_count}); err != ErrorCode::Ok) return fail(err);
+		m_island_meta[out_id] = IslandMeta{raw.dynamic_count};
 	}
 
 	return ErrorCode::Ok;

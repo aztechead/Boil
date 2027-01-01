@@ -70,7 +70,8 @@ public:
 		const matter::MaterialTable &materials,
 		core::AlignedBuffer<ContactManifold> &out_manifolds,
 		substrate::JobScheduler *scheduler,
-		NarrowphaseScratch &scratch) const noexcept;
+		NarrowphaseScratch &scratch,
+		substrate::JobTier tier = substrate::JobTier::Performance) const noexcept;
 
 	[[nodiscard]] const NarrowphaseConfig &config() const noexcept { return m_config; }
 	void set_config(const NarrowphaseConfig &config) noexcept { m_config = config; }

@@ -14,10 +14,7 @@ namespace {
 
 [[nodiscard]] substrate::JobSchedulerConfig make_scheduler_config(uint32_t worker_threads) noexcept {
 	substrate::JobSchedulerConfig cfg{};
-	if (worker_threads > 0u) {
-		cfg.perf_workers = (worker_threads > 1u) ? (worker_threads - 1u) : 0u;
-		cfg.eff_workers = 0u;
-	}
+	if (worker_threads > 0u) { cfg.perf_workers = (worker_threads > 1u) ? (worker_threads - 1u) : 0u; cfg.eff_workers = 0u; }
 	return cfg;
 }
 
@@ -25,8 +22,7 @@ namespace {
 	if (path == nullptr || path[0] == '\0') return false;
 	std::FILE *fp = std::fopen(path, "rb");
 	if (fp == nullptr) return false;
-	std::fclose(fp);
-	return true;
+	std::fclose(fp); return true;
 }
 
 inline constexpr double kMaxPhysicalMag = 1.0e100;
@@ -136,19 +132,13 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	switch (rec->kind) {
 	case geom::ShapeKind::Plane: return true;
 	case geom::ShapeKind::SphericalTerrain: return false;
-	case geom::ShapeKind::SdfVolume: {
-		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
-		return sdf != nullptr && sdf->background_value() < 0.0f;
-	}
-	case geom::ShapeKind::Scaled:
-	case geom::ShapeKind::Transformed:
-	case geom::ShapeKind::OffsetCom:
+	case geom::ShapeKind::SdfVolume: { const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index); return sdf != nullptr && sdf->background_value() < 0.0f; }
+	case geom::ShapeKind::Scaled: case geom::ShapeKind::Transformed: case geom::ShapeKind::OffsetCom:
 		return is_shape_unbounded_impl(shapes, rec->decorator.child, depth + 1u);
 	case geom::ShapeKind::Compound: {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
 		if (comp == nullptr) return false;
-		for (uint32_t i = 0u; i < comp->child_count(); ++i)
-			if (is_shape_unbounded_impl(shapes, comp->child(i).shape, depth + 1u)) return true;
+		for (uint32_t i = 0u; i < comp->child_count(); ++i) if (is_shape_unbounded_impl(shapes, comp->child(i).shape, depth + 1u)) return true;
 		return false;
 	}
 	default: return false;
@@ -162,19 +152,14 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	const geom::ShapeRecord *rec = shapes.find(root);
 	if (rec == nullptr) return false;
 	switch (rec->kind) {
-	case geom::ShapeKind::Scaled:
-	case geom::ShapeKind::Transformed:
-	case geom::ShapeKind::OffsetCom:
+	case geom::ShapeKind::Scaled: case geom::ShapeKind::Transformed: case geom::ShapeKind::OffsetCom:
 		return shape_references_target(shapes, rec->decorator.child, target, depth + 1u);
 	case geom::ShapeKind::Compound: {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
 		if (comp == nullptr) return false;
-		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
-			if (shape_references_target(shapes, comp->child(i).shape, target, depth + 1u)) return true;
-		}
+		for (uint32_t i = 0u; i < comp->child_count(); ++i) if (shape_references_target(shapes, comp->child(i).shape, target, depth + 1u)) return true;
 		return false;
 	}
-	case geom::ShapeKind::SphericalTerrain:
 	default: return false;
 	}
 }
@@ -501,10 +486,26 @@ void sync_single_body_bounds(WorldCore &core, uint32_t slot) noexcept {
 void sync_active_body_bounds(WorldCore &core) noexcept {
 	const auto active_slots = core.bodies.active_slots();
 	if (active_slots.empty()) return;
-	const std::size_t n = core.bodies.size();
-	for (const uint32_t s : active_slots) {
-		if (s < n) sync_single_body_bounds(core, s);
+	const std::size_t n = core.bodies.size(); const uint32_t ac = static_cast<uint32_t>(active_slots.size());
+	const std::span<uint8_t> unb = (ac >= 512u) ? core.broadphase.acquire_unbounded_scratch(ac) : std::span<uint8_t>{};
+	if (ac >= 512u && unb.size() == static_cast<std::size_t>(ac) && core.scratch_bounds.try_resize(ac) == ErrorCode::Ok) {
+		const auto pos = core.bodies.positions(); const auto rots = core.bodies.rotations(); const auto shs = core.bodies.shapes();
+		const auto tier = (core.step_allow_all_cores && ac >= 1024u) ? substrate::JobTier::All : substrate::JobTier::Performance;
+		core.scheduler.parallel_for(ac, 128u, [&](uint32_t b, uint32_t e) noexcept {
+			for (uint32_t i = b; i < e; ++i) {
+				const uint32_t s = active_slots[i]; const geom::ShapeRecord *r = (s < n) ? core.shapes.find(shs[s]) : nullptr;
+				core.scratch_bounds[i] = (r && r->kind != geom::ShapeKind::Empty)
+					? spatial::SpaceBounds::from_local_bounds(pos[s], rots[s], r->local_bounds) : spatial::SpaceBounds::empty();
+				unb[i] = static_cast<uint8_t>(r && (r->kind == geom::ShapeKind::Plane ||
+					((r->kind == geom::ShapeKind::SdfVolume || r->kind == geom::ShapeKind::Compound ||
+					  r->kind == geom::ShapeKind::Scaled || r->kind == geom::ShapeKind::Transformed ||
+					  r->kind == geom::ShapeKind::OffsetCom) && is_shape_unbounded_impl(core.shapes, shs[s], 0u))));
+			}
+		}, tier);
+		core.broadphase.update_active_bounds_batch(core.bodies, active_slots, core.scratch_bounds.span(), unb, &core.scheduler, tier, true);
+		core.broadphase.optimize(); return;
 	}
+	for (const uint32_t s : active_slots) if (s < n) sync_single_body_bounds(core, s);
 	core.broadphase.optimize();
 }
 
@@ -514,21 +515,17 @@ void sync_all_body_bounds(WorldCore &core) noexcept {
 	for (std::size_t i = 0u; i < n; ++i) core.scratch_bounds[i] = compute_body_space_bounds(core, static_cast<uint32_t>(i));
 	core.broadphase.sync_from_body_store(core.bodies, core.scratch_bounds.span());
 	for (std::size_t i = 0u; i < n; ++i) {
-		const uint32_t s = static_cast<uint32_t>(i);
-		if (!is_body_shape_unbounded(core, s)) continue;
+		const uint32_t s = static_cast<uint32_t>(i); if (!is_body_shape_unbounded(core, s)) continue;
 		const uint8_t mt = core.bodies.motion_types()[s];
-		core.broadphase.update_body(s, core.scratch_bounds[i],
-			mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[s],
-			core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true);
+		core.broadphase.update_body(s, core.scratch_bounds[i], mt == static_cast<uint8_t>(matter::MotionType::Static),
+			core.bodies.layers()[s], core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true);
 	}
 	core.broadphase.optimize();
 }
 
 Result<FrameHandle> core_create_frame(WorldCore &core, const FrameDesc &desc) noexcept {
-	return core.frames.create_frame(matter::FrameDesc{
-		desc.parent, to_space_pos(desc.local_origin), to_dvec3(desc.local_velocity),
-		to_dvec3(desc.local_acceleration), to_dquat(desc.local_orientation),
-		to_dvec3(desc.local_angular_velocity), to_dvec3(desc.local_angular_acceleration)});
+	return core.frames.create_frame(matter::FrameDesc{desc.parent, to_space_pos(desc.local_origin), to_dvec3(desc.local_velocity),
+		to_dvec3(desc.local_acceleration), to_dquat(desc.local_orientation), to_dvec3(desc.local_angular_velocity), to_dvec3(desc.local_angular_acceleration)});
 }
 
 Result<uint32_t> core_add_gravity_source(WorldCore &core, const GravitySourceDesc &src) noexcept {
@@ -546,20 +543,11 @@ Result<MaterialId> core_register_material(WorldCore &core, const MaterialDesc &d
 }
 
 bool core_destroy_shape(WorldCore &core, ShapeHandle shape) noexcept {
-	if (!shape.is_valid() || !core.shapes.is_alive(shape)) return false;
-	if (core.shapes.is_referenced_by_shape(shape)) return false;
-	for (const ShapeHandle body_shape : core.bodies.shapes()) {
-		if (shape_references_target(core.shapes, body_shape, shape)) return false;
-	}
-	for (const TerrainEntry &entry : core.terrains.dense_span()) {
-		if (shape_references_target(core.shapes, entry.shape, shape) ||
-		    shape_references_target(core.shapes, entry.sdf_shape, shape)) {
-			return false;
-		}
-	}
-	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
-		if (shape_references_target(core.shapes, se.shape, shape)) return false;
-	}
+	if (!shape.is_valid() || !core.shapes.is_alive(shape) || core.shapes.is_referenced_by_shape(shape)) return false;
+	for (const ShapeHandle bs : core.bodies.shapes()) if (shape_references_target(core.shapes, bs, shape)) return false;
+	for (const TerrainEntry &te : core.terrains.dense_span())
+		if (shape_references_target(core.shapes, te.shape, shape) || shape_references_target(core.shapes, te.sdf_shape, shape)) return false;
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) if (shape_references_target(core.shapes, se.shape, shape)) return false;
 	return core.shapes.remove(shape);
 }
 
@@ -651,19 +639,13 @@ Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc>
 
 void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept {
 	if (!body.is_valid()) return;
-	core.em.remove_body(body);
-	core.thermal_rad.remove_body(body);
-	core.air.remove_body_air_params(body);
-	if (core.gravity.has_owned_sources()) {
-		const uint32_t sc = core.gravity.source_count();
-		for (uint32_t i = 0u; i < sc; ++i) {
-			const Result<matter::GravitySource> sr = core.gravity.source(i);
-			if (!sr.ok() || sr.value().owner_body != body) continue;
-			matter::GravitySource dead = sr.value();
-			dead.active = false;
-			dead.owner_body = BodyHandle::invalid();
-			(void)core.gravity.set_source(i, dead);
-		}
+	core.em.remove_body(body); core.thermal_rad.remove_body(body); core.air.remove_body_air_params(body);
+	if (!core.gravity.has_owned_sources()) return;
+	for (uint32_t i = 0u, sc = core.gravity.source_count(); i < sc; ++i) {
+		const Result<matter::GravitySource> sr = core.gravity.source(i);
+		if (!sr.ok() || sr.value().owner_body != body) continue;
+		matter::GravitySource dead = sr.value(); dead.active = false; dead.owner_body = BodyHandle::invalid();
+		(void)core.gravity.set_source(i, dead);
 	}
 }
 

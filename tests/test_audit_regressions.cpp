@@ -10,9 +10,14 @@
 #include <boil/boil_c.h>
 #include "L1_substrate/metal_runtime.hpp"
 #include "L2_geometry/heightfield_tile.hpp"
+#include "L2_geometry/primitives.hpp"
+#include "L2_geometry/shape_store.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/material_table.hpp"
 #include "L3_matter/reference_frame.hpp"
+#include "L4_spatial/narrowphase.hpp"
+#include "L4_spatial/space_broadphase.hpp"
+#include "L4_spatial/swept_ccd.hpp"
 #include "L5_actors/vehicle/vehicle_controller.hpp"
 #include "L5_domains/rigid/rigid_metal4.hpp"
 #include "L5_domains/soft/hair_sim.hpp"
@@ -664,6 +669,189 @@ TEST_CASE("FluidsSoftHairMetalRigidAndLifetimes") {
 		BoilWheelDesc cwh = boil_wheel_desc_default();
 		CHECK(boil_vehicle_create(cw, 99u, cb, &cwh, 1u, 1000.0f, &cv) == BOIL_ERR_INVALID_ARGUMENT);
 		boil_world_destroy(cw);
+	}
+}
+
+TEST_CASE("JoltOptimizationAuditRegressions") {
+	{ // 1) High-speed 1.9e6 m/step grid crossing with 128+ active bodies (f32 disp quantization)
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto sph = w->create_sphere_shape(0.01f).value();
+		const double v_base = 1.9e6 * 60.0, dv = 0.06 * 60.0;
+		const auto a = add_body(*w, sph, {0.0, 0.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+			boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		const auto b = add_body(*w, sph, {0.095, 0.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+			boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(a, {v_base + dv, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->set_body_velocity(b, {v_base - dv, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		for (int i = 0; i < 130; ++i) {
+			const auto bg = add_body(*w, sph, {0.0, 5.0 + 0.5 * i, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+				boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+			REQUIRE(w->set_body_velocity(bg, {v_base, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		}
+		REQUIRE(w->step(kDt).ok());
+		const double sep_x = wdiff(w->get_body_pose(b).value().position, w->get_body_pose(a).value().position).x;
+		const double vax = w->get_body_linear_velocity(a).value().x;
+		const double vbx = w->get_body_linear_velocity(b).value().x;
+		CHECK(sep_x > 0.0);
+		CHECK(vax <= vbx + 1.0e-3);
+		CHECK(vax < v_base + 0.5 * dv);
+	}
+	{ // 2) Micro-capsule (0.4 mm half-height, 0.1 mm radius) perpendicular crossing
+		boil::geom::ShapeStore shapes; boil::matter::BodyStore bodies;
+		const auto cap = shapes.add_primitive(boil::geom::ConvexPrimitive::make_capsule(0.0004f, 0.0001f)).value();
+		boil::matter::BodyCreateDesc da{}; da.shape = cap; da.quality = boil::matter::MotionQuality::LinearCast;
+		da.position = boil::matter::SpacePos::from_dvec3({-0.005, 0.0, 0.0}); da.linear_velocity = {0.01 * 60.0, 0.0, 0.0};
+		boil::matter::BodyCreateDesc db{}; db.shape = cap; db.quality = boil::matter::MotionQuality::LinearCast;
+		db.position = boil::matter::SpacePos::from_dvec3({0.0, 0.0, -0.005}); db.linear_velocity = {0.0, 0.0, 0.01 * 60.0};
+		db.rotation = boil::math::DQuat::from_axis_angle(boil::math::SimdDVec3::unit_x(), 0.5 * kPi);
+		const uint32_t sa = bodies.slot_of(bodies.create(da).value()), sb = bodies.slot_of(bodies.create(db).value());
+		const boil::spatial::CcdHit hit = boil::spatial::SweptCcd::sweep_body_pair(sa, sb, bodies, shapes, kDt);
+		CHECK(hit.hit);
+		CHECK(hit.toi < 0.5f);
+	}
+	{ // 3) Nonuniformly scaled capsule (r=1000, scale=(1e-4,1e-4,1.9e-4)) vs crossing sphere at z=0.15
+		boil::geom::ShapeStore shapes; boil::matter::BodyStore bodies;
+		const auto base_cap = shapes.add_primitive(boil::geom::ConvexPrimitive::make_capsule(1000.0f, 1000.0f)).value();
+		boil::geom::DecoratorDesc sd{}; sd.child = base_cap; sd.scale = {1.0e-4f, 1.0e-4f, 1.9e-4f};
+		const auto scaled_cap = shapes.add_decorator(boil::geom::ShapeKind::Scaled, sd).value();
+		const auto sph = shapes.add_primitive(boil::geom::ConvexPrimitive::make_sphere(0.01f)).value();
+		boil::matter::BodyCreateDesc dc{}; dc.shape = scaled_cap; dc.motion_type = boil::matter::MotionType::Static; dc.start_active = false;
+		boil::matter::BodyCreateDesc ds{}; ds.shape = sph; ds.quality = boil::matter::MotionQuality::LinearCast;
+		ds.position = boil::matter::SpacePos::from_dvec3({-1.0, 0.0, 0.15}); ds.linear_velocity = {2.0 * 60.0, 0.0, 0.0};
+		const uint32_t ss = bodies.slot_of(bodies.create(ds).value()), sc = bodies.slot_of(bodies.create(dc).value());
+		const boil::spatial::CcdHit hit = boil::spatial::SweptCcd::sweep_body_pair(ss, sc, bodies, shapes, kDt);
+		CHECK(hit.hit);
+	}
+	{ // 4) 45 deg tilted rounded box (rb=0.5) vs box: Astra disp=0.65 non-hit AND Helium disp=-3.0 exact TOI
+		boil::geom::ShapeStore shapes; boil::matter::BodyStore bodies;
+		const auto rbox = shapes.add_primitive(boil::geom::ConvexPrimitive::make_box({1.0f, 1.0f, 1.0f}, 0.5f)).value();
+		const auto box = shapes.add_primitive(boil::geom::ConvexPrimitive::make_box({1.0f, 1.0f, 1.0f}, 0.0f)).value();
+		const double gap = (2.9 - 1.0) - (0.5 * std::sqrt(2.0) + 0.5); // ~0.692893 m
+		boil::matter::BodyCreateDesc da{}; da.shape = rbox; da.quality = boil::matter::MotionQuality::LinearCast;
+		da.rotation = boil::math::DQuat::from_axis_angle(boil::math::SimdDVec3::unit_z(), 0.25 * kPi);
+		boil::matter::BodyCreateDesc db{}; db.shape = box; db.quality = boil::matter::MotionQuality::LinearCast;
+		db.position = boil::matter::SpacePos::from_dvec3({2.9, 0.0, 0.0});
+		const auto ha = bodies.create(da).value(), hb = bodies.create(db).value();
+		const uint32_t sa = bodies.slot_of(ha), sb = bodies.slot_of(hb);
+		bodies.linear_velocities()[sa] = {0.65 * 60.0, 0.0, 0.0};
+		bodies.linear_velocities()[sb] = {0.0, 0.0, 0.0};
+		CHECK_FALSE(boil::spatial::SweptCcd::sweep_body_pair(sa, sb, bodies, shapes, kDt).hit);
+		bodies.linear_velocities()[sa] = {0.0, 0.0, 0.0};
+		bodies.linear_velocities()[sb] = {-3.0 * 60.0, 0.0, 0.0};
+		const boil::spatial::CcdHit hit = boil::spatial::SweptCcd::sweep_body_pair(sb, sa, bodies, shapes, kDt);
+		REQUIRE(hit.hit);
+		CHECK(hit.toi == doctest::Approx(static_cast<float>(gap / 3.0)).epsilon(0.01f));
+	}
+	{ // 5) Vertical capsule at (411, 0, 411) piercing large 1000 m triangle emits contact
+		boil::geom::ShapeStore shapes; boil::matter::BodyStore bodies; boil::matter::MaterialTable mats;
+		const auto tri = shapes.add_primitive(boil::geom::ConvexPrimitive::make_triangle({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1000.0f}, {1000.0f, 0.0f, 0.0f})).value();
+		const auto cap = shapes.add_primitive(boil::geom::ConvexPrimitive::make_capsule(0.5f, 0.25f)).value();
+		boil::matter::BodyCreateDesc dt{}; dt.shape = tri; dt.motion_type = boil::matter::MotionType::Static; dt.start_active = false;
+		boil::matter::BodyCreateDesc dc{}; dc.shape = cap; dc.position = boil::matter::SpacePos::from_dvec3({411.0, 0.2, 411.0});
+		const uint32_t st = bodies.slot_of(bodies.create(dt).value()), sc = bodies.slot_of(bodies.create(dc).value());
+		boil::core::AlignedBuffer<boil::spatial::ContactManifold> manifolds;
+		boil::spatial::Narrowphase np;
+		np.collide_pair({std::min(st, sc), std::max(st, sc)}, bodies, shapes, mats, manifolds);
+		REQUIRE_FALSE(manifolds.empty());
+		CHECK(manifolds[0u].point_count > 0u);
+	}
+	{ // 6) Broadphase update_active_bounds_batch duplicate slots & query before optimize()
+		boil::matter::BodyStore bodies; boil::spatial::SpaceBroadphase bp;
+		constexpr uint32_t kN = 260u;
+		std::vector<boil::BodyHandle> hs(kN);
+		std::vector<boil::spatial::SpaceBounds> bnds(kN);
+		std::vector<uint32_t> slots; slots.reserve(kN + 2u);
+		for (uint32_t i = 0u; i < kN; ++i) {
+			boil::matter::BodyCreateDesc bd{}; bd.position = boil::matter::SpacePos::from_dvec3({double(i) * 4.0, 0.0, 0.0});
+			hs[i] = bodies.create(bd).value();
+			const uint32_t s = bodies.slot_of(hs[i]);
+			bnds[s] = boil::spatial::SpaceBounds::from_center_extents(bd.position, {0.5, 0.5, 0.5});
+			slots.push_back(s);
+		}
+		bp.sync_from_body_store(bodies, bnds); bp.optimize();
+		const uint32_t s_dup = bodies.slot_of(hs[0u]);
+		const boil::matter::SpacePos moved_p = boil::matter::SpacePos::from_dvec3({500.0, 20.0, -30.0});
+		bodies.positions()[s_dup] = moved_p;
+		bnds[s_dup] = boil::spatial::SpaceBounds::from_center_extents(moved_p, {0.5, 0.5, 0.5});
+		slots.push_back(s_dup); slots.push_back(s_dup);
+		bp.update_active_bounds_batch(bodies, slots, bnds);
+		bool found = false;
+		bp.query_aabb(boil::spatial::SpaceBounds::from_center_extents(moved_p, {1.0, 1.0, 1.0}), boil::spatial::QueryFilter{},
+			[&](uint32_t slot) noexcept { if (slot == s_dup) found = true; });
+		CHECK(found);
+	}
+	{ // 7) Empty-shape active body + sleeping collidable body wake propagation
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto sph = w->create_sphere_shape(0.25f).value();
+		boil::BodyDesc ed{}; ed.shape = boil::ShapeHandle::invalid(); ed.motion_type = boil::MotionType::Dynamic; ed.mass = 1.0f; ed.inertia_diag = {1.0f, 1.0f, 1.0f}; ed.start_active = true;
+		(void)w->create_body(ed).value();
+		const auto toucher = add_body(*w, sph, {0.0, 0.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(), boil::kDefaultMaterialId, 1.0f);
+		boil::BodyDesc sd{}; sd.shape = sph; sd.position = boil::WorldPos::from_meters(0.52, 0.0, 0.0); sd.mass = 1.0f; sd.start_active = false;
+		const auto sleepy = w->create_body(sd).value();
+		REQUIRE(w->is_body_active(toucher)); REQUIRE_FALSE(w->is_body_active(sleepy));
+		REQUIRE(w->step(kDt).ok());
+		CHECK(w->is_body_active(sleepy));
+	}
+	{ // 8) CCD waking a rotated sleeping dynamic body preserves original non-identity rotation
+		ScopedWorld w(boil::Vec3d::zero());
+		const boil::Quatd orig_rot = q_axis({0.0, 1.0, 0.0}, 0.7);
+		boil::BodyDesc td{}; td.shape = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.02f).value();
+		td.position = boil::WorldPos::from_meters(0.0, 0.0, 0.0); td.rotation = orig_rot; td.mass = 2.0f; td.start_active = false;
+		const auto target = w->create_body(td).value();
+		const auto bullet = add_body(*w, w->create_sphere_shape(0.2f).value(), {-4.0, 0.0, 0.0}, boil::MotionType::Dynamic,
+			boil::Quatd::identity(), boil::kDefaultMaterialId, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(bullet, {600.0, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->step(kDt).ok());
+		const boil::Quatd r = w->get_body_pose(target).value().rotation;
+		const double dot = std::abs(r.x * orig_rot.x + r.y * orig_rot.y + r.z * orig_rot.z + r.w * orig_rot.w);
+		CHECK(dot > 0.999999);
+	}
+	{ // 9) Nearly-isotropic body I=(1.000009, 1, 1) precesses (no isotropic shortcut) & preserves L < 1e-10
+		ScopedWorld w(boil::Vec3d::zero());
+		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.5f, 0.5f, 0.5f}, 0.0f).value();
+		bd.mass = 1.0f; bd.inertia_diag = {1.000009f, 1.0f, 1.0f}; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f;
+		bd.angular_velocity = {1.0, 2.0, 3.0};
+		const auto bh = w->create_body(bd).value();
+		const double ix_rep = 1.0 / static_cast<double>(1.0f / 1.000009f);
+		auto world_L = [&]() noexcept -> boil::Vec3d {
+			const auto q = w->get_body_pose(bh).value().rotation;
+			const auto wl = rot_v({-q.x, -q.y, -q.z, q.w}, w->get_body_angular_velocity(bh).value());
+			return rot_v(q, {ix_rep * wl.x, 1.0 * wl.y, 1.0 * wl.z});
+		};
+		const boil::Vec3d w0 = w->get_body_angular_velocity(bh).value();
+		const boil::Vec3d l0 = world_L();
+		step_n(*w, 60);
+		const boil::Vec3d w1 = w->get_body_angular_velocity(bh).value();
+		const boil::Vec3d l1 = world_L();
+		CHECK(vec_len({l1.x - l0.x, l1.y - l0.y, l1.z - l0.z}) < 1.0e-10);
+		CHECK(vec_len({w1.x - w0.x, w1.y - w0.y, w1.z - w0.z}) > 1.0e-6);
+	}
+	{ // 10) Secondary CCD rebound into a previously redirected/stopped sphere (128+ fast bodies)
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto mat_ball = make_mat(*w, 0.0f, 0.0f, 0.0f);
+		const auto mat_mirror = make_mat(*w, 0.0f, 0.0f, 1.0f);
+		const auto sph = w->create_sphere_shape(0.25f).value();
+		const auto mirror_sh = w->create_box_shape({1.5f, 0.1f, 1.5f}, 0.0f).value();
+		const auto ceil_sh = w->create_box_shape({0.3f, 0.1f, 0.5f}, 0.0f).value();
+		const boil::Quatd q45 = q_axis({0.0, 0.0, 1.0}, 0.25 * kPi);
+		const boil::Vec3d n45 = rot_v(q45, {0.0, 1.0, 0.0});
+		(void)add_body(*w, mirror_sh, {1.0 - 0.35 * n45.x, -0.35 * n45.y, 0.0}, boil::MotionType::Static, q45, mat_mirror);
+		(void)add_body(*w, ceil_sh, {1.0, 3.35, 0.0}, boil::MotionType::Static, boil::Quatd::identity(), mat_ball);
+		(void)add_body(*w, mirror_sh, {4.0 - 0.35 * n45.x, 3.0 - 0.35 * n45.y, 0.0}, boil::MotionType::Static, q45, mat_mirror);
+		const auto b1 = add_body(*w, sph, {0.0, 0.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+			mat_ball, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		const auto b2 = add_body(*w, sph, {4.0, 5.5, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+			mat_ball, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(b1, {600.0, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->set_body_velocity(b2, {0.0, -600.0, 0.0}, boil::Vec3d::zero()).ok());
+		for (int i = 0; i < 130; ++i) {
+			const auto bg = add_body(*w, sph, {0.0, 0.0, 20.0 + 2.0 * i}, boil::MotionType::Dynamic, boil::Quatd::identity(),
+				mat_ball, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+			REQUIRE(w->set_body_velocity(bg, {600.0, 0.0, 0.0}, boil::Vec3d::zero()).ok());
+		}
+		REQUIRE(w->step(kDt).ok());
+		CHECK(w->get_body_linear_velocity(b1).value().x < -100.0);
+		CHECK(w->get_body_linear_velocity(b2).value().x > -500.0);
 	}
 }
 

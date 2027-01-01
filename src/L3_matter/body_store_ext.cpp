@@ -286,9 +286,12 @@ Result<void> BodyStore::set_motion_type(
 	BodyHandle h, MotionType type, float mass_if_dynamic, math::SimdVec3 inertia_if_dynamic) noexcept {
 	const uint32_t s = slot_of(h);
 	if (s == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const uint8_t old_mt = m_motion_type[s];
+	const uint8_t kStatic = static_cast<uint8_t>(MotionType::Static);
 	const uint8_t dof = m_dof_mask[s];
 	if (type == MotionType::Dynamic) {
 		if (const auto v = validate_mass_properties(type, dof, mass_if_dynamic, inertia_if_dynamic); !v.ok()) return v.error();
+		if (old_mt == kStatic) ++m_nonstatic_count;
 		m_motion_type[s] = static_cast<uint8_t>(type);
 		m_inv_mass[s] = (dof & kDofTranslationMask) ? (1.0f / mass_if_dynamic) : 0.0f;
 		m_inv_inertia_diag[s] = invert_diag_masked(inertia_if_dynamic, dof);
@@ -296,6 +299,8 @@ Result<void> BodyStore::set_motion_type(
 		(void)activate_slot(s);
 		return Result<void>::success();
 	}
+	if (old_mt != kStatic && type == MotionType::Static && m_nonstatic_count > 0u) --m_nonstatic_count;
+	else if (old_mt == kStatic && type != MotionType::Static) ++m_nonstatic_count;
 	m_motion_type[s] = static_cast<uint8_t>(type);
 	m_inv_mass[s] = 0.0f; m_inv_inertia_diag[s] = math::SimdVec3::zero(); m_inertia_rot[s] = math::SimdQuat::identity();
 	m_force[s] = math::SimdDVec3::zero(); m_torque[s] = math::SimdDVec3::zero();

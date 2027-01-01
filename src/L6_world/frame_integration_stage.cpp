@@ -164,8 +164,13 @@ void integrate_rotation_with_rotor(
 		const double iz = 1.0 / static_cast<double>(inv_i.z());
 		const double min_i = std::min({ix, iy, iz});
 		const double max_i = std::max({ix, iy, iz});
-		const double aspect = (min_i > 0.0) ? (max_i / min_i) : 1.0;
 		const bool has_rotor = (internal_ang_mom_local.length_sq() > 0.0);
+		if (!has_rotor && inv_i.x() == inv_i.y() && inv_i.y() == inv_i.z()) {
+			io_rot = io_rot.integrate_angular_velocity(w, dt_sub);
+			io_omega = w;
+			return;
+		}
+		const double aspect = (min_i > 0.0) ? (max_i / min_i) : 1.0;
 		const bool has_irot = (inertia_rot.x() != 0.0f || inertia_rot.y() != 0.0f || inertia_rot.z() != 0.0f);
 		const math::DQuat q_i = has_irot ? math::DQuat::from_quat_f32(inertia_rot).normalized() : math::DQuat::identity();
 		const math::DQuat q_eff0 = has_irot ? (io_rot * q_i).normalized() : io_rot;
@@ -195,9 +200,18 @@ void integrate_rotation_with_rotor(
 			}
 		}
 
+		const double inv_ix = static_cast<double>(inv_i.x()), inv_iy = static_cast<double>(inv_i.y()), inv_iz = static_cast<double>(inv_i.z());
+		// When there is no internal rotor, integrate q_eff = io_rot * q_i directly in the principal frame:
+		// left-multiplying q_eff by exp(w_world * h) is algebraically identical to stepping io_rot and right-multiplying by q_i,
+		// eliminating per-substep (q * q_i).normalized() and mask_angular_dof overhead on triaxial compound bodies.
+		math::DQuat q_step = has_rotor ? io_rot : q_eff0;
 		auto solve_omega = [&](const math::DQuat &q) noexcept -> math::SimdDVec3 {
+			if (!has_rotor) {
+				const math::SimdDVec3 loc = q.inv_rotate(ang_mom);
+				return q.rotate(math::SimdDVec3(loc.x() * inv_ix, loc.y() * inv_iy, loc.z() * inv_iz));
+			}
 			const math::DQuat q_eff = has_irot ? (q * q_i).normalized() : q;
-			const math::SimdDVec3 l_spin = has_rotor ? (ang_mom - q.rotate(internal_ang_mom_local)) : ang_mom;
+			const math::SimdDVec3 l_spin = ang_mom - q.rotate(internal_ang_mom_local);
 			return apply_world_inv_inertia_f64(q_eff, inv_i, l_spin, dof);
 		};
 		auto body_ke = [&](const math::DQuat &q, const math::SimdDVec3 &omega) noexcept -> double {
@@ -215,14 +229,14 @@ void integrate_rotation_with_rotor(
 		} else if (angle > 0.25 || (aspect > 10.0 && angle > 0.05)) {
 			n_sub = static_cast<uint32_t>(std::clamp(std::ceil(angle / 0.08), 2.0, 32.0));
 		}
-		const double ke0 = body_ke(io_rot, w);
+		const double ke0 = (aspect > 10.0) ? body_ke(q_step, w) : 0.0;
 		const double h = dt_sub / static_cast<double>(n_sub);
 		math::SimdDVec3 w_cur = w;
 		for (uint32_t s = 0u; s < n_sub; ++s) {
-			const math::DQuat q_prev = io_rot;
-			const math::DQuat q_mid = io_rot.integrate_angular_velocity(w_cur, 0.5 * h);
+			const math::DQuat q_prev = q_step;
+			const math::DQuat q_mid = math::DQuat::from_rotation_vector(w_cur * (0.5 * h)) * q_step;
 			const math::SimdDVec3 w_mid = solve_omega(q_mid);
-			math::DQuat q_next = io_rot.integrate_angular_velocity(w_mid, h);
+			math::DQuat q_next = math::DQuat::from_rotation_vector(w_mid * h) * q_step;
 			math::SimdDVec3 w_next = solve_omega(q_next);
 			if (aspect > 10.0 && ke0 > 0.0 && body_ke(q_next, w_next) > ke0 * 1.02) {
 				// Refine this substep further so slender triaxial rods stay on their energy ellipsoid.
@@ -260,9 +274,10 @@ void integrate_rotation_with_rotor(
 					}
 				}
 			}
-			io_rot = q_next;
+			q_step = q_next;
 			w_cur = w_next;
 		}
+		io_rot = (!has_rotor && has_irot) ? (q_step * q_i.conjugate()).normalized() : q_step.normalized();
 		io_omega = w_cur;
 	} else {
 		io_rot = io_rot.integrate_angular_velocity(w, dt_sub);

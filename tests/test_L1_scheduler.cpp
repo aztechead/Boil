@@ -137,6 +137,7 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(b.allow_gpu_offload);
 			CHECK(b.allow_sme2);
 			CHECK(b.prefer_ecores_for_light_work);
+			CHECK_FALSE(b.allow_all_core_fanout);
 			CHECK_FALSE(b.should_offload_rigid(9'999u));
 			CHECK(b.should_offload_rigid(10'000u));
 			CHECK_FALSE(b.should_offload_soft(4'999u));
@@ -151,6 +152,7 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(p.allow_gpu_offload);
 			CHECK(p.allow_sme2);
 			CHECK_FALSE(p.prefer_ecores_for_light_work);
+			CHECK(p.allow_all_core_fanout);
 
 			const AdaptiveBudget s = gov.evaluate_budget(PowerMode::BatterySaver, true);
 			CHECK(s.rigid_gpu_threshold == 20'000u);
@@ -159,6 +161,7 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(s.velocity_solver_iters == 10u);
 			CHECK(s.position_solver_iters == 2u);
 			CHECK(s.prefer_ecores_for_light_work);
+			CHECK_FALSE(s.allow_all_core_fanout);
 
 			const AdaptiveBudget c = gov.evaluate_budget(PowerMode::CpuOnly, true);
 			CHECK_FALSE(c.allow_gpu_offload);
@@ -167,6 +170,7 @@ TEST_SUITE("L1_Scheduler") {
 			CHECK(c.fluid_grid_max_dim == 0u);
 			CHECK(c.velocity_solver_iters == 12u);
 			CHECK(c.position_solver_iters == 3u);
+			CHECK_FALSE(c.allow_all_core_fanout);
 			CHECK_FALSE(c.should_offload_rigid(1'000'000u));
 		}
 
@@ -247,6 +251,13 @@ TEST_SUITE("L1_Scheduler") {
 						CHECK_FALSE(active.allow_gpu_offload);
 						CHECK(active.fluid_grid_max_dim == 0u);
 					}
+
+					const bool expected_all_core =
+						(mode == PowerMode::Performance) &&
+						!lpm &&
+						(level == ThermalLevel::Nominal || level == ThermalLevel::Fair);
+					CHECK(active.allow_all_core_fanout == expected_all_core);
+					CHECK(asleep.allow_all_core_fanout == expected_all_core);
 				}
 			}
 		}
@@ -482,5 +493,172 @@ TEST_SUITE("L1_Scheduler") {
 
 		CHECK(sink.load() > 0u);
 		CHECK(med_inline < 100'000u);
+	}
+
+	TEST_CASE("JobSchedulerAllCoreFanout") {
+		JobScheduler sched{};
+		CHECK(sched.active_worker_count(JobTier::Performance) == sched.perf_worker_count());
+		CHECK(sched.active_worker_count(JobTier::All) ==
+			(sched.perf_worker_count() + sched.eff_worker_count()));
+		if (sched.eff_worker_count() > 0u) {
+			CHECK(sched.active_worker_count(JobTier::Efficiency) == sched.eff_worker_count());
+		} else {
+			CHECK(sched.active_worker_count(JobTier::Efficiency) == sched.perf_worker_count());
+		}
+
+		// Empty count check.
+		std::atomic<uint32_t> empty_calls{0u};
+		sched.parallel_for(0u, 1u, [&](uint32_t, uint32_t) { empty_calls.fetch_add(1u); }, JobTier::All);
+		CHECK(empty_calls.load() == 0u);
+
+		// Reductions with explicit and auto grain sizes.
+		const std::array<uint32_t, 4> sizes = {1u, 17u, 10'000u, 500'000u};
+		for (uint32_t n : sizes) {
+			const uint32_t grain = (n <= 17u) ? 1u : (n <= 10'000u ? 64u : 1024u);
+			verify_parallel_sum(sched, n, grain, JobTier::All);
+		}
+		verify_parallel_sum(sched, 4'096u, 0u, JobTier::All);
+
+		// Dynamic load-balance with heavily skewed work cost.
+		constexpr uint32_t kItems = 256u;
+		std::vector<uint64_t> out(kItems, 0u);
+		std::atomic<uint32_t> chunks_run{0u};
+		sched.parallel_for(
+			kItems,
+			4u,
+			[&](uint32_t begin, uint32_t end) {
+				chunks_run.fetch_add(1u, std::memory_order_relaxed);
+				for (uint32_t i = begin; i < end; ++i) {
+					const uint32_t spin_iters = (i < 16u) ? 4'000u : 8u;
+					uint64_t acc = i + 1u;
+					for (uint32_t s = 0u; s < spin_iters; ++s) {
+						acc = acc * 6364136223846793005ull + 1442695040888963407ull;
+					}
+					out[i] = acc;
+				}
+			},
+			JobTier::All);
+
+		CHECK(chunks_run.load(std::memory_order_relaxed) == (kItems / 4u));
+		uint32_t mismatches = 0u;
+		for (uint32_t i = 0u; i < kItems; ++i) {
+			const uint32_t spin_iters = (i < 16u) ? 4'000u : 8u;
+			uint64_t expected = i + 1u;
+			for (uint32_t s = 0u; s < spin_iters; ++s) {
+				expected = expected * 6364136223846793005ull + 1442695040888963407ull;
+			}
+			if (out[i] != expected) {
+				++mismatches;
+			}
+		}
+		CHECK(mismatches == 0u);
+
+		// Nested re-entrancy on JobTier::All.
+		std::atomic<uint64_t> nested_sum{0u};
+		sched.parallel_for(
+			32u,
+			4u,
+			[&](uint32_t b, uint32_t e) {
+				for (uint32_t i = b; i < e; ++i) {
+					sched.parallel_for(
+						10u,
+						2u,
+						[&](uint32_t ib, uint32_t ie) {
+							uint64_t local = 0u;
+							for (uint32_t j = ib; j < ie; ++j) {
+								local += (i + 1u) * (j + 1u);
+							}
+							nested_sum.fetch_add(local, std::memory_order_relaxed);
+						},
+						JobTier::All);
+				}
+			},
+			JobTier::All);
+		CHECK(nested_sum.load() == 29'040u);
+
+		// Async submit / wait_tier routing for JobTier::All.
+		constexpr uint32_t kAsyncTasks = 64u;
+		std::vector<uint32_t> async_done(kAsyncTasks, 0u);
+		for (uint32_t i = 0u; i < kAsyncTasks; ++i) {
+			CHECK(sched.submit_async([&, i]() { async_done[i] += 1u; }, JobTier::All));
+		}
+		sched.wait_tier(JobTier::All);
+		uint32_t async_mismatches = 0u;
+		for (uint32_t i = 0u; i < kAsyncTasks; ++i) {
+			if (async_done[i] != 1u) {
+				++async_mismatches;
+			}
+		}
+		CHECK(async_mismatches == 0u);
+
+		// Single-tier fallback (eff_workers = 0) and zero-worker inline fallback.
+		JobSchedulerConfig perf_only_cfg{};
+		perf_only_cfg.perf_workers = 2u;
+		perf_only_cfg.eff_workers = 0u;
+		JobScheduler perf_only(perf_only_cfg);
+		CHECK(perf_only.active_worker_count(JobTier::All) == perf_only.perf_worker_count());
+		CHECK(perf_only.active_worker_count(JobTier::Efficiency) == perf_only.perf_worker_count());
+		verify_parallel_sum(perf_only, 2'048u, 32u, JobTier::All);
+
+		JobSchedulerConfig inline_cfg{};
+		inline_cfg.perf_workers = 0u;
+		inline_cfg.eff_workers = 0u;
+		JobScheduler inline_sched(inline_cfg);
+		CHECK(inline_sched.active_worker_count(JobTier::All) == 0u);
+		verify_parallel_sum(inline_sched, 1'024u, 32u, JobTier::All);
+	}
+
+	TEST_CASE("JobSchedulerBurstAndHugeGrainOverflowSafety") {
+		JobScheduler sched{};
+
+		// Toggle dynamic all-core burst mode across tiers (including repeated toggles).
+		sched.set_all_core_burst(true);
+		verify_parallel_sum(sched, 4'096u, 64u, JobTier::All);
+		verify_parallel_sum(sched, 4'096u, 64u, JobTier::Efficiency);
+		verify_parallel_sum(sched, 4'096u, 64u, JobTier::Performance);
+		sched.set_all_core_burst(false);
+		verify_parallel_sum(sched, 4'096u, 64u, JobTier::All);
+		verify_parallel_sum(sched, 4'096u, 64u, JobTier::Efficiency);
+
+		// Huge grain_size on small/moderate counts (inline fast path).
+		for (JobTier tier : {JobTier::Performance, JobTier::Efficiency, JobTier::All}) {
+			verify_parallel_sum(sched, 1u, 0x8000'0000u, tier);
+			verify_parallel_sum(sched, 17u, 0x8000'0000u, tier);
+			verify_parallel_sum(sched, 1'024u, 0x8000'0000u, tier);
+			verify_parallel_sum(sched, 17u, 0xFFFF'FFFFu, tier);
+		}
+
+		// Huge grain_size with count > grain_size (forces multi-worker barrier & 64-bit cursor).
+		// With a 32-bit cursor, fetch_add(0x80000000) wraps to 0 on the 3rd worker and loops forever.
+		for (JobTier tier : {JobTier::Performance, JobTier::Efficiency, JobTier::All}) {
+			for (uint32_t count : {0x8000'0001u, 0xFFFF'FFFFu}) {
+				std::atomic<uint32_t> chunks{0u};
+				std::atomic<uint64_t> covered{0u};
+				std::atomic<bool> valid_ranges{true};
+				sched.parallel_for(
+					count,
+					0x8000'0000u,
+					[&](uint32_t begin, uint32_t end) {
+						if (end <= begin) {
+							valid_ranges.store(false, std::memory_order_relaxed);
+						}
+						chunks.fetch_add(1u, std::memory_order_relaxed);
+						covered.fetch_add(static_cast<uint64_t>(end - begin), std::memory_order_relaxed);
+					},
+					tier);
+				CHECK(valid_ranges.load(std::memory_order_relaxed));
+				CHECK(chunks.load(std::memory_order_relaxed) == 2u);
+				CHECK(covered.load(std::memory_order_relaxed) == static_cast<uint64_t>(count));
+			}
+		}
+
+		// set_all_core_burst on zero-worker config is a safe no-op.
+		JobSchedulerConfig inline_cfg{};
+		inline_cfg.perf_workers = 0u;
+		inline_cfg.eff_workers = 0u;
+		JobScheduler inline_sched(inline_cfg);
+		inline_sched.set_all_core_burst(true);
+		inline_sched.set_all_core_burst(false);
+		verify_parallel_sum(inline_sched, 256u, 0x8000'0000u, JobTier::All);
 	}
 }
