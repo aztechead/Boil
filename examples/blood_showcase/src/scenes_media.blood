@@ -207,34 +207,36 @@ pub fn ShowcaseState.sample_water_surface(mut s: ShowcaseState) needs { BoilC } 
 }
 
 pub fn ShowcaseState.setup_aero_glider(mut s: ShowcaseState) needs { BoilC } {
-    // Static floor plane so dropped rock and glider land on y = 0 instead of falling into an abyss.
+    // Static floor plane so dropped rock, glider, and Magnus spheres land on y = 0.
     let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
-    let atmo = BoilAtmosphereDesc {
-        spherical: false,
-        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
-        planet_radius: EARTH_RADIUS_M,
-        sea_level_y: 0.0,
-        sea_level_density: 1.225,
-        scale_height: 8500.0,
-        vacuum_cutoff_altitude: 120000.0,
-        ambient_wind: vec3f(-s.wind_speed, 0.0, 0.0),
-        enable_3d_wake_grid: false,
-        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
-        wake_cell_size: 2.0,
-        wake_dim: 32u32,
-    }
-    let _ = s.world.set_atmosphere_ex(atmo)
+    // Cache shapes ONCE per scene load so repeated relaunches never leak shapes.
+    let gl_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, vec3f(0.85, 0.10, 0.65), 0.02, mut gl_sh)
+    s.glider_sh = gl_sh
+    let rk_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 0.32, mut rk_sh)
+    s.rock_sh = rk_sh
+    let mg_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 0.25, mut mg_sh)
+    s.magnus_sh = mg_sh
+    let bl_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 0.55, mut bl_sh)
+    s.balloon_sh = bl_sh
     s.relaunch_glider()
 }
 
 pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     if BoilHandle.is_valid(s.glider_handle) { let _ = s.world.destroy_body(s.glider_handle) }
     if BoilHandle.is_valid(s.rock_handle) { let _ = s.world.destroy_body(s.rock_handle) }
+    if BoilHandle.is_valid(s.magnus_handle) { let _ = s.world.destroy_body(s.magnus_handle) }
+    if BoilHandle.is_valid(s.magnus_ref_handle) { let _ = s.world.destroy_body(s.magnus_ref_handle) }
+    if BoilHandle.is_valid(s.balloon_handle) { let _ = s.world.destroy_body(s.balloon_handle) }
     s.bodies.clear()
     s.glider_trail.clear()
     s.rock_trail.clear()
+    s.magnus_trail.clear()
 
-    // Re-set atmosphere to clear any previous aero surface binding cleanly.
+    // Re-set atmosphere to clear any previous aero surface bindings cleanly.
     let atmo = BoilAtmosphereDesc {
         spherical: false,
         planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
@@ -250,25 +252,214 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
         wake_dim: 32u32,
     }
     let _ = s.world.set_atmosphere_ex(atmo)
+    let _ = s.world.configure_air_physics(2u8, 0.0065, 11000.0, 9.80665, false, false, false, true)
 
-    let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.06) // ~3.4 deg nose-up AoA
-    let gl = s.world.create_box_rot(vec3f(0.85, 0.10, 0.65), BoilWorldPos.local(-14.0, 10.0, 0.0), pitch, 8.0, .Dynamic, 0.0, 1.5, 0u32)
-    let _ = s.world.set_velocity(gl, vec3d(20.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
-    let _ = s.world.add_aero_surface(gl, vec3f(-0.008, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), 0.60, 5.2, 0.28, 0.095, 8.0)
+    // True 2-surface trimmed sailplane (m = 8.0 kg, ZERO artificial damping).
+    let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.044) // +2.52 deg nose-up trim pitch
+    let gl_desc = BoilC.body_desc_default()
+    gl_desc.shape = s.glider_sh
+    gl_desc.position = BoilWorldPos.local(-14.0, 12.0, 0.0)
+    gl_desc.rotation = pitch
+    gl_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
+    gl_desc.angular_velocity = vec3d(0.0, 0.0, 0.0)
+    gl_desc.motion_type = .Dynamic
+    gl_desc.motion_quality = .Discrete
+    gl_desc.mass = 8.0
+    gl_desc.inertia_diag = vec3f(1.2, 2.0, 1.4)
+    gl_desc.linear_damping = 0.0
+    gl_desc.angular_damping = 0.0
+    gl_desc.start_active = true
+    let gl = BoilHandle.invalid()
+    let _ = BoilC.body_create(s.world.handle, gl_desc, mut gl)
     s.glider_handle = gl
-    s.bodies.push(SceneBody { handle: gl, kind: .Glider, half_w: 0.85, half_h: 0.10, x: -14.0, y: 10.0, z: 0.0, angle_z: 0.06, init_x: -14.0, init_y: 10.0 })
+    s.bodies.push(SceneBody { handle: gl, kind: .Glider, half_w: 0.85, half_h: 0.10, x: -14.0, y: 12.0, z: 0.0, angle_z: 0.044, init_x: -14.0, init_y: 12.0 })
 
-    let rk = s.world.create_sphere(0.32, BoilWorldPos.local(-14.0, 10.0, 2.0), vec3d(20.0, 0.0, 0.0), 2.0, .Dynamic, .Discrete)
+    // Main Wing
+    let wing = BoilC.aero_surface_ex_desc_default()
+    wing.body = gl
+    wing.local_cp = vec3f(0.035, 0.0, 0.0)
+    wing.local_normal = vec3f(0.0, 1.0, 0.0)
+    wing.local_chord = vec3f(1.0, 0.0, 0.0)
+    wing.area = 0.60
+    wing.cl_slope = 5.2
+    wing.stall_angle_rad = 0.28
+    wing.cd0 = 0.014
+    wing.aspect_ratio = 8.0
+    wing.oswald_efficiency = 0.85
+    let (_ws, w_idx) = s.world.add_aero_surface_ex(wing)
+    s.glider_wing_idx = w_idx
+
+    // Aft Horizontal Tailplane (tilted -3.79 deg)
+    let ti: f64 = -0.066148
+    let s_ti = std.f64.sin(ti).to_f32()
+    let c_ti = std.f64.cos(ti).to_f32()
+    let tail = BoilC.aero_surface_ex_desc_default()
+    tail.body = gl
+    tail.local_cp = vec3f(-0.70, 0.04, 0.0)
+    tail.local_normal = vec3f(-s_ti, c_ti, 0.0)
+    tail.local_chord = vec3f(c_ti, s_ti, 0.0)
+    tail.area = 0.12
+    tail.cl_slope = 4.0
+    tail.stall_angle_rad = 0.28
+    tail.cd0 = 0.012
+    tail.aspect_ratio = 4.0
+    tail.oswald_efficiency = 0.85
+    let (_ts, t_idx) = s.world.add_aero_surface_ex(tail)
+    s.glider_tail_idx = t_idx
+
+    // Dense Granite Control Rock (r = 0.32 m, m = 350.0 kg, zero damping)
+    let rk_desc = BoilC.body_desc_default()
+    rk_desc.shape = s.rock_sh
+    rk_desc.position = BoilWorldPos.local(-14.0, 12.0, 2.5)
+    rk_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
+    rk_desc.motion_type = .Dynamic
+    rk_desc.motion_quality = .Discrete
+    rk_desc.mass = 350.0
+    let i_rk: f32 = 0.4 * 350.0 * 0.32 * 0.32
+    rk_desc.inertia_diag = vec3f(i_rk, i_rk, i_rk)
+    rk_desc.linear_damping = 0.0
+    rk_desc.angular_damping = 0.0
+    rk_desc.start_active = true
+    let rk = BoilHandle.invalid()
+    let _ = BoilC.body_create(s.world.handle, rk_desc, mut rk)
     s.rock_handle = rk
-    s.bodies.push(SceneBody { handle: rk, kind: .RockControl, half_w: 0.32, half_h: 0.32, x: -14.0, y: 10.0, z: 2.0, angle_z: 0.0, init_x: -14.0, init_y: 10.0 })
+    s.bodies.push(SceneBody { handle: rk, kind: .RockControl, half_w: 0.32, half_h: 0.32, x: -14.0, y: 12.0, z: 2.5, angle_z: 0.0, init_x: -14.0, init_y: 12.0 })
+
+    // Magnus Backspin Sphere (r = 0.25 m, m = 0.5 kg, omega = (0, 0, 65)) + unspun reference
+    let mg_desc = BoilC.body_desc_default()
+    mg_desc.shape = s.magnus_sh
+    mg_desc.position = BoilWorldPos.local(-14.0, 10.0, -2.5)
+    mg_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
+    mg_desc.angular_velocity = vec3d(0.0, 0.0, 65.0)
+    mg_desc.motion_type = .Dynamic
+    mg_desc.motion_quality = .Discrete
+    mg_desc.mass = 0.5
+    let i_mg: f32 = 0.4 * 0.5 * 0.25 * 0.25
+    mg_desc.inertia_diag = vec3f(i_mg, i_mg, i_mg)
+    mg_desc.linear_damping = 0.0
+    mg_desc.angular_damping = 0.0
+    mg_desc.start_active = true
+    let mg = BoilHandle.invalid()
+    let _ = BoilC.body_create(s.world.handle, mg_desc, mut mg)
+    let _ = s.world.set_body_air_params(mg, 0.0, 0.8, 0.0, false)
+    s.magnus_handle = mg
+    s.bodies.push(SceneBody { handle: mg, kind: .MagnusBall, half_w: 0.25, half_h: 0.25, x: -14.0, y: 10.0, z: -2.5, angle_z: 0.0, init_x: -14.0, init_y: 10.0 })
+
+    let mr_desc = BoilC.body_desc_default()
+    mr_desc.shape = s.magnus_sh
+    mr_desc.position = BoilWorldPos.local(-14.0, 10.0, -5.0)
+    mr_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
+    mr_desc.angular_velocity = vec3d(0.0, 0.0, 0.0)
+    mr_desc.motion_type = .Dynamic
+    mr_desc.motion_quality = .Discrete
+    mr_desc.mass = 0.5
+    mr_desc.inertia_diag = vec3f(i_mg, i_mg, i_mg)
+    mr_desc.linear_damping = 0.0
+    mr_desc.angular_damping = 0.0
+    mr_desc.start_active = true
+    let mr = BoilHandle.invalid()
+    let _ = BoilC.body_create(s.world.handle, mr_desc, mut mr)
+    s.magnus_ref_handle = mr
+
+    // Hot-Air Buoyancy Balloon (r = 0.55 m, m = 1.0 kg, V = 2.0 m^3 -> ~24.0 N buoyancy > 9.81 N weight)
+    let bl_desc = BoilC.body_desc_default()
+    bl_desc.shape = s.balloon_sh
+    bl_desc.position = BoilWorldPos.local(-6.0, 2.0, 5.0)
+    bl_desc.linear_velocity = vec3d(0.0, 0.0, 0.0)
+    bl_desc.motion_type = .Dynamic
+    bl_desc.motion_quality = .Discrete
+    bl_desc.mass = 1.0
+    let i_bl: f32 = 0.4 * 1.0 * 0.55 * 0.55
+    bl_desc.inertia_diag = vec3f(i_bl, i_bl, i_bl)
+    bl_desc.linear_damping = 0.15
+    bl_desc.angular_damping = 0.05
+    bl_desc.start_active = true
+    let bl = BoilHandle.invalid()
+    let _ = BoilC.body_create(s.world.handle, bl_desc, mut bl)
+    let _ = s.world.set_body_air_params(bl, 0.0, 0.0, 2.0, false)
+    s.balloon_handle = bl
+    s.bodies.push(SceneBody { handle: bl, kind: .HotAirBalloon, half_w: 0.55, half_h: 0.55, x: -6.0, y: 2.0, z: 5.0, angle_z: 0.0, init_x: -6.0, init_y: 2.0 })
 
     s.glider_x = -14.0
-    s.glider_y = 10.0
+    s.glider_y = 12.0
     s.rock_x = -14.0
-    s.rock_y = 10.0
+    s.rock_y = 12.0
     s.glider_vx = 20.0
     s.glider_vy = 0.0
+    s.glider_pitch_deg = 0.044 * 57.2957795
+    s.glider_aoa_deg = 0.0
+    s.glider_airspeed = 20.0 + s.wind_speed.to_f64()
+    s.glider_ld = 0.0
+    s.glider_max_y = 12.0
+    s.magnus_x = -14.0
+    s.magnus_y = 10.0
+    s.magnus_ref_y = 10.0
+    s.balloon_x = -6.0
+    s.balloon_y = 2.0
     s.aero_flight_frames = 0u32
+    s.aero_gust_age = 0u32
+    s.glider_diag = BoilAeroSurfaceDiag {}
+}
+
+pub fn ShowcaseState.sync_aero_glider(mut s: ShowcaseState) needs { BoilC } {
+    let wing_d = s.world.get_aero_surface_diag(s.glider_wing_idx)
+    let tail_d = s.world.get_aero_surface_diag(s.glider_tail_idx)
+    let lx = wing_d.lift_world.x + tail_d.lift_world.x
+    let ly = wing_d.lift_world.y + tail_d.lift_world.y
+    let lz = wing_d.lift_world.z + tail_d.lift_world.z
+    let dx = wing_d.drag_world.x + tail_d.drag_world.x
+    let dy = wing_d.drag_world.y + tail_d.drag_world.y
+    let dz = wing_d.drag_world.z + tail_d.drag_world.z
+    s.glider_diag = BoilAeroSurfaceDiag {
+        force_world: vec3d(wing_d.force_world.x + tail_d.force_world.x, wing_d.force_world.y + tail_d.force_world.y, wing_d.force_world.z + tail_d.force_world.z),
+        lift_world: vec3d(lx, ly, lz),
+        drag_world: vec3d(dx, dy, dz),
+        cl: wing_d.cl,
+        cd: wing_d.cd,
+        aoa_rad: wing_d.aoa_rad,
+        q_dyn: wing_d.q_dyn,
+        valid: wing_d.valid || tail_d.valid,
+    }
+    if BoilHandle.is_valid(s.glider_handle) {
+        let gp = s.world.pose(s.glider_handle)
+        s.glider_pitch_deg = quat_z_angle(gp.rotation).to_f64() * 57.2957795
+    }
+    s.glider_aoa_deg = wing_d.aoa_rad.to_f64() * 57.2957795
+    let rel_vx = -s.wind_speed.to_f64() - s.glider_vx
+    let rel_vy = -s.glider_vy
+    s.glider_airspeed = std.f64.sqrt(rel_vx * rel_vx + rel_vy * rel_vy)
+    let lift_mag = std.f64.sqrt(lx * lx + ly * ly + lz * lz)
+    let drag_mag = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if wing_d.q_dyn < 1.0 {
+        s.glider_ld = 0.0
+    } else {
+        let denom = if drag_mag > 1.0e-4 { drag_mag } else { 1.0e-4 }
+        s.glider_ld = lift_mag / denom
+    }
+    if s.glider_y > s.glider_max_y { s.glider_max_y = s.glider_y }
+
+    if BoilHandle.is_valid(s.magnus_handle) {
+        let mp = s.world.pose(s.magnus_handle)
+        s.magnus_x = world_pos_x(mp.position)
+        s.magnus_y = world_pos_y(mp.position)
+        if s.frame % 2u64 == 0u64 && s.magnus_trail.len() < 140u64 {
+            s.magnus_trail.push(OrbitPt { x: s.magnus_x.to_f32(), y: s.magnus_y.to_f32() })
+        }
+    }
+    if BoilHandle.is_valid(s.magnus_ref_handle) {
+        let mrp = s.world.pose(s.magnus_ref_handle)
+        s.magnus_ref_y = world_pos_y(mrp.position)
+    }
+    if BoilHandle.is_valid(s.balloon_handle) {
+        let bp = s.world.pose(s.balloon_handle)
+        s.balloon_x = world_pos_x(bp.position)
+        s.balloon_y = world_pos_y(bp.position)
+    }
+    if s.aero_gust_age > 0u32 { s.aero_gust_age = s.aero_gust_age - 1u32 }
+}
+
+pub fn ShowcaseState.trigger_aero_action(mut s: ShowcaseState) needs { BoilC } {
+    s.relaunch_glider()
 }
 
 pub fn ShowcaseState.setup_soft_hair(mut s: ShowcaseState) needs { BoilC } {

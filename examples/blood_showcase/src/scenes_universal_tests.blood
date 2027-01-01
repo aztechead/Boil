@@ -1,0 +1,154 @@
+namespace blood_showcase
+
+test "scene17_universal_relativity_nbody_em_thermal" {
+    provide { BoilC } {
+        let s = create_state(.UniversalLab)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.u17_rel_a)
+        assert BoilHandle.is_valid(s.u17_rel_b)
+        assert BoilHandle.is_valid(s.u17_bin_a)
+        assert BoilHandle.is_valid(s.u17_bin_b)
+        assert BoilHandle.is_valid(s.u17_j2_sat)
+        assert BoilHandle.is_valid(s.u17_j2_ref)
+        assert BoilHandle.is_valid(s.u17_roll_b)
+        assert BoilHandle.is_valid(s.u17_roll_c)
+        assert BoilHandle.is_valid(s.u17_spin_b)
+        assert BoilHandle.is_valid(s.u17_spin_c)
+        assert BoilHandle.is_valid(s.u17_cyc_body)
+        assert BoilHandle.is_valid(s.u17_dip_a)
+        assert BoilHandle.is_valid(s.u17_dip_b)
+        assert BoilHandle.is_valid(s.u17_eddy_body)
+        assert BoilHandle.is_valid(s.u17_th_a)
+        assert BoilHandle.is_valid(s.u17_th_b)
+        assert BoilHandle.is_valid(s.u17_skid_body)
+        assert BoilHandle.is_valid(s.u17_ecl_sat)
+        assert BoilHandle.is_valid(s.u17_sail_body)
+
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            assert std.f64.is_finite(s.u17_rel_angle_deg)
+            assert std.f64.is_finite(s.u17_rel_e_err)
+            assert std.f64.is_finite(s.u17_bary_err)
+            assert std.f64.is_finite(s.u17_j2_prec_deg)
+            assert std.f64.is_finite(s.u17_roll_vx) && std.f64.is_finite(s.u17_roll_ctrl_vx)
+            assert std.f64.is_finite(s.u17_spin_wy) && std.f64.is_finite(s.u17_spin_ctrl_wy)
+            assert std.f64.is_finite(s.u17_cyc_r) && std.f64.is_finite(s.u17_cyc_v_err)
+            assert std.f64.is_finite(s.u17_dip_dist) && std.f64.is_finite(s.u17_eddy_vx)
+            assert std.f64.is_finite(s.u17_th_ta) && std.f64.is_finite(s.u17_th_tb) && std.f64.is_finite(s.u17_th_cons_err)
+            assert std.f64.is_finite(s.u17_skid_temp) && std.f64.is_finite(s.u17_ecl_temp) && std.f64.is_finite(s.u17_sail_vx)
+            f = f + 1u64
+        }
+
+        // Relativistic 0.95c elastic collision angle (< 90 deg Lab opening angle)
+        assert s.u17_rel_collided
+        assert s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0
+        assert s.u17_rel_e_err >= 0.0 && s.u17_rel_e_err < 1.0e-3
+        assert s.u17_rel_trail_a.len() > 0u64 && s.u17_rel_trail_b.len() > 0u64
+
+        // N-body binary barycenter conservation & J2 nodal precession
+        assert s.u17_bary_err < 0.05
+        assert s.u17_bin_trail_a.len() > 0u64 && s.u17_bin_trail_b.len() > 0u64
+        assert s.u17_j2_prec_deg > 0.5
+        assert s.u17_j2_trail.len() > 0u64
+
+        // Rolling resistance & spin friction vs zero-resistance controls
+        assert s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3
+        assert s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0
+
+        // EM: cyclotron energy preservation, dipole attraction, eddy braking
+        assert s.u17_cyc_r > 0.0
+        assert s.u17_cyc_v_err < 1.0e-3
+        assert s.u17_cyc_trail.len() > 0u64
+        assert s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0
+        assert s.u17_eddy_vx < 6.0
+
+        // Thermal: conduction conservation, skid friction heating, eclipse cooling, solar sail thrust
+        assert s.u17_th_ta > 0.0 && s.u17_th_tb > 0.0
+        assert s.u17_th_cons_err < 1.0e-3
+        assert s.u17_skid_temp > 300.3
+        assert s.u17_ecl_in_shadow && s.u17_ecl_temp < 800.0
+        assert s.u17_sail_vx > 0.05
+
+        // Verify [Space] action stays finite and stable
+        s.trigger_universal_lab_action()
+        f = 0u64
+        while f < 10u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            f = f + 1u64
+        }
+    }
+}
+
+test "scene18_continuum_fem_tearing_water_ablation" {
+    provide { BoilC } {
+        let s = create_state(.ContinuumLab)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.u18_fem)
+        assert BoilHandle.is_valid(s.u18_fem_hammer)
+        assert BoilHandle.is_valid(s.u18_tear_cloth)
+        assert BoilHandle.is_valid(s.u18_water)
+        assert BoilHandle.is_valid(s.u18_water_cloth)
+        assert BoilHandle.is_valid(s.u18_am_auto_ball)
+        assert BoilHandle.is_valid(s.u18_am_plain_ball)
+        assert BoilHandle.is_valid(s.u18_terr)
+        assert BoilHandle.is_valid(s.u18_meteor)
+        assert BoilHandle.is_valid(s.u18_planet_terr)
+        assert BoilHandle.is_valid(s.u18_planet_cloth)
+
+        let f: u64 = 0u64
+        while f < 120u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            assert std.f32.is_finite(s.u18_fem_stats.max_plastic_strain)
+            assert std.f32.is_finite(s.u18_fem_stats.mean_plastic_strain)
+            assert std.f64.is_finite(s.u18_fem_stats.elastic_energy_j)
+            assert std.f64.is_finite(s.u18_fem_hammer_x) && std.f64.is_finite(s.u18_fem_hammer_y)
+            assert std.f64.is_finite(s.u18_water_cloth_mean_y)
+            assert std.f64.is_finite(s.u18_am_auto_y) && std.f64.is_finite(s.u18_am_plain_y)
+            assert std.f64.is_finite(s.u18_planet_cloth_min_r)
+            f = f + 1u64
+        }
+
+        // FEM elastoplastic solid deformation
+        assert s.u18_fem_stats.vertex_count > 0u32 && s.u18_fem_stats.tet_count > 0u32
+        assert s.u18_fem_stats.max_plastic_strain > 0.02
+        assert s.u18_fem_verts.len() > 0u64
+
+        // Cloth tearing under overload strain
+        assert s.u18_torn_edges > 0u32
+        assert s.u18_tear_verts.len() > 0u64
+
+        // Soft cloth water buoyancy & surface readback
+        assert s.u18_water_cloth_mean_y > -1.5
+        assert s.u18_water_cloth_verts.len() > 0u64
+        assert s.u18_water_surface.len() > 0u64
+        let wi: u64 = 0u64
+        while wi < s.u18_water_surface.len() {
+            assert std.f32.is_finite(s.u18_water_surface[wi])
+            wi = wi + 1u64
+        }
+
+        // Auto added-mass hydrodynamic inertia vs plain rigid sphere
+        assert s.u18_am_auto_y > s.u18_am_plain_y + 0.05
+
+        // Automatic impact ablation ejecta & deformable terrain profile
+        assert s.u18_ejecta_cnt > 0u32
+        assert s.u18_terr_profile.len() > 0u64
+
+        // Soft cloth resting outside spherical planetary terrain (R = 500 m) with live readback vertices
+        assert s.u18_planet_cloth_min_r > 499.0
+        assert s.u18_planet_cloth_verts.len() == 25u64
+
+        // Verify [Space] action stays finite and stable
+        s.trigger_continuum_lab_action()
+        f = 0u64
+        while f < 10u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            f = f + 1u64
+        }
+    }
+}

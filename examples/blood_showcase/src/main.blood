@@ -91,6 +91,8 @@ fn register_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 44u32 }, nom, Msg.SelectScene { kind: .RocketFracture }) // ,
     v.key(.Char { ch: 46u32 }, nom, Msg.SelectScene { kind: .RoverSoilPlume }) // .
     v.key(.Char { ch: 47u32 }, nom, Msg.SelectScene { kind: .OrbitalEvaDock }) // /
+    v.key(.Char { ch: 59u32 }, nom, Msg.SelectScene { kind: .UniversalLab })   // ;
+    v.key(.Char { ch: 39u32 }, nom, Msg.SelectScene { kind: .ContinuumLab })   // '
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
@@ -146,12 +148,12 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (16 scenes in 2-col compact grid + controls + live readout) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (18 scenes in 2-col compact grid + controls + live readout) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 276.0 }, h: .Fill, gap: 5.0 }) { mut v =>
-                v.text("lbl_sc", "SCENES (16 MODES)", sub_st)
+                v.text("lbl_sc", "SCENES (18 MODES)", sub_st)
                 let row_i: u32 = 0u32
-                while row_i < 8u32 {
+                while row_i < 9u32 {
                     let i0 = row_i * 2u32
                     let i1 = i0 + 1u32
                     let k0 = scene_at(i0)
@@ -271,9 +273,10 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro4", "Boat disp: ${fmt_fixed(s.boat_target_disp, 3)} m", mono_st)
                     }
                     .AeroGlider => {
-                        v.text("ro1", "Glider Y: ${fmt_fixed(s.glider_y, 2)} m", mono_st)
-                        v.text("ro2", "Rock Y: ${fmt_fixed(s.rock_y, 2)} m", mono_st)
-                        v.text("ro3", "Lift adv: ${fmt_fixed(s.glider_y - s.rock_y, 2)} m", mono_st)
+                        v.text("ro1", "Glider/Rock Y: ${fmt_fixed(s.glider_y, 2)} / ${fmt_fixed(s.rock_y, 2)} m", mono_st)
+                        v.text("ro2", "V_air: ${fmt_fixed(s.glider_airspeed, 1)} m/s | L/D: ${fmt_fixed(s.glider_ld, 1)}", mono_st)
+                        v.text("ro3", "Pitch/AoA: ${fmt_fixed(s.glider_pitch_deg, 1)} / ${fmt_fixed(s.glider_aoa_deg, 1)} deg", mono_st)
+                        v.text("ro4", "Magnus dY: ${fmt_fixed(s.magnus_y - s.magnus_ref_y, 2)} | Bal Y: ${fmt_fixed(s.balloon_y, 2)} m", mono_st)
                     }
                     .SoftHair => {
                         v.text("ro1", "Wind: ${if s.wind_enabled { "ON" } else { "VACUUM" }}", mono_st)
@@ -347,6 +350,22 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro6", "Moon Crater dAlt: ${fmt_fixed(s.eva_moon_alt_crater - s.eva_moon_alt0, 2)} m", mono_st)
                         v.text("ro7", "Moon Jump Peak: ${fmt_fixed(s.eva_moon_jump_peak, 2)} m", mono_st)
                         v.text("ro8", "[Space] Warp/Dock/Pulse | [R] Reset", sub_st)
+                    }
+                    .UniversalLab => {
+                        v.text("ro1", "Rel 0.95c: ${fmt_fixed(s.u17_rel_angle_deg, 1)} deg (hit=${s.u17_rel_collided})", mono_st)
+                        v.text("ro2", "Bary err: ${fmt_fixed(s.u17_bary_err, 4)} | J2: ${fmt_fixed(s.u17_j2_prec_deg, 2)} deg", mono_st)
+                        v.text("ro3", "Roll/Spin: ${fmt_fixed(s.u17_roll_vx, 2)} / ${fmt_fixed(s.u17_spin_wy, 2)}", mono_st)
+                        v.text("ro4", "Cyc r: ${fmt_fixed(s.u17_cyc_r, 2)} m | Eddy vx: ${fmt_fixed(s.u17_eddy_vx, 2)}", mono_st)
+                        v.text("ro5", "Th err: ${fmt_fixed(s.u17_th_cons_err, 5)} | Skid: ${fmt_fixed(s.u17_skid_temp, 1)} K", mono_st)
+                        v.text("ro6", "Eclipse: ${s.u17_ecl_in_shadow} (${fmt_fixed(s.u17_ecl_temp, 0)} K) | Sail: ${fmt_fixed(s.u17_sail_vx, 3)}", mono_st)
+                    }
+                    .ContinuumLab => {
+                        v.text("ro1", "FEM eps_p: ${fmt_fixed(s.u18_fem_stats.max_plastic_strain.to_f64(), 4)}", mono_st)
+                        v.text("ro2", "Torn cloth edges: ${s.u18_torn_edges}", mono_st)
+                        v.text("ro3", "Water cloth Y: ${fmt_fixed(s.u18_water_cloth_mean_y, 2)} m", mono_st)
+                        v.text("ro4", "AddedMass dY: ${fmt_fixed(s.u18_am_auto_y - s.u18_am_plain_y, 3)} m", mono_st)
+                        v.text("ro5", "Auto ejecta: ${s.u18_ejecta_cnt}", mono_st)
+                        v.text("ro6", "Moon cloth min r: ${fmt_fixed(s.u18_planet_cloth_min_r, 2)} m", mono_st)
                     }
                 }
             }
@@ -466,7 +485,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (16 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (18 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

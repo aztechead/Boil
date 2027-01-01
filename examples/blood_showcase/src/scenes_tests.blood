@@ -306,32 +306,46 @@ test "scene08_aero_glider_vs_rock" {
     provide { BoilC } {
         let s = create_state(.AeroGlider)
         defer s.destroy()
+        let headwind_max_y = s.glider_y
         let f: u64 = 0u64
-        while f < 100u64 {
+        while f < 180u64 {
             s.step_frame()
             assert std.f64.is_finite(s.glider_x) && std.f64.is_finite(s.glider_y) && std.f64.is_finite(s.rock_y)
+            assert std.f64.is_finite(s.magnus_y) && std.f64.is_finite(s.magnus_ref_y) && std.f64.is_finite(s.balloon_y)
+            assert s.glider_pitch_deg >= -20.0 && s.glider_pitch_deg <= 60.0
+            if s.glider_y > headwind_max_y { headwind_max_y = s.glider_y }
             f = f + 1u64
         }
-        assert s.glider_y > s.rock_y + 3.0
-        assert s.glider_x > 5.0
-        let wind_gx = s.glider_x
-        // Respond sensibly to wind slider: 14 m/s headwind slows glider forward speed relative to calm air without blowing it backwards!
+        // Headwind (default 14 m/s): glider soars above launch altitude, beats rock, live diag, Magnus curve, balloon rise.
+        assert headwind_max_y > 14.0
+        assert s.glider_y > s.rock_y + 4.0
+        assert s.glider_diag.valid
+        assert s.magnus_y > s.magnus_ref_y + 0.1
+        assert s.balloon_y > 4.0
+
+        // Calm air (0 m/s): steady realistic glide (> 100 m range, L/D > 12) and clean landing floor clearance.
         s.wind_speed = 0.0
         s.relaunch_glider()
+        let start_gx = s.glider_x
+        let calm_min_gy = 999.0
+        let calm_max_gx = start_gx
+        let calm_ld_sample = 0.0
         f = 0u64
-        while f < 100u64 { s.step_frame(); f = f + 1u64 }
-        assert std.f64.is_finite(s.glider_y)
-        assert s.glider_y > s.rock_y + 3.0
-        assert s.glider_x > wind_gx + 3.0
-        // Continue glide to verify clean touchdown on the ground plane (before auto-relaunch)!
-        let min_gy = 999.0
-        f = 0u64
-        while f < 100u64 {
+        while f < 540u64 {
             s.step_frame()
-            if s.glider_y < min_gy { min_gy = s.glider_y }
+            assert std.f64.is_finite(s.glider_x) && std.f64.is_finite(s.glider_y)
+            if f == 120u64 {
+                assert s.glider_y > s.rock_y + 4.0
+                assert s.glider_diag.valid
+                calm_ld_sample = s.glider_ld
+            }
+            if s.glider_x > calm_max_gx { calm_max_gx = s.glider_x }
+            if s.glider_y < calm_min_gy { calm_min_gy = s.glider_y }
             f = f + 1u64
         }
-        assert min_gy < 0.60 && min_gy >= 0.05
+        assert calm_ld_sample > 12.0
+        assert (calm_max_gx - start_gx) > 100.0
+        assert calm_min_gy >= 0.05
     }
 }
 
@@ -567,14 +581,15 @@ test "wave1g_ux_and_fidelity_fixes" {
         s.enable_metal_gpu = false
         s.profile = .Balanced
 
-        // 2. Aero Glider floor plane stops rock at y >= 0.30 and auto-relaunches past 240 frames.
+        // 2. Aero Glider floor plane stops rock at y >= 0.30 and auto-relaunches past 600 frames.
         s.load_scene(.AeroGlider)
         f = 0u64
-        while f < 160u64 { s.step_frame(); f = f + 1u64 }
+        while f < 120u64 { s.step_frame(); f = f + 1u64 }
         assert s.rock_y >= 0.28 && s.rock_y < 0.50
+        assert s.aero_flight_frames > 0u32 && s.aero_flight_frames <= 600u32
         f = 0u64
-        while f < 100u64 { s.step_frame(); f = f + 1u64 }
-        assert s.aero_flight_frames < 100u32
+        while f < 520u64 { s.step_frame(); f = f + 1u64 }
+        assert s.aero_flight_frames < 520u32
 
         // 4. Cloth & Hair wind slider works down to 0.0 m/s and payload spawns centered at (1.08, 3.52, 1.08).
         s.wind_speed = 0.0

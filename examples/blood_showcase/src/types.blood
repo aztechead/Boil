@@ -29,6 +29,8 @@ pub enum SceneKind {
     RocketFracture
     RoverSoilPlume
     OrbitalEvaDock
+    UniversalLab
+    ContinuumLab
 }
 
 pub fn SceneKind.title(k: SceneKind) -> str {
@@ -49,6 +51,8 @@ pub fn SceneKind.title(k: SceneKind) -> str {
         .RocketFracture => "14. Multi-Stage Rocket, Atomic Split, Wake & Thermal Ablation",
         .RoverSoilPlume => "15. 6WD Ackermann Rover, Soil Ruts, Plume Scour & Checkpoint",
         .OrbitalEvaDock => "16. Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA",
+        .UniversalLab => "17. Universal Lab (Relativity, J2, Roll/Spin, EM & Thermal)",
+        .ContinuumLab => "18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)",
     }
 }
 
@@ -70,6 +74,8 @@ pub fn SceneKind.short_label(k: SceneKind) -> str {
         .RocketFracture => "14. Rocket & Split",
         .RoverSoilPlume => "15. Rover & Plume",
         .OrbitalEvaDock => "16. Orbit & EVA",
+        .UniversalLab => "17. Universal",
+        .ContinuumLab => "18. Continuum",
     }
 }
 
@@ -91,6 +97,8 @@ pub fn SceneKind.action_label(k: SceneKind) -> str {
         .RocketFracture => "Release / Split [Space]",
         .RoverSoilPlume => "Rewind Checkpoint [Space]",
         .OrbitalEvaDock => "Warp / EVA Pulse [Space]",
+        .UniversalLab => "Fire 0.95c & Skid [Space]",
+        .ContinuumLab => "Strike FEM & Meteor [Space]",
     }
 }
 
@@ -111,6 +119,9 @@ pub fn scene_at(idx: u32) -> SceneKind {
         12u32 => .ParachuteCluster,
         13u32 => .RocketFracture,
         14u32 => .RoverSoilPlume,
+        15u32 => .OrbitalEvaDock,
+        16u32 => .UniversalLab,
+        17u32 => .ContinuumLab,
         _ => .OrbitalEvaDock,
     }
 }
@@ -135,6 +146,8 @@ pub enum BodyVisualKind {
     SteelBlock
     Glider
     RockControl
+    MagnusBall
+    HotAirBalloon
     ClothPayload
     ShipPod
     TargetSphere
@@ -358,6 +371,28 @@ pub struct ShowcaseState {
     pub glider_vx: f64
     pub glider_vy: f64
     pub aero_flight_frames: u32
+    pub glider_sh: BoilHandle
+    pub rock_sh: BoilHandle
+    pub magnus_sh: BoilHandle
+    pub balloon_sh: BoilHandle
+    pub glider_wing_idx: u32
+    pub glider_tail_idx: u32
+    pub glider_diag: BoilAeroSurfaceDiag
+    pub glider_pitch_deg: f64
+    pub glider_aoa_deg: f64
+    pub glider_airspeed: f64
+    pub glider_ld: f64
+    pub glider_max_y: f64
+    pub magnus_handle: BoilHandle
+    pub magnus_ref_handle: BoilHandle
+    pub magnus_x: f64
+    pub magnus_y: f64
+    pub magnus_ref_y: f64
+    pub magnus_trail: Vec<OrbitPt>
+    pub balloon_handle: BoilHandle
+    pub balloon_x: f64
+    pub balloon_y: f64
+    pub aero_gust_age: u32
 
     // 9. Soft Cloth & Hair
     pub cloth_vertical: BoilHandle
@@ -582,6 +617,84 @@ pub struct ShowcaseState {
     pub eva_moon_jump_cur: f64
     pub eva_moon_jump_peak: f64
     pub eva_station_angle: f32
+
+    // 17. Universal Lab (Relativity, Binary, J2, Roll/Spin, EM & Thermal)
+    pub u17_rel_a: BoilHandle
+    pub u17_rel_b: BoilHandle
+    pub u17_rel_trail_a: Vec<OrbitPt>
+    pub u17_rel_trail_b: Vec<OrbitPt>
+    pub u17_rel_angle_deg: f64
+    pub u17_rel_collided: bool
+    pub u17_rel_e_err: f64
+    pub u17_bin_a: BoilHandle
+    pub u17_bin_b: BoilHandle
+    pub u17_bin_trail_a: Vec<OrbitPt>
+    pub u17_bin_trail_b: Vec<OrbitPt>
+    pub u17_bary_err: f64
+    pub u17_j2_sat: BoilHandle
+    pub u17_j2_ref: BoilHandle
+    pub u17_j2_trail: Vec<OrbitPt>
+    pub u17_j2_prec_deg: f64
+    pub u17_roll_b: BoilHandle
+    pub u17_roll_c: BoilHandle
+    pub u17_spin_b: BoilHandle
+    pub u17_spin_c: BoilHandle
+    pub u17_roll_vx: f64
+    pub u17_roll_ctrl_vx: f64
+    pub u17_spin_wy: f64
+    pub u17_spin_ctrl_wy: f64
+    pub u17_cyc_body: BoilHandle
+    pub u17_cyc_trail: Vec<OrbitPt>
+    pub u17_cyc_r: f64
+    pub u17_cyc_v_err: f64
+    pub u17_dip_a: BoilHandle
+    pub u17_dip_b: BoilHandle
+    pub u17_dip_dist: f64
+    pub u17_eddy_body: BoilHandle
+    pub u17_eddy_vx: f64
+    pub u17_th_a: BoilHandle
+    pub u17_th_b: BoilHandle
+    pub u17_th_ta: f64
+    pub u17_th_tb: f64
+    pub u17_th_cons_err: f64
+    pub u17_skid_body: BoilHandle
+    pub u17_skid_temp: f64
+    pub u17_skid_x: f64
+    pub u17_ecl_sat: BoilHandle
+    pub u17_ecl_temp: f64
+    pub u17_ecl_in_shadow: bool
+    pub u17_sail_body: BoilHandle
+    pub u17_sail_vx: f64
+    pub u17_sail_x: f64
+
+    // 18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)
+    pub u18_fem: BoilHandle
+    pub u18_fem_hammer: BoilHandle
+    pub u18_fem_verts: Vec<BoilVec3f>
+    pub u18_fem_stats: BoilFemSolidStats
+    pub u18_fem_hammer_x: f64
+    pub u18_fem_hammer_y: f64
+    pub u18_tear_cloth: BoilHandle
+    pub u18_tear_verts: Vec<BoilVec3f>
+    pub u18_torn_edges: u32
+    pub u18_water: BoilHandle
+    pub u18_water_cloth: BoilHandle
+    pub u18_water_cloth_verts: Vec<BoilVec3f>
+    pub u18_water_cloth_mean_y: f64
+    pub u18_water_surface: Vec<f32>
+    pub u18_am_auto_ball: BoilHandle
+    pub u18_am_plain_ball: BoilHandle
+    pub u18_am_auto_y: f64
+    pub u18_am_plain_y: f64
+    pub u18_terr: BoilHandle
+    pub u18_meteor: BoilHandle
+    pub u18_terr_profile: Vec<f32>
+    pub u18_ejecta_cnt: u32
+    pub u18_ejecta_pts: Vec<OrbitPt>
+    pub u18_planet_terr: BoilHandle
+    pub u18_planet_cloth: BoilHandle
+    pub u18_planet_cloth_verts: Vec<BoilVec3f>
+    pub u18_planet_cloth_min_r: f64
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {

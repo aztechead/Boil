@@ -19,6 +19,8 @@ pub fn build_scene_tris(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine
         .RocketFracture => draw_rocket_fracture(s, w, h, mut out),
         .RoverSoilPlume => draw_rover_soil_plume(s, w, h, mut out),
         .OrbitalEvaDock => draw_orbital_eva_dock(s, w, h, mut out),
+        .UniversalLab => draw_universal_lab(s, w, h, mut out),
+        .ContinuumLab => draw_continuum_lab(s, w, h, mut out),
     }
 }
 
@@ -557,12 +559,13 @@ fn draw_buoyancy(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriIns
 }
 
 fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
-    let sx_scale: f32 = 16.0
-    let sy_scale: f32 = 16.0
-    // Smoothly track glider X everywhere across the flight range.
+    let gy = h - 72.0
+    // Auto-scaling camera keeps soaring headwind flights framed cleanly inside the viewport.
+    let max_alt = std.f32.max(18.0, s.glider_max_y.to_f32() + 5.0)
+    let sy_scale = std.f32.min(16.0, std.f32.max(2.0, (gy - 36.0) / max_alt))
+    let sx_scale = sy_scale
     let cam_x: f32 = s.glider_x.to_f32() - 6.0
     let ox = w * 0.36
-    let gy = h - 72.0
 
     // Live wind tunnel streamlines blowing left (-wind_speed) with positive-wrapped modulo
     let raw_shift = s.frame.to_f32() * s.wind_speed * 0.4 + cam_x * sx_scale
@@ -586,7 +589,7 @@ fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
     // Distance ticks every 10 m along the ground plane to make camera tracking clear
     let m_tick = ((cam_x - 30.0) / 10.0).to_i64() * 10i64
     let tk: i64 = 0i64
-    while tk < 12i64 {
+    while tk < 16i64 {
         let mx = (m_tick + tk * 10i64).to_f32()
         let tx = ox + (mx - cam_x) * sx_scale
         if tx >= 0.0 && tx <= w {
@@ -595,12 +598,12 @@ fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
         tk = tk + 1i64
     }
 
-    // Glider trail (cyan) vs bare rock trail (coral)
+    // Trails: Magnus backspin (magenta), granite rock (coral), sailplane (cyan)
     let i: u64 = 0u64
-    while i + 1u64 < s.glider_trail.len() {
-        let a = s.glider_trail[i]
-        let b = s.glider_trail[i + 1u64]
-        tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 2.2, ui.Color.srgb(72u8, 224u8, 255u8, 0.85))
+    while i + 1u64 < s.magnus_trail.len() {
+        let a = s.magnus_trail[i]
+        let b = s.magnus_trail[i + 1u64]
+        tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 1.8, ui.Color.srgb(232u8, 108u8, 255u8, 0.78))
         i = i + 1u64
     }
     i = 0u64
@@ -610,51 +613,224 @@ fn draw_aero_glider(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.Tri
         tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 1.8, ui.Color.srgb(255u8, 108u8, 86u8, 0.72))
         i = i + 1u64
     }
+    i = 0u64
+    while i + 1u64 < s.glider_trail.len() {
+        let a = s.glider_trail[i]
+        let b = s.glider_trail[i + 1u64]
+        tri_line(mut out, ox + (a.x - cam_x) * sx_scale, gy - a.y * sy_scale, ox + (b.x - cam_x) * sx_scale, gy - b.y * sy_scale, 2.2, ui.Color.srgb(72u8, 224u8, 255u8, 0.85))
+        i = i + 1u64
+    }
 
-    let gx = ox + (s.glider_x.to_f32() - cam_x) * sx_scale
-    let gy_p = gy - s.glider_y.to_f32() * sy_scale
-    let rx = ox + (s.rock_x.to_f32() - cam_x) * sx_scale
-    let ry_p = gy - s.rock_y.to_f32() * sy_scale
-    let g_ang: f32 = 0.14
-    let g_hw: f32 = 0.85
-    let g_hh: f32 = 0.10
+    let g_ang: f32 = s.glider_pitch_deg.to_f32() * 0.017453292
     let r_rad: f32 = 0.32
+    let m_rad: f32 = 0.25
+    let m_ang: f32 = 0.0
+    let b_rad: f32 = 0.55
     let bi: u64 = 0u64
     while bi < s.bodies.len() {
         if s.bodies[bi].kind == .Glider {
             g_ang = s.bodies[bi].angle_z
-            g_hw = s.bodies[bi].half_w
-            g_hh = s.bodies[bi].half_h
         }
         if s.bodies[bi].kind == .RockControl {
             r_rad = s.bodies[bi].half_w
         }
+        if s.bodies[bi].kind == .MagnusBall {
+            m_rad = s.bodies[bi].half_w
+            m_ang = s.bodies[bi].angle_z
+        }
+        if s.bodies[bi].kind == .HotAirBalloon {
+            b_rad = s.bodies[bi].half_w
+        }
         bi = bi + 1u64
     }
-    // Exact 1:1 physical dimensions for glider (0.85 x 0.10) and rock (r = 0.32)
-    tri_rot_box(mut out, gx, gy_p, g_hw * sx_scale, g_hh * sy_scale, g_ang,
-        ui.Color.srgb(88u8, 224u8, 255u8, 1.0), ui.Color.srgb(228u8, 250u8, 255u8, 1.0))
-    let speed = std.f64.sqrt(s.glider_vx * s.glider_vx + s.glider_vy * s.glider_vy).to_f32()
-    let lift_raw = speed * 1.4
-    let lift_len = if lift_raw < 8.0 { 8.0 } else if lift_raw > 40.0 { 40.0 } else { lift_raw }
-    let la = g_ang + 1.5707963
-    let lx_dir = std.f32.cos(la)
-    let ly_dir = -std.f32.sin(la)
-    let tip_x = gx + lx_dir * lift_len
-    let tip_y = gy_p + ly_dir * lift_len
-    let lift_c = ui.Color.srgb(112u8, 255u8, 168u8, 0.92)
-    tri_line(mut out, gx, gy_p, tip_x, tip_y, 2.2, lift_c)
-    let px_dir = -ly_dir
-    let py_dir = lx_dir
-    tri_solid(
-        mut out,
-        tip_x + lx_dir * 2.0, tip_y + ly_dir * 2.0,
-        tip_x - lx_dir * 8.0 + px_dir * 4.5, tip_y - ly_dir * 8.0 + py_dir * 4.5,
-        tip_x - lx_dir * 8.0 - px_dir * 4.5, tip_y - ly_dir * 8.0 - py_dir * 4.5,
-        lift_c,
-    )
-    tri_disc(mut out, rx, ry_p, r_rad * sy_scale, ui.Color.srgb(255u8, 108u8, 86u8, 1.0), 12i64)
-    tri_ring(mut out, rx, ry_p, r_rad * sy_scale, 1.4, ui.Color.srgb(255u8, 224u8, 210u8, 0.95), 12i64)
+
+    // Hot-air buoyancy balloon (warm golden-orange envelope + burner glow + rigging + hanging basket)
+    let bx = ox + (s.balloon_x.to_f32() - cam_x) * sx_scale
+    let by = gy - s.balloon_y.to_f32() * sy_scale
+    let br = std.f32.max(6.0, b_rad * sy_scale)
+    let env_col = ui.Color.srgb(246u8, 134u8, 42u8, 0.96)
+    let env_gore = ui.Color.srgb(255u8, 206u8, 86u8, 0.92)
+    let env_rim = ui.Color.srgb(255u8, 232u8, 168u8, 0.95)
+    let skirt_y = by + br * 1.15
+    let basket_top = by + br * 1.55
+    let basket_bot = by + br * 1.98
+    let basket_hw = br * 0.34
+    tri_line(mut out, bx - br * 0.28, skirt_y, bx - basket_hw * 0.85, basket_top, 1.1, ui.Color.srgb(218u8, 196u8, 152u8, 0.85))
+    tri_line(mut out, bx + br * 0.28, skirt_y, bx + basket_hw * 0.85, basket_top, 1.1, ui.Color.srgb(218u8, 196u8, 152u8, 0.85))
+    tri_solid(mut out, bx - br * 0.88, by + br * 0.36, bx + br * 0.88, by + br * 0.36, bx + br * 0.32, skirt_y, env_col)
+    tri_solid(mut out, bx - br * 0.88, by + br * 0.36, bx + br * 0.32, skirt_y, bx - br * 0.32, skirt_y, env_col)
+    tri_disc(mut out, bx, by, br, env_col, 16i64)
+    tri_solid(mut out, bx - br * 0.38, by - br * 0.86, bx + br * 0.38, by - br * 0.86, bx + br * 0.24, skirt_y, env_gore)
+    tri_solid(mut out, bx - br * 0.38, by - br * 0.86, bx + br * 0.24, skirt_y, bx - br * 0.24, skirt_y, env_gore)
+    tri_ring(mut out, bx, by, br, 1.3, env_rim, 16i64)
+    tri_disc(mut out, bx, skirt_y + 1.0, br * 0.18, ui.Color.srgb(255u8, 240u8, 162u8, 0.95), 8i64)
+    tri_quad(mut out, bx - basket_hw, basket_top, bx + basket_hw, basket_bot, ui.Color.srgb(148u8, 96u8, 52u8, 1.0))
+    tri_rect_outline(mut out, bx - basket_hw, basket_top, bx + basket_hw, basket_bot, 1.1, ui.Color.srgb(228u8, 186u8, 128u8, 0.95))
+
+    // Dense granite control rock (coral sphere)
+    let rx = ox + (s.rock_x.to_f32() - cam_x) * sx_scale
+    let ry_p = gy - s.rock_y.to_f32() * sy_scale
+    let rr = std.f32.max(3.5, r_rad * sy_scale)
+    tri_disc(mut out, rx, ry_p, rr, ui.Color.srgb(255u8, 108u8, 86u8, 1.0), 14i64)
+    tri_ring(mut out, rx, ry_p, rr, 1.4, ui.Color.srgb(255u8, 224u8, 210u8, 0.95), 14i64)
+
+    // Magnus backspin sphere (magenta sphere with spinning cross + backspin arc cue)
+    let mx = ox + (s.magnus_x.to_f32() - cam_x) * sx_scale
+    let my_p = gy - s.magnus_y.to_f32() * sy_scale
+    let mr = std.f32.max(3.5, m_rad * sy_scale)
+    let mc = std.f32.cos(-m_ang)
+    let ms = std.f32.sin(-m_ang)
+    tri_disc(mut out, mx, my_p, mr, ui.Color.srgb(232u8, 86u8, 248u8, 1.0), 14i64)
+    tri_line(mut out, mx - mc * mr * 0.85, my_p - ms * mr * 0.85, mx + mc * mr * 0.85, my_p + ms * mr * 0.85, 1.5, ui.Color.srgb(255u8, 224u8, 255u8, 0.95))
+    tri_line(mut out, mx + ms * mr * 0.85, my_p - mc * mr * 0.85, mx - ms * mr * 0.85, my_p + mc * mr * 0.85, 1.5, ui.Color.srgb(122u8, 32u8, 148u8, 0.90))
+    tri_ring(mut out, mx, my_p, mr, 1.4, ui.Color.srgb(255u8, 212u8, 255u8, 0.95), 14i64)
+    // Curved CCW backspin cue above the sphere
+    let arc_r = mr + 4.0
+    let ak: i64 = 0i64
+    while ak < 4i64 {
+        let a0 = -0.35 - ak.to_f32() * 0.55
+        let a1 = a0 - 0.55
+        tri_line(mut out, mx + std.f32.cos(a0) * arc_r, my_p + std.f32.sin(a0) * arc_r,
+            mx + std.f32.cos(a1) * arc_r, my_p + std.f32.sin(a1) * arc_r, 1.2, ui.Color.srgb(255u8, 178u8, 255u8, 0.85))
+        ak = ak + 1i64
+    }
+
+    // Real sailplane silhouette rotated by g_ang (local +X right/nose, local +Y up/dorsal)
+    let gx = ox + (s.glider_x.to_f32() - cam_x) * sx_scale
+    let gy_p = gy - s.glider_y.to_f32() * sy_scale
+    let g_c = std.f32.cos(g_ang)
+    let g_s = std.f32.sin(g_ang)
+    let fx = g_c * sx_scale
+    let fy = -g_s * sy_scale
+    let ux = -g_s * sx_scale
+    let uy = -g_c * sy_scale
+
+    let body_fill = ui.Color.srgb(218u8, 238u8, 252u8, 1.0)
+    let body_rim = ui.Color.srgb(112u8, 186u8, 232u8, 0.95)
+    let canopy_fill = ui.Color.srgb(52u8, 148u8, 218u8, 0.95)
+    let wing_fill = ui.Color.srgb(68u8, 224u8, 255u8, 1.0)
+    let wing_rim = ui.Color.srgb(228u8, 250u8, 255u8, 1.0)
+    let tail_fill = ui.Color.srgb(138u8, 214u8, 250u8, 0.98)
+
+    // Fuselage beam (nose pod tapering smoothly to tail boom)
+    let fnx = gx + fx * 0.82 + ux * (-0.01); let fny = gy_p + fy * 0.82 + uy * (-0.01)
+    let fufx = gx + fx * 0.42 + ux * 0.085; let fufy = gy_p + fy * 0.42 + uy * 0.085
+    let flfx = gx + fx * 0.42 + ux * (-0.09); let flfy = gy_p + fy * 0.42 + uy * (-0.09)
+    let fumx = gx + fx * (-0.08) + ux * 0.075; let fumy = gy_p + fy * (-0.08) + uy * 0.075
+    let flmx = gx + fx * (-0.08) + ux * (-0.08); let flmy = gy_p + fy * (-0.08) + uy * (-0.08)
+    let ftx = gx + fx * (-0.82) + ux * 0.04; let fty = gy_p + fy * (-0.82) + uy * 0.04
+    let ftbx = gx + fx * (-0.82) + ux * 0.005; let ftby = gy_p + fy * (-0.82) + uy * 0.005
+    tri_solid(mut out, fnx, fny, fufx, fufy, flfx, flfy, body_fill)
+    tri_solid(mut out, fufx, fufy, fumx, fumy, flmx, flmy, body_fill)
+    tri_solid(mut out, fufx, fufy, flmx, flmy, flfx, flfy, body_fill)
+    tri_solid(mut out, fumx, fumy, ftx, fty, ftbx, ftby, body_fill)
+    tri_solid(mut out, fumx, fumy, ftbx, ftby, flmx, flmy, body_fill)
+    tri_line(mut out, fnx, fny, fufx, fufy, 1.1, body_rim)
+    tri_line(mut out, fufx, fufy, fumx, fumy, 1.1, body_rim)
+    tri_line(mut out, fumx, fumy, ftx, fty, 1.1, body_rim)
+    tri_line(mut out, fnx, fny, flfx, flfy, 1.1, body_rim)
+    tri_line(mut out, flfx, flfy, flmx, flmy, 1.1, body_rim)
+    tri_line(mut out, flmx, flmy, ftbx, ftby, 1.1, body_rim)
+
+    // Nose canopy dome
+    let c0x = gx + fx * 0.62 + ux * 0.03; let c0y = gy_p + fy * 0.62 + uy * 0.03
+    let c1x = gx + fx * 0.44 + ux * 0.145; let c1y = gy_p + fy * 0.44 + uy * 0.145
+    let c2x = gx + fx * 0.18 + ux * 0.125; let c2y = gy_p + fy * 0.18 + uy * 0.125
+    let c3x = gx + fx * 0.12 + ux * 0.06; let c3y = gy_p + fy * 0.12 + uy * 0.06
+    tri_solid(mut out, c0x, c0y, c1x, c1y, c2x, c2y, canopy_fill)
+    tri_solid(mut out, c0x, c0y, c2x, c2y, c3x, c3y, canopy_fill)
+    tri_line(mut out, c0x, c0y, c1x, c1y, 1.1, wing_rim)
+    tri_line(mut out, c1x, c1y, c2x, c2y, 1.1, wing_rim)
+
+    // Swept vertical tail fin
+    let vt0x = gx + fx * (-0.58) + ux * 0.04; let vt0y = gy_p + fy * (-0.58) + uy * 0.04
+    let vt1x = gx + fx * (-0.74) + ux * 0.36; let vt1y = gy_p + fy * (-0.74) + uy * 0.36
+    let vt2x = gx + fx * (-0.88) + ux * 0.35; let vt2y = gy_p + fy * (-0.88) + uy * 0.35
+    let vt3x = gx + fx * (-0.82) + ux * 0.03; let vt3y = gy_p + fy * (-0.82) + uy * 0.03
+    tri_solid(mut out, vt0x, vt0y, vt1x, vt1y, vt2x, vt2y, tail_fill)
+    tri_solid(mut out, vt0x, vt0y, vt2x, vt2y, vt3x, vt3y, tail_fill)
+    tri_line(mut out, vt0x, vt0y, vt1x, vt1y, 1.1, wing_rim)
+    tri_line(mut out, vt1x, vt1y, vt2x, vt2y, 1.1, wing_rim)
+    tri_line(mut out, vt2x, vt2y, vt3x, vt3y, 1.1, wing_rim)
+
+    // Main wing airfoil centered at local_cp = (+0.035, 0.0)
+    let wl_x = gx + fx * 0.30 + ux * 0.005; let wl_y = gy_p + fy * 0.30 + uy * 0.005
+    let wt1_x = gx + fx * 0.14 + ux * 0.095; let wt1_y = gy_p + fy * 0.14 + uy * 0.095
+    let wt2_x = gx + fx * (-0.06) + ux * 0.07; let wt2_y = gy_p + fy * (-0.06) + uy * 0.07
+    let wr_x = gx + fx * (-0.23) + ux * (-0.005); let wr_y = gy_p + fy * (-0.23) + uy * (-0.005)
+    let wb_x = gx + fx * 0.10 + ux * (-0.025); let wb_y = gy_p + fy * 0.10 + uy * (-0.025)
+    tri_solid(mut out, wl_x, wl_y, wt1_x, wt1_y, wb_x, wb_y, wing_fill)
+    tri_solid(mut out, wt1_x, wt1_y, wt2_x, wt2_y, wb_x, wb_y, wing_fill)
+    tri_solid(mut out, wt2_x, wt2_y, wr_x, wr_y, wb_x, wb_y, wing_fill)
+    tri_line(mut out, wl_x, wl_y, wt1_x, wt1_y, 1.2, wing_rim)
+    tri_line(mut out, wt1_x, wt1_y, wt2_x, wt2_y, 1.2, wing_rim)
+    tri_line(mut out, wt2_x, wt2_y, wr_x, wr_y, 1.2, wing_rim)
+    tri_line(mut out, wr_x, wr_y, wb_x, wb_y, 1.0, wing_rim)
+    tri_line(mut out, wb_x, wb_y, wl_x, wl_y, 1.2, wing_rim)
+
+    // Aft horizontal tailplane centered at local_cp = (-0.70, +0.04), tilted -3.79 deg (-0.066148 rad)
+    let h_tc = std.f32.cos(-0.066148)
+    let h_ts = std.f32.sin(-0.066148)
+    let thc_x = h_tc * 0.16; let thc_y = h_ts * 0.16
+    let thn_x = -h_ts * 0.026; let thn_y = h_tc * 0.026
+    let tp0x = gx + fx * (-0.70 + thc_x + thn_x) + ux * (0.04 + thc_y + thn_y)
+    let tp0y = gy_p + fy * (-0.70 + thc_x + thn_x) + uy * (0.04 + thc_y + thn_y)
+    let tp1x = gx + fx * (-0.70 - thc_x + thn_x) + ux * (0.04 - thc_y + thn_y)
+    let tp1y = gy_p + fy * (-0.70 - thc_x + thn_x) + uy * (0.04 - thc_y + thn_y)
+    let tp2x = gx + fx * (-0.70 - thc_x - thn_x) + ux * (0.04 - thc_y - thn_y)
+    let tp2y = gy_p + fy * (-0.70 - thc_x - thn_x) + uy * (0.04 - thc_y - thn_y)
+    let tp3x = gx + fx * (-0.70 + thc_x - thn_x) + ux * (0.04 + thc_y - thn_y)
+    let tp3y = gy_p + fy * (-0.70 + thc_x - thn_x) + uy * (0.04 + thc_y - thn_y)
+    tri_solid(mut out, tp0x, tp0y, tp1x, tp1y, tp2x, tp2y, tail_fill)
+    tri_solid(mut out, tp0x, tp0y, tp2x, tp2y, tp3x, tp3y, tail_fill)
+    tri_line(mut out, tp0x, tp0y, tp1x, tp1y, 1.1, wing_rim)
+    tri_line(mut out, tp2x, tp2y, tp3x, tp3y, 1.1, wing_rim)
+
+    // TRUE signed Lift (emerald) & Drag (amber) vectors from live boil_aero_get_surface_diag
+    if s.glider_diag.valid {
+        let lfx = s.glider_diag.lift_world.x.to_f32()
+        let lfy = s.glider_diag.lift_world.y.to_f32()
+        let l_mag = std.f32.sqrt(lfx * lfx + lfy * lfy)
+        if l_mag >= 1.0 {
+            let l_len = std.f32.min(68.0, l_mag * 0.42)
+            let ldx = lfx / l_mag
+            let ldy = -lfy / l_mag
+            let tip_x = gx + ldx * l_len
+            let tip_y = gy_p + ldy * l_len
+            let lift_c = ui.Color.srgb(88u8, 255u8, 162u8, 0.96)
+            tri_line(mut out, gx, gy_p, tip_x, tip_y, 2.4, lift_c)
+            let px_dir = -ldy
+            let py_dir = ldx
+            tri_solid(
+                mut out,
+                tip_x + ldx * 3.0, tip_y + ldy * 3.0,
+                tip_x - ldx * 8.0 + px_dir * 4.5, tip_y - ldy * 8.0 + py_dir * 4.5,
+                tip_x - ldx * 8.0 - px_dir * 4.5, tip_y - ldy * 8.0 - py_dir * 4.5,
+                lift_c,
+            )
+        }
+        let dfx = s.glider_diag.drag_world.x.to_f32()
+        let dfy = s.glider_diag.drag_world.y.to_f32()
+        let d_mag = std.f32.sqrt(dfx * dfx + dfy * dfy)
+        if d_mag >= 1.0 {
+            let d_len = std.f32.min(56.0, d_mag * 2.2)
+            let ddx = dfx / d_mag
+            let ddy = -dfy / d_mag
+            let dtip_x = gx + ddx * d_len
+            let dtip_y = gy_p + ddy * d_len
+            let drag_c = ui.Color.srgb(255u8, 192u8, 68u8, 0.96)
+            tri_line(mut out, gx, gy_p, dtip_x, dtip_y, 2.2, drag_c)
+            let dpx = -ddy
+            let dpy = ddx
+            tri_solid(
+                mut out,
+                dtip_x + ddx * 3.0, dtip_y + ddy * 3.0,
+                dtip_x - ddx * 7.5 + dpx * 4.0, dtip_y - ddy * 7.5 + dpy * 4.0,
+                dtip_x - ddx * 7.5 - dpx * 4.0, dtip_y - ddy * 7.5 - dpy * 4.0,
+                drag_c,
+            )
+        }
+    }
 }
 
 fn soft_proj_x(ox: f32, scale: f32, lx: f32, lz: f32) -> f32 {

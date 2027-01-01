@@ -128,6 +128,28 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         glider_vx: 20.0,
         glider_vy: 0.0,
         aero_flight_frames: 0u32,
+        glider_sh: BoilHandle.invalid(),
+        rock_sh: BoilHandle.invalid(),
+        magnus_sh: BoilHandle.invalid(),
+        balloon_sh: BoilHandle.invalid(),
+        glider_wing_idx: BOIL_INVALID_INDEX,
+        glider_tail_idx: BOIL_INVALID_INDEX,
+        glider_diag: BoilAeroSurfaceDiag {},
+        glider_pitch_deg: 0.0,
+        glider_aoa_deg: 0.0,
+        glider_airspeed: 0.0,
+        glider_ld: 0.0,
+        glider_max_y: 10.0,
+        magnus_handle: BoilHandle.invalid(),
+        magnus_ref_handle: BoilHandle.invalid(),
+        magnus_x: -14.0,
+        magnus_y: 10.0,
+        magnus_ref_y: 10.0,
+        magnus_trail: Vec.new(),
+        balloon_handle: BoilHandle.invalid(),
+        balloon_x: 0.0,
+        balloon_y: 1.5,
+        aero_gust_age: 0u32,
 
         cloth_vertical: BoilHandle.invalid(),
         cloth_canopy: BoilHandle.invalid(),
@@ -344,6 +366,82 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         eva_moon_jump_cur: 0.0,
         eva_moon_jump_peak: 0.0,
         eva_station_angle: 0.0,
+
+        u17_rel_a: BoilHandle.invalid(),
+        u17_rel_b: BoilHandle.invalid(),
+        u17_rel_trail_a: Vec.new(),
+        u17_rel_trail_b: Vec.new(),
+        u17_rel_angle_deg: 0.0,
+        u17_rel_collided: false,
+        u17_rel_e_err: 0.0,
+        u17_bin_a: BoilHandle.invalid(),
+        u17_bin_b: BoilHandle.invalid(),
+        u17_bin_trail_a: Vec.new(),
+        u17_bin_trail_b: Vec.new(),
+        u17_bary_err: 0.0,
+        u17_j2_sat: BoilHandle.invalid(),
+        u17_j2_ref: BoilHandle.invalid(),
+        u17_j2_trail: Vec.new(),
+        u17_j2_prec_deg: 0.0,
+        u17_roll_b: BoilHandle.invalid(),
+        u17_roll_c: BoilHandle.invalid(),
+        u17_spin_b: BoilHandle.invalid(),
+        u17_spin_c: BoilHandle.invalid(),
+        u17_roll_vx: 0.0,
+        u17_roll_ctrl_vx: 0.0,
+        u17_spin_wy: 0.0,
+        u17_spin_ctrl_wy: 0.0,
+        u17_cyc_body: BoilHandle.invalid(),
+        u17_cyc_trail: Vec.new(),
+        u17_cyc_r: 0.0,
+        u17_cyc_v_err: 0.0,
+        u17_dip_a: BoilHandle.invalid(),
+        u17_dip_b: BoilHandle.invalid(),
+        u17_dip_dist: 0.0,
+        u17_eddy_body: BoilHandle.invalid(),
+        u17_eddy_vx: 0.0,
+        u17_th_a: BoilHandle.invalid(),
+        u17_th_b: BoilHandle.invalid(),
+        u17_th_ta: 0.0,
+        u17_th_tb: 0.0,
+        u17_th_cons_err: 0.0,
+        u17_skid_body: BoilHandle.invalid(),
+        u17_skid_temp: 300.0,
+        u17_skid_x: 0.0,
+        u17_ecl_sat: BoilHandle.invalid(),
+        u17_ecl_temp: 0.0,
+        u17_ecl_in_shadow: false,
+        u17_sail_body: BoilHandle.invalid(),
+        u17_sail_vx: 0.0,
+        u17_sail_x: 0.0,
+
+        u18_fem: BoilHandle.invalid(),
+        u18_fem_hammer: BoilHandle.invalid(),
+        u18_fem_verts: Vec.new(),
+        u18_fem_stats: BoilFemSolidStats {},
+        u18_fem_hammer_x: 0.0,
+        u18_fem_hammer_y: 0.0,
+        u18_tear_cloth: BoilHandle.invalid(),
+        u18_tear_verts: Vec.new(),
+        u18_torn_edges: 0u32,
+        u18_water: BoilHandle.invalid(),
+        u18_water_cloth: BoilHandle.invalid(),
+        u18_water_cloth_verts: Vec.new(),
+        u18_water_cloth_mean_y: 0.0,
+        u18_water_surface: Vec.new(),
+        u18_am_auto_ball: BoilHandle.invalid(),
+        u18_am_plain_ball: BoilHandle.invalid(),
+        u18_am_auto_y: 0.0,
+        u18_am_plain_y: 0.0,
+        u18_terr: BoilHandle.invalid(),
+        u18_meteor: BoilHandle.invalid(),
+        u18_terr_profile: Vec.new(),
+        u18_ejecta_cnt: 0u32,
+        u18_ejecta_pts: Vec.new(),
+        u18_planet_terr: BoilHandle.invalid(),
+        u18_planet_cloth: BoilHandle.invalid(),
+        u18_planet_cloth_verts: Vec.new(),
+        u18_planet_cloth_min_r: 0.0,
     }
     s.load_scene(initial)
     s
@@ -395,6 +493,20 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
     s.eva_cable_verts.clear()
+    s.magnus_trail.clear()
+    s.u17_rel_trail_a.clear()
+    s.u17_rel_trail_b.clear()
+    s.u17_bin_trail_a.clear()
+    s.u17_bin_trail_b.clear()
+    s.u17_j2_trail.clear()
+    s.u17_cyc_trail.clear()
+    s.u18_fem_verts.clear()
+    s.u18_tear_verts.clear()
+    s.u18_water_cloth_verts.clear()
+    s.u18_water_surface.clear()
+    s.u18_terr_profile.clear()
+    s.u18_ejecta_pts.clear()
+    s.u18_planet_cloth_verts.clear()
 }
 
 pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { BoilC } {
@@ -439,6 +551,19 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.rvr_ckpt_bytes.clear()
     s.eva_rail_trail.clear()
     s.eva_cable_verts.clear()
+    s.magnus_trail.clear()
+    s.u17_rel_trail_a.clear()
+    s.u17_rel_trail_b.clear()
+    s.u17_bin_trail_a.clear()
+    s.u17_bin_trail_b.clear()
+    s.u17_j2_trail.clear()
+    s.u17_cyc_trail.clear()
+    s.u18_fem_verts.clear()
+    s.u18_tear_verts.clear()
+    s.u18_water_cloth_verts.clear()
+    s.u18_water_surface.clear()
+    s.u18_terr_profile.clear()
+    s.u18_ejecta_pts.clear()
 
     // Clear all latched directional keys and handbrake whenever switching scenes or resetting.
     s.input_left = false
@@ -504,6 +629,28 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.anvil_drop_count = 0u32
     s.ch_stairs_dir = 3.2
     s.aero_flight_frames = 0u32
+    s.glider_sh = BoilHandle.invalid()
+    s.rock_sh = BoilHandle.invalid()
+    s.magnus_sh = BoilHandle.invalid()
+    s.balloon_sh = BoilHandle.invalid()
+    s.glider_wing_idx = BOIL_INVALID_INDEX
+    s.glider_tail_idx = BOIL_INVALID_INDEX
+    s.glider_diag = BoilAeroSurfaceDiag {}
+    s.glider_pitch_deg = 0.0
+    s.glider_aoa_deg = 0.0
+    s.glider_airspeed = 0.0
+    s.glider_ld = 0.0
+    s.glider_max_y = 10.0
+    s.magnus_handle = BoilHandle.invalid()
+    s.magnus_ref_handle = BoilHandle.invalid()
+    s.magnus_x = -14.0
+    s.magnus_y = 10.0
+    s.magnus_ref_y = 10.0
+    s.balloon_handle = BoilHandle.invalid()
+    s.balloon_x = 0.0
+    s.balloon_y = 1.5
+    s.aero_gust_age = 0u32
+    if kind == .AeroGlider && s.wind_speed > 28.0 { s.wind_speed = 28.0 }
     s.ship_cell_x = CELL_1E15
     s.water_gpu_active = false
     s.stress_bodies_spawned = 0u32
@@ -603,9 +750,75 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.eva_moon_jump_peak = 0.0
     s.eva_station_angle = 0.0
 
+    s.u17_rel_a = BoilHandle.invalid()
+    s.u17_rel_b = BoilHandle.invalid()
+    s.u17_rel_angle_deg = 0.0
+    s.u17_rel_collided = false
+    s.u17_rel_e_err = 0.0
+    s.u17_bin_a = BoilHandle.invalid()
+    s.u17_bin_b = BoilHandle.invalid()
+    s.u17_bary_err = 0.0
+    s.u17_j2_sat = BoilHandle.invalid()
+    s.u17_j2_ref = BoilHandle.invalid()
+    s.u17_j2_prec_deg = 0.0
+    s.u17_roll_b = BoilHandle.invalid()
+    s.u17_roll_c = BoilHandle.invalid()
+    s.u17_spin_b = BoilHandle.invalid()
+    s.u17_spin_c = BoilHandle.invalid()
+    s.u17_roll_vx = 0.0
+    s.u17_roll_ctrl_vx = 0.0
+    s.u17_spin_wy = 0.0
+    s.u17_spin_ctrl_wy = 0.0
+    s.u17_cyc_body = BoilHandle.invalid()
+    s.u17_cyc_r = 0.0
+    s.u17_cyc_v_err = 0.0
+    s.u17_dip_a = BoilHandle.invalid()
+    s.u17_dip_b = BoilHandle.invalid()
+    s.u17_dip_dist = 0.0
+    s.u17_eddy_body = BoilHandle.invalid()
+    s.u17_eddy_vx = 0.0
+    s.u17_th_a = BoilHandle.invalid()
+    s.u17_th_b = BoilHandle.invalid()
+    s.u17_th_ta = 0.0
+    s.u17_th_tb = 0.0
+    s.u17_th_cons_err = 0.0
+    s.u17_skid_body = BoilHandle.invalid()
+    s.u17_skid_temp = 300.0
+    s.u17_skid_x = 0.0
+    s.u17_ecl_sat = BoilHandle.invalid()
+    s.u17_ecl_temp = 0.0
+    s.u17_ecl_in_shadow = false
+    s.u17_sail_body = BoilHandle.invalid()
+    s.u17_sail_vx = 0.0
+    s.u17_sail_x = 0.0
+
+    s.u18_fem = BoilHandle.invalid()
+    s.u18_fem_hammer = BoilHandle.invalid()
+    s.u18_fem_stats = BoilFemSolidStats {}
+    s.u18_fem_hammer_x = 0.0
+    s.u18_fem_hammer_y = 0.0
+    s.u18_tear_cloth = BoilHandle.invalid()
+    s.u18_torn_edges = 0u32
+    s.u18_water = BoilHandle.invalid()
+    s.u18_water_cloth = BoilHandle.invalid()
+    s.u18_water_cloth_mean_y = 0.0
+    s.u18_am_auto_ball = BoilHandle.invalid()
+    s.u18_am_plain_ball = BoilHandle.invalid()
+    s.u18_am_auto_y = 0.0
+    s.u18_am_plain_y = 0.0
+    s.u18_terr = BoilHandle.invalid()
+    s.u18_meteor = BoilHandle.invalid()
+    s.u18_ejecta_cnt = 0u32
+    s.u18_planet_terr = BoilHandle.invalid()
+    s.u18_planet_cloth = BoilHandle.invalid()
+    s.u18_planet_cloth_verts.clear()
+    s.u18_planet_cloth_min_r = 0.0
+
     let gravity = match kind {
         .SpaceOrbit => vec3d(0.0, 0.0, 0.0),
         .OrbitalEvaDock => vec3d(0.0, 0.0, 0.0),
+        .UniversalLab => vec3d(0.0, 0.0, 0.0),
+        .ContinuumLab => vec3d(0.0, -9.80665, 0.0),
         _ => vec3d(0.0, -9.80665, 0.0),
     }
     let max_b: u32 = match kind {
@@ -639,6 +852,8 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
         .RocketFracture => s.setup_rocket_fracture(),
         .RoverSoilPlume => s.setup_rover_soil_plume(),
         .OrbitalEvaDock => s.setup_orbital_eva_dock(),
+        .UniversalLab => s.setup_universal_lab(),
+        .ContinuumLab => s.setup_continuum_lab(),
     }
     s.sync_from_boil()
 }
@@ -652,7 +867,7 @@ pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
         .Characters => s.jump_characters(),
         .TerrainTunnel => s.drop_heavy_boulder(),
         .Buoyancy => s.launch_motorboat(),
-        .AeroGlider => s.relaunch_glider(),
+        .AeroGlider => s.trigger_aero_action(),
         .SoftHair => s.toggle_soft_wind(),
         .SpaceOrbit => s.ping_interstellar_ray(),
         .StressBench => s.stress_burst_impulse(),
@@ -661,6 +876,8 @@ pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
         .RocketFracture => s.trigger_rocket_action(),
         .RoverSoilPlume => s.trigger_rover_soil_action(),
         .OrbitalEvaDock => s.trigger_eva_dock_action(),
+        .UniversalLab => s.trigger_universal_lab_action(),
+        .ContinuumLab => s.trigger_continuum_lab_action(),
     }
     s.sync_from_boil()
 }
@@ -717,6 +934,26 @@ pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
         s.sync_from_boil()
         return
     }
+    if s.scene == .UniversalLab {
+        s.step_universal_lab()
+        let _ = s.world.step(1.0 / 60.0, 4u32)
+        if s.aux_world.is_valid() {
+            let _ = s.aux_world.step(1.0 / 60.0, 2u32)
+        }
+        s.frame = s.frame + 1u64
+        s.sync_from_boil()
+        return
+    }
+    if s.scene == .ContinuumLab {
+        s.step_continuum_lab()
+        let _ = s.world.step(1.0 / 60.0, 2u32)
+        if s.aux_world.is_valid() {
+            let _ = s.aux_world.step(1.0 / 60.0, 2u32)
+        }
+        s.frame = s.frame + 1u64
+        s.sync_from_boil()
+        return
+    }
     if s.scene == .Vehicle { s.update_vehicle_input() }
     if s.scene == .Characters { s.update_character_input() }
 
@@ -724,6 +961,7 @@ pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
         .Pyramid => 2u32,
         .Joints => 2u32,
         .Ragdoll => 2u32,
+        .AeroGlider => 2u32,
         .SpaceOrbit => 4u32,
         .StressBench => 1u32,
         .ParachuteCluster => 2u32,
@@ -865,12 +1103,13 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
         }
         .AeroGlider => {
             s.aero_flight_frames = s.aero_flight_frames + 1u32
+            s.sync_aero_glider()
             if s.frame % 2u64 == 0u64 && s.glider_trail.len() < 160u64 {
                 s.glider_trail.push(OrbitPt { x: s.glider_x.to_f32(), y: s.glider_y.to_f32() })
                 s.rock_trail.push(OrbitPt { x: s.rock_x.to_f32(), y: s.rock_y.to_f32() })
             }
-            // Auto-relaunch smoothly after landing or crossing the range (well after the 100-frame verification window).
-            if s.aero_flight_frames > 240u32 || (s.aero_flight_frames > 120u32 && s.glider_y <= 0.40) || (s.aero_flight_frames > 120u32 && (s.glider_x > 85.0 || s.glider_x < -45.0)) {
+            // Auto-relaunch smoothly after the realistic L/D ~ 18 glider completes its full glide or lands.
+            if s.aero_flight_frames > 600u32 || (s.aero_flight_frames > 180u32 && s.glider_y <= 0.35) {
                 s.relaunch_glider()
             }
         }
@@ -881,6 +1120,8 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
         .RocketFracture => s.sync_rocket_fracture(),
         .RoverSoilPlume => s.sync_rover_soil_plume(),
         .OrbitalEvaDock => s.sync_orbital_eva_dock(),
+        .UniversalLab => s.sync_universal_lab(),
+        .ContinuumLab => s.sync_continuum_lab(),
         _ => {}
     }
 }
@@ -901,7 +1142,7 @@ pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64
 
 pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: bool) -> u8 needs { BoilC, std.sys.Stdio } {
     let abi = World.abi_version()
-    print_str("Boil Physics Showcase — Blood 0.0.28 (16-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
+    print_str("Boil Physics Showcase — Blood 0.0.28 (18-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
     let sep = "-------------------------------------------------------------------------------------------------------------\n"
     print_str(sep)
 
@@ -1172,19 +1413,25 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     if !ok7 { all_ok = false }
     print_str("07. Buoyancy | wood=${fmt_fixed(wood_y, 2)} steel=${fmt_fixed(steel_y, 2)} eta=${fmt_fixed(s.water_peak_eta.to_f64(), 3)} deta=${fmt_fixed(w_max_deta.to_f64(), 3)} tgt=${fmt_fixed(s.boat_target_disp, 3)}m | ok=${ok7}\n")
 
-    // 8. Aero Glider vs Bare Rock
+    // 8. Aero Glider vs Bare Rock, Magnus Ball & Hot-Air Balloon
     s.load_scene(.AeroGlider)
     let g_finite = true
+    let g_pitch_ok = true
     f = 0u64
-    while f < 100u64 {
+    while f < 180u64 {
         s.step_frame()
-        if !std.f64.is_finite(s.glider_x) || !std.f64.is_finite(s.glider_y) || !std.f64.is_finite(s.rock_y) { g_finite = false }
+        if !std.f64.is_finite(s.glider_x) || !std.f64.is_finite(s.glider_y) || !std.f64.is_finite(s.rock_y) ||
+            !std.f64.is_finite(s.magnus_y) || !std.f64.is_finite(s.magnus_ref_y) || !std.f64.is_finite(s.balloon_y) {
+            g_finite = false
+        }
+        if s.glider_pitch_deg < -20.0 || s.glider_pitch_deg > 60.0 { g_pitch_ok = false }
         f = f + 1u64
     }
     let lift_adv = s.glider_y - s.rock_y
-    let ok8 = g_finite && lift_adv > 3.0
+    let magnus_dy = s.magnus_y - s.magnus_ref_y
+    let ok8 = g_finite && g_pitch_ok && lift_adv > 4.0 && s.glider_diag.valid && magnus_dy > 0.1 && s.balloon_y > 4.0
     if !ok8 { all_ok = false }
-    print_str("08. Aero     | g_y=${fmt_fixed(s.glider_y, 2)}m r_y=${fmt_fixed(s.rock_y, 2)}m lift_adv=${fmt_fixed(lift_adv, 2)}m fin=${g_finite} | ok=${ok8}\n")
+    print_str("08. Aero     | g_y=${fmt_fixed(s.glider_y, 2)}m r_y=${fmt_fixed(s.rock_y, 2)}m lift=${fmt_fixed(lift_adv, 2)}m pitch=${fmt_fixed(s.glider_pitch_deg, 1)}deg mag_dy=${fmt_fixed(magnus_dy, 2)}m bal_y=${fmt_fixed(s.balloon_y, 2)}m diag=${s.glider_diag.valid} | ok=${ok8}\n")
 
     // 9. XPBD Soft Cloth & Strand Hair (finite, bounded, wind response, pin tracking)
     s.load_scene(.SoftHair)
@@ -1427,6 +1674,55 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
         s.eva_moon_probe_r < (EVA_MOON_R - 1.0) && s.eva_moon_probe_r > (EVA_MOON_R - 12.0)
     if !ok16 { all_ok = false }
     print_str("16. OrbitEVA | warps=${s.eva_rail_warps} dr=${fmt_fixed(s.eva_rail_r_err, 4)}m dock=${s.eva_dock_locked} teth=${fmt_fixed(s.eva_tether_max_dist, 2)}m crater=${fmt_fixed(s.eva_moon_alt_crater - s.eva_moon_alt0, 2)}m jump=${fmt_fixed(s.eva_moon_jump_peak, 2)}m probe_r=${fmt_fixed(s.eva_moon_probe_r, 2)}m | ok=${ok16}\n")
+
+    // 17. Universal Lab (Relativity, Binary, J2, Roll/Spin, EM & Thermal)
+    s.load_scene(.UniversalLab)
+    let u17_finite = true
+    f = 0u64
+    while f < 180u64 {
+        s.step_frame()
+        if !s.stress_finite_ok || !std.f64.is_finite(s.u17_rel_angle_deg) || !std.f64.is_finite(s.u17_bary_err) ||
+            !std.f64.is_finite(s.u17_j2_prec_deg) || !std.f64.is_finite(s.u17_roll_vx) ||
+            !std.f64.is_finite(s.u17_spin_wy) || !std.f64.is_finite(s.u17_cyc_v_err) ||
+            !std.f64.is_finite(s.u17_eddy_vx) || !std.f64.is_finite(s.u17_th_cons_err) ||
+            !std.f64.is_finite(s.u17_skid_temp) || !std.f64.is_finite(s.u17_ecl_temp) ||
+            !std.f64.is_finite(s.u17_sail_vx) {
+            u17_finite = false
+        }
+        f = f + 1u64
+    }
+    let ok17 = u17_finite &&
+        s.u17_rel_collided && s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0 && s.u17_rel_e_err < 1.0e-3 &&
+        s.u17_bary_err < 0.05 && s.u17_j2_prec_deg > 0.5 &&
+        s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3 && s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0 &&
+        s.u17_cyc_v_err < 1.0e-3 && s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0 && s.u17_eddy_vx < 6.0 &&
+        s.u17_th_cons_err < 1.0e-3 && s.u17_skid_temp > 300.3 &&
+        s.u17_ecl_in_shadow && s.u17_ecl_temp < 800.0 && s.u17_sail_vx > 0.05
+    if !ok17 { all_ok = false }
+    print_str("17. UnivLab  | rel=${fmt_fixed(s.u17_rel_angle_deg, 1)}deg bary=${fmt_fixed(s.u17_bary_err, 4)} j2=${fmt_fixed(s.u17_j2_prec_deg, 2)}deg cyc_ve=${fmt_fixed(s.u17_cyc_v_err, 5)} eddy=${fmt_fixed(s.u17_eddy_vx, 2)} th_e=${fmt_fixed(s.u17_th_cons_err, 5)} skid=${fmt_fixed(s.u17_skid_temp, 1)}K ecl=${fmt_fixed(s.u17_ecl_temp, 0)}K sail=${fmt_fixed(s.u17_sail_vx, 3)} | ok=${ok17}\n")
+
+    // 18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)
+    s.load_scene(.ContinuumLab)
+    let u18_finite = true
+    f = 0u64
+    while f < 120u64 {
+        s.step_frame()
+        if !s.stress_finite_ok || !std.f32.is_finite(s.u18_fem_stats.max_plastic_strain) ||
+            !std.f64.is_finite(s.u18_water_cloth_mean_y) || !std.f64.is_finite(s.u18_am_auto_y) ||
+            !std.f64.is_finite(s.u18_am_plain_y) || !std.f64.is_finite(s.u18_planet_cloth_min_r) {
+            u18_finite = false
+        }
+        f = f + 1u64
+    }
+    let ok18 = u18_finite &&
+        s.u18_fem_stats.max_plastic_strain > 0.02 &&
+        s.u18_torn_edges > 0u32 &&
+        s.u18_water_cloth_mean_y > -1.5 &&
+        s.u18_am_auto_y > s.u18_am_plain_y + 0.05 &&
+        s.u18_ejecta_cnt > 0u32 &&
+        s.u18_planet_cloth_min_r > 499.0
+    if !ok18 { all_ok = false }
+    print_str("18. ContLab  | fem_eps=${fmt_fixed(s.u18_fem_stats.max_plastic_strain.to_f64(), 4)} torn=${s.u18_torn_edges} wcloth_y=${fmt_fixed(s.u18_water_cloth_mean_y, 2)}m am_dy=${fmt_fixed(s.u18_am_auto_y - s.u18_am_plain_y, 3)}m ejecta=${s.u18_ejecta_cnt} moon_r=${fmt_fixed(s.u18_planet_cloth_min_r, 2)}m | ok=${ok18}\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")
