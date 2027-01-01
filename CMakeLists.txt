@@ -271,6 +271,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_generational_primitives.cpp
 		tests/test_emergent_physics_litmus.cpp
 		tests/test_driftfall_parity_proofs.cpp
+		tests/test_driftfall_2x_representative.cpp
 		tests/test_universal_physics_proofs.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
@@ -324,6 +325,23 @@ if(BOIL_BUILD_BENCHMARKS)
 		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
 	)
 	target_compile_options(boil_cruel_stress PRIVATE
+		${BOIL_COMPILE_OPTIONS}
+		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
+	)
+
+	add_executable(boil_driftfall_2x
+		benchmarks/boil_driftfall_2x.cpp
+	)
+	add_dependencies(boil_driftfall_2x boil_shaders)
+	target_link_libraries(boil_driftfall_2x PRIVATE boil)
+	target_include_directories(boil_driftfall_2x PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
+	)
+	target_compile_definitions(boil_driftfall_2x PRIVATE
+		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+	)
+	target_compile_options(boil_driftfall_2x PRIVATE
 		${BOIL_COMPILE_OPTIONS}
 		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
 	)

@@ -436,8 +436,19 @@ struct FastOtherEntry {
 	uint32_t slot = kInvalidIndex;
 	double min_x = 0.0;
 	double max_x = 0.0;
+	double prefix_max_x = 0.0;
+	double d_x = 0.0, d_y = 0.0, d_z = 0.0;
+	double bound_r = 0.0;
+	bool unbounded = false;
 	spatial::SpaceBounds swept = spatial::SpaceBounds::empty();
 };
+
+[[nodiscard]] BOIL_FORCE_INLINE double local_bounding_radius(const geom::LocalBounds &lb) noexcept {
+	const double rx = std::max(std::abs(static_cast<double>(lb.min.x())), std::abs(static_cast<double>(lb.max.x())));
+	const double ry = std::max(std::abs(static_cast<double>(lb.min.y())), std::abs(static_cast<double>(lb.max.y())));
+	const double rz = std::max(std::abs(static_cast<double>(lb.min.z())), std::abs(static_cast<double>(lb.max.z())));
+	return std::sqrt(rx * rx + ry * ry + rz * rz);
+}
 
 void refresh_cached_bounds(WorldCore &core) noexcept {
 	const std::size_t body_count = core.bodies.size();
@@ -525,7 +536,15 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 			if (sw.is_valid()) {
 				if (!have_fast_origin) { fast_origin = sw.center; have_fast_origin = true; }
 				const double cx = (sw.center - fast_origin).x(), hx = sw.half_extents.x();
-				(void)fast_others.try_push_back(FastOtherEntry{s, cx - hx, cx + hx, sw});
+				const double pad_x = std::abs(cx) * 1.0e-12;
+				const double min_x = cx - hx - pad_x, max_x = cx + hx + pad_x;
+				if (std::isfinite(min_x) && std::isfinite(max_x)) {
+					const math::SimdDVec3 dv = lin_vels[s] * dt_sub;
+					const bool unb = is_body_shape_unbounded(core, s);
+					(void)fast_others.try_push_back(FastOtherEntry{
+						s, min_x, max_x, max_x, dv.x(), dv.y(), dv.z(),
+						unb ? 0.0 : local_bounding_radius(rec->local_bounds), unb, sw});
+				}
 			}
 		}
 	};
@@ -542,6 +561,11 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		if (a.min_x != b.min_x) return a.min_x < b.min_x;
 		return a.slot < b.slot;
 	});
+	double run_max_x = -1.0e300;
+	for (FastOtherEntry &fe : fast_others.span()) {
+		if (fe.max_x > run_max_x) run_max_x = fe.max_x;
+		fe.prefix_max_x = run_max_x;
+	}
 	const auto fast_span = fast_others.span();
 
 	auto sweep_range = [&](uint32_t begin, uint32_t end) noexcept {
@@ -560,6 +584,9 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				? std::min(1.0 + max_other_speed / std::max(speed_a, 1.0), 2.5) : 1.0;
 			const CollisionMask bit_a = (layers[slot_a] < 64u) ? (1ull << layers[slot_a]) : 0ull;
 			spatial::QueryFilter filter{masks[slot_a], core.bodies.handle_at_slot(slot_a), !a_kin, true, !a_kin};
+			const geom::ShapeRecord *rec_a = core.shapes.find(shapes[slot_a]);
+			const bool has_ra = (rec_a != nullptr && rec_a->local_bounds.is_valid() && !is_body_shape_unbounded(core, slot_a));
+			const double r_a = has_ra ? local_bounding_radius(rec_a->local_bounds) : 0.0;
 			double best_t = 1.0, query_max_t = 1.0, best_toi_f64 = 1.0;
 
 			auto test_candidate = [&](uint32_t slot_b, double &io_max_t) noexcept {
@@ -569,6 +596,17 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
 				const math::SimdDVec3 vb = lin_vels[slot_b];
 				if (!pair_needs_ccd_rel_vel(core, slot_a, slot_b, lin_vels[slot_a], vb, dt_sub)) return;
+				if (has_ra && !is_body_shape_unbounded(core, slot_b)) {
+					const geom::ShapeRecord *rec_b = core.shapes.find(shapes[slot_b]);
+					if (rec_b != nullptr && rec_b->local_bounds.is_valid()) {
+						const math::SimdDVec3 dp = positions[slot_a] - positions[slot_b];
+						const math::SimdDVec3 dv = (lin_vels[slot_a] - vb) * dt_sub;
+						const double vv = dv.length_sq();
+						const double t_star = (vv > 1.0e-18) ? std::clamp(-math::SimdDVec3::dot(dp, dv) / vv, 0.0, best_t) : 0.0;
+						const double r_sum = r_a + local_bounding_radius(rec_b->local_bounds) + 0.05;
+						if ((dp + dv * t_star).length_sq() > r_sum * r_sum) return;
+					}
+				}
 				const spatial::SpaceBounds bounds_b = have_cached_bounds
 					? cached_bounds[slot_b] : compute_body_space_bounds(core, slot_b);
 				double cand_toi_f64 = 1.0;
@@ -583,18 +621,33 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 			};
 			core.broadphase.query_swept_aabb(bounds_a, disp * extend, filter, query_max_t, test_candidate);
 			if (fast_span.size() > 1u) {
-				const geom::ShapeRecord *rec_a = core.shapes.find(shapes[slot_a]);
 				const spatial::SpaceBounds swept_a = (rec_a != nullptr)
 					? spatial::SweptCcd::compute_swept_bounds(
 						positions[slot_a], rotations[slot_a], lin_vels[slot_a], ang_vels[slot_a], dt_sub, rec_a->local_bounds)
 					: spatial::SpaceBounds::empty();
 				if (swept_a.is_valid() && have_fast_origin) {
 					const double ax = (swept_a.center - fast_origin).x();
-					const double a_min_x = ax - swept_a.half_extents.x();
-					const double a_max_x = ax + swept_a.half_extents.x();
-					for (const FastOtherEntry &fe : fast_span) {
+					const double pad_a = std::abs(ax) * 1.0e-12;
+					const double a_min_x = ax - swept_a.half_extents.x() - pad_a;
+					const double a_max_x = ax + swept_a.half_extents.x() + pad_a;
+					const double da_x = disp.x(), da_y = disp.y(), da_z = disp.z();
+					auto it = std::lower_bound(fast_span.begin(), fast_span.end(), a_min_x,
+						[](const FastOtherEntry &e, double v) noexcept { return e.prefix_max_x < v; });
+					for (; it != fast_span.end(); ++it) {
+						const FastOtherEntry &fe = *it;
 						if (fe.min_x > a_max_x) break;
 						if (fe.max_x < a_min_x || fe.slot == slot_a) continue;
+						if (has_ra && !fe.unbounded) {
+							// Exact SpacePos pairwise subtraction (zero cancellation even at 2^54 m interstellar offsets).
+							const math::SimdDVec3 dp = positions[slot_a] - positions[fe.slot];
+							const double px = dp.x(), py = dp.y(), pz = dp.z();
+							const double vx = da_x - fe.d_x, vy = da_y - fe.d_y, vz = da_z - fe.d_z;
+							const double vv = vx * vx + vy * vy + vz * vz;
+							const double t_star = (vv > 1.0e-18) ? std::clamp(-(px * vx + py * vy + pz * vz) / vv, 0.0, best_t) : 0.0;
+							const double cx = px + vx * t_star, cy = py + vy * t_star, cz = pz + vz * t_star;
+							const double r_sum = r_a + fe.bound_r + 0.05;
+							if (cx * cx + cy * cy + cz * cz > r_sum * r_sum) continue;
+						}
 						if (swept_a.overlaps(fe.swept)) test_candidate(fe.slot, query_max_t);
 					}
 				}

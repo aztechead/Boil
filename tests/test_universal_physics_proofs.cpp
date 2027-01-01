@@ -368,8 +368,14 @@ TEST_CASE("DynamicNBodyMutualGravityAndJ2OblatePrecession") {
 		const Vec3d v_sum = add_d(w->get_body_linear_velocity(a).value(), w->get_body_linear_velocity(b).value());
 		CHECK(len_d(bary) < 1.0e-3); CHECK(len_d(v_sum) < 1.0e-4);
 	}
-	// Oblate J2 = 0.02 nodal precession vs J2 = 0 reference.
-	CHECK(std::abs(wrap_angle_diff(run_j2_orbit(0.02), run_j2_orbit(0.0))) > 0.03);
+	// Oblate J2 = 0.02 nodal precession vs J2 = 0 reference: verify retrograde sign & exact secular rate within 25%.
+	{
+		const double d_raan = wrap_angle_diff(run_j2_orbit(0.02), run_j2_orbit(0.0));
+		const double n_orb = std::sqrt(1.0e6 / (150.0 * 150.0 * 150.0));
+		const double expected_raan = -1.5 * 0.02 * (100.0 / 150.0) * (100.0 / 150.0) * n_orb * std::cos(boil::units::deg_to_rad(45.0)) * 12.0;
+		CHECK(d_raan < 0.0);
+		CHECK(d_raan == doctest::Approx(expected_raan).epsilon(0.25));
+	}
 }
 
 TEST_CASE("WaterAutoAddedMassAndRotationalAddedInertia") {
@@ -541,8 +547,11 @@ TEST_CASE("ElectromagnetismBorisCyclotronDipoleAndEddyBrake") {
 		bd.linear_damping = 0.0f; bd.angular_damping = 0.0f; bd.can_sleep = false;
 		const BodyHandle plate = w->create_body(bd).value();
 		REQUIRE(w->em_set_body({plate, 0.0, Vec3f::zero(), 1.0}).ok());
+		// Eddy-current braking of a conductive plate in B: analytical v(t) = 10 * exp(-sigma * B^2 / m * t) = 10 * exp(-4) = 0.18316 m/s.
 		for (int i = 0; i < 60; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
-		CHECK(len_d(w->get_body_linear_velocity(plate).value()) < 5.0);
+		const double vx_end = w->get_body_linear_velocity(plate).value().x;
+		CHECK(vx_end > 0.0);
+		CHECK(vx_end == doctest::Approx(10.0 * std::exp(-4.0)).epsilon(0.02));
 	}
 }
 
@@ -574,7 +583,8 @@ TEST_CASE("ThermalConductionSkidHeatingEclipseCoolingSolarSailAndAutoAblationC11
 		const BodyHandle box = w->create_body(bx).value();
 		REQUIRE(w->thermal_set_body({box, 500.0, 0.0, 0.0, 0.0, 1.0, 0.0, {0.0f, 1.0f, 0.0f}, 0.0, 300.0, 0.5}).ok());
 		for (int i = 0; i < 150; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
-		CHECK(w->thermal_get_temperature(box) > 300.5);
+		// Analytical skid heat rise: dT = 0.5 * frac * m * v0^2 / C = 0.5 * 0.5 * 10 * 225 / 500 = 1.125 K.
+		CHECK((w->thermal_get_temperature(box) - 300.0) == doctest::Approx(1.125).epsilon(0.05));
 	}
 	// Eclipse cooling & solar-sail photon pressure thrust.
 	{
@@ -589,8 +599,9 @@ TEST_CASE("ThermalConductionSkidHeatingEclipseCoolingSolarSailAndAutoAblationC11
 		REQUIRE(w->thermal_set_body({sat, 100.0, 0.9, 0.9, 0.0, 2.0, 0.0, {1.0f, 0.0f, 0.0f}, 0.0, 800.0, 0.0}).ok());
 		REQUIRE(w->thermal_set_body({sail, 5000.0, 0.5, 0.0, 1.0, 2.0, 1000.0, {1.0f, 0.0f, 0.0f}, 0.0, 293.15, 0.0}).ok());
 		for (int i = 0; i < 60; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
-		CHECK(w->thermal_get_temperature(sat) < 800.0);
-		CHECK(w->get_body_linear_velocity(sail).value().x > 0.1);
+		CHECK(w->thermal_get_temperature(sat) < 620.0);
+		// Analytical solar-sail acceleration: a = 2 * I * A / (m * c) = 2 * 1e6 * 1000 / (10 * 299792458) = 0.667128 m/s^2 -> v(1 s) = 0.6671 m/s.
+		CHECK(w->get_body_linear_velocity(sail).value().x == doctest::Approx(2.0 * 1.0e6 * 1000.0 / (10.0 * boil::units::kSpeedOfLight)).epsilon(0.02));
 	}
 	// Terrain hypervelocity auto-ablation spawns ejecta.
 	{
@@ -917,6 +928,39 @@ TEST_CASE("DoubleAuditRegressionsP0P1ConservationAndSafety") {
 		REQUIRE(w->step(1.0 / 60.0, 1u).ok());
 		// Effective rotational inertia is I + I_a = 1 + 1 = 2 -> omega_y = (120 / 2) * (1/60) = 1.0 rad/s (not 2.0!).
 		CHECK(w->get_body_angular_velocity(bh).value().y == doctest::Approx(1.0).epsilon(0.05));
+	}
+	// 13. P1: Interstellar (2^54 m) perpendicular CCD crossing with unrelated origin fast body, plus scaled infinite plane at x=2e10 m.
+	{
+		ScopedWorld w({0.0, 0.0, 0.0});
+		const auto sph = w->create_sphere_shape(0.1f).value();
+		// Unrelated fast body near origin sets fast_origin = (0,0,0).
+		BodyDesc decoy{}; decoy.shape = sph; decoy.mass = 1.0f; decoy.motion_quality = MotionQuality::LinearCast;
+		decoy.position = WorldPos::from_meters(0.0, 0.0, 0.0); decoy.linear_velocity = {0.0, 0.0, 200.0}; decoy.can_sleep = false;
+		REQUIRE(w->create_body(decoy).ok());
+		// Two 0.1 m spheres at Y = 2^54 m crossing perpendicularly at t = 0.5 of dt = 0.1 s.
+		constexpr int64_t kCellY = 1LL << 42; // 2^42 * 4096 = 2^54 m
+		BodyDesc a{}; a.shape = sph; a.mass = 1.0f; a.motion_quality = MotionQuality::LinearCast; a.can_sleep = false;
+		a.linear_damping = 0.0f; a.angular_damping = 0.0f;
+		a.position = WorldPos::from_cell_local(0, kCellY, 0, 0.0, 0.0, 0.0); a.linear_velocity = {100.0, 0.0, 0.0};
+		BodyDesc b = a;
+		b.position = WorldPos::from_cell_local(0, kCellY, 0, 5.0, 5.0, 0.0); b.linear_velocity = {0.0, -100.0, 0.0};
+		const BodyHandle ha = w->create_body(a).value(), hb = w->create_body(b).value();
+		REQUIRE(w->step(0.1, 1u).ok());
+		CHECK(w->get_body_linear_velocity(ha).value().x < 90.0);
+		CHECK(w->get_body_linear_velocity(hb).value().y > -90.0);
+	}
+	{
+		ScopedWorld w({0.0, 0.0, 0.0});
+		const auto pl = w->create_plane_shape({0.0f, 1.0f, 0.0f}, 0.0f).value();
+		const auto spl = w->create_scaled_shape(pl, {1.0e-5f, 1.0e-5f, 1.0e-5f}).value();
+		BodyDesc fl{}; fl.shape = spl; fl.motion_type = MotionType::Static;
+		REQUIRE(w->create_body(fl).ok());
+		BodyDesc pr{}; pr.shape = w->create_sphere_shape(0.5f).value(); pr.mass = 1.0f;
+		pr.motion_quality = MotionQuality::LinearCast; pr.can_sleep = false;
+		pr.position = WorldPos::from_meters(2.0e10, 5.0, 0.0); pr.linear_velocity = {0.0, -200.0, 0.0};
+		const BodyHandle ph = w->create_body(pr).value();
+		REQUIRE(w->step(0.1, 1u).ok());
+		CHECK(pos_to_d(w->get_body_pose(ph).value().position).y >= 0.0);
 	}
 }
 

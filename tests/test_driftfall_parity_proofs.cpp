@@ -449,7 +449,10 @@ TEST_CASE("TerzaghiSoilBearingRuttingPlumeScourLevelPadEditLogAndSphericalPlanet
 	REQUIRE(w->carve_terrain_rut(th, WorldPos::from_meters(8.0, 0.0, 8.0), 0.8f, 0.35f).ok());
 	CHECK(w->sample_terrain_height(th, 8.0, 8.0).value() < h0 - 0.1f);
 	REQUIRE(w->apply_terrain_crater(th, WorldPos::from_meters(16.0, 0.0, 16.0), 5.0e6f, 2.5f).ok());
-	CHECK(w->relax_terrain_talus(th, WorldPos::from_meters(16.0, 0.0, 16.0), 6.0f, 6u).value() >= 0u);
+	REQUIRE(w->carve_terrain_rut(th, WorldPos::from_meters(16.0, 0.0, 16.0), 1.0f, 1.5f).ok());
+	const auto talus_res = w->relax_terrain_talus(th, WorldPos::from_meters(16.0, 0.0, 16.0), 6.0f, 6u);
+	REQUIRE(talus_res.ok());
+	CHECK(talus_res.value() > 0u);
 
 	// Hardened level pad resists plume scour; soft soil outside erodes.
 	REQUIRE(w->apply_terrain_level_pad(th, WorldPos::from_meters(24.0, 0.0, 8.0), 3.0f, 1.5f, 1.0f, true).ok());
@@ -707,7 +710,8 @@ TEST_CASE("C11AbiV2ExtensionParity") {
 	REQUIRE(boil_spherical_terrain_apply_crater(cw, sterr, cpos(0.0, -450.0, 0.0), 1.0e6f, 4.0f, &scr) == BOIL_OK);
 	CHECK(scr.deformed);
 
-	CHECK(boil_aero_evaluate_wake_occlusion(cw, ca, {1.0f, 0.0f, 0.0f}) >= 0.0f);
+	const float wake_exp = boil_aero_evaluate_wake_occlusion(cw, ca, {1.0f, 0.0f, 0.0f});
+	CHECK((wake_exp >= 0.0f && wake_exp <= 1.0f));
 	BoilFrozenCoastState fc{};
 	REQUIRE(boil_orbital_freeze_to_rails(cw, ca, cpos(-1.0e6, 0.0, 0.0), {0.0, 0.0, 0.0}, &fc) == BOIL_OK);
 	REQUIRE(boil_orbital_thaw_from_rails(cw, ca, &fc, 0.0, 3.986e14, cpos(-1.0e6, 0.0, 0.0), {0.0, 0.0, 0.0}) == BOIL_OK);
