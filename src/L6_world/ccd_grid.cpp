@@ -93,7 +93,7 @@ bool build_ccd_fast_grid(
 			? substrate::JobTier::All : substrate::JobTier::Performance;
 
 	// Pass 1: Voxelize each body ONCE (slab-tightened capsule, zero std::floor) into chunk-local pairs.
-	// Track live pair counts separately to avoid AlignedBuffer::try_resize zero-initializing per body.
+	// Use try_resize_uninitialized so writes stay strictly within pairs.size() with zero per-body init.
 	uint8_t chunk_ok[WorldCore::kCcdGridMaxChunks] = {};
 	uint32_t chunk_pair_count[WorldCore::kCcdGridMaxChunks] = {};
 	auto pass1_chunk = [&](uint32_t ch) noexcept {
@@ -104,11 +104,12 @@ bool build_ccd_fast_grid(
 		pairs.clear();
 		ovf.clear();
 		const std::size_t min_cap = std::max<std::size_t>(kCcdGridMaxCellsPerBody, static_cast<std::size_t>(end - begin) * 8u);
-		if (pairs.capacity() < min_cap) {
-			if (pairs.try_reserve(std::max<std::size_t>(min_cap, static_cast<std::size_t>(end - begin) * 16u)) != ErrorCode::Ok) {
-				chunk_ok[ch] = 0u;
-				return;
-			}
+		const std::size_t target_cap = (pairs.capacity() < min_cap)
+			? std::max<std::size_t>(min_cap, static_cast<std::size_t>(end - begin) * 16u)
+			: pairs.capacity();
+		if (pairs.try_resize_uninitialized(target_cap) != ErrorCode::Ok) {
+			chunk_ok[ch] = 0u;
+			return;
 		}
 		uint32_t *hist = coarse_counts[ch].counts;
 		std::fill_n(hist, num_buckets, 0u);
@@ -117,16 +118,9 @@ bool build_ccd_fast_grid(
 		for (uint32_t fi = begin; fi < end; ++fi) {
 			const WorldCore::CcdFastHot &h = hot_fast[fi];
 			const WorldCore::CcdVoxelExt &ve = vox_ext[fi];
-			if (write_sz + kCcdGridMaxCellsPerBody > pairs.capacity()) {
-				const std::size_t next_cap = std::max(pairs.capacity() * 2u, write_sz + kCcdGridMaxCellsPerBody);
-				// Ensure live bytes are preserved across reallocation by updating size only before reserve.
-				const std::size_t prev_live = pairs.size();
-				if (write_sz > prev_live) {
-					core::AlignedBuffer<WorldCore::CcdGridPair> grown;
-					if (grown.try_reserve(next_cap) != ErrorCode::Ok) { ok = false; break; }
-					for (std::size_t i = 0u; i < write_sz; ++i) (void)grown.try_push_back(pairs[i]);
-					pairs = std::move(grown);
-				} else if (pairs.try_reserve(next_cap) != ErrorCode::Ok) { ok = false; break; }
+			if (write_sz + kCcdGridMaxCellsPerBody > pairs.size()) {
+				const std::size_t next_cap = std::max(pairs.size() * 2u, write_sz + kCcdGridMaxCellsPerBody);
+				if (pairs.try_resize_uninitialized(next_cap) != ErrorCode::Ok) { ok = false; break; }
 			}
 			WorldCore::CcdGridPair *out = pairs.data() + write_sz;
 			uint32_t cell_cnt = 0u;
@@ -148,6 +142,7 @@ bool build_ccd_fast_grid(
 			}
 			write_sz += cell_cnt;
 		}
+		if (ok) (void)pairs.try_resize_uninitialized(write_sz);
 		chunk_pair_count[ch] = static_cast<uint32_t>(write_sz);
 		chunk_ok[ch] = ok ? 1u : 0u;
 	};
@@ -273,10 +268,8 @@ bool build_ccd_fast_grid(
 			cur += cnt;
 		}
 		g_off[total_cells] = cur;
-		const std::size_t min_pairs = (static_cast<std::size_t>(total_cells) + 1u) / 2u;
-		if (core.scratch_ccd_grid_coarse_pairs.size() < min_pairs &&
-		    core.scratch_ccd_grid_coarse_pairs.try_resize(min_pairs) != ErrorCode::Ok) return false;
-		uint32_t *cursor = reinterpret_cast<uint32_t *>(core.scratch_ccd_grid_coarse_pairs.data());
+		if (core.scratch_ccd_grid_serial_cursor.try_resize_uninitialized(total_cells) != ErrorCode::Ok) return false;
+		uint32_t *cursor = core.scratch_ccd_grid_serial_cursor.data();
 		std::memcpy(cursor, g_off.data(), static_cast<std::size_t>(total_cells) * sizeof(uint32_t));
 		for (const WorldCore::CcdGridPair &p : pairs) {
 			cell_hot[cursor[p.cell]++] = make_cell_hot(hot_fast[p.fi], p.fi);

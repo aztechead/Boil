@@ -154,11 +154,11 @@ struct JobScheduler::TierPool {
 	alignas(BOIL_CACHE_LINE_SIZE) std::atomic<bool> m_shutdown{false};
 	alignas(BOIL_CACHE_LINE_SIZE) ParallelJob m_job{};
 
-	uint32_t m_next_epoch = 1u;
+	alignas(BOIL_CACHE_LINE_SIZE) uint32_t m_next_epoch = 1u;
 	uint32_t m_worker_count = 0u;
 	uint64_t m_base_spin_ticks = 0u;
-	std::atomic<uint64_t> m_spin_ticks{0u};
-	std::atomic<bool> m_burst_active{false};
+	uint64_t m_burst_spin_ticks = 0u;
+	alignas(BOIL_CACHE_LINE_SIZE) std::atomic<bool> m_burst_active{false};
 	bool m_allow_qos_boost = false;
 	qos_class_t m_qos = QOS_CLASS_USER_INTERACTIVE;
 	const char *m_name_prefix = "boil.w";
@@ -177,7 +177,8 @@ struct JobScheduler::TierPool {
 		qos_class_t qos,
 		uint32_t idle_spin_us,
 		const char *name_prefix,
-		bool allow_qos_boost = false) noexcept
+		bool allow_qos_boost = false,
+		uint32_t burst_spin_us = 0u) noexcept
 	{
 		void *raw = nullptr;
 		if (posix_memalign(&raw, BOIL_CACHE_LINE_SIZE, sizeof(TierPool)) != 0 || raw == nullptr) {
@@ -188,7 +189,7 @@ struct JobScheduler::TierPool {
 		pool->m_qos = qos;
 		pool->m_allow_qos_boost = allow_qos_boost;
 		pool->m_base_spin_ticks = us_to_mach_ticks(idle_spin_us);
-		pool->m_spin_ticks.store(pool->m_base_spin_ticks, std::memory_order_relaxed);
+		pool->m_burst_spin_ticks = us_to_mach_ticks(burst_spin_us > 0u ? burst_spin_us : idle_spin_us);
 		pool->m_name_prefix = name_prefix;
 
 		pthread_mutex_init(&pool->m_wait_mutex, nullptr);
@@ -394,57 +395,26 @@ struct JobScheduler::TierPool {
 		}
 	}
 
-	void dispatch_parallel_for_locked(uint32_t count, uint32_t grain_size, RangeFn fn, void *ctx) noexcept {
+	void dispatch_parallel_for_locked(uint32_t count, uint32_t grain_size, RangeFn fn, void *ctx, bool reserve_slot_zero = false) noexcept {
 		const uint32_t participants = m_worker_count + 1u;
-		uint32_t effective_grain = grain_size;
-		if (effective_grain == 0u) {
-			effective_grain = compute_auto_grain(count, participants);
-		}
-
-		if (count <= effective_grain || m_worker_count == 0u || t_worker_depth > 0u) {
-			fn(ctx, 0u, count);
-			return;
-		}
-
-		m_cursor.store(0u, std::memory_order_relaxed);
+		uint32_t effective_grain = (grain_size == 0u) ? compute_auto_grain(count, participants) : grain_size;
+		if (count <= effective_grain || m_worker_count == 0u || t_worker_depth > 0u) { fn(ctx, 0u, count); return; }
+		m_cursor.store(reserve_slot_zero ? 1u : 0u, std::memory_order_relaxed);
 		const ParallelJob job{fn, ctx, count, effective_grain, &m_cursor};
 		const uint32_t epoch = open_barrier(job);
-
-		// Calling thread participates as worker 0 immediately.
-		run_chunks(job);
-
+		if (reserve_slot_zero) fn(ctx, 0u, 1u); else run_chunks(job);
 		drain_barrier(close_barrier(epoch));
 	}
 
-	void dispatch_parallel_for(uint32_t count, uint32_t grain_size, RangeFn fn, void *ctx) noexcept {
+	void dispatch_parallel_for(uint32_t count, uint32_t grain_size, RangeFn fn, void *ctx, bool reserve_slot_zero = false) noexcept {
 		const uint32_t participants = m_worker_count + 1u;
-		uint32_t effective_grain = grain_size;
-		if (effective_grain == 0u) {
-			effective_grain = compute_auto_grain(count, participants);
-		}
-
-		// Fast path: inline execution when single chunk, no workers, or nested/concurrent call.
-		if (count <= effective_grain || m_worker_count == 0u || t_worker_depth > 0u) {
-			fn(ctx, 0u, count);
-			return;
-		}
-
+		uint32_t effective_grain = (grain_size == 0u) ? compute_auto_grain(count, participants) : grain_size;
+		if (count <= effective_grain || m_worker_count == 0u || t_worker_depth > 0u) { fn(ctx, 0u, count); return; }
 		bool expected = false;
-		if (!m_producer_busy.compare_exchange_strong(
-				expected, true, std::memory_order_acquire, std::memory_order_relaxed))
-		{
-			fn(ctx, 0u, count);
-			return;
+		if (!m_producer_busy.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+			fn(ctx, 0u, count); return;
 		}
-
-		m_cursor.store(0u, std::memory_order_relaxed);
-		const ParallelJob job{fn, ctx, count, effective_grain, &m_cursor};
-		const uint32_t epoch = open_barrier(job);
-
-		// Calling thread participates as worker 0 immediately.
-		run_chunks(job);
-
-		drain_barrier(close_barrier(epoch));
+		dispatch_parallel_for_locked(count, effective_grain, fn, ctx, reserve_slot_zero);
 		m_producer_busy.store(false, std::memory_order_release);
 	}
 
@@ -523,7 +493,8 @@ struct JobScheduler::TierPool {
 			}
 			if (got_work) { spinning_timed = false; continue; }
 
-			const uint64_t spin_limit = pool->m_spin_ticks.load(std::memory_order_relaxed);
+			const uint64_t spin_limit = pool->m_burst_active.load(std::memory_order_relaxed)
+				? pool->m_burst_spin_ticks : pool->m_base_spin_ticks;
 			if (spin_limit > 0u) {
 				const uint64_t now = mach_absolute_time();
 				if (!spinning_timed) { idle_start = now; spinning_timed = true; }
@@ -579,7 +550,8 @@ JobScheduler::JobScheduler(const JobSchedulerConfig &config) noexcept
 			QOS_CLASS_UTILITY,
 			config.eff_idle_spin_us,
 			"boil.eff",
-			allow_qos_boost);
+			allow_qos_boost,
+			config.perf_idle_spin_us);
 	}
 }
 
@@ -597,74 +569,47 @@ void JobScheduler::dispatch_parallel_for(
 	uint32_t grain_size,
 	RangeFn fn,
 	void *ctx,
-	JobTier tier) noexcept
+	JobTier tier,
+	bool reserve_slot_zero) noexcept
 {
 	if (tier == JobTier::All) {
 		if (m_eff_pool == nullptr || m_eff_pool->m_worker_count == 0u ||
 			m_perf_pool == nullptr || m_perf_pool->m_worker_count == 0u)
 		{
 			TierPool *fallback = (m_perf_pool != nullptr && m_perf_pool->m_worker_count > 0u)
-				? m_perf_pool
-				: m_eff_pool;
-			if (fallback == nullptr || fallback->m_worker_count == 0u) {
-				fn(ctx, 0u, count);
-				return;
-			}
-			fallback->dispatch_parallel_for(count, grain_size, fn, ctx);
+				? m_perf_pool : m_eff_pool;
+			if (fallback == nullptr || fallback->m_worker_count == 0u) { fn(ctx, 0u, count); return; }
+			fallback->dispatch_parallel_for(count, grain_size, fn, ctx, reserve_slot_zero);
 			return;
 		}
-
 		const uint32_t participants = 1u + m_perf_pool->m_worker_count + m_eff_pool->m_worker_count;
-		uint32_t effective_grain = grain_size;
-		if (effective_grain == 0u) {
-			effective_grain = compute_auto_grain(count, participants);
-		}
-
-		if (count <= effective_grain || t_worker_depth > 0u) {
-			fn(ctx, 0u, count);
-			return;
-		}
-
-		// Strict lock ordering: acquire perf producer lock first, then eff producer lock.
+		uint32_t effective_grain = (grain_size == 0u) ? compute_auto_grain(count, participants) : grain_size;
+		if (count <= effective_grain || t_worker_depth > 0u) { fn(ctx, 0u, count); return; }
 		bool expected_perf = false;
 		if (!m_perf_pool->m_producer_busy.compare_exchange_strong(
-				expected_perf, true, std::memory_order_acquire, std::memory_order_relaxed))
-		{
-			fn(ctx, 0u, count);
-			return;
+				expected_perf, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+			fn(ctx, 0u, count); return;
 		}
-
 		bool expected_eff = false;
 		if (!m_eff_pool->m_producer_busy.compare_exchange_strong(
-				expected_eff, true, std::memory_order_acquire, std::memory_order_relaxed))
-		{
-			m_perf_pool->dispatch_parallel_for_locked(count, grain_size, fn, ctx);
+				expected_eff, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+			m_perf_pool->dispatch_parallel_for_locked(count, grain_size, fn, ctx, reserve_slot_zero);
 			m_perf_pool->m_producer_busy.store(false, std::memory_order_release);
 			return;
 		}
-
-		// Shared cache-line-aligned cursor for dynamic work-stealing across both pools.
-		// Keep eff spin window at perf_idle_spin_us ONLY while burst mode is active.
-		const bool burst_active = m_eff_pool->m_burst_active.load(std::memory_order_relaxed);
-		m_eff_pool->m_spin_ticks.store(
-			burst_active ? m_perf_pool->m_base_spin_ticks : m_eff_pool->m_base_spin_ticks,
-			std::memory_order_relaxed);
-		alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint64_t> shared_cursor{0u};
-		const bool use_hetero = (grain_size == 0u);
+		alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint64_t> shared_cursor{reserve_slot_zero ? 1u : 0u};
+		const bool use_hetero = (grain_size == 0u) && !reserve_slot_zero;
 		HeteroJobStats hetero_stats{};
 		const HeteroJobParams hetero_params{
-			1u + m_perf_pool->m_worker_count,
-			m_eff_pool->m_worker_count,
-			m_hetero.current_rho(),
+			1u + m_perf_pool->m_worker_count, m_eff_pool->m_worker_count, m_hetero.current_rho(),
 			std::min<uint32_t>(16u, std::max<uint32_t>(1u, effective_grain)),
 			use_hetero ? &hetero_stats : nullptr,
 		};
 		const ParallelJob shared_job{
 			fn, ctx, count, effective_grain, &shared_cursor, use_hetero ? &hetero_params : nullptr};
-
 		const uint32_t perf_epoch = m_perf_pool->open_barrier(shared_job);
 		const uint32_t eff_epoch = m_eff_pool->open_barrier(shared_job);
-		m_perf_pool->run_chunks(shared_job);
+		if (reserve_slot_zero) fn(ctx, 0u, 1u); else m_perf_pool->run_chunks(shared_job);
 		const uint64_t perf_cur = m_perf_pool->close_barrier(perf_epoch);
 		const uint64_t eff_cur = m_eff_pool->close_barrier(eff_epoch);
 		m_perf_pool->drain_barrier(perf_cur);
@@ -677,35 +622,18 @@ void JobScheduler::dispatch_parallel_for(
 				static_cast<double>(hetero_stats.e_ticks.load(std::memory_order_relaxed)) * ns_scale,
 				hetero_stats.e_items.load(std::memory_order_relaxed));
 		}
-
-		if (!m_eff_pool->m_burst_active.load(std::memory_order_relaxed)) {
-			m_eff_pool->m_spin_ticks.store(m_eff_pool->m_base_spin_ticks, std::memory_order_relaxed);
-		}
-
-		// Release in reverse order after both pools have fully exited.
 		m_eff_pool->m_producer_busy.store(false, std::memory_order_release);
 		m_perf_pool->m_producer_busy.store(false, std::memory_order_release);
 		return;
 	}
-
 	TierPool *pool = (tier == JobTier::Efficiency && m_eff_pool != nullptr) ? m_eff_pool : m_perf_pool;
-	if (pool == nullptr) {
-		fn(ctx, 0u, count);
-		return;
-	}
-	if (tier == JobTier::Efficiency && m_eff_pool != nullptr &&
-		!m_eff_pool->m_burst_active.load(std::memory_order_relaxed))
-	{
-		m_eff_pool->m_spin_ticks.store(m_eff_pool->m_base_spin_ticks, std::memory_order_relaxed);
-	}
-	pool->dispatch_parallel_for(count, grain_size, fn, ctx);
+	if (pool == nullptr) { fn(ctx, 0u, count); return; }
+	pool->dispatch_parallel_for(count, grain_size, fn, ctx, reserve_slot_zero);
 }
 
 void JobScheduler::set_all_core_burst(bool enabled) noexcept {
 	if (m_eff_pool != nullptr && m_perf_pool != nullptr) {
 		m_eff_pool->m_burst_active.store(enabled, std::memory_order_relaxed);
-		const uint64_t spin = enabled ? m_perf_pool->m_base_spin_ticks : m_eff_pool->m_base_spin_ticks;
-		m_eff_pool->m_spin_ticks.store(spin, std::memory_order_relaxed);
 	}
 }
 

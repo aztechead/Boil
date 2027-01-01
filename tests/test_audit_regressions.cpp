@@ -8,17 +8,24 @@
 
 #include <boil/boil.hpp>
 #include <boil/boil_c.h>
+#include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/metal_runtime.hpp"
+#include "L2_geometry/box_box_sat_neon.hpp"
 #include "L2_geometry/heightfield_tile.hpp"
 #include "L2_geometry/primitives.hpp"
+#include "L2_geometry/sdf_volume.hpp"
 #include "L2_geometry/shape_store.hpp"
+#include "L2_geometry/spherical_terrain.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/material_table.hpp"
 #include "L3_matter/reference_frame.hpp"
+#include "L4_spatial/manifold_cache.hpp"
 #include "L4_spatial/narrowphase.hpp"
 #include "L4_spatial/space_broadphase.hpp"
 #include "L4_spatial/swept_ccd.hpp"
 #include "L5_actors/vehicle/vehicle_controller.hpp"
+#include "L5_domains/rigid/contact_solver.hpp"
+#include "L5_domains/rigid/contact_solver_simd.hpp"
 #include "L5_domains/rigid/rigid_metal4.hpp"
 #include "L5_domains/soft/hair_sim.hpp"
 #include "L5_domains/soft/soft_body.hpp"
@@ -31,6 +38,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1065,6 +1073,301 @@ TEST_CASE("LazyContactEventMaterializationParityAndAutoFlush") {
 	const auto ev_ovr = drain_all(*w_ovr);
 	REQUIRE(ev_ovr.size() > 128u);
 	check_events_bit_exact(ev_ovr, drain_all(*w_ovr_ref));
+}
+
+TEST_CASE("DoubleAuditThinWall4541CompoundEscapeBothConvexRadii") {
+	using namespace boil;
+	auto make_wall_mat = [](World &w) {
+		MaterialDesc wm{}; wm.friction_static = 1.0f; wm.friction_kinetic = 1.0f; wm.restitution = 1.0f;
+		return w.register_material(wm).value();
+	};
+	auto norm_q = [](double x, double y, double z, double w) noexcept {
+		const double inv = 1.0 / std::sqrt(x * x + y * y + z * z + w * w);
+		return Quatd{x * inv, y * inv, z * inv, w * inv};
+	};
+	for (const float cr : {0.0f, 0.02f}) {
+		CAPTURE(cr);
+		// Exact #4541 step-178 pose (Subcase 0: inward v before discrete contact; Subcase 1: outward v testing CCD promote;
+		// Subcase 2: early static thin-wall stop with 73.5 rad/s rotation).
+		for (int sub = 0; sub < 3; ++sub) {
+			CAPTURE(sub);
+			ScopedWorld w({0.0, 0.0, 0.0});
+			const auto wmat = make_wall_mat(*w);
+			const auto wall_sh = w->create_box_shape({50.0f, 0.2f, 50.0f}, cr).value();
+			const auto cc = w->create_capsule_shape(0.5f, 0.125f).value();
+			const auto cb = w->create_box_shape({0.5f, 0.125f, 0.125f}, cr).value();
+			const CompoundChildDesc kids[2] = {
+				{cc, {0.0f, 0.5f, 0.0f}, Quatf::identity(), {1.0f, 1.0f, 1.0f}},
+				{cb, {0.5f, 0.0f, 0.0f}, Quatf::identity(), {1.0f, 1.0f, 1.0f}},
+			};
+			const auto cmp = w->create_compound_shape(kids).value();
+			BodyDesc wd{}; wd.shape = wall_sh; wd.material = wmat;
+			wd.position = WorldPos::from_meters(0.0, 50.0, 0.0); wd.motion_type = MotionType::Static;
+			REQUIRE(w->create_body(wd).ok());
+
+			BodyDesc bd{}; bd.shape = cmp; bd.material = wmat;
+			bd.motion_type = MotionType::Dynamic; bd.motion_quality = MotionQuality::LinearCast;
+			bd.start_active = true; bd.linear_damping = 0.0f; bd.angular_damping = 0.0f;
+			if (sub == 0 || sub == 1) {
+				bd.position = WorldPos::from_meters(30.611064, 49.673500, 11.940783);
+				bd.rotation = norm_q(-0.297979, -0.696551, 0.239241, 0.607280);
+				bd.linear_velocity = (sub == 0) ? Vec3d{-212.439, -195.788, -264.428} : Vec3d{-212.439, 198.787, -264.428};
+				bd.angular_velocity = Vec3d{53.176, -46.596, -18.684};
+			} else {
+				bd.position = WorldPos::from_meters(0.0, 49.3, 0.0);
+				bd.rotation = Quatd::identity();
+				bd.linear_velocity = Vec3d{0.0, 250.0, 0.0};
+				bd.angular_velocity = Vec3d{73.5, 0.0, 0.0};
+			}
+			const BodyHandle bh = w->create_body(bd).value();
+			const Quatd q0 = bd.rotation;
+			for (int step = 0; step < 5; ++step) {
+				REQUIRE(w->step(kDt, 1u).ok());
+				const WorldPose p = w->get_body_pose(bh).value();
+				const Vec3d v = w->get_body_linear_velocity(bh).value();
+				const double py = static_cast<double>(p.position.cell_y) * 4096.0 + p.position.local_y;
+				CHECK(std::isfinite(py));
+				CHECK(std::isfinite(v.y));
+				CHECK(py < 50.0);
+				if (sub == 2 && step == 0) {
+					// Early thin-wall stop must scale rotation down from full-step (~70 deg) arc.
+					const double dot_q = std::abs(q0.x * p.rotation.x + q0.y * p.rotation.y + q0.z * p.rotation.z + q0.w * p.rotation.w);
+					const double angle = 2.0 * std::acos(std::clamp(dot_q, 0.0, 1.0));
+					CHECK(angle < 0.35);
+				}
+			}
+		}
+	}
+}
+
+TEST_CASE("DoubleAuditUniqueNonConvexManifoldKeysAndParallelCacheWriteback") {
+	using namespace boil;
+	using namespace boil::geom;
+	using namespace boil::matter;
+	using namespace boil::spatial;
+
+	auto check_unique_keys = [](std::span<const ContactManifold> ms) {
+		std::vector<ManifoldKey> keys;
+		keys.reserve(ms.size());
+		for (const auto &m : ms) keys.push_back(ManifoldKey::make_canonical(m.slot_a, m.slot_b, m.sub_a, m.sub_b));
+		std::sort(keys.begin(), keys.end(), [](const ManifoldKey &a, const ManifoldKey &b) {
+			if (a.slot_a != b.slot_a) return a.slot_a < b.slot_a;
+			if (a.slot_b != b.slot_b) return a.slot_b < b.slot_b;
+			if (a.sub_a.bits != b.sub_a.bits) return a.sub_a.bits < b.sub_a.bits;
+			return a.sub_b.bits < b.sub_b.bits;
+		});
+		for (std::size_t i = 1u; i < keys.size(); ++i) CHECK_FALSE(keys[i] == keys[i - 1u]);
+	};
+
+	ShapeStore shapes;
+	BodyStore bodies;
+	MaterialTable materials;
+	Narrowphase np;
+	core::AlignedBuffer<ContactManifold> sdf_ms, sph_ms;
+
+	// 1) Concave corner inside a single SdfVolume brick (0, 0, 0) emits >= 2 distinct normal clusters with unique keys.
+	SdfVolume sdf = SdfVolume::create(0.5f, 1.0f, math::SimdVec3(-2.0f, -2.0f, -2.0f)).value();
+	(void)sdf.csg_union_box(math::SimdVec3(0.0f, -0.5f, 0.0f), math::SimdVec3(1.5f, 0.4f, 1.5f));
+	(void)sdf.csg_union_box(math::SimdVec3(-0.5f, 0.5f, 0.0f), math::SimdVec3(0.4f, 1.2f, 1.5f));
+	const ShapeHandle sdf_sh = shapes.add_sdf_volume(std::move(sdf)).value();
+	const ShapeHandle box_sh = shapes.add_primitive(ConvexPrimitive::make_box(math::SimdVec3(0.6f, 0.6f, 0.6f), 0.0f)).value();
+
+	BodyCreateDesc b_box{}; b_box.shape = box_sh; b_box.motion_type = matter::MotionType::Dynamic;
+	b_box.position = SpacePos::from_cell_and_local(0, 0, 0, 0.25, 0.25, 0.0); b_box.mass = 1.0f;
+	const uint32_t s_box = bodies.slot_of(bodies.create(b_box).value());
+	BodyCreateDesc b_sdf{}; b_sdf.shape = sdf_sh; b_sdf.motion_type = matter::MotionType::Static;
+	b_sdf.position = SpacePos::from_cell_and_local(0, 0, 0, 0.0, 0.0, 0.0);
+	const uint32_t s_sdf = bodies.slot_of(bodies.create(b_sdf).value());
+	np.collide_pair({s_box, s_sdf}, bodies, shapes, materials, sdf_ms);
+	REQUIRE(sdf_ms.size() >= 2u);
+	check_unique_keys(sdf_ms.span());
+
+	// 2) SphericalTerrain steep ridge emits >= 2 distinct normal clusters with unique sub_b keys.
+	SphericalHeightField shf;
+	SphericalTerrainConfig stc{}; stc.base_radius_m = 20.0; stc.face_resolution = 64u;
+	REQUIRE(shf.init(stc).ok());
+	shf.set_elevation_fn([](math::SimdDVec3 d, void *) noexcept -> float {
+		return -4.0f * static_cast<float>(std::abs(d.x()));
+	}, nullptr);
+	const ShapeHandle sph_sh = shapes.add_spherical_terrain(std::move(shf)).value();
+	const ShapeHandle big_box_sh = shapes.add_primitive(ConvexPrimitive::make_box(math::SimdVec3(4.0f, 1.5f, 4.0f), 0.0f)).value();
+	BodyCreateDesc b_big{}; b_big.shape = big_box_sh; b_big.motion_type = matter::MotionType::Dynamic;
+	b_big.position = SpacePos::from_cell_and_local(0, 0, 0, 0.0, 19.2, 0.0); b_big.mass = 10.0f;
+	const uint32_t s_big = bodies.slot_of(bodies.create(b_big).value());
+	BodyCreateDesc b_plan{}; b_plan.shape = sph_sh; b_plan.motion_type = matter::MotionType::Static;
+	b_plan.position = SpacePos::from_cell_and_local(0, 0, 0, 0.0, 0.0, 0.0);
+	const uint32_t s_plan = bodies.slot_of(bodies.create(b_plan).value());
+	np.collide_pair({s_big, s_plan}, bodies, shapes, materials, sph_ms);
+	REQUIRE(sph_ms.size() >= 2u);
+	check_unique_keys(sph_ms.span());
+
+	// 3) Parallel direct-slot store_impulses_fast stress test across combined unique keys.
+	std::vector<ContactManifold> all_ms;
+	for (auto m : sdf_ms.span()) all_ms.push_back(m);
+	for (auto m : sph_ms.span()) all_ms.push_back(m);
+	for (uint32_t i = 0u; i < 128u; ++i) {
+		ContactManifold m{};
+		m.slot_a = 10u + i; m.slot_b = 500u + i; m.sub_a = SubShapeId{1u}; m.sub_b = SubShapeId{i};
+		m.normal = math::SimdVec3::unit_y(); m.point_count = 1u;
+		m.points[0].local_a = math::SimdVec3(0.0f, 0.0f, 0.0f);
+		m.points[0].local_b = math::SimdVec3(0.0f, -0.01f, 0.0f);
+		m.points[0].penetration = 0.01f; m.points[0].feature_id = 1u + i;
+		all_ms.push_back(m);
+	}
+	ManifoldCache cache(256u);
+	for (auto &m : all_ms) { m.points[0].normal_impulse = 1.0f; CHECK(cache.store_impulses_fast(m)); }
+	cache.finalize_and_swap();
+	substrate::JobSchedulerConfig sc{}; sc.perf_workers = 3u; sc.eff_workers = 2u;
+	substrate::JobScheduler sched(sc);
+	sched.set_all_core_burst(true);
+	for (uint32_t round = 0u; round < 16u; ++round) {
+		const float target = 10.0f + static_cast<float>(round);
+		for (auto &m : all_ms) {
+			(void)cache.warm_start_manifold(m);
+			m.points[0].normal_impulse = target + static_cast<float>(m.sub_b.bits & 0xFu);
+		}
+		sched.parallel_for(static_cast<uint32_t>(all_ms.size()), 1u, [&](uint32_t b, uint32_t e) noexcept {
+			for (uint32_t i = b; i < e; ++i) CHECK(cache.store_impulses_fast(all_ms[i]));
+		}, substrate::JobTier::All);
+		cache.finalize_and_swap();
+		for (const auto &m : all_ms) {
+			const auto *cm = cache.find_read(ManifoldKey::make_canonical(m.slot_a, m.slot_b, m.sub_a, m.sub_b));
+			REQUIRE(cm != nullptr);
+			CHECK(cm->normal_impulse[0] == doctest::Approx(target + static_cast<float>(m.sub_b.bits & 0xFu)));
+		}
+	}
+}
+
+TEST_CASE("DoubleAuditSimdSolverNanSafeInfLanes") {
+	using namespace boil;
+	using namespace boil::matter;
+	using namespace boil::rigid;
+	constexpr float kInf = std::numeric_limits<float>::infinity();
+
+	std::vector<LocalSolverBody> bodies(4u);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		bodies[i] = LocalSolverBody{};
+		bodies[i].rot = math::SimdQuat::identity();
+		bodies[i].dof_mask = 63u;
+		bodies[i].motion_type = static_cast<uint8_t>(matter::MotionType::Dynamic);
+		bodies[i].inv_mass = (i == 0u) ? 0.0f : 1.0f;
+		bodies[i].inv_inertia_diag = (i == 0u) ? math::SimdVec3::zero() : math::SimdVec3::splat(1.0f);
+		bodies[i].world_inv_inertia = (i == 0u) ? math::SimdMat44::zero() : math::SimdMat44::identity();
+	}
+	bodies[0].motion_type = static_cast<uint8_t>(matter::MotionType::Static);
+	bodies[1].vel = math::SimdVec3(0.0f, -kInf, 0.0f);
+	bodies[1].omega = math::SimdVec3(0.0f, kInf, 0.0f);
+	bodies[2].vel = math::SimdVec3(0.0f, -2.0f, 0.0f);
+
+	auto make_cc = [](uint32_t a, uint32_t b, bool a_dyn, bool b_dyn, float inv_kn, float inv_ktw) {
+		CompiledContactConstraint c{};
+		c.local_a = a; c.local_b = b; c.a_dynamic = a_dyn ? 1u : 0u; c.b_dynamic = b_dyn ? 1u : 0u;
+		c.point_count = 1u;
+		c.normal[1] = 1.0f; c.tangent1[0] = 1.0f; c.tangent2[2] = 1.0f;
+		c.inv_k_n[0] = inv_kn; c.normal_impulse[0] = 1.0f;
+		c.friction_static = 0.5f; c.friction_kinetic = 0.5f;
+		c.inv_k_twist = inv_ktw; c.twist_radius = 0.5f;
+		c.u_an[1] = a_dyn ? 1.0f : 0.0f; c.u_bn[1] = b_dyn ? 1.0f : 0.0f;
+		return c;
+	};
+	std::vector<CompiledContactConstraint> cc = {
+		make_cc(0u, 1u, false, true, 0.0f, 1.0f),
+		make_cc(0u, 2u, false, true, 1.0f, 1.0f),
+		make_cc(1u, 3u, true, true, 0.0f, 1.0f),
+		make_cc(2u, 3u, true, true, 0.5f, 1.0f),
+	};
+	std::vector<LargeIslandSplitter::BatchRange> batches = {{0u, 4u}};
+	LargeIslandSplitter::BatchRange serial{0u, 0u};
+	SimdVelPlan plan;
+	solve_velocity_simd(bodies, cc, 4u, batches, serial, nullptr, substrate::JobTier::Performance, false, plan);
+
+	CHECK(std::isfinite(cc[0].normal_impulse[0]));
+	CHECK(cc[0].normal_impulse[0] == doctest::Approx(0.0f));
+	CHECK(std::isfinite(cc[0].twist_impulse));
+	CHECK(std::isfinite(cc[2].normal_impulse[0]));
+	CHECK(cc[2].normal_impulse[0] == doctest::Approx(0.0f));
+	CHECK(std::isfinite(cc[2].twist_impulse));
+	CHECK(std::isfinite(cc[1].normal_impulse[0]));
+	CHECK(cc[1].normal_impulse[0] > 0.0f);
+	CHECK(std::isfinite(bodies[2].vel.y()));
+}
+
+TEST_CASE("DoubleAuditBoxBoxSatNeonFlushBoundaryDedup") {
+	using namespace boil::geom;
+	using namespace boil::math;
+	const BoxDesc wall{SimdVec3(1.0f, 1.0f, 1.0f), 0.0f};
+	for (const float cr : {0.0f, 0.02f}) {
+		CAPTURE(cr);
+		const BoxDesc a{SimdVec3(1.0f, 1.0f, 1.0f), cr};
+		const BoxDesc b{SimdVec3(1.0f, 1.0f, 1.0f), cr};
+		const SimdVec3 offsets[4] = {
+			SimdVec3(0.0f, 1.95f, 0.0f),
+			SimdVec3(1.0f, 1.95f, 0.0f),
+			SimdVec3(1.0f, 1.95f, 1.0f),
+			SimdVec3(0.5f, 1.95f, -1.0f),
+		};
+		for (const SimdVec3 off : offsets) {
+			ContactPatch p{};
+			const bool ok = collide_box_box_rounded_sat_neon(a, SimdMat44::identity(), b, SimdMat44::translation(off), 0.01f, p);
+			REQUIRE(ok);
+			REQUIRE(p.count >= 1u);
+			for (uint32_t i = 0u; i < p.count; ++i) {
+				for (uint32_t j = i + 1u; j < p.count; ++j) {
+					CHECK((p.points_a[i] - p.points_a[j]).length_sq() > 1.0e-8f);
+				}
+			}
+		}
+		ContactPatch sharp = collide_box_box_sat_neon(wall, SimdMat44::identity(), wall, SimdMat44::translation(SimdVec3(1.0f, 1.95f, 1.0f)), 0.01f);
+		REQUIRE(sharp.count >= 1u);
+		for (uint32_t i = 0u; i < sharp.count; ++i) {
+			for (uint32_t j = i + 1u; j < sharp.count; ++j) {
+				CHECK((sharp.points_a[i] - sharp.points_a[j]).length_sq() > 1.0e-8f);
+			}
+		}
+	}
+}
+
+TEST_CASE("DoubleAuditJobSchedulerPCoreMasterGuarantee") {
+	using namespace boil::substrate;
+	JobSchedulerConfig cfg{};
+	cfg.perf_workers = 3u;
+	cfg.eff_workers = 4u;
+	JobScheduler sched(cfg);
+	sched.set_all_core_burst(true);
+	const std::thread::id caller_tid = std::this_thread::get_id();
+
+	for (const uint32_t team : {4u, 8u}) {
+		CAPTURE(team);
+		for (uint32_t iter = 0u; iter < 200u; ++iter) {
+			std::atomic<uint32_t> slot_mask{0u};
+			std::atomic<uint32_t> master_ok{0u};
+			std::atomic<uint32_t> worker_zero{0u};
+			std::atomic<uint32_t> eff_master{0u};
+			sched.parallel_for_team(team, [&](uint32_t sb, uint32_t se) noexcept {
+				if (se - sb > 1u) {
+					if (std::this_thread::get_id() == caller_tid) master_ok.store(1u, std::memory_order_relaxed);
+					slot_mask.store((1u << team) - 1u, std::memory_order_relaxed);
+					return;
+				}
+				slot_mask.fetch_or(1u << sb, std::memory_order_relaxed);
+				if (sb == 0u) {
+					if (std::this_thread::get_id() == caller_tid) master_ok.store(1u, std::memory_order_relaxed);
+					if (JobScheduler::is_current_thread_eff()) eff_master.store(1u, std::memory_order_relaxed);
+				} else if (std::this_thread::get_id() == caller_tid) {
+					worker_zero.store(1u, std::memory_order_relaxed);
+				}
+			}, JobTier::All);
+			CHECK(master_ok.load() == 1u);
+			CHECK(worker_zero.load() == 0u);
+			CHECK(eff_master.load() == 0u);
+			CHECK((slot_mask.load() & 1u) == 1u);
+		}
+	}
+	HeteroSchedulingModel hm;
+	hm.record_paired_samples(std::numeric_limits<double>::infinity(), 100u, 10000.0, 100u);
+	hm.record_paired_samples(10000.0, 100u, std::numeric_limits<double>::infinity(), 100u);
+	CHECK(std::isfinite(hm.current_rho()));
+	CHECK(std::isfinite(hm.p_ns_per_item.load(std::memory_order_relaxed)));
 }
 
 } // TEST_SUITE("AuditRegressions")

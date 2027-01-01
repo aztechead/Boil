@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -58,7 +59,7 @@ BOIL_FORCE_INLINE void cpu_sevl() noexcept {
 }
 
 BOIL_FORCE_INLINE void cpu_sev() noexcept {
-	asm volatile("sev" ::: "memory");
+	asm volatile("dsb ishst\n\tsev" ::: "memory");
 }
 
 BOIL_FORCE_INLINE void cpu_wfe() noexcept {
@@ -80,7 +81,7 @@ inline void cpu_wait_event_us(uint32_t timeout_us) noexcept {
 	if (cpu_has_wfxt() && timeout_us > 0u) {
 		cpu_wfet_until(cpu_read_cntvct() + us_to_cntvct_ticks(timeout_us));
 	} else {
-		cpu_wfe();
+		cpu_yield();
 	}
 }
 
@@ -342,6 +343,7 @@ struct HeteroSchedulingModel {
 		uint64_t e_items) noexcept
 	{
 		if (p_items == 0u || e_items == 0u ||
+			!std::isfinite(p_total_ns) || !std::isfinite(e_total_ns) ||
 			!(p_total_ns >= kMinSampleNsForRhoUpdate) ||
 			!(e_total_ns >= kMinSampleNsForRhoUpdate))
 		{

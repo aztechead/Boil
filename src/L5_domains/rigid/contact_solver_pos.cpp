@@ -157,9 +157,8 @@ void ContactSolver::dispatch_color_phases(
 		}
 	};
 
-	scheduler->parallel_for(
+	scheduler->parallel_for_team(
 		team_size,
-		1u,
 		[&](uint32_t slot_begin, uint32_t slot_end) noexcept {
 			if (slot_end - slot_begin > 1u) {
 				for (uint32_t p = start_phase; p < total_phases; ++p) {
@@ -172,10 +171,11 @@ void ContactSolver::dispatch_color_phases(
 				return;
 			}
 			if (slot_begin == 0u) {
+				const bool master_is_eff = is_all && substrate::JobScheduler::is_current_thread_eff();
 				uint32_t cur_phase = start_phase;
 				while (cur_phase < total_phases) {
 					const uint32_t s_idx = cur_phase & 1u;
-					run_batch_tapered(cursors[s_idx].value, m_cached_batches[cur_phase % active_count], false);
+					run_batch_tapered(cursors[s_idx].value, m_cached_batches[cur_phase % active_count], master_is_eff);
 					// Close slot with wait-free LDSETAL, flag transitioning LSB, then drain LDADDAL departures.
 					slots[s_idx].value.fetch_or(kSlotClosedBit, std::memory_order_seq_cst);
 					phase_word.store((cur_phase << 1u) | 1u, std::memory_order_seq_cst);

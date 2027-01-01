@@ -114,6 +114,17 @@ void ccd_commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_
 	const spatial::SpaceBounds &bounds_a, const spatial::SpaceBounds &bounds_b,
 	double max_t, double &out_toi_f64) noexcept;
 
+[[nodiscard]] bool ccd_is_thin_static_box(
+	const WorldCore &core, uint32_t slot_b, bool b_valid) noexcept;
+
+[[nodiscard]] math::SimdDVec3 ccd_guard_thin_wall_normal(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b, bool b_valid,
+	bool initial_overlap, double toi_rel, const math::SimdDVec3 &raw_n_ab) noexcept;
+
+[[nodiscard]] bool ccd_promote_thin_wall_overlap(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b,
+	const math::SimdDVec3 &disp_ab, spatial::CcdHit &io_hit, double &io_toi_f64) noexcept;
+
 /// Resolves all Pass-0 CCD hits via deterministic multi-pass Maximal Independent Set (MIS)
 /// parallel waves, dirty-only parallel re-sweeps, dirty-set expansion, thin-wall normal guarding,
 /// and Harmon et al. (2008) multi-normal corner projection, then advances remaining unhit bodies.

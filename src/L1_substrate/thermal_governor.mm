@@ -100,17 +100,23 @@ void ensure_system_thermal_observer() noexcept {
 							object:nil
 							 queue:queue
 						usingBlock:^(__unused NSNotification *note) {
-							publish_system_state();
+							[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
+				publish_system_state();
+			}]] waitUntilFinished:YES];
 						}];
 			g_power_observer = [center
 				addObserverForName:NSProcessInfoPowerStateDidChangeNotification
 							object:nil
 							 queue:queue
 						usingBlock:^(__unused NSNotification *note) {
-							publish_system_state();
+							[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
+				publish_system_state();
+			}]] waitUntilFinished:YES];
 						}];
 
-			publish_system_state();
+			[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
+				publish_system_state();
+			}]] waitUntilFinished:YES];
 		}
 	});
 }
@@ -135,13 +141,16 @@ HardwareTopology HardwareTopology::probe() noexcept {
 
 	const uint64_t p_cores = read_sysctl_u64("hw.perflevel0.physicalcpu");
 	const uint64_t e_cores = read_sysctl_u64("hw.perflevel1.physicalcpu");
+	const uint64_t nperflevels = read_sysctl_u64("hw.nperflevels");
+	const uint64_t e2_cores = (nperflevels >= 3u) ? read_sysctl_u64("hw.perflevel2.physicalcpu") : 0u;
+	const uint64_t total_e_cores = e_cores + e2_cores;
 	const uint64_t phys_cores = read_sysctl_u64("hw.physicalcpu");
 	const uint64_t ncpu = read_sysctl_u64("hw.ncpu");
 
 	if (p_cores > 0u) {
 		topo.perf_cores = static_cast<uint32_t>(p_cores);
-		topo.eff_cores = static_cast<uint32_t>(e_cores);
-		const uint64_t sum = p_cores + e_cores;
+		topo.eff_cores = static_cast<uint32_t>(total_e_cores);
+		const uint64_t sum = p_cores + total_e_cores;
 		topo.total_cores = static_cast<uint32_t>(phys_cores > sum ? phys_cores : sum);
 	} else {
 		const uint64_t fallback = phys_cores > 0u ? phys_cores : (ncpu > 0u ? ncpu : 1u);

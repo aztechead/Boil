@@ -277,9 +277,33 @@ void restore_dirty_free_rots(WorldCore &core) noexcept {
 	auto rots = core.bodies.rotations();
 	const auto prev_rot = core.scratch_prev_rot.span();
 	const auto rot_dirty = core.scratch_rot_dirty.span();
+	const auto handled = core.scratch_ccd_handled.span();
+	const auto state_gen = core.scratch_ccd_state_gen.span();
+	const auto rot_scale = core.scratch_ccd_rot_scale.span();
+	const uint32_t cur_gen = core.ccd_state_gen_cur;
 	const uint8_t pd_gen = core.pos_delta_gen_cur;
 	for (const uint32_t s : core.islands.free_slots()) {
-		if (s < rot_dirty.size() && rot_dirty[s] == pd_gen) rots[s] = prev_rot[s];
+		if (s >= rot_dirty.size() || rot_dirty[s] != pd_gen) continue;
+		const float sc = (s < handled.size() && handled[s] == 2u && s < state_gen.size() && state_gen[s] == cur_gen && s < rot_scale.size())
+			? rot_scale[s] : 1.0f;
+		if (sc <= 0.0f) continue;
+		if (sc < 1.0f) {
+			const math::DQuat &a = rots[s], &b = prev_rot[s];
+			double cos_t = math::DQuat::dot(a, b);
+			const math::DQuat b_adj = (cos_t < 0.0) ? math::DQuat(vnegq_f64(b.lo), vnegq_f64(b.hi)) : b;
+			if (cos_t < 0.0) cos_t = -cos_t;
+			const double t = static_cast<double>(sc);
+			if (cos_t > 0.999995) {
+				const float64x2_t w0 = vdupq_n_f64(1.0 - t), w1 = vdupq_n_f64(t);
+				rots[s] = math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
+			} else {
+				const double th = std::acos(std::clamp(cos_t, -1.0, 1.0)), inv_s = 1.0 / std::sin(th);
+				const float64x2_t w0 = vdupq_n_f64(std::sin((1.0 - t) * th) * inv_s), w1 = vdupq_n_f64(std::sin(t * th) * inv_s);
+				rots[s] = math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
+			}
+		} else {
+			rots[s] = prev_rot[s];
+		}
 	}
 }
 

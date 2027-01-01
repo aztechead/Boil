@@ -23,7 +23,7 @@ inline constexpr uint32_t kMaxStaticFlat = 32u;
 inline constexpr uint32_t kMaxCellRefsPerBody = 8u;
 inline constexpr uint32_t kGridQueryGrain = 16u;
 inline constexpr uint32_t kMaxGridItems = 16384u;
-inline constexpr uint32_t kMaxBuildChunks = 32u;
+inline constexpr uint32_t kMaxBuildChunks = 64u;
 
 struct alignas(32) GridEntry {
 	float min_x, min_y, min_z;
@@ -291,8 +291,10 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 	if (m_pair_chunks.size() < q_chunks && m_pair_chunks.try_resize(q_chunks) != ErrorCode::Ok) return false;
 	for (uint32_t c = 0u; c < q_chunks; ++c) m_pair_chunks[c].clear();
 
+	std::atomic<bool> oom{false};
 	auto process_cell_range = [&](uint32_t ch_b, uint32_t ch_e) noexcept {
 		for (uint32_t ch = ch_b; ch < ch_e; ++ch) {
+			if (oom.load(std::memory_order_relaxed)) return;
 			auto &out = m_pair_chunks[ch];
 			const uint32_t c_lo = ch * kGridQueryGrain;
 			const uint32_t c_hi = std::min(c_lo + kGridQueryGrain, kGridCells);
@@ -316,8 +318,11 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 							if (sf.use_local && !box_overlaps_static(a, sf.local_box)) continue;
 							if (!can_collide_dyn_static(ma, ea, *sf.entry)) continue;
 							if (sf.entry->is_unbounded != 0u || overlaps_f64_fast(ea.bounds, sf.entry->bounds)) {
-								(void)out.try_push_back(BroadPhasePair{
-									std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)});
+								if (out.try_push_back(BroadPhasePair{
+									std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)}) != ErrorCode::Ok) {
+									oom.store(true, std::memory_order_relaxed);
+									return;
+								}
 							}
 						}
 					}
@@ -337,7 +342,10 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 						const bp_detail::ItemEntry &eb = entries[b.item_idx];
 						if (!can_collide_entries(ma, ea, mb, eb)) continue;
 						if (overlaps_f64_fast(ea.bounds, eb.bounds)) {
-							(void)out.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)});
+							if (out.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)}) != ErrorCode::Ok) {
+								oom.store(true, std::memory_order_relaxed);
+								return;
+							}
 						}
 					}
 				}
@@ -350,6 +358,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 	} else {
 		process_cell_range(0u, q_chunks);
 	}
+	if (oom.load(std::memory_order_relaxed)) return false;
 
 	if (any_oversize.load(std::memory_order_relaxed)) {
 		auto &out0 = m_pair_chunks[0u];
@@ -364,8 +373,10 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 					const StaticFlat &sf = static_items[s];
 					if (!can_collide_dyn_static(ma, ea, *sf.entry)) continue;
 					if (sf.entry->is_unbounded != 0u || overlaps_f64_fast(ea.bounds, sf.entry->bounds)) {
-						(void)out0.try_push_back(BroadPhasePair{
-							std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)});
+						if (out0.try_push_back(BroadPhasePair{
+							std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)}) != ErrorCode::Ok) {
+							return false;
+						}
 					}
 				}
 			}
@@ -378,7 +389,9 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 				const bp_detail::ItemEntry &eb = entries[j];
 				if (!can_collide_entries(ma, ea, mb, eb)) continue;
 				if (overlaps_f64_fast(ea.bounds, eb.bounds)) {
-					(void)out0.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)});
+					if (out0.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)}) != ErrorCode::Ok) {
+						return false;
+					}
 				}
 			}
 		}
@@ -389,7 +402,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 	if (total == 0u) return true;
 	if (out_pairs.try_resize(total) != ErrorCode::Ok) return false;
 	BroadPhasePair *dst = out_pairs.data();
-	const uint32_t max_slot = static_cast<uint32_t>(bodies.size() - 1u);
+	const uint32_t max_slot = bodies.empty() ? 0u : static_cast<uint32_t>(bodies.size() - 1u);
 	if (total > 512u &&
 	    bp_detail::radix_sort_pairs_from_chunks(
 	        m_pair_chunks.span().subspan(0u, q_chunks), total, max_slot,

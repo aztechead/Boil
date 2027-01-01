@@ -189,12 +189,19 @@ struct ClusterSet {
 		c.max_depth = depth; c.count = 1u;
 	}
 
-	void flush(const NonConvexCtx &ctx, const SimdMat44 *local_to_world = nullptr) const noexcept {
+	void flush(const NonConvexCtx &ctx, const SimdMat44 *local_to_world = nullptr, bool tag_cluster = false) const noexcept {
+		uint64_t used_sb[kMaxClusters] = {};
 		for (uint32_t i = 0u; i < count; ++i) {
 			const ContactCluster &c = clusters[i];
 			const MaterialId eff_mb = (c.has_mat_override && c.mat_b != kDefaultMaterialId && ctx.materials->is_valid(c.mat_b)) ? c.mat_b : ctx.mat_b;
 			const matter::CombinedMaterial mat = ctx.materials->combine(ctx.mat_a, eff_mb);
-			const SubShapeId full_sb = encode_sub_path(ctx.b_layouts, ctx.b_children, ctx.b_depth, c.sub_b);
+			SubShapeId leaf_sb = tag_cluster ? SubShapeId{((c.sub_b.is_empty() ? 0ull : c.sub_b.bits) << 4u) | (i & 0xFu)} : c.sub_b;
+			SubShapeId full_sb = encode_sub_path(ctx.b_layouts, ctx.b_children, ctx.b_depth, leaf_sb);
+			for (uint32_t j = 0u, salt = 0u; j < i && salt < 64u; ++j) if (used_sb[j] == full_sb.bits) {
+				leaf_sb = SubShapeId{((leaf_sb.is_empty() ? 0ull : leaf_sb.bits) << 4u) | ((i + (++salt)) & 0xFu)};
+				full_sb = encode_sub_path(ctx.b_layouts, ctx.b_children, ctx.b_depth, leaf_sb); j = UINT32_MAX;
+			}
+			used_sb[i] = full_sb.bits;
 			const SimdVec3 cn_l(c.normal);
 			float32x4_t ra[4], rb[4]; float rp[4]; uint32_t rn = 0u;
 			if (c.single_deepest || c.count == 1u) { ra[0] = c.pts_a[0]; rb[0] = c.pts_b[0]; rp[0] = c.depths[0]; rn = 1u; }
@@ -678,7 +685,7 @@ void collide_convex_with_sdf(const NonConvexCtx &ctx) noexcept {
 		}
 	}
 	if (!hit) (void)eval_pt(ctx.bounds_a.center(), false, SimdVec3::zero(), 0.0f);
-	clusters.flush(ctx);
+	clusters.flush(ctx, nullptr, true);
 }
 
 void collide_convex_with_spherical_terrain(const NonConvexCtx &ctx) noexcept {
@@ -695,9 +702,9 @@ void collide_convex_with_spherical_terrain(const NonConvexCtx &ctx) noexcept {
 		const SimdVec3 sc = ctx.baked_tf_a->translation(); const float sr = ctx.baked_a->data.sphere.radius;
 		if (const auto hit = st->collide_sphere(to_p(sc), static_cast<double>(sr)); hit.hit) {
 			const SimdVec3 n_ab = (-n_to_w(hit.normal)).normalized_or(-rad_w);
-			clusters.add(n_ab, sc + n_ab * sr, from_p(hit.point), static_cast<float>(hit.penetration), SubShapeId::empty(), ctx.mat_b, false, 0.90f, -1.0f, true);
+			clusters.add(n_ab, sc + n_ab * sr, from_p(hit.point), static_cast<float>(hit.penetration), SubShapeId{0u}, ctx.mat_b, false, 0.90f, -1.0f, true);
 		}
-		clusters.flush(ctx); return;
+		clusters.flush(ctx, nullptr, true); return;
 	}
 	auto eval_pt = [&](SimdVec3 pw) noexcept {
 		const math::SimdDVec3 ps = to_p(pw); const double r = ps.length();
@@ -705,7 +712,7 @@ void collide_convex_with_spherical_terrain(const NonConvexCtx &ctx) noexcept {
 		const double sdf = (r > 1.0e-12) ? (r - st->sample_radius(dir)) : -st->min_radius_m();
 		if (sdf > static_cast<double>(slop)) return;
 		const SimdVec3 n_ab = (-n_to_w(st->sample_normal(dir))).normalized_or(-rad_w);
-		clusters.add(n_ab, pw, pw - n_ab * static_cast<float>(-sdf), std::max(0.0f, static_cast<float>(-sdf)), SubShapeId::empty(), ctx.mat_b, false, 0.90f, -1.0f, false);
+		clusters.add(n_ab, pw, pw - n_ab * static_cast<float>(-sdf), std::max(0.0f, static_cast<float>(-sdf)), SubShapeId{0u}, ctx.mat_b, false, 0.90f, -1.0f, false);
 	};
 	const ConvexPrimitive &prim = ctx.has_baked_a ? *ctx.baked_a : ctx.rec_a->primitive;
 	const SimdMat44 &am = ctx.has_baked_a ? *ctx.baked_tf_a : *ctx.tf_a_mat;
@@ -720,7 +727,7 @@ void collide_convex_with_spherical_terrain(const NonConvexCtx &ctx) noexcept {
 		eval_pt(am.transform_point(SimdVec3(0.0f, hh, 0.0f)) - rad_w * (tap ? prim.data.tapered_capsule.top_radius : prim.data.capsule.radius));
 		eval_pt(am.transform_point(SimdVec3(0.0f, -hh, 0.0f)) - rad_w * (tap ? prim.data.tapered_capsule.bottom_radius : prim.data.capsule.radius));
 	}
-	clusters.flush(ctx);
+	clusters.flush(ctx, nullptr, true);
 }
 
 } // namespace

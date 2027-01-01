@@ -504,11 +504,12 @@ LocalSweepHit sweep_affine_against_affine(
 	if (split_b) core_b.exclude_radius = true; else core_rb = 0.0f;
 	const bool skip_t0 = (sat_t_enter > 0.0);
 	bool unresolved_t0 = false;
+	double t_f64 = 1.0e30;
 	const geom::ShapeCastResult res = geom::gjk_cast_shape(
-		core_a.as_support(), core_b.as_support(), disp_a.to_vec3f(), 1.0e-5f, 64u,
-		max_t, skip_t0, core_ra, core_rb, &unresolved_t0);
-	if (res.hit && res.t >= 0.0f) {
-		const double t_total = std::min(static_cast<double>(res.t), max_t);
+		core_a.as_support(), core_b.as_support(), disp_a, 1.0e-5f, 64u,
+		max_t, skip_t0, core_ra, core_rb, &unresolved_t0, &t_f64);
+	if (res.hit && t_f64 >= 0.0) {
+		const double t_total = std::min(t_f64, max_t);
 		const SimdDVec3 n = SimdDVec3::from_vec3f(res.normal).normalized_or(SimdDVec3::zero());
 		const double disp_len = disp_a.length(), sep_eps = 1.0e-4 * disp_len;
 		if (n.length_sq() > 1.0e-12 && (t_total > 0.0 || (disp_len > kDirEps && SimdDVec3::dot(disp_a, n) > sep_eps))) {

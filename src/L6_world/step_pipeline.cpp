@@ -333,6 +333,23 @@ void solve_single_island(
 	}
 }
 
+[[nodiscard]] math::DQuat slerp_dquat(const math::DQuat &a, const math::DQuat &b, double t) noexcept {
+	if (t <= 0.0) return a;
+	if (t >= 1.0) return b;
+	double cos_t = math::DQuat::dot(a, b);
+	const math::DQuat b_adj = (cos_t < 0.0) ? math::DQuat(vnegq_f64(b.lo), vnegq_f64(b.hi)) : b;
+	if (cos_t < 0.0) cos_t = -cos_t;
+	if (cos_t > 0.999995) {
+		const float64x2_t w0 = vdupq_n_f64(1.0 - t), w1 = vdupq_n_f64(t);
+		return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
+	}
+	const double theta = std::acos(std::clamp(cos_t, -1.0, 1.0));
+	const double inv_sin = 1.0 / std::sin(theta);
+	const float64x2_t w0 = vdupq_n_f64(std::sin((1.0 - t) * theta) * inv_sin);
+	const float64x2_t w1 = vdupq_n_f64(std::sin(t * theta) * inv_sin);
+	return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
+}
+
 } // namespace
 
 Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
@@ -570,9 +587,17 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 				auto rots = core.bodies.rotations(); const auto saved = core.scratch_rot_saved_slots.span();
 				for (const uint32_t s : saved) std::swap(rots[s], core.scratch_prev_rot[s]);
 				apply_ccd_and_positions(core, dt_sub);
-				for (const uint32_t s : saved) rots[s] = core.scratch_prev_rot[s];
+				const auto handled = core.scratch_ccd_handled.span();
+				const auto state_gen = core.scratch_ccd_state_gen.span();
+				const auto rot_scale = core.scratch_ccd_rot_scale.span();
+				const uint32_t cur_gen = core.ccd_state_gen_cur;
+				for (const uint32_t s : saved) {
+					const float sc = (s < handled.size() && handled[s] == 2u && s < state_gen.size() && state_gen[s] == cur_gen && s < rot_scale.size())
+						? rot_scale[s] : 1.0f;
+					rots[s] = (sc < 1.0f) ? slerp_dquat(rots[s], core.scratch_prev_rot[s], static_cast<double>(sc)) : core.scratch_prev_rot[s];
+				}
 				if (any_free_rot_dirty) restore_dirty_free_rots(core);
-				advance_unattached_kinematics_post_ccd(core, dt_sub, core.scratch_ccd_handled.span());
+				advance_unattached_kinematics_post_ccd(core, dt_sub, handled);
 			} else {
 				core.scratch_ccd_impacts.clear();
 				auto b_pos = core.bodies.positions(); const auto mt = core.bodies.motion_types();
@@ -630,6 +655,23 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	core.telemetry.end_step();
 	++core.step_count;
 	return Result<void>::success();
+}
+
+[[nodiscard]] math::DQuat slerp_dquat(const math::DQuat &a, const math::DQuat &b, double t) noexcept {
+	if (t <= 0.0) return a;
+	if (t >= 1.0) return b;
+	double cos_t = math::DQuat::dot(a, b);
+	const math::DQuat b_adj = (cos_t < 0.0) ? math::DQuat(vnegq_f64(b.lo), vnegq_f64(b.hi)) : b;
+	if (cos_t < 0.0) cos_t = -cos_t;
+	if (cos_t > 0.999995) {
+		const float64x2_t w0 = vdupq_n_f64(1.0 - t), w1 = vdupq_n_f64(t);
+		return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
+	}
+	const double theta = std::acos(std::clamp(cos_t, -1.0, 1.0));
+	const double inv_sin = 1.0 / std::sin(theta);
+	const float64x2_t w0 = vdupq_n_f64(std::sin((1.0 - t) * theta) * inv_sin);
+	const float64x2_t w1 = vdupq_n_f64(std::sin(t * theta) * inv_sin);
+	return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
 }
 
 } // namespace boil::world

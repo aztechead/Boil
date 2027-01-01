@@ -60,33 +60,18 @@ void compute_ccd_linear_response(
 		if (upd_b) out_vb = vb + ccd_mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
 	}
 }
-/// Guards t=0 / initial-overlap EPA normals on thin static box walls (half-extent < 0.5 m,
-/// aspect > 2:1) so a fast-spinning arm poking past the wall midplane cannot flip the normal outward.
-[[nodiscard]] math::SimdDVec3 guard_thin_wall_normal(
-	const WorldCore &core, uint32_t slot_a, uint32_t slot_b, bool b_valid,
-	bool initial_overlap, double toi_rel, const math::SimdDVec3 &raw_n_ab) noexcept {
-	if (!b_valid || (!initial_overlap && toi_rel > 1.0e-5)) return raw_n_ab;
-	if (core.bodies.motion_types()[slot_b] != static_cast<uint8_t>(matter::MotionType::Static)) return raw_n_ab;
+[[nodiscard]] bool extract_thin_static_box(
+	const WorldCore &core, uint32_t slot_b, bool b_valid, math::SimdVec3 &out_he, int &out_ax) noexcept {
+	if (!b_valid || core.bodies.motion_types()[slot_b] != static_cast<uint8_t>(matter::MotionType::Static)) return false;
 	const geom::ShapeRecord *rec_b = core.shapes.find(core.bodies.shapes()[slot_b]);
-	if (rec_b == nullptr || rec_b->kind != geom::ShapeKind::Box) return raw_n_ab;
+	if (rec_b == nullptr || rec_b->kind != geom::ShapeKind::Box) return false;
 	const math::SimdVec3 he = rec_b->primitive.data.box.half_extents;
 	const float h_arr[3] = {he.x(), he.y(), he.z()};
 	int ax = (h_arr[1] < h_arr[0]) ? 1 : 0; if (h_arr[2] < h_arr[ax]) ax = 2;
 	const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-	if (h_arr[ax] >= 0.5f || std::max(h_arr[a1], h_arr[a2]) <= 2.0f * h_arr[ax]) return raw_n_ab;
-	const math::DQuat rot_b = core.bodies.rotations()[slot_b];
-	auto axis_vec = [](int i) noexcept -> math::SimdDVec3 {
-		return (i == 0) ? math::SimdDVec3::unit_x() : (i == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z();
-	};
-	const math::SimdDVec3 u_thin = rot_b.rotate(axis_vec(ax)).normalized_or(math::SimdDVec3::unit_y());
-	const math::SimdDVec3 rel = core.bodies.positions()[slot_a] - core.bodies.positions()[slot_b];
-	const double d_com = math::SimdDVec3::dot(rel, u_thin);
-	if (std::abs(d_com) <= 1.0e-4) return raw_n_ab;
-	if (std::abs(math::SimdDVec3::dot(rel, rot_b.rotate(axis_vec(a1)))) > static_cast<double>(h_arr[a1]) ||
-	    std::abs(math::SimdDVec3::dot(rel, rot_b.rotate(axis_vec(a2)))) > static_cast<double>(h_arr[a2])) return raw_n_ab;
-	const double n_dot = math::SimdDVec3::dot(raw_n_ab, u_thin);
-	if (std::abs(n_dot) <= 0.5) return raw_n_ab;
-	return ((d_com > 0.0 && n_dot > 0.0) || (d_com < 0.0 && n_dot < 0.0)) ? -raw_n_ab : raw_n_ab;
+	if (h_arr[ax] >= 0.5f || std::max(h_arr[a1], h_arr[a2]) <= 2.0f * h_arr[ax]) return false;
+	out_he = he; out_ax = ax;
+	return true;
 }
 /// Harmon et al. (2008) multi-normal half-space cone projection (up to 4 active normals per body).
 void push_block_normal(WorldCore::CcdBlockNormals &bn, const math::SimdDVec3 &n_free) noexcept {
@@ -278,9 +263,55 @@ void ensure_slot_state(WorldCore &core, uint32_t s, uint32_t cur_gen) noexcept {
 	core.scratch_ccd_bounce_cnt[s] = 0u; core.scratch_ccd_stuck_cnt[s] = 0u; core.scratch_ccd_stopped[s] = 0u;
 	core.scratch_ccd_zero_dyn_slot[s] = kInvalidIndex; core.scratch_ccd_zero_dyn_ver[s] = 0u;
 	core.scratch_ccd_block_normals[s] = WorldCore::CcdBlockNormals{};
+	core.scratch_ccd_rot_scale[s] = 1.0f;
 }
 
 } // namespace
+
+bool ccd_is_thin_static_box(const WorldCore &core, uint32_t slot_b, bool b_valid) noexcept {
+	math::SimdVec3 he{}; int ax = 0;
+	return extract_thin_static_box(core, slot_b, b_valid, he, ax);
+}
+
+math::SimdDVec3 ccd_guard_thin_wall_normal(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b, bool b_valid,
+	bool initial_overlap, double toi_rel, const math::SimdDVec3 &raw_n_ab) noexcept {
+	if (!b_valid || (!initial_overlap && toi_rel > 1.0e-5)) return raw_n_ab;
+	math::SimdVec3 he{}; int ax = 0;
+	if (!extract_thin_static_box(core, slot_b, b_valid, he, ax)) return raw_n_ab;
+	const float h_arr[3] = {he.x(), he.y(), he.z()};
+	const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+	const math::DQuat rot_b = core.bodies.rotations()[slot_b];
+	auto axis_vec = [](int i) noexcept -> math::SimdDVec3 {
+		return (i == 0) ? math::SimdDVec3::unit_x() : (i == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z();
+	};
+	const math::SimdDVec3 u_thin = rot_b.rotate(axis_vec(ax)).normalized_or(math::SimdDVec3::unit_y());
+	const math::SimdDVec3 rel = core.bodies.positions()[slot_a] - core.bodies.positions()[slot_b];
+	const double d_com = math::SimdDVec3::dot(rel, u_thin);
+	if (std::abs(d_com) <= 1.0e-4) return raw_n_ab;
+	if (std::abs(math::SimdDVec3::dot(rel, rot_b.rotate(axis_vec(a1)))) > static_cast<double>(h_arr[a1]) ||
+	    std::abs(math::SimdDVec3::dot(rel, rot_b.rotate(axis_vec(a2)))) > static_cast<double>(h_arr[a2])) return raw_n_ab;
+	const double n_dot = math::SimdDVec3::dot(raw_n_ab, u_thin);
+	if (std::abs(n_dot) <= 0.5) return raw_n_ab;
+	return ((d_com > 0.0 && n_dot > 0.0) || (d_com < 0.0 && n_dot < 0.0)) ? -raw_n_ab : raw_n_ab;
+}
+
+bool ccd_promote_thin_wall_overlap(
+	const WorldCore &core, uint32_t slot_a, uint32_t slot_b,
+	const math::SimdDVec3 &disp_ab, spatial::CcdHit &io_hit, double &io_toi_f64) noexcept {
+	if (!io_hit.initial_overlap || io_hit.hit || slot_b >= core.bodies.size()) return false;
+	const math::SimdDVec3 raw_n = math::SimdDVec3::from_vec3f(io_hit.normal).normalized_or(math::SimdDVec3::zero());
+	if (raw_n.length_sq() <= 0.5) return false;
+	const math::SimdDVec3 guarded_n = ccd_guard_thin_wall_normal(core, slot_a, slot_b, true, true, 0.0, raw_n);
+	if (math::SimdDVec3::dot(guarded_n, raw_n) >= 0.0) return false;
+	const double sep_eps = 1.0e-4 * disp_ab.length();
+	if (math::SimdDVec3::dot(disp_ab, guarded_n) <= sep_eps) return false;
+	io_hit.hit = true;
+	io_hit.toi = 0.0f;
+	io_hit.normal = guarded_n.to_vec3f();
+	io_toi_f64 = 0.0;
+	return true;
+}
 
 void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 	WorldCore &core = ctx.core;
@@ -307,7 +338,8 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 	    core.scratch_ccd_zero_dyn_slot.try_resize(body_count, kInvalidIndex) != ErrorCode::Ok ||
 	    core.scratch_ccd_zero_dyn_ver.try_resize(body_count, 0u) != ErrorCode::Ok ||
 	    core.scratch_ccd_block_normals.try_resize(body_count) != ErrorCode::Ok ||
-	    core.scratch_ccd_dirty_flags.try_resize(ccd_count, 0u) != ErrorCode::Ok) {
+	    core.scratch_ccd_dirty_flags.try_resize(ccd_count, 0u) != ErrorCode::Ok ||
+	    core.scratch_ccd_rot_scale.try_resize(body_count, 1.0f) != ErrorCode::Ok) {
 		ccd_commit_staged_positions(core, ctx.handled); return;
 	}
 	if (++core.ccd_state_gen_cur == 0u) { std::fill(core.scratch_ccd_state_gen.begin(), core.scratch_ccd_state_gen.end(), 0u); core.ccd_state_gen_cur = 1u; }
@@ -396,7 +428,13 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				if ((dp + dv * t_star).length_sq() > r_sum * r_sum) return;
 			}
 			double cand_global = 1.0, cand_start = t_s;
-			const spatial::CcdHit cand = sweep_pair_synced(core, slot_a, slot_b, dt_sub, t_cur_a, t_cur_b, b_stopped, bounds_a, bounds_b, best_t_global, cand_global, cand_start);
+			spatial::CcdHit cand = sweep_pair_synced(core, slot_a, slot_b, dt_sub, t_cur_a, t_cur_b, b_stopped, bounds_a, bounds_b, best_t_global, cand_global, cand_start);
+			if (cand.initial_overlap && !cand.hit) {
+				double promo_toi = 0.0;
+				if (ccd_promote_thin_wall_overlap(core, slot_a, slot_b, (v_cur - vb) * ((1.0 - cand_start) * dt_sub), cand, promo_toi)) {
+					cand_global = cand_start;
+				}
+			}
 			if (cand.hit && (!best.hit || cand_global < best_t_global || (cand_global == best_t_global && slot_b < best.slot_b))) {
 				best = cand; best_t_global = cand_global; best_t_start = cand_start;
 				best_ver_b = b_has_state ? core.scratch_ccd_vel_ver[slot_b] : 0u;
@@ -502,7 +540,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 			const double t_cur_a = core.scratch_ccd_t_cur[slot_a], t_cur_b = b_valid ? core.scratch_ccd_t_cur[slot_b] : 0.0;
 			const double t_start = ev.t_start, rem_frac_pair = std::max(0.0, 1.0 - t_start), dt_rem_pair = rem_frac_pair * dt_sub;
 			const double toi_rel = (rem_frac_pair > kDoneTimeEps) ? std::clamp((ev.t_global - t_start) / rem_frac_pair, 0.0, 1.0) : 0.0;
-			math::SimdDVec3 n_ab = guard_thin_wall_normal(core, slot_a, slot_b, b_valid, ev.hit.initial_overlap, toi_rel,
+			math::SimdDVec3 n_ab = ccd_guard_thin_wall_normal(core, slot_a, slot_b, b_valid, ev.hit.initial_overlap, toi_rel,
 				math::SimdDVec3::from_vec3f(ev.hit.normal).normalized_or(math::SimdDVec3::unit_y()));
 			ev.hit.normal = n_ab.to_vec3f();
 			const double safe_rel = ccd_compute_safe_toi_f64(ev.hit.initial_overlap, toi_rel, math::SimdDVec3::dot(ev.v_a - ev.v_b, n_ab), dt_rem_pair, 0.25f);
@@ -530,6 +568,12 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 					push_block_normal(core.scratch_ccd_block_normals[slot_a], n_free_a);
 					core.scratch_ccd_stuck_cnt[slot_a] = (safe_rel <= 1.0e-4) ? static_cast<uint8_t>(core.scratch_ccd_stuck_cnt[slot_a] + 1u) : uint8_t{0u};
 					core.scratch_ccd_zero_dyn_slot[slot_a] = kInvalidIndex;
+					if (safe_t_global < 1.0 && ccd_is_thin_static_box(core, slot_b, b_valid)) {
+						const geom::ShapeRecord *rec_a = core.shapes.find(shapes[slot_a]);
+						if (rec_a != nullptr && rec_a->kind != geom::ShapeKind::Sphere) {
+							core.scratch_ccd_rot_scale[slot_a] = std::min(core.scratch_ccd_rot_scale[slot_a], static_cast<float>(std::clamp(safe_t_global, 0.0, 1.0)));
+						}
+					}
 				} else if (safe_rel <= 1.0e-4 && b_dyn) {
 					core.scratch_ccd_zero_dyn_slot[slot_a] = slot_b;
 					core.scratch_ccd_zero_dyn_ver[slot_a] = core.scratch_ccd_vel_ver[slot_b] + 1u;
@@ -566,7 +610,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				if (!b_stopped && safe_rel <= 1.0e-4 && a_dyn) {
 					core.scratch_ccd_zero_dyn_slot[slot_b] = slot_a;
 					core.scratch_ccd_zero_dyn_ver[slot_b] = core.scratch_ccd_vel_ver[slot_a];
-				} else if (safe_rel > 1.0e-4) {
+				} else {
 					core.scratch_ccd_zero_dyn_slot[slot_b] = kInvalidIndex;
 				}
 				if (b_stopped || b_final || core.scratch_ccd_stuck_cnt[slot_b] >= 2u) {
@@ -611,15 +655,25 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 				uint32_t idx_b = slot_to_ccd[ev.slot_b];
 				if (idx_b == kInvalidIndex && ev.promote_b_slot != kInvalidIndex) {
 					const uint32_t new_idx = ccd_count;
-					if (core.scratch_ccd_slots.try_push_back(ev.slot_b) == ErrorCode::Ok &&
-					    core.scratch_ccd_hits.try_push_back(spatial::CcdHit{}) == ErrorCode::Ok &&
-					    core.scratch_ccd_hit_tois.try_push_back(1.0) == ErrorCode::Ok &&
-					    core.scratch_ccd_hit_t_start.try_push_back(0.0) == ErrorCode::Ok &&
-					    core.scratch_ccd_hit_ver_a.try_push_back(0u) == ErrorCode::Ok &&
-					    core.scratch_ccd_hit_ver_b.try_push_back(0u) == ErrorCode::Ok &&
-					    core.scratch_ccd_swept_vels.try_push_back(ev.v_b) == ErrorCode::Ok &&
-					    core.scratch_ccd_hit_order.try_push_back(0u) == ErrorCode::Ok &&
-					    core.scratch_ccd_dirty_flags.try_push_back(0u) == ErrorCode::Ok) {
+					const std::size_t need = static_cast<std::size_t>(ccd_count) + 1u;
+					if (core.scratch_ccd_slots.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hits.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hit_tois.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hit_t_start.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hit_ver_a.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hit_ver_b.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_swept_vels.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_hit_order.try_reserve(need) == ErrorCode::Ok &&
+					    core.scratch_ccd_dirty_flags.try_reserve(need) == ErrorCode::Ok) {
+						(void)core.scratch_ccd_slots.try_push_back(ev.slot_b);
+						(void)core.scratch_ccd_hits.try_push_back(spatial::CcdHit{});
+						(void)core.scratch_ccd_hit_tois.try_push_back(1.0);
+						(void)core.scratch_ccd_hit_t_start.try_push_back(0.0);
+						(void)core.scratch_ccd_hit_ver_a.try_push_back(0u);
+						(void)core.scratch_ccd_hit_ver_b.try_push_back(0u);
+						(void)core.scratch_ccd_swept_vels.try_push_back(ev.v_b);
+						(void)core.scratch_ccd_hit_order.try_push_back(0u);
+						(void)core.scratch_ccd_dirty_flags.try_push_back(0u);
 						slot_to_ccd[ev.slot_b] = new_idx; idx_b = new_idx; ++ccd_count;
 					}
 				}

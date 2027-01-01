@@ -134,10 +134,13 @@ template <int Axis, bool IsMax>
 		if (curr_in != prev_in && out_n < kCap) {
 			const float denom = prev_d - curr_d;
 			const float t = (std::abs(denom) > 1.0e-12f) ? clampf(prev_d / denom, 0.0f, 1.0f) : 0.0f;
-			const float hit_x = (Axis == 0) ? bound : (prev.x + (curr.x - prev.x) * t);
-			const float hit_y = (Axis == 1) ? bound : (prev.y + (curr.y - prev.y) * t);
-			const float hit_z = prev.z + (curr.z - prev.z) * t;
-			out[out_n++] = make_clipped_vert(hit_x, hit_y, hit_z, prev.edge_id, ref_edge_id, prev_in);
+			// Skip duplicate vertices when a vertex sits strictly on +-bound on exit or entry.
+			if (!(prev_in && t <= 0.0f) && !(curr_in && t >= 1.0f)) {
+				const float hit_x = (Axis == 0) ? bound : (prev.x + (curr.x - prev.x) * t);
+				const float hit_y = (Axis == 1) ? bound : (prev.y + (curr.y - prev.y) * t);
+				const float hit_z = prev.z + (curr.z - prev.z) * t;
+				out[out_n++] = make_clipped_vert(hit_x, hit_y, hit_z, prev.edge_id, ref_edge_id, prev_in);
+			}
 		}
 		if (curr_in && out_n < kCap) {
 			out[out_n++] = curr;

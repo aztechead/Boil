@@ -251,6 +251,7 @@ struct WorldCore {
 	core::AlignedBuffer<CcdGridPair> scratch_ccd_grid_chunk_pairs[kCcdGridMaxChunks];
 	core::AlignedBuffer<uint32_t> scratch_ccd_grid_chunk_overflow[kCcdGridMaxChunks];
 	core::AlignedBuffer<CcdGridPair> scratch_ccd_grid_coarse_pairs;
+	core::AlignedBuffer<uint32_t> scratch_ccd_grid_serial_cursor;
 	core::AlignedBuffer<CcdGridCoarseRow, 128> scratch_ccd_grid_coarse_counts;
 	core::AlignedBuffer<CcdGridCoarseRow, 128> scratch_ccd_grid_coarse_dst;
 	core::AlignedBuffer<double> scratch_ccd_hit_tois;
@@ -300,6 +301,7 @@ struct WorldCore {
 	core::AlignedBuffer<uint32_t> scratch_ccd_dirty_list;
 	core::AlignedBuffer<CcdWaveEvent> scratch_ccd_wave_events;
 	core::AlignedBuffer<uint32_t> scratch_ccd_moved_slots;
+	core::AlignedBuffer<float> scratch_ccd_rot_scale;
 	uint32_t ccd_state_gen_cur = 0u;
 	uint32_t ccd_claim_gen_cur = 0u;
 	core::AlignedBuffer<uint32_t> scratch_rot_saved_slots;

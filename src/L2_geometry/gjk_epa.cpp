@@ -406,13 +406,15 @@ EpaResult epa_penetration(SupportFn a, SupportFn b, const GjkResult &gjk, float 
 }
 
 ShapeCastResult gjk_cast_shape(
-	SupportFn a, SupportFn b, SimdVec3 sweep_a_rel_b, float tolerance, uint32_t max_iterations,
-	double max_t, bool skip_t0_overlap_check, float radius_a, float radius_b, bool *out_unresolved_t0) noexcept {
+	SupportFn a, SupportFn b, SimdDVec3 sweep_a_rel_b, float tolerance, uint32_t max_iterations,
+	double max_t, bool skip_t0_overlap_check, float radius_a, float radius_b, bool *out_unresolved_t0,
+	double *out_t_f64) noexcept {
 	if (out_unresolved_t0 != nullptr) *out_unresolved_t0 = false;
+	if (out_t_f64 != nullptr) *out_t_f64 = 1.0e30;
 	ShapeCastResult res;
 	if (max_t < 0.0) return res;
-	const SimdVec3 r = sweep_a_rel_b;
-	const SimdDVec3 rd = SimdDVec3::from_vec3f(r);
+	const SimdDVec3 rd = sweep_a_rel_b;
+	const SimdVec3 r = rd.to_vec3f();
 	const double ra = std::max(0.0, static_cast<double>(radius_a));
 	const double rb = std::max(0.0, static_cast<double>(radius_b));
 	const double r_sum = ra + rb;
@@ -425,8 +427,8 @@ ShapeCastResult gjk_cast_shape(
 	SimplexVertD simplex[4];
 	uint32_t count = 0u;
 	double bary[4] = {};
-	const SimdVec3 init_dir = r.is_near_zero() ? SimdVec3::unit_x() : -r;
-	const SimdDVec3 init_dir_d = SimdDVec3::from_vec3f(init_dir);
+	const SimdDVec3 init_dir_d = (rd.length_sq() <= 1.0e-24) ? SimdDVec3::unit_x() : -rd;
+	const SimdVec3 init_dir = init_dir_d.to_vec3f();
 	SimdDVec3 v = x - SimdDVec3::from_vec3f(a(init_dir) - b(-init_dir));
 	if (v.length_sq() <= tol_sq) v = init_dir_d;
 
@@ -483,7 +485,7 @@ ShapeCastResult gjk_cast_shape(
 			if (out_unresolved_t0 != nullptr) *out_unresolved_t0 = true;
 			return res;
 		}
-		const float r_len = r.length();
+		const double r_len = rd.length();
 		GjkResult gjk;
 		if (count == 4u && v.length_sq() <= tol_sq) {
 			// Reuse the exact FP64 origin-enclosing simplex instead of re-running FP32 GJK,
@@ -501,16 +503,19 @@ ShapeCastResult gjk_cast_shape(
 		if (gjk.intersecting) {
 			const EpaResult epa = epa_penetration(a, b, gjk, tolerance, max_iterations);
 			const SimdVec3 cn = epa.valid ? epa.normal.normalized_or(SimdVec3::zero()) : SimdVec3::zero();
-			if (cn.is_near_zero() || r_len <= kEps || SimdVec3::dot(r, cn) <= 1.0e-4f * r_len) return res;
+			if (cn.is_near_zero() || r_len <= static_cast<double>(kEps) || SimdDVec3::dot(rd, SimdDVec3::from_vec3f(cn)) <= 1.0e-4 * r_len) return res;
+			if (out_t_f64 != nullptr) *out_t_f64 = 0.0;
 			return ShapeCastResult{true, 0.0f, epa.point_a, epa.point_b, cn};
 		}
 		const SimdVec3 cn = gjk.separating_axis.normalized_or(SimdVec3::zero());
-		if (gjk.distance > tolerance * 4.0f || cn.is_near_zero() || r_len <= kEps || SimdVec3::dot(r, cn) <= 1.0e-4f * r_len) return res;
+		if (gjk.distance > tolerance * 4.0f || cn.is_near_zero() || r_len <= static_cast<double>(kEps) || SimdDVec3::dot(rd, SimdDVec3::from_vec3f(cn)) <= 1.0e-4 * r_len) return res;
+		if (out_t_f64 != nullptr) *out_t_f64 = 0.0;
 		return ShapeCastResult{true, 0.0f, gjk.point_a, gjk.point_b, cn};
 	}
 	const SimdVec3 hit_n = n.normalized_or(SimdDVec3::zero(), 1.0e-24).to_vec3f();
 	if (hit_n.is_near_zero()) return res;
 	const double lam_clamped = clampd(lambda, 0.0, max_t);
+	if (out_t_f64 != nullptr) *out_t_f64 = lam_clamped;
 	res.hit = true;
 	res.t = static_cast<float>(lam_clamped);
 	res.normal = hit_n;

@@ -103,8 +103,10 @@ struct SerializedManifoldEntry {
 ///     recorded in `io_manifold.cache_slot`.
 ///  2. Post-solver: many threads may call `store_impulses()` / `store_impulses_fast()` concurrently
 ///     against `m_write`. Persistent manifolds write lock-free directly into 256 B cache-line-isolated
-///     `m_write.values[cache_slot]` with zero hashing and zero atomics. Genuinely new entries append
-///     into 64 cache-line-aligned staging shards merged canonically during `finalize_and_swap()`.
+///     `m_write.values[cache_slot]` with zero hashing and zero atomics. Callers must ensure each
+///     emitted `(slot_a, slot_b, sub_a, sub_b)` key is unique per step (no duplicate-key concurrent
+///     writebacks to the same `cache_slot`). Genuinely new entries append into 64 cache-line-aligned
+///     staging shards merged canonically during `finalize_and_swap()`.
 ///     Concurrent `warm_start_manifold()` and `store_impulses()` calls are also race-free.
 ///  3. Frame finalize / structural maintenance: `finalize_and_swap()`, `invalidate_slot()`,
 ///     `remap_slot()`, `reserve()`, `clear()`, and `release()` require exclusive access.

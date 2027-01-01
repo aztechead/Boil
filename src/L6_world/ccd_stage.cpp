@@ -402,7 +402,10 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 					if ((dp + dv * t_star).length_sq() > r_sum * r_sum) return;
 				}
 				double cand_toi_f64 = 1.0;
-				const spatial::CcdHit hit = ccd_sweep_pair_high_prec(core, slot_a, slot_b, dt_sub, bounds_a, bounds_b, best_t, cand_toi_f64);
+				spatial::CcdHit hit = ccd_sweep_pair_high_prec(core, slot_a, slot_b, dt_sub, bounds_a, bounds_b, best_t, cand_toi_f64);
+				if (hit.initial_overlap && !hit.hit) {
+					(void)ccd_promote_thin_wall_overlap(core, slot_a, slot_b, (lin_vels[slot_a] - vb) * dt_sub, hit, cand_toi_f64);
+				}
 				if (hit.hit && (!best.hit || cand_toi_f64 < best_toi_f64 || (cand_toi_f64 == best_toi_f64 && slot_b < best.slot_b))) {
 					best = hit;
 					best_toi_f64 = cand_toi_f64;

@@ -16,6 +16,16 @@ namespace {
 inline constexpr uint32_t kMinParallelBatchManifolds = 64u;
 inline constexpr uint32_t kBundleChunkAlign = 8u; // 8 * 112 B = 896 B = 7 exact 128 B cache lines
 
+[[nodiscard]] BOIL_FORCE_INLINE float32x4_t max_std_f32(float32x4_t a, float32x4_t b) noexcept {
+	// Matches C++ std::max(a, b): returns a when b is NaN or b <= a (never propagates NaN from b).
+	return vbslq_f32(vcgtq_f32(b, a), b, a);
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE float32x4_t min_std_f32(float32x4_t a, float32x4_t b) noexcept {
+	// Matches C++ std::min(a, b): returns a when b is NaN or b >= a (never propagates NaN from b).
+	return vbslq_f32(vcltq_f32(b, a), b, a);
+}
+
 [[nodiscard]] BOIL_FORCE_INLINE float32x4_t dot3_q(
 	float32x4_t ax, float32x4_t ay, float32x4_t az,
 	float32x4_t bx, float32x4_t by, float32x4_t bz) noexcept
@@ -175,25 +185,25 @@ void solve_two_body4(
 		asm volatile("" : "+r"(ro_p));
 
 		const float32x4_t old0 = vld1q_f32(rw.lambda_n[0]);
-		const float32x4_t d0 = vmaxq_f32(vnegq_f32(old0), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[0]), vn0, vld1q_f32(ro.inv_k_n[0])));
+		const float32x4_t d0 = max_std_f32(vnegq_f32(old0), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[0]), vn0, vld1q_f32(ro.inv_k_n[0])));
 		const float32x4_t new0 = vaddq_f32(old0, d0); vst1q_f32(rw.lambda_n[0], new0);
 		vn1 = math::boil_fmaq_f32(vn1, vld1q_f32(ro.k01), d0);
 		vn2 = math::boil_fmaq_f32(vn2, vld1q_f32(ro.k02), d0);
 		vn3 = math::boil_fmaq_f32(vn3, vld1q_f32(ro.k03), d0);
 
 		const float32x4_t old1 = vld1q_f32(rw.lambda_n[1]);
-		const float32x4_t d1 = vmaxq_f32(vnegq_f32(old1), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[1]), vn1, vld1q_f32(ro.inv_k_n[1])));
+		const float32x4_t d1 = max_std_f32(vnegq_f32(old1), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[1]), vn1, vld1q_f32(ro.inv_k_n[1])));
 		const float32x4_t new1 = vaddq_f32(old1, d1); vst1q_f32(rw.lambda_n[1], new1);
 		vn2 = math::boil_fmaq_f32(vn2, vld1q_f32(ro.k12), d1);
 		vn3 = math::boil_fmaq_f32(vn3, vld1q_f32(ro.k13), d1);
 
 		const float32x4_t old2 = vld1q_f32(rw.lambda_n[2]);
-		const float32x4_t d2 = vmaxq_f32(vnegq_f32(old2), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[2]), vn2, vld1q_f32(ro.inv_k_n[2])));
+		const float32x4_t d2 = max_std_f32(vnegq_f32(old2), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[2]), vn2, vld1q_f32(ro.inv_k_n[2])));
 		const float32x4_t new2 = vaddq_f32(old2, d2); vst1q_f32(rw.lambda_n[2], new2);
 		vn3 = math::boil_fmaq_f32(vn3, vld1q_f32(ro.k23), d2);
 
 		const float32x4_t old3 = vld1q_f32(rw.lambda_n[3]);
-		const float32x4_t d3 = vmaxq_f32(vnegq_f32(old3), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[3]), vn3, vld1q_f32(ro.inv_k_n[3])));
+		const float32x4_t d3 = max_std_f32(vnegq_f32(old3), math::boil_fmsq_f32(vld1q_f32(ro.scaled_bias[3]), vn3, vld1q_f32(ro.inv_k_n[3])));
 		const float32x4_t new3 = vaddq_f32(old3, d3); vst1q_f32(rw.lambda_n[3], new3);
 
 		sum_ln = vaddq_f32(vaddq_f32(new0, new1), vaddq_f32(new2, new3));
@@ -227,7 +237,7 @@ void solve_two_body4(
 	const uint32x4_t has_n = vcgtq_f32(sum_ln, zero);
 	if (vmaxvq_u32(has_n) != 0u) {
 		const float32x4_t fric_s = vld1q_f32(ro_p->fric_s), fric_k = vld1q_f32(ro_p->fric_k);
-		const uint32x4_t do_fric = vandq_u32(has_n, vcgtq_f32(vmaxq_f32(fric_s, fric_k), zero));
+		const uint32x4_t do_fric = vandq_u32(has_n, vcgtq_f32(max_std_f32(fric_s, fric_k), zero));
 		if (vmaxvq_u32(do_fric) != 0u) {
 			float32x4_t vt1, vt2;
 			{
@@ -257,7 +267,7 @@ void solve_two_body4(
 			const float32x4_t s_lim = vmulq_f32(vld1q_f32(ro_p->fric_s), sum_ln);
 			const uint32x4_t slip_mask = vandq_u32(do_fric, vcgtq_f32(mag_sq, vmulq_f32(s_lim, s_lim)));
 			if (vmaxvq_u32(slip_mask) != 0u) {
-				const float32x4_t mag = vsqrtq_f32(vmaxq_f32(mag_sq, vdupq_n_f32(1e-24f)));
+				const float32x4_t mag = vsqrtq_f32(max_std_f32(vdupq_n_f32(1e-24f), mag_sq));
 				const uint32x4_t nz_mag = vcgtq_f32(mag, vdupq_n_f32(1e-12f));
 				const float32x4_t scale = vbslq_f32(slip_mask, vbslq_f32(nz_mag, vdivq_f32(vmulq_f32(vld1q_f32(ro_p->fric_k), sum_ln), mag), zero), vdupq_n_f32(1.0f));
 				new_t1 = vmulq_f32(new_t1, scale); new_t2 = vmulq_f32(new_t2, scale);
@@ -295,7 +305,7 @@ void solve_two_body4(
 				vld1q_f32(ro_p->nx), vld1q_f32(ro_p->ny), vld1q_f32(ro_p->nz));
 			const float32x4_t max_tw = vmulq_f32(vmulq_f32(fk_tw, vld1q_f32(ro_p->twist_radius)), sum_ln);
 			const float32x4_t old_tw = vld1q_f32(rw.twist_imp);
-			const float32x4_t new_tw = vbslq_f32(do_tw, vminq_f32(vmaxq_f32(math::boil_fmsq_f32(old_tw, omega_n, inv_k_tw), vnegq_f32(max_tw)), max_tw), old_tw);
+			const float32x4_t new_tw = vbslq_f32(do_tw, min_std_f32(max_tw, max_std_f32(vnegq_f32(max_tw), math::boil_fmsq_f32(old_tw, omega_n, inv_k_tw))), old_tw);
 			vst1q_f32(rw.twist_imp, new_tw);
 			const float32x4_t dtw = vsubq_f32(new_tw, old_tw);
 			wa_x = math::boil_fmsq_f32(wa_x, vld1q_f32(ro_p->uanx), dtw); wa_y = math::boil_fmsq_f32(wa_y, vld1q_f32(ro_p->uany), dtw); wa_z = math::boil_fmsq_f32(wa_z, vld1q_f32(ro_p->uanz), dtw);
@@ -326,25 +336,25 @@ void solve_one_body4(
 		float32x4_t vn0 = init_vn(0u), vn1 = init_vn(1u), vn2 = init_vn(2u), vn3 = init_vn(3u);
 
 		const float32x4_t old0 = vld1q_f32(rw.lambda_n[0]);
-		const float32x4_t d0 = vmaxq_f32(vnegq_f32(old0), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[0]), vn0, vld1q_f32(ro.inv_k_n[0])));
+		const float32x4_t d0 = max_std_f32(vnegq_f32(old0), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[0]), vn0, vld1q_f32(ro.inv_k_n[0])));
 		const float32x4_t new0 = vaddq_f32(old0, d0); vst1q_f32(rw.lambda_n[0], new0);
 		vn1 = math::boil_fmsq_f32(vn1, vld1q_f32(ro.k01), d0);
 		vn2 = math::boil_fmsq_f32(vn2, vld1q_f32(ro.k02), d0);
 		vn3 = math::boil_fmsq_f32(vn3, vld1q_f32(ro.k03), d0);
 
 		const float32x4_t old1 = vld1q_f32(rw.lambda_n[1]);
-		const float32x4_t d1 = vmaxq_f32(vnegq_f32(old1), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[1]), vn1, vld1q_f32(ro.inv_k_n[1])));
+		const float32x4_t d1 = max_std_f32(vnegq_f32(old1), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[1]), vn1, vld1q_f32(ro.inv_k_n[1])));
 		const float32x4_t new1 = vaddq_f32(old1, d1); vst1q_f32(rw.lambda_n[1], new1);
 		vn2 = math::boil_fmsq_f32(vn2, vld1q_f32(ro.k12), d1);
 		vn3 = math::boil_fmsq_f32(vn3, vld1q_f32(ro.k13), d1);
 
 		const float32x4_t old2 = vld1q_f32(rw.lambda_n[2]);
-		const float32x4_t d2 = vmaxq_f32(vnegq_f32(old2), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[2]), vn2, vld1q_f32(ro.inv_k_n[2])));
+		const float32x4_t d2 = max_std_f32(vnegq_f32(old2), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[2]), vn2, vld1q_f32(ro.inv_k_n[2])));
 		const float32x4_t new2 = vaddq_f32(old2, d2); vst1q_f32(rw.lambda_n[2], new2);
 		vn3 = math::boil_fmsq_f32(vn3, vld1q_f32(ro.k23), d2);
 
 		const float32x4_t old3 = vld1q_f32(rw.lambda_n[3]);
-		const float32x4_t d3 = vmaxq_f32(vnegq_f32(old3), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[3]), vn3, vld1q_f32(ro.inv_k_n[3])));
+		const float32x4_t d3 = max_std_f32(vnegq_f32(old3), math::boil_fmaq_f32(vld1q_f32(ro.scaled_bias[3]), vn3, vld1q_f32(ro.inv_k_n[3])));
 		const float32x4_t new3 = vaddq_f32(old3, d3); vst1q_f32(rw.lambda_n[3], new3);
 
 		sum_ln = vaddq_f32(vaddq_f32(new0, new1), vaddq_f32(new2, new3));
@@ -365,7 +375,7 @@ void solve_one_body4(
 	if (vmaxvq_u32(has_n) != 0u) {
 		const float32x4_t fric_s = vld1q_f32(ro.fric_s), fric_k = vld1q_f32(ro.fric_k);
 		const float32x4_t nx = vld1q_f32(ro.nx), ny = vld1q_f32(ro.ny), nz = vld1q_f32(ro.nz);
-		const uint32x4_t do_fric = vandq_u32(has_n, vcgtq_f32(vmaxq_f32(fric_s, fric_k), zero));
+		const uint32x4_t do_fric = vandq_u32(has_n, vcgtq_f32(max_std_f32(fric_s, fric_k), zero));
 		if (vmaxvq_u32(do_fric) != 0u) {
 			const float32x4_t t1x = vld1q_f32(ro.t1x), t1y = vld1q_f32(ro.t1y), t1z = vld1q_f32(ro.t1z);
 			const float32x4_t t2x = vld1q_f32(ro.t2x), t2y = vld1q_f32(ro.t2y), t2z = vld1q_f32(ro.t2z);
@@ -384,7 +394,7 @@ void solve_one_body4(
 			const float32x4_t s_lim = vmulq_f32(fric_s, sum_ln);
 			const uint32x4_t slip_mask = vandq_u32(do_fric, vcgtq_f32(mag_sq, vmulq_f32(s_lim, s_lim)));
 			if (vmaxvq_u32(slip_mask) != 0u) {
-				const float32x4_t mag = vsqrtq_f32(vmaxq_f32(mag_sq, vdupq_n_f32(1e-24f)));
+				const float32x4_t mag = vsqrtq_f32(max_std_f32(vdupq_n_f32(1e-24f), mag_sq));
 				const uint32x4_t nz_mag = vcgtq_f32(mag, vdupq_n_f32(1e-12f));
 				const float32x4_t scale = vbslq_f32(slip_mask, vbslq_f32(nz_mag, vdivq_f32(vmulq_f32(fric_k, sum_ln), mag), zero), vdupq_n_f32(1.0f));
 				new_t1 = vmulq_f32(new_t1, scale); new_t2 = vmulq_f32(new_t2, scale);
@@ -409,7 +419,7 @@ void solve_one_body4(
 			const float32x4_t omega_n = vsubq_f32(vld1q_f32(ro.b_omega_n), dot3_q(wa_x, wa_y, wa_z, nx, ny, nz));
 			const float32x4_t max_tw = vmulq_f32(vmulq_f32(fric_k, vld1q_f32(ro.twist_radius)), sum_ln);
 			const float32x4_t old_tw = vld1q_f32(rw.twist_imp);
-			const float32x4_t new_tw = vbslq_f32(do_tw, vminq_f32(vmaxq_f32(math::boil_fmsq_f32(old_tw, omega_n, inv_k_tw), vnegq_f32(max_tw)), max_tw), old_tw);
+			const float32x4_t new_tw = vbslq_f32(do_tw, min_std_f32(max_tw, max_std_f32(vnegq_f32(max_tw), math::boil_fmsq_f32(old_tw, omega_n, inv_k_tw))), old_tw);
 			vst1q_f32(rw.twist_imp, new_tw);
 			const float32x4_t dtw = vsubq_f32(new_tw, old_tw);
 			wa_x = math::boil_fmsq_f32(wa_x, vld1q_f32(ro.uanx), dtw); wa_y = math::boil_fmsq_f32(wa_y, vld1q_f32(ro.uany), dtw); wa_z = math::boil_fmsq_f32(wa_z, vld1q_f32(ro.uanz), dtw);
@@ -552,7 +562,7 @@ void dispatch_simd_vel_phases(
 		}
 	};
 
-	scheduler->parallel_for(team_size, 1u, [&](uint32_t slot_begin, uint32_t slot_end) noexcept {
+	scheduler->parallel_for_team(team_size, [&](uint32_t slot_begin, uint32_t slot_end) noexcept {
 		if (slot_end - slot_begin > 1u) {
 			for (uint32_t p = start_phase; p < total_phases; ++p) {
 				const uint32_t bi = p % active_colors;
@@ -564,10 +574,11 @@ void dispatch_simd_vel_phases(
 			return;
 		}
 		if (slot_begin == 0u) {
+			const bool master_is_eff = is_all && substrate::JobScheduler::is_current_thread_eff();
 			uint32_t cur_phase = start_phase;
 			while (cur_phase < total_phases) {
 				const uint32_t s_idx = cur_phase & 1u;
-				run_batch(cursors[s_idx].value, cur_phase, false);
+				run_batch(cursors[s_idx].value, cur_phase, master_is_eff);
 				slots[s_idx].value.fetch_or(kSlotClosedBit, std::memory_order_seq_cst);
 				phase_word.store((cur_phase << 1u) | 1u, std::memory_order_seq_cst);
 				uint64_t st = slots[s_idx].value.load(std::memory_order_acquire);

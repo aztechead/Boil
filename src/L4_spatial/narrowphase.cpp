@@ -444,6 +444,118 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 	}
 }
 
+[[nodiscard]] bool eval_sub_shape_support(
+	ShapeHandle handle, SubShapeId sub, const ShapeTransform &tf,
+	const ShapeStore &shapes, SimdVec3 world_dir, SimdVec3 &out_pt, uint32_t depth = 0u) noexcept {
+	if (depth >= kMaxPathDepth) return false;
+	const ShapeRecord *rec = shapes.find(handle);
+	if (!rec || rec->kind == ShapeKind::Empty) return false;
+	const auto &dec = rec->decorator;
+	if (rec->kind == ShapeKind::Transformed) {
+		return eval_sub_shape_support(dec.child, sub, tf.apply_rigid(dec.translation, dec.rotation), shapes, world_dir, out_pt, depth + 1u);
+	}
+	if (rec->kind == ShapeKind::OffsetCom) {
+		return eval_sub_shape_support(dec.child, sub, tf.apply_offset(-dec.com_offset), shapes, world_dir, out_pt, depth + 1u);
+	}
+	if (rec->kind == ShapeKind::Scaled) {
+		return eval_sub_shape_support(dec.child, sub, tf.apply_scale(dec.scale), shapes, world_dir, out_pt, depth + 1u);
+	}
+	if (rec->kind == ShapeKind::Compound) {
+		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
+		if (!comp) return false;
+		SubShapeId rest = SubShapeId::empty();
+		const uint32_t child_idx = comp->decode_child_sub_shape(sub, &rest);
+		if (child_idx >= comp->child_count()) return false;
+		const geom::CompoundChild &ch = comp->child(child_idx);
+		ShapeTransform ctf = tf.apply_rigid(ch.pos, ch.rot);
+		if (!is_unit_scale(ch.scale)) ctf = ctf.apply_scale(ch.scale);
+		return eval_sub_shape_support(ch.shape, rest, ctf, shapes, world_dir, out_pt, depth + 1u);
+	}
+	const SimdVec3 ld = tf.mat.transposed_3x3().transform_dir(world_dir);
+	if (rec->kind == ShapeKind::ConvexHull) {
+		const ConvexHull *hull = shapes.hull(rec->payload_index);
+		if (!hull || !hull->valid()) return false;
+		out_pt = tf.mat.transform_point(hull->support_point(ld));
+		if (tf.is_rigid && hull->convex_radius() > 0.0f) out_pt += world_dir * hull->convex_radius();
+		return true;
+	}
+	if (is_primitive_kind(rec->kind)) {
+		ConvexPrimitive baked{}; SimdMat44 btf = SimdMat44::identity();
+		out_pt = try_bake_primitive(*rec, tf, baked, btf)
+			? geom::support_point_world(baked, btf, world_dir)
+			: tf.mat.transform_point(geom::support_point(rec->primitive, ld));
+		return true;
+	}
+	return false;
+}
+
+/// Guards discrete contacts between a dynamic body (including compounds / offset-COM shapes)
+/// and a thin static box (he < 0.5 m, aspect > 2:1) so a child past the wall midplane cannot
+/// flip the contact normal outward and blast the body out the back face.
+void guard_thin_wall_manifolds(
+	uint32_t slot_a, uint32_t slot_b, const matter::BodyStore &bodies, const ShapeStore &shapes,
+	core::AlignedBuffer<ContactManifold> &out, std::size_t pair_start) noexcept {
+	if (out.size() <= pair_start) return;
+	const auto mtypes = bodies.motion_types();
+	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
+	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const bool a_stat = (mtypes[slot_a] == kStatic), b_stat = (mtypes[slot_b] == kStatic);
+	const bool a_dyn = (mtypes[slot_a] == kDynamic), b_dyn = (mtypes[slot_b] == kDynamic);
+	if (!((a_stat && b_dyn) || (b_stat && a_dyn))) return;
+	const bool dyn_is_b = b_dyn;
+	const uint32_t wall_slot = dyn_is_b ? slot_a : slot_b;
+	const uint32_t dyn_slot = dyn_is_b ? slot_b : slot_a;
+	const ShapeRecord *wall_rec = shapes.find(bodies.shapes()[wall_slot]);
+	if (wall_rec == nullptr || wall_rec->kind != ShapeKind::Box) return;
+	const SimdVec3 he = wall_rec->primitive.data.box.half_extents;
+	const float h_arr[3] = {he.x(), he.y(), he.z()};
+	int ax = (h_arr[1] < h_arr[0]) ? 1 : 0; if (h_arr[2] < h_arr[ax]) ax = 2;
+	const int a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+	if (h_arr[ax] >= 0.5f || std::max(h_arr[a1], h_arr[a2]) <= 2.0f * h_arr[ax]) return;
+	const math::DQuat wall_rot = bodies.rotations()[wall_slot];
+	auto axis_vec = [](int i) noexcept -> math::SimdDVec3 {
+		return (i == 0) ? math::SimdDVec3::unit_x() : (i == 1) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_z();
+	};
+	const math::SimdDVec3 u_thin = wall_rot.rotate(axis_vec(ax)).normalized_or(math::SimdDVec3::unit_y());
+	const math::SimdDVec3 rel_com = bodies.positions()[dyn_slot] - bodies.positions()[wall_slot];
+	const double d_com = math::SimdDVec3::dot(rel_com, u_thin);
+	if (std::abs(d_com) <= 1.0e-4) return;
+	if (std::abs(math::SimdDVec3::dot(rel_com, wall_rot.rotate(axis_vec(a1)))) > static_cast<double>(h_arr[a1]) ||
+	    std::abs(math::SimdDVec3::dot(rel_com, wall_rot.rotate(axis_vec(a2)))) > static_cast<double>(h_arr[a2])) return;
+	const SimdVec3 n_inward = ((d_com > 0.0) ? u_thin : -u_thin).to_vec3f();
+	const SimdVec3 desired_n = dyn_is_b ? n_inward : -n_inward;
+	const SimdVec3 out_dir = -n_inward;
+	std::size_t write = pair_start;
+	for (std::size_t i = pair_start; i < out.size(); ++i) {
+		ContactManifold m = out[i];
+		bool rewrote = false;
+		if (SimdVec3::dot(m.normal, desired_n) < -0.5f) {
+			const SimdVec3 wall_rel = (bodies.positions()[wall_slot] - m.base_origin).to_vec3f();
+			const SimdVec3 p_wall_inner = wall_rel + n_inward * h_arr[ax];
+			const SimdVec3 dyn_rel = (bodies.positions()[dyn_slot] - m.base_origin).to_vec3f();
+			const ShapeTransform root_tf = ShapeTransform::from_rigid(
+				SimdMat44::from_rotation_translation(bodies.rotations()[dyn_slot].to_quat_f32(), dyn_rel));
+			SimdVec3 p_out = dyn_rel;
+			if (!eval_sub_shape_support(bodies.shapes()[dyn_slot], dyn_is_b ? m.sub_b : m.sub_a, root_tf, shapes, out_dir, p_out)) {
+				continue;
+			}
+			const float pen_inward = SimdVec3::dot(p_out - p_wall_inner, out_dir);
+			if (pen_inward <= 0.0f) continue;
+			const SimdVec3 p_on_wall = p_out + n_inward * pen_inward;
+			m.normal = desired_n;
+			m.point_count = 1u;
+			m.points[0].local_a = dyn_is_b ? p_on_wall : p_out;
+			m.points[0].local_b = dyn_is_b ? p_out : p_on_wall;
+			m.points[0].penetration = pen_inward;
+			m.points[0].feature_id = np_batch::hash_feature_fast(m.sub_a, m.sub_b, m.points[0].local_a, m.points[0].local_b);
+			rewrote = true;
+		}
+		if (rewrote || write != i) out[write] = m;
+		++write;
+	}
+	if (write != out.size()) (void)out.try_resize(write);
+}
+
 // Isolated stack frame so the 71 KB LeafShape[64] arrays never bloat single-leaf collide_pair calls.
 [[gnu::noinline]] void collide_pair_composite(
 	ShapeHandle sh_a, ShapeHandle sh_b,
@@ -560,6 +672,7 @@ void Narrowphase::collide_pair(
 	if (!rec_a || !rec_b || rec_a->kind == ShapeKind::Empty || rec_b->kind == ShapeKind::Empty) return;
 
 	// Single-leaf simple broadphase-filtered fast path: skips redundant Arvo world-bounds recomputation.
+	const std::size_t pair_start = out_manifolds.size();
 	const bool comp_a = is_composite_kind(rec_a->kind), comp_b = is_composite_kind(rec_b->kind);
 	if (skip_bp_bounds_recheck && !comp_a && !comp_b && is_simple_fast_kind(rec_a->kind) && is_simple_fast_kind(rec_b->kind)) {
 		const SpacePos base_origin = bodies.positions()[pair.slot_a];
@@ -573,6 +686,7 @@ void Narrowphase::collide_pair(
 				const PairCtx ctx{pair.slot_a, pair.slot_b, base_origin, math::SimdDVec3::zero(), rel_b, q_a, q_b,
 				                  bodies.materials()[pair.slot_a], bodies.materials()[pair.slot_b], &shapes, &materials, &m_config, &out_manifolds};
 				emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
+				guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 			}
 			return;
 		}
@@ -600,22 +714,28 @@ void Narrowphase::collide_pair(
 		if (is_simple_fast_kind(rec_a->kind) && is_simple_fast_kind(rec_b->kind)) {
 			ContactPatch fast_patch;
 			if (try_collide_fast_primitive(rec_a->primitive, root_a, rec_b->primitive, root_b, m_config.contact_slop, fast_patch)) {
-				if (fast_patch.count > 0u) emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
+				if (fast_patch.count > 0u) {
+					emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
+					guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
+				}
 				return;
 			}
 		}
 		LeafShape lf_a{rec_a, ShapeTransform::from_rigid(root_a), {}, bounds_a, rec_a->primitive, root_a, is_primitive_kind(rec_a->kind)};
 		LeafShape lf_b{rec_b, ShapeTransform::from_rigid(root_b), {}, bounds_b, rec_b->primitive, root_b, is_primitive_kind(rec_b->kind)};
 		collide_leaf_pair(lf_a, lf_b, ctx);
+		guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 		return;
 	}
 	if (!unb_a && !unb_b &&
 	    np_batch::try_collide_small_compound_inline(
 	        ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.mat_a, ctx.mat_b,
 	        *rec_a, *rec_b, root_a, root_b, bounds_a, bounds_b, shapes, materials, m_config, out_manifolds)) {
+		guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 		return;
 	}
 	collide_pair_composite(sh_a, sh_b, root_a, root_b, bounds_a, bounds_b, unb_a, unb_b, ctx);
+	guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 }
 
 void Narrowphase::collide_pairs(

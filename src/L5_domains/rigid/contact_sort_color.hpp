@@ -35,7 +35,7 @@ struct ContactSortColorScratch {
 	std::vector<HeightOrderKey> keys_scratch;
 	std::vector<LargeIslandSplitter::EdgeRef> edges;
 	std::vector<uint32_t> color_to_manifold;
-	std::vector<uint32_t> bu_to_color;
+	std::vector<uint32_t> radix_hist;
 	uint32_t diff_b = 0u;
 	uint32_t diff_a = 0u;
 	uint32_t diff_h = 0u;
@@ -72,7 +72,8 @@ void radix_sort_height_keys(
 	std::vector<HeightOrderKey> &scratch,
 	uint32_t diff_b = 0xFFFF'FFFFu,
 	uint32_t diff_a = 0xFFFF'FFFFu,
-	uint32_t diff_h = 0xFFFF'FFFFu) noexcept;
+	uint32_t diff_h = 0xFFFF'FFFFu,
+	std::vector<uint32_t> *hist_buf = nullptr) noexcept;
 
 /// Filters valid contact manifolds and builds compact 16 B keys directly from local bodies
 /// and manifold slot pairs without touching contact point arrays or compiled structs.
@@ -89,9 +90,8 @@ void build_bottom_up_keys(
 /// Builds the direct color-first compile plan:
 ///  1. Collects valid manifolds into 16 B HeightOrderKeys (bottom-up order).
 ///  2. When has_gravity, sorts keys in O(N) via radix_sort_height_keys().
-///  3. When color_split is true, colors bottom-up edges via LargeIslandSplitter, writes
-///     scratch.color_to_manifold[color_idx] = raw_manifold_idx, and writes the inverse
-///     permutation scratch.bu_to_color[bu_idx] = color_idx for shock propagation.
+///  3. When color_split is true, colors bottom-up edges via LargeIslandSplitter and writes
+///     scratch.color_to_manifold[color_idx] = raw_manifold_idx.
 ///  4. When color_split is false, writes scratch.color_to_manifold[bu_idx] = raw_manifold_idx.
 [[nodiscard]] ColorFirstPlan build_color_first_plan(
 	std::span<const matter::LocalSolverBody> bodies,

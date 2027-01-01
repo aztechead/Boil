@@ -183,7 +183,29 @@ public:
 		auto thunk = [](void *ctx, uint32_t begin, uint32_t end) {
 			(*static_cast<FnRef *>(ctx))(begin, end);
 		};
-		dispatch_parallel_for(count, grain_size, thunk, static_cast<void *>(std::addressof(fn)), tier);
+		dispatch_parallel_for(count, grain_size, thunk, static_cast<void *>(std::addressof(fn)), tier, false);
+	}
+
+	/// Invokes `fn(0u, 1u)` directly on the calling thread (guaranteed P-core barrier master)
+	/// while workers from `tier` claim unique slots in `[1u, team_size)`.
+	/// Falls back to `fn(0u, team_size)` inline when single-threaded, busy, or nested.
+	template <typename Fn>
+	void parallel_for_team(
+		uint32_t team_size,
+		Fn &&fn,
+		JobTier tier = JobTier::Performance) noexcept
+	{
+		if (team_size <= 1u) {
+			if (team_size == 1u) {
+				fn(0u, 1u);
+			}
+			return;
+		}
+		using FnRef = std::remove_reference_t<Fn>;
+		auto thunk = [](void *ctx, uint32_t begin, uint32_t end) {
+			(*static_cast<FnRef *>(ctx))(begin, end);
+		};
+		dispatch_parallel_for(team_size, 1u, thunk, static_cast<void *>(std::addressof(fn)), tier, true);
 	}
 
 	/// Enqueues an independent task onto the requested QoS tier.
@@ -237,7 +259,8 @@ private:
 		uint32_t grain_size,
 		RangeFn fn,
 		void *ctx,
-		JobTier tier) noexcept;
+		JobTier tier,
+		bool reserve_slot_zero) noexcept;
 
 	bool enqueue_async(AsyncTask &&task, JobTier tier) noexcept;
 

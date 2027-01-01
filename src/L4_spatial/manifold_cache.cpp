@@ -211,13 +211,17 @@ ErrorCode ManifoldCache::apply_pending_to_write(
 				dst.values[idx].write_gen = 0u;
 				--dst.count;
 				++dst.tombstones;
-				if (m_layout_synced && !out_compacted_into_read) (void)m_removed_slots.try_push_back(idx);
+				if (m_layout_synced && !out_compacted_into_read) {
+					if (m_removed_slots.try_push_back(idx) != ErrorCode::Ok) { m_need_full_mirror = true; m_layout_synced = false; }
+				}
 			}
 			continue;
 		}
 		uint32_t dst_slot = kInvalidIndex;
 		if (const ErrorCode err = swiss::upsert_entry(dst, op.key, op.hash, op.value, &dst_slot, nullptr); err != ErrorCode::Ok) return err;
-		if (m_layout_synced && !out_compacted_into_read) (void)m_added_slots.try_push_back(dst_slot);
+		if (m_layout_synced && !out_compacted_into_read) {
+			if (m_added_slots.try_push_back(dst_slot) != ErrorCode::Ok) { m_need_full_mirror = true; m_layout_synced = false; }
+		}
 	}
 	return ErrorCode::Ok;
 }
@@ -226,7 +230,10 @@ void ManifoldCache::flush_pending_to_write() noexcept {
 	collect_and_dedup_pending(m_sort_pending);
 	if (m_sort_pending.empty()) return;
 	bool compacted = false;
-	(void)apply_pending_to_write(m_sort_pending.span(), false, compacted);
+	if (apply_pending_to_write(m_sort_pending.span(), false, compacted) != ErrorCode::Ok) {
+		m_need_full_mirror = true;
+		m_layout_synced = false;
+	}
 	m_sort_pending.clear();
 }
 
@@ -435,13 +442,19 @@ void ManifoldCache::finalize_and_swap(core::AlignedBuffer<ManifoldKey> *out_remo
 						swiss::set_ctrl_mirrored(w_ctrl, w_mask, s, swiss::kCtrlDeleted);
 						--write_buf.count;
 						++write_buf.tombstones;
-						(void)m_removed_slots.try_push_back(s);
+						if (m_removed_slots.try_push_back(s) != ErrorCode::Ok) {
+							m_need_full_mirror = true;
+							m_layout_synced = false;
+						}
 					}
 				}
 			}
 		}
 		bool compacted_into_read = false;
-		(void)apply_pending_to_write(m_sort_pending.span(), true, compacted_into_read);
+		if (apply_pending_to_write(m_sort_pending.span(), true, compacted_into_read) != ErrorCode::Ok) {
+			m_need_full_mirror = true;
+			m_layout_synced = false;
+		}
 		m_sort_pending.clear();
 		if (compacted_into_read) {
 			advance_write_gen();

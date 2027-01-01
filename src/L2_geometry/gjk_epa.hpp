@@ -91,6 +91,19 @@ struct TransformedPrimitiveSupport {
 [[nodiscard]] ShapeCastResult gjk_cast_shape(
 	SupportFn a,
 	SupportFn b,
+	math::SimdDVec3 sweep_a_rel_b,
+	float tolerance = 1.0e-4f,
+	uint32_t max_iterations = 64u,
+	double max_t = 1.0,
+	bool skip_t0_overlap_check = false,
+	float radius_a = 0.0f,
+	float radius_b = 0.0f,
+	bool *out_unresolved_t0 = nullptr,
+	double *out_t_f64 = nullptr) noexcept;
+
+[[nodiscard]] inline ShapeCastResult gjk_cast_shape(
+	SupportFn a,
+	SupportFn b,
 	math::SimdVec3 sweep_a_rel_b,
 	float tolerance = 1.0e-4f,
 	uint32_t max_iterations = 64u,
@@ -98,7 +111,13 @@ struct TransformedPrimitiveSupport {
 	bool skip_t0_overlap_check = false,
 	float radius_a = 0.0f,
 	float radius_b = 0.0f,
-	bool *out_unresolved_t0 = nullptr) noexcept;
+	bool *out_unresolved_t0 = nullptr,
+	double *out_t_f64 = nullptr) noexcept
+{
+	return gjk_cast_shape(
+		a, b, math::SimdDVec3::from_vec3f(sweep_a_rel_b), tolerance, max_iterations,
+		max_t, skip_t0_overlap_check, radius_a, radius_b, out_unresolved_t0, out_t_f64);
+}
 
 /// Exact analytic linear shape cast of a bounded convex primitive swept by `sweep` against a plane.
 [[nodiscard]] ShapeCastResult cast_convex_plane(

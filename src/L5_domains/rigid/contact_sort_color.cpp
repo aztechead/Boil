@@ -35,7 +35,8 @@ void radix_sort_height_keys(
 	std::vector<HeightOrderKey> &scratch,
 	uint32_t diff_b,
 	uint32_t diff_a,
-	uint32_t diff_h) noexcept
+	uint32_t diff_h,
+	std::vector<uint32_t> *hist_buf) noexcept
 {
 	const uint32_t n = static_cast<uint32_t>(keys.size());
 	if (n <= 1u) {
@@ -64,11 +65,17 @@ void radix_sort_height_keys(
 		return;
 	}
 
-	// Build histograms for ONLY the active 11/10-bit lanes in a single linear pass.
-	// Note: up to 5 active passes for typical scenes = 40 KB (fits inside 64 KB L1D).
-	uint32_t hist_storage[kMaxPasses][kRadixBuckets];
+	// Build histograms for ONLY the active 11/10-bit lanes in a reusable heap buffer (zero stack bloat).
+	const std::size_t hist_needed = static_cast<std::size_t>(active_count) * kRadixBuckets;
+	std::vector<uint32_t> local_hist;
+	std::vector<uint32_t> &hist_vec = (hist_buf != nullptr) ? *hist_buf : local_hist;
+	if (hist_vec.size() < hist_needed) hist_vec.resize(hist_needed);
+	uint32_t *const hist_base = hist_vec.data();
+	auto hist_row = [hist_base](uint32_t a) noexcept -> uint32_t * {
+		return hist_base + static_cast<std::size_t>(a) * kRadixBuckets;
+	};
 	for (uint32_t a = 0u; a < active_count; ++a) {
-		std::memset(hist_storage[a], 0, static_cast<std::size_t>(active[a].buckets) * sizeof(uint32_t));
+		std::memset(hist_row(a), 0, static_cast<std::size_t>(active[a].buckets) * sizeof(uint32_t));
 	}
 
 	const HeightOrderKey *const init_data = keys.data();
@@ -80,11 +87,11 @@ void radix_sort_height_keys(
 	    active[4].field == 2u && active[4].shift == 22u)
 	{
 		// Fast unrolled histogram path for scenes with body_count <= 2048.
-		uint32_t *const h0 = hist_storage[0];
-		uint32_t *const h1 = hist_storage[1];
-		uint32_t *const h2 = hist_storage[2];
-		uint32_t *const h3 = hist_storage[3];
-		uint32_t *const h4 = hist_storage[4];
+		uint32_t *const h0 = hist_row(0u);
+		uint32_t *const h1 = hist_row(1u);
+		uint32_t *const h2 = hist_row(2u);
+		uint32_t *const h3 = hist_row(3u);
+		uint32_t *const h4 = hist_row(4u);
 		for (uint32_t i = 0u; i < n; ++i) {
 			const HeightOrderKey &k = init_data[i];
 			const uint32_t hk = k.h_key;
@@ -100,7 +107,7 @@ void radix_sort_height_keys(
 			const uint32_t vals[3] = {k.local_b, k.local_a, k.h_key};
 			for (uint32_t a = 0u; a < active_count; ++a) {
 				const RadixPassDesc &pd = active[a];
-				++hist_storage[a][(vals[pd.field] >> pd.shift) & pd.mask];
+				++hist_row(a)[(vals[pd.field] >> pd.shift) & pd.mask];
 			}
 		}
 	}
@@ -111,7 +118,7 @@ void radix_sort_height_keys(
 
 	for (uint32_t a = 0u; a < active_count; ++a) {
 		const RadixPassDesc &pd = active[a];
-		uint32_t *const h = hist_storage[a];
+		uint32_t *const h = hist_row(a);
 		uint32_t offset = 0u;
 		for (uint32_t b = 0u; b < pd.buckets; ++b) {
 			const uint32_t c = h[b];
@@ -224,18 +231,17 @@ ColorFirstPlan build_color_first_plan(
 	plan.valid_count = valid_count;
 	if (valid_count == 0u) {
 		scratch.color_to_manifold.clear();
-		scratch.bu_to_color.clear();
 		return plan;
 	}
 
 	if (has_gravity && valid_count > 1u) {
 		radix_sort_height_keys(
-			scratch.keys, scratch.keys_scratch, scratch.diff_b, scratch.diff_a, scratch.diff_h);
+			scratch.keys, scratch.keys_scratch, scratch.diff_b, scratch.diff_a, scratch.diff_h,
+			&scratch.radix_hist);
 	}
 
 	scratch.color_to_manifold.resize(valid_count);
 	if (!color_split) {
-		scratch.bu_to_color.clear();
 		for (uint32_t i = 0u; i < valid_count; ++i) {
 			scratch.color_to_manifold[i] = scratch.keys[i].manifold_idx;
 		}
@@ -264,19 +270,8 @@ ColorFirstPlan build_color_first_plan(
 
 	const std::span<const uint32_t> order = splitter.reordered_indices();
 	uint32_t *const c2m = scratch.color_to_manifold.data();
-	if (has_gravity) {
-		scratch.bu_to_color.resize(valid_count);
-		uint32_t *const bu2c = scratch.bu_to_color.data();
-		for (uint32_t k = 0u; k < valid_count; ++k) {
-			const uint32_t bu_idx = order[k];
-			c2m[k] = k_ptr[bu_idx].manifold_idx;
-			bu2c[bu_idx] = k;
-		}
-	} else {
-		scratch.bu_to_color.clear();
-		for (uint32_t k = 0u; k < valid_count; ++k) {
-			c2m[k] = k_ptr[order[k]].manifold_idx;
-		}
+	for (uint32_t k = 0u; k < valid_count; ++k) {
+		c2m[k] = k_ptr[order[k]].manifold_idx;
 	}
 
 	plan.colored = true;

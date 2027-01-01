@@ -547,7 +547,8 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
         assert BoilHandle.is_valid(terr_body)
 
         // 2. Two distinct high-triangle static wreck TriangleMesh obstacles (352,800 tris total).
-        let w1_x = 18.0
+        // Position wreck1 directly along the craft's +X trajectory so the Mega-Craft dynamically collides with it!
+        let w1_x = 9.0
         let w1_z = 0.0
         let w1_y = dfmega_terrain_height(w1_x.to_f32(), w1_z.to_f32()).to_f64() + 1.4
         let (wreck1_sh, _, wreck1_tris) = dfmega_build_wreck_mesh(w, 3.8, 1.6, 0.16, 12.0, 0.4, mat_hull)
@@ -806,6 +807,9 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
         let total_contacts: u32 = 0u32
         let total_normal_imp: f32 = 0.0
         let total_dissipated_e: f32 = 0.0
+        let saw_terr_contact = false
+        let saw_wreck1_contact = false
+        let disabled_child_contacts: u32 = 0u32
         let hash_pre_impact: u64 = 0u64
         let hash_post_impact: u64 = 0u64
         let ckpt_pre: Vec<u8> = Vec.new()
@@ -823,18 +827,35 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
 
             assert w.step(DFMEGA_DT, 1u32) == .Ok
 
-            let n_ev = w.drain_contacts(mut ev.view_of_mut())
-            let ei: u32 = 0u32
-            while ei < n_ev {
-                let c = ev[ei.to_u64()]
-                total_contacts = total_contacts + 1u32
-                if std.f32.is_finite(c.normal_impulse) && c.normal_impulse > 0.0 {
-                    total_normal_imp = total_normal_imp + c.normal_impulse
+            let drain_batches: u32 = 0u32
+            while drain_batches < 64u32 {
+                let n_ev = w.drain_contacts(mut ev.view_of_mut())
+                if n_ev == 0u32 { break }
+                let ei: u32 = 0u32
+                while ei < n_ev {
+                    let c = ev[ei.to_u64()]
+                    total_contacts = total_contacts + 1u32
+                    if c.body_a == terr_body || c.body_b == terr_body { saw_terr_contact = true }
+                    if c.body_a == wreck1_body || c.body_b == wreck1_body { saw_wreck1_contact = true }
+                    if toggled_children {
+                        if c.body_a == craft {
+                            let sa = c.sub_shape_a & 0x1FFu64
+                            if sa == 0u64 || sa == 61u64 || sa == 185u64 || sa == 369u64 { disabled_child_contacts = disabled_child_contacts + 1u32 }
+                        }
+                        if c.body_b == craft {
+                            let sb = c.sub_shape_b & 0x1FFu64
+                            if sb == 0u64 || sb == 61u64 || sb == 185u64 || sb == 369u64 { disabled_child_contacts = disabled_child_contacts + 1u32 }
+                        }
+                    }
+                    if std.f32.is_finite(c.normal_impulse) && c.normal_impulse > 0.0 {
+                        total_normal_imp = total_normal_imp + c.normal_impulse
+                    }
+                    if std.f32.is_finite(c.dissipated_energy_j) && c.dissipated_energy_j > 0.0 {
+                        total_dissipated_e = total_dissipated_e + c.dissipated_energy_j
+                    }
+                    ei = ei + 1u32
                 }
-                if std.f32.is_finite(c.dissipated_energy_j) && c.dissipated_energy_j > 0.0 {
-                    total_dissipated_e = total_dissipated_e + c.dissipated_energy_j
-                }
-                ei = ei + 1u32
+                drain_batches = drain_batches + 1u32
             }
 
             if tick == 67u64 {
@@ -855,11 +876,37 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
             }
 
             // Dynamic compound child toggle on 4 outer fairing/bumper children post-touchdown.
+            // Verify ray & capsule-cast hits on child 369 drop strictly to zero after disabling.
             if tick == 76u64 {
+                let probe_ang = (17.0 / 18.0) * DFMEGA_TWO_PI
+                let px369 = (4.4 * std.f32.cos(probe_ang)).to_f64()
+                let pz369 = (4.4 * 0.72 * std.f32.sin(probe_ang)).to_f64()
+                let probe = w.create_body_from_shape(
+                    craft_sh, BoilWorldPos.local(0.0, 500.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+                    0.0, .Static, .Discrete, 0.0, 0.0, mat_hull,
+                )
+                assert BoilHandle.is_valid(probe)
+                let r_before = w.ray_cast(BoilWorldPos.local(px369, 504.0, pz369), vec3d(0.0, -1.0, 0.0), 8.0)
+                assert r_before.hit && r_before.body == probe && (r_before.sub_shape_id & 0x1FFu64) == 369u64
+                let cap_before = w.query_shape_cast_capsule(
+                    BoilWorldPos.local(px369, 504.0, pz369), BoilQuatd {}, 0.2, 0.1,
+                    vec3d(0.0, -8.0, 0.0), BoilHandle.invalid(),
+                )
+                assert cap_before.hit && cap_before.body == probe && (cap_before.sub_shape_id & 0x1FFu64) == 369u64
+
                 assert w.shape_set_compound_child_enabled(craft_sh, 0u32, false) == .Ok
                 assert w.shape_set_compound_child_enabled(craft_sh, 61u32, false) == .Ok
                 assert w.shape_set_compound_child_enabled(craft_sh, 185u32, false) == .Ok
                 assert w.shape_set_compound_child_enabled(craft_sh, 369u32, false) == .Ok
+
+                let r_after = w.ray_cast(BoilWorldPos.local(px369, 504.0, pz369), vec3d(0.0, -1.0, 0.0), 8.0)
+                assert !(r_after.hit && r_after.body == probe && (r_after.sub_shape_id & 0x1FFu64) == 369u64)
+                let cap_after = w.query_shape_cast_capsule(
+                    BoilWorldPos.local(px369, 504.0, pz369), BoilQuatd {}, 0.2, 0.1,
+                    vec3d(0.0, -8.0, 0.0), BoilHandle.invalid(),
+                )
+                assert !(cap_after.hit && cap_after.body == probe && (cap_after.sub_shape_id & 0x1FFu64) == 369u64)
+                assert w.destroy_body(probe)
                 toggled_children = true
             }
 
@@ -908,6 +955,9 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
         }
 
         assert toggled_children
+        assert disabled_child_contacts == 0u32
+        assert saw_terr_contact
+        assert saw_wreck1_contact
         assert total_contacts > 0u32
         assert total_normal_imp > 0.0
         assert total_dissipated_e > 0.0
@@ -939,7 +989,7 @@ test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
         let dpy = (ma * va.y + mb * vb.y) - py_before
         let dpz = (ma * va.z + mb * vb.z) - pz_before
         let p_err = std.f64.sqrt(dpx * dpx + dpy * dpy + dpz * dpz) / p_scale
-        assert p_err < 1.0e-2
+        assert p_err < 1.0e-4
 
         // Step 12 post-separation ticks and verify finite state & non-tunneling.
         let post: u64 = 0u64
@@ -1184,6 +1234,7 @@ test "test_driftfall_2x_wayfarer_high_tri_hull_mesh_interaction" {
         assert hull_dp > 18000.0 && v_hul.y < -50.0
         assert comp_dp > 26000.0 && v_cmp.z > 40.0
         assert rig_dp > 4000.0 && v_rig.y > 0.0
+        assert rig_imp > 0.0
         assert (sph_imp + hull_imp + comp_imp + rig_imp) > 0.0
         assert !w.is_joint_broken(j_l) && !w.is_joint_broken(j_r) && !w.is_joint_broken(j_p)
         assert max_step_us > 0.0
