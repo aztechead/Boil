@@ -505,7 +505,7 @@ void sync_active_body_bounds(WorldCore &core) noexcept {
 				return (r && r->kind != geom::ShapeKind::Empty)
 					? spatial::SpaceBounds::from_local_bounds(c->p[s], c->r[s], r->local_bounds) : spatial::SpaceBounds::empty();
 			}, &bctx, &core.scheduler, tier);
-		core.broadphase.optimize(); return;
+		core.broadphase.optimize(&core.scheduler, tier); return;
 	}
 	for (const uint32_t s : active_slots) if (s < n) sync_single_body_bounds(core, s);
 	core.broadphase.optimize();

@@ -18,10 +18,14 @@ using bp_detail::MapSlot;
 using bp_detail::Sector;
 using bp_detail::SectorMap;
 using bp_detail::TlasNode;
+using bp_detail::is_overflow_bounds;
 using bp_detail::is_unbounded_bounds;
 using bp_detail::is_valid_finite_bounds;
 using bp_detail::kDynamicSahBloatThreshold;
 using bp_detail::layer_bit;
+using bp_detail::local_box_broke_out;
+using bp_detail::pad_local_box;
+using bp_detail::same_bounds;
 using bp_detail::to_padded_local_bounds_same_cell;
 
 [[nodiscard]] inline bool bounds_contains_same_cell(const SpaceBounds &outer, const SpaceBounds &inner) noexcept {
@@ -32,16 +36,6 @@ using bp_detail::to_padded_local_bounds_same_cell;
 	       std::abs(inner.center.lx - outer.center.lx) + inner.half_extents.x() <= outer.half_extents.x() &&
 	       std::abs(inner.center.ly - outer.center.ly) + inner.half_extents.y() <= outer.half_extents.y() &&
 	       std::abs(inner.center.lz - outer.center.lz) + inner.half_extents.z() <= outer.half_extents.z();
-}
-
-[[nodiscard]] inline bool is_overflow_bounds(const SpaceBounds &b) noexcept {
-	constexpr double kLim = SpaceBroadphase::kOverflowHalfExtent;
-	return b.half_extents.x() > kLim || b.half_extents.y() > kLim || b.half_extents.z() > kLim;
-}
-
-[[nodiscard]] inline bool same_bounds(const SpaceBounds &a, const SpaceBounds &b) noexcept {
-	return a.center == b.center && a.half_extents.x() == b.half_extents.x() &&
-	       a.half_extents.y() == b.half_extents.y() && a.half_extents.z() == b.half_extents.z();
 }
 
 [[nodiscard]] inline uint64_t splitmix64(uint64_t x) noexcept {
@@ -162,6 +156,7 @@ void SpaceBroadphase::TreeLayer::clear() noexcept {
 	overflow_layer_bits_or = 0ull;
 	overflow_has_unbounded = false;
 	tlas_needs_rebuild = tlas_needs_refit = overflow_dirty = false;
+	last_high_breakout = false;
 }
 
 void SpaceBroadphase::TreeLayer::refit_tlas_nodes() noexcept {
@@ -255,21 +250,37 @@ void SpaceBroadphase::TreeLayer::build_tlas() noexcept {
 	tlas_needs_rebuild = false;
 }
 
-bool SpaceBroadphase::TreeLayer::flush() noexcept {
+bool SpaceBroadphase::TreeLayer::flush(
+	substrate::JobScheduler *scheduler,
+	substrate::JobTier tier) noexcept {
 	bool did_rebuild = false;
 	if (overflow_dirty) {
 		recompute_summary(overflow.span(), overflow_bounds, overflow_layer_bits_or, &overflow_has_unbounded);
 		overflow_dirty = false;
 		did_rebuild = true;
 	}
+	bool any_sector_flushed = false;
+	bool any_high_breakout = false;
 	for (Sector &sec : sectors) {
-		if (sec.needs_rebuild || sec.bvh.item_count() != sec.entries.size()) {
+		const uint32_t item_cnt = static_cast<uint32_t>(sec.entries.size());
+		// Skip wasted refit only when widespread breakout coincides with recent SAH-bloat rebuilds.
+		// Coherent rigid translation (e.g. SpaceOrbital1000) breaks out of fat margins with SAH bloat ~1.0.
+		const bool widespread_breakout = !is_static && item_cnt >= 64u && (sec.breakout_count * 20u >= item_cnt * 9u);
+		const bool skip_refit_for_bloat = widespread_breakout && (sec.bloat_skip_refit_steps > 0u);
+		if (sec.needs_rebuild || sec.bvh.item_count() != sec.entries.size() || skip_refit_for_bloat) {
+			any_sector_flushed = true;
+			if (skip_refit_for_bloat) {
+				any_high_breakout = true;
+				--sec.bloat_skip_refit_steps;
+			} else if (!widespread_breakout) {
+				sec.bloat_skip_refit_steps = 0u;
+			}
 			if (sec.local_bounds.empty()) {
 				sec.bvh.clear();
 			} else if (is_static) {
 				if (!sec.bvh.build(sec.local_bounds.span())) sec.bvh.clear();
 			} else {
-				if (!sec.bvh.build_fast_dynamic(sec.local_bounds.span(), build_scratch, 8u)) sec.bvh.clear();
+				if (!sec.bvh.build_fast_dynamic(sec.local_bounds.span(), build_scratch, 8u, scheduler, tier)) sec.bvh.clear();
 			}
 			if (sec.bvh.empty()) {
 				recompute_summary(sec.entries.span(), sec.bounds, sec.layer_bits_or);
@@ -284,19 +295,28 @@ bool SpaceBroadphase::TreeLayer::flush() noexcept {
 			}
 			sec.bounds_dirty = sec.layer_dirty = false;
 			sec.needs_rebuild = sec.needs_refit = false;
+			sec.breakout_count = 0u;
 			did_rebuild = true;
 		} else {
 			if (sec.needs_refit) {
-				if (!sec.bvh.empty() && !sec.bvh.refit(sec.local_bounds.span())) {
+				any_sector_flushed = true;
+				if (!sec.bvh.empty() && !sec.bvh.refit(sec.local_bounds.span(), scheduler, tier)) {
 					sec.bvh.clear();
 				} else if (!is_static && sec.bvh.sah_bloat_ratio() > kDynamicSahBloatThreshold) {
-					if (sec.local_bounds.empty() || !sec.bvh.build_fast_dynamic(sec.local_bounds.span(), build_scratch, 8u)) {
+					if (widespread_breakout) {
+						sec.bloat_skip_refit_steps = 16u;
+						any_high_breakout = true;
+					}
+					if (sec.local_bounds.empty() || !sec.bvh.build_fast_dynamic(sec.local_bounds.span(), build_scratch, 8u, scheduler, tier)) {
 						sec.bvh.clear();
 					} else {
 						did_rebuild = true;
 					}
+				} else if (!is_static) {
+					sec.bloat_skip_refit_steps = 0u;
 				}
 				sec.needs_refit = false;
+				sec.breakout_count = 0u;
 			}
 			if (sec.layer_dirty || (sec.bounds_dirty && sec.bvh.empty())) {
 				recompute_summary(sec.entries.span(), sec.bounds, sec.layer_bits_or);
@@ -309,6 +329,9 @@ bool SpaceBroadphase::TreeLayer::flush() noexcept {
 				sec.bounds_dirty = false;
 			}
 		}
+	}
+	if (!is_static && any_sector_flushed) {
+		last_high_breakout = any_high_breakout;
 	}
 	if (tlas_needs_rebuild) {
 		build_tlas();
@@ -352,6 +375,7 @@ SpaceBroadphase::SpaceBroadphase() noexcept
 SpaceBroadphase::~SpaceBroadphase() noexcept {
 	delete m_static;
 	delete m_dynamic;
+	delete_grid_scratch(m_grid_scratch);
 }
 
 SpaceBroadphase::SpaceBroadphase(SpaceBroadphase &&other) noexcept
@@ -361,6 +385,10 @@ SpaceBroadphase::SpaceBroadphase(SpaceBroadphase &&other) noexcept
 	  m_pair_chunks(std::move(other.m_pair_chunks)),
 	  m_unbounded_scratch(std::move(other.m_unbounded_scratch)),
 	  m_slow_flags_scratch(std::move(other.m_slow_flags_scratch)),
+	  m_count_scratch(std::move(other.m_count_scratch)),
+	  m_radix_scratch_a(std::move(other.m_radix_scratch_a)),
+	  m_radix_scratch_b(std::move(other.m_radix_scratch_b)),
+	  m_grid_scratch(std::exchange(other.m_grid_scratch, nullptr)),
 	  m_static_rebuild_count(std::exchange(other.m_static_rebuild_count, 0u)),
 	  m_body_count(std::exchange(other.m_body_count, 0u)),
 	  m_dynamic_body_count(std::exchange(other.m_dynamic_body_count, 0u)) {}
@@ -369,12 +397,17 @@ SpaceBroadphase &SpaceBroadphase::operator=(SpaceBroadphase &&other) noexcept {
 	if (this != &other) {
 		delete m_static;
 		delete m_dynamic;
+		delete_grid_scratch(m_grid_scratch);
 		m_static = std::exchange(other.m_static, nullptr);
 		m_dynamic = std::exchange(other.m_dynamic, nullptr);
 		m_records = std::move(other.m_records);
 		m_pair_chunks = std::move(other.m_pair_chunks);
 		m_unbounded_scratch = std::move(other.m_unbounded_scratch);
 		m_slow_flags_scratch = std::move(other.m_slow_flags_scratch);
+		m_count_scratch = std::move(other.m_count_scratch);
+		m_radix_scratch_a = std::move(other.m_radix_scratch_a);
+		m_radix_scratch_b = std::move(other.m_radix_scratch_b);
+		m_grid_scratch = std::exchange(other.m_grid_scratch, nullptr);
 		m_static_rebuild_count = std::exchange(other.m_static_rebuild_count, 0u);
 		m_body_count = std::exchange(other.m_body_count, 0u);
 		m_dynamic_body_count = std::exchange(other.m_dynamic_body_count, 0u);
@@ -517,7 +550,7 @@ void SpaceBroadphase::update_body_impl(
 		return;
 	}
 
-	const bool want_ovf = unbounded || is_overflow_bounds(cb);
+	const bool want_ovf = unbounded || is_overflow_bounds(cb, kOverflowHalfExtent);
 	const SectorKey key{cb.center.cx, cb.center.cy, cb.center.cz};
 	if (rec.in_use != 0u && rec.is_static == static_cast<uint8_t>(is_static)) {
 		if (rec.in_overflow != 0u && want_ovf) {
@@ -540,7 +573,13 @@ void SpaceBroadphase::update_body_impl(
 				const bool layer_changed = (e.layer != layer);
 				write_entry(e);
 				sec.metas[rec.local_index] = ItemMeta{mask, slot, layer, static_cast<uint8_t>(kin), 0u};
-				sec.local_bounds[rec.local_index] = to_padded_local_bounds_same_cell(cb);
+				const math::SimdDVec3 rel(cb.center.lx, cb.center.ly, cb.center.lz);
+				const math::SimdVec3 raw_lo = (rel - cb.half_extents).to_vec3f();
+				const math::SimdVec3 raw_hi = (rel + cb.half_extents).to_vec3f();
+				if (local_box_broke_out(sec.local_bounds[rec.local_index], raw_lo, raw_hi)) {
+					++sec.breakout_count;
+				}
+				sec.local_bounds[rec.local_index] = pad_local_box(raw_lo, raw_hi);
 				if (!bounds_contains_same_cell(sec.bounds, cb)) sec.bounds.expand_to_include(cb);
 				sec.bounds_dirty = true;
 				sec.layer_bits_or |= layer_bit(layer);
@@ -613,117 +652,18 @@ std::span<uint8_t> SpaceBroadphase::acquire_unbounded_scratch(std::size_t count)
 	return m_unbounded_scratch.span();
 }
 
-void SpaceBroadphase::update_active_bounds_batch(
-	const matter::BodyStore &bodies,
-	std::span<const uint32_t> slots,
-	std::span<const SpaceBounds> bounds,
-	std::span<const uint8_t> unbounded,
+void SpaceBroadphase::flush_dirty(
 	substrate::JobScheduler *scheduler,
-	substrate::JobTier tier,
-	bool slots_guaranteed_unique) noexcept {
-	const std::size_t n = bodies.size(), count = std::min(slots.size(), bounds.size());
-	const bool have_unb = (unbounded.size() >= count);
-	if (slots_guaranteed_unique && scheduler != nullptr && count >= 512u &&
-	    m_dynamic != nullptr && m_dynamic->sectors.size() == 1u && m_dynamic->overflow.empty()) {
-		const auto mts = bodies.motion_types(); const auto layers = bodies.layers();
-		const auto masks = bodies.masks(); const auto groups = bodies.collision_groups();
-		const std::size_t grp_n = groups.size(), rec_n = m_records.size();
-		const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
-		const uint8_t kKin = static_cast<uint8_t>(matter::MotionType::Kinematic);
-		Sector &sec = m_dynamic->sectors[0u];
-		const SectorKey sk{sec.sx, sec.sy, sec.sz};
-		if (m_slow_flags_scratch.try_resize(count) == ErrorCode::Ok) {
-			uint8_t *slow_flags = m_slow_flags_scratch.data();
-			std::atomic<bool> any_slow{false}, any_changed{false};
-			scheduler->parallel_for(static_cast<uint32_t>(count), 128u, [&](uint32_t b, uint32_t e) noexcept {
-				bool ls = false, lc = false;
-				for (uint32_t i = b; i < e; ++i) {
-					slow_flags[i] = 0u;
-					const uint32_t s = slots[i]; if (s >= n) continue;
-					const bool unb = have_unb && unbounded[i] != 0u;
-					SpaceBounds cb = bounds[i];
-					if (s >= rec_n || mts[s] == kStatic || unb || !is_valid_finite_bounds(cb) || is_overflow_bounds(cb)) { slow_flags[i] = 1u; ls = true; continue; }
-					if (std::abs(cb.center.lx) >= matter::kSpaceHalfCell || std::abs(cb.center.ly) >= matter::kSpaceHalfCell || std::abs(cb.center.lz) >= matter::kSpaceHalfCell) cb.center.canonicalize();
-					const BodyRecord &rec = m_records[s]; const uint8_t kin = static_cast<uint8_t>(mts[s] == kKin);
-					const BodyHandle h = bodies.handle_at_slot(s); const uint32_t grp = (s < grp_n) ? groups[s] : 0u;
-					if (rec.in_use == 0u || rec.is_static != 0u || rec.in_overflow != 0u || rec.is_unbounded != 0u || rec.is_kinematic != kin || rec.layer != layers[s] || rec.mask != masks[s] || rec.sector_key != sk || cb.center.cx != sk.sx || cb.center.cy != sk.sy || cb.center.cz != sk.sz) { slow_flags[i] = 1u; ls = true; continue; }
-					if (same_bounds(rec.bounds, cb) && rec.handle_index == h.index && rec.handle_generation == h.generation && rec.collision_group == grp) continue;
-					const uint32_t li = rec.local_index; ItemEntry &en = sec.entries[li];
-					en.bounds = cb; en.handle_index = h.index; en.handle_generation = h.generation; en.collision_group = grp;
-					sec.local_bounds[li] = to_padded_local_bounds_same_cell(cb);
-					BodyRecord &rw = m_records[s]; rw.bounds = cb; rw.handle_index = h.index; rw.handle_generation = h.generation; rw.collision_group = grp;
-					lc = true;
-				}
-				if (ls) any_slow.store(true, std::memory_order_relaxed);
-				if (lc) any_changed.store(true, std::memory_order_relaxed);
-			}, tier);
-			if (any_changed.load(std::memory_order_relaxed)) { sec.bounds_dirty = true; if (!sec.needs_rebuild) sec.needs_refit = true; if (!m_dynamic->tlas_needs_rebuild) m_dynamic->tlas_needs_refit = true; }
-			if (any_slow.load(std::memory_order_relaxed)) for (std::size_t i = 0u; i < count; ++i) if (slow_flags[i] != 0u && slots[i] < n) {
-				const uint32_t s = slots[i]; const uint8_t mt = mts[s]; const BodyHandle h = bodies.handle_at_slot(s);
-				update_body_impl(s, bounds[i], mt == kStatic, layers[s], masks[s], mt == kKin, h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u);
-			}
-			return;
-		}
-	}
-	const auto mts = bodies.motion_types(); const auto layers = bodies.layers(); const auto masks = bodies.masks(); const auto groups = bodies.collision_groups(); const std::size_t grp_n = groups.size();
-	for (std::size_t i = 0u; i < count; ++i) {
-		const uint32_t s = slots[i]; if (s >= n) continue; const uint8_t mt = mts[s]; const BodyHandle h = bodies.handle_at_slot(s);
-		update_body_impl(s, bounds[i], mt == static_cast<uint8_t>(matter::MotionType::Static), layers[s], masks[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u);
-	}
+	substrate::JobTier tier) noexcept {
+	if (m_static != nullptr && m_static->flush(scheduler, tier)) ++m_static_rebuild_count;
+	if (m_dynamic != nullptr) (void)m_dynamic->flush(scheduler, tier);
 }
 
-void SpaceBroadphase::sync_active_bounds_fused(
-	const matter::BodyStore &bodies, std::span<const uint32_t> unique_slots, ComputeBoundsFn compute_fn,
-	void *ctx, substrate::JobScheduler *scheduler, substrate::JobTier tier) noexcept {
-	if (compute_fn == nullptr || unique_slots.empty()) return;
-	const std::size_t n = bodies.size(), count = unique_slots.size();
-	const auto mts = bodies.motion_types(); const auto layers = bodies.layers(); const auto masks = bodies.masks(); const auto groups = bodies.collision_groups();
-	const std::size_t grp_n = groups.size();
-	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static), kKin = static_cast<uint8_t>(matter::MotionType::Kinematic);
-	if (scheduler != nullptr && count >= 512u && m_dynamic != nullptr && m_dynamic->sectors.size() == 1u && m_dynamic->overflow.empty() && m_slow_flags_scratch.try_resize(count) == ErrorCode::Ok) {
-		Sector &sec = m_dynamic->sectors[0u]; const SectorKey sk{sec.sx, sec.sy, sec.sz}; const std::size_t rec_n = m_records.size();
-		uint8_t *slow_flags = m_slow_flags_scratch.data(); std::atomic<bool> any_slow{false}, any_changed{false};
-		scheduler->parallel_for(static_cast<uint32_t>(count), 128u, [&](uint32_t b, uint32_t e) noexcept {
-			bool ls = false, lc = false;
-			for (uint32_t i = b; i < e; ++i) {
-				slow_flags[i] = 0u; const uint32_t s = unique_slots[i]; if (s >= n) continue;
-				uint8_t unb = 0u; SpaceBounds cb = compute_fn(ctx, s, unb);
-				if (s >= rec_n || mts[s] == kStatic || unb != 0u || !is_valid_finite_bounds(cb) || is_overflow_bounds(cb)) { slow_flags[i] = 1u; ls = true; continue; }
-				if (std::abs(cb.center.lx) >= matter::kSpaceHalfCell || std::abs(cb.center.ly) >= matter::kSpaceHalfCell || std::abs(cb.center.lz) >= matter::kSpaceHalfCell) cb.center.canonicalize();
-				const BodyRecord &rec = m_records[s]; const uint8_t kin = static_cast<uint8_t>(mts[s] == kKin);
-				const BodyHandle h = bodies.handle_at_slot(s); const uint32_t grp = (s < grp_n) ? groups[s] : 0u;
-				if (rec.in_use == 0u || rec.is_static != 0u || rec.in_overflow != 0u || rec.is_unbounded != 0u || rec.is_kinematic != kin || rec.layer != layers[s] || rec.mask != masks[s] || rec.sector_key != sk || cb.center.cx != sk.sx || cb.center.cy != sk.sy || cb.center.cz != sk.sz) { slow_flags[i] = 1u; ls = true; continue; }
-				if (same_bounds(rec.bounds, cb) && rec.handle_index == h.index && rec.handle_generation == h.generation && rec.collision_group == grp) continue;
-				const uint32_t li = rec.local_index; ItemEntry &en = sec.entries[li];
-				en.bounds = cb; en.handle_index = h.index; en.handle_generation = h.generation; en.collision_group = grp;
-				sec.local_bounds[li] = to_padded_local_bounds_same_cell(cb);
-				BodyRecord &rw = m_records[s]; rw.bounds = cb; rw.handle_index = h.index; rw.handle_generation = h.generation; rw.collision_group = grp;
-				lc = true;
-			}
-			if (ls) any_slow.store(true, std::memory_order_relaxed);
-			if (lc) any_changed.store(true, std::memory_order_relaxed);
-		}, tier);
-		if (any_changed.load(std::memory_order_relaxed)) { sec.bounds_dirty = true; if (!sec.needs_rebuild) sec.needs_refit = true; if (!m_dynamic->tlas_needs_rebuild) m_dynamic->tlas_needs_refit = true; }
-		if (any_slow.load(std::memory_order_relaxed)) for (std::size_t i = 0u; i < count; ++i) if (slow_flags[i] != 0u && unique_slots[i] < n) {
-			const uint32_t s = unique_slots[i]; uint8_t unb = 0u; const SpaceBounds cb = compute_fn(ctx, s, unb);
-			const uint8_t mt = mts[s]; const BodyHandle h = bodies.handle_at_slot(s);
-			update_body_impl(s, cb, mt == kStatic, layers[s], masks[s], mt == kKin, h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u);
-		}
-		return;
-	}
-	for (const uint32_t s : unique_slots) {
-		if (s >= n) continue; uint8_t unb = 0u; const SpaceBounds cb = compute_fn(ctx, s, unb);
-		const uint8_t mt = mts[s]; const BodyHandle h = bodies.handle_at_slot(s);
-		update_body_impl(s, cb, mt == kStatic, layers[s], masks[s], mt == kKin, h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u);
-	}
+void SpaceBroadphase::optimize(
+	substrate::JobScheduler *scheduler,
+	substrate::JobTier tier) noexcept {
+	flush_dirty(scheduler, tier);
 }
-
-void SpaceBroadphase::flush_dirty() noexcept {
-	if (m_static != nullptr && m_static->flush()) ++m_static_rebuild_count;
-	if (m_dynamic != nullptr) (void)m_dynamic->flush();
-}
-
-void SpaceBroadphase::optimize() noexcept { flush_dirty(); }
 
 uint32_t SpaceBroadphase::dynamic_sector_count() const noexcept {
 	return (m_dynamic != nullptr) ? static_cast<uint32_t>(m_dynamic->sectors.size()) : 0u;

@@ -4,10 +4,12 @@
 #include "doctest.h"
 
 #include "L4_spatial/space_broadphase.hpp"
+#include "L4_spatial/space_broadphase_merge.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -479,5 +481,285 @@ TEST_SUITE("L4_Broadphase") {
 		bp.remove_body(s_giant);
 		CHECK(bp.overflow_body_count() == 0u);
 		CHECK(bp.body_count() == 4u);
+	}
+
+	TEST_CASE("S2_ParallelBvh4AndSubtreeRefitDeterminism") {
+		using boil::geom::Bvh4BuildScratch;
+		using boil::geom::Bvh4Tree;
+		using boil::geom::LocalBounds;
+		using boil::math::SimdVec3;
+		using boil::substrate::JobTier;
+
+		SplitMix64 rng(0x52'B744'2027'0001ull);
+		constexpr uint32_t kCount = 2000u;
+		std::vector<LocalBounds> boxes(kCount);
+		for (uint32_t i = 0u; i < kCount; ++i) {
+			if (i < 16u) {
+				boxes[i] = LocalBounds{SimdVec3::splat(-0.5f), SimdVec3::splat(0.5f)};
+			} else if (i == 16u) {
+				boxes[i] = LocalBounds::empty();
+			} else {
+				const SimdVec3 c(
+					static_cast<float>(rng.next_double(-40.0, 40.0)),
+					static_cast<float>(rng.next_double(-40.0, 40.0)),
+					static_cast<float>(rng.next_double(-40.0, 40.0)));
+				const SimdVec3 he(
+					static_cast<float>(rng.next_double(0.2, 1.8)),
+					static_cast<float>(rng.next_double(0.2, 1.8)),
+					static_cast<float>(rng.next_double(0.2, 1.8)));
+				boxes[i] = LocalBounds{c - he, c + he};
+			}
+		}
+
+		JobSchedulerConfig cfg_2p4e{};
+		cfg_2p4e.perf_workers = 1u;
+		cfg_2p4e.eff_workers = 4u;
+		JobScheduler sched_2p4e(cfg_2p4e);
+
+		JobSchedulerConfig cfg_6p12e{};
+		cfg_6p12e.perf_workers = 5u;
+		cfg_6p12e.eff_workers = 12u;
+		JobScheduler sched_6p12e(cfg_6p12e);
+
+		Bvh4Tree t_ser, t_2p4e, t_6p12e, t_sah;
+		Bvh4BuildScratch sc_ser, sc_2p4e, sc_6p12e;
+		REQUIRE(t_ser.build_fast_dynamic(boxes, sc_ser, 8u, nullptr).ok());
+		REQUIRE(t_2p4e.build_fast_dynamic(boxes, sc_2p4e, 8u, &sched_2p4e, JobTier::All).ok());
+		REQUIRE(t_6p12e.build_fast_dynamic(boxes, sc_6p12e, 8u, &sched_6p12e, JobTier::All).ok());
+		REQUIRE(t_sah.build(boxes, 8u).ok());
+
+		// Cross-thread determinism between 2P+4E and 6P+12E parallel MSD builds.
+		REQUIRE(t_2p4e.node_count() == t_6p12e.node_count());
+		REQUIRE(t_2p4e.item_indices().size() == t_6p12e.item_indices().size());
+		for (std::size_t i = 0u; i < t_2p4e.item_indices().size(); ++i) {
+			CHECK(t_2p4e.item_indices()[i] == t_6p12e.item_indices()[i]);
+		}
+		CHECK(t_2p4e.max_depth() == t_6p12e.max_depth());
+
+		auto check_queries = [&](const Bvh4Tree &tree) {
+			const LocalBounds qboxes[3] = {
+				LocalBounds{SimdVec3(-10.0f, -10.0f, -10.0f), SimdVec3(12.0f, 8.0f, 15.0f)},
+				LocalBounds{SimdVec3(-1.0f, -1.0f, -1.0f), SimdVec3(1.0f, 1.0f, 1.0f)},
+				LocalBounds{SimdVec3::splat(-std::numeric_limits<float>::infinity()),
+					SimdVec3::splat(std::numeric_limits<float>::infinity())},
+			};
+			for (const LocalBounds &qb : qboxes) {
+				std::vector<uint32_t> got, exp;
+				tree.query_aabb(qb, [&](uint32_t idx) noexcept {
+					if (boxes[idx].is_valid() && qb.overlaps(boxes[idx])) got.push_back(idx);
+				});
+				for (uint32_t i = 0u; i < kCount; ++i) {
+					if (boxes[i].is_valid() && qb.overlaps(boxes[i])) exp.push_back(i);
+				}
+				std::sort(got.begin(), got.end());
+				got.erase(std::unique(got.begin(), got.end()), got.end());
+				REQUIRE(got.size() == exp.size());
+				for (std::size_t i = 0u; i < exp.size(); ++i) CHECK(got[i] == exp[i]);
+			}
+		};
+
+		check_queries(t_ser);
+		check_queries(t_2p4e);
+		check_queries(t_6p12e);
+		check_queries(t_sah);
+
+		// Move all boxes and verify parallel zero-atomic subtree refit matches serial + cross-thread determinism.
+		for (uint32_t i = 0u; i < kCount; ++i) {
+			if (!boxes[i].is_valid()) continue;
+			const SimdVec3 d(
+				static_cast<float>(rng.next_double(-8.0, 8.0)),
+				static_cast<float>(rng.next_double(-8.0, 8.0)),
+				static_cast<float>(rng.next_double(-8.0, 8.0)));
+			boxes[i] = LocalBounds{boxes[i].min + d, boxes[i].max + d};
+		}
+		REQUIRE(t_ser.refit(boxes, nullptr).ok());
+		REQUIRE(t_2p4e.refit(boxes, &sched_2p4e, JobTier::All).ok());
+		REQUIRE(t_6p12e.refit(boxes, &sched_6p12e, JobTier::All).ok());
+		REQUIRE(t_sah.refit(boxes, &sched_6p12e, JobTier::All).ok());
+		CHECK(t_2p4e.sah_bloat_ratio() == t_6p12e.sah_bloat_ratio());
+		CHECK(t_2p4e.root_bounds().min.is_close(t_6p12e.root_bounds().min, 0.0f));
+		CHECK(t_2p4e.root_bounds().max.is_close(t_6p12e.root_bounds().max, 0.0f));
+		check_queries(t_ser);
+		check_queries(t_2p4e);
+		check_queries(t_6p12e);
+		check_queries(t_sah);
+
+		// Incremental empty sentinel (+inf/-inf) must never trigger finite 6-compare NEON query_aabb.
+		{
+			std::vector<LocalBounds> tiny(4u, LocalBounds{SimdVec3::splat(-1.0f), SimdVec3::splat(1.0f)});
+			Bvh4Tree tiny_tree;
+			REQUIRE(tiny_tree.build(tiny, 4u).ok());
+			for (uint32_t i = 0u; i < 4u; ++i) {
+				tiny[i] = LocalBounds::empty();
+				REQUIRE(tiny_tree.refit_item(i, tiny));
+			}
+			const auto &n0 = tiny_tree.nodes()[0u];
+			CHECK((std::isinf(n0.min_x[0u]) && n0.min_x[0u] > 0.0f));
+			CHECK((std::isinf(n0.max_x[0u]) && n0.max_x[0u] < 0.0f));
+			std::vector<uint32_t> hits;
+			tiny_tree.query_aabb(LocalBounds{SimdVec3::splat(-1.0e35f), SimdVec3::splat(1.0e35f)},
+				[&](uint32_t idx) noexcept { hits.push_back(idx); });
+			CHECK(hits.empty());
+		}
+	}
+
+	TEST_CASE("S2_PairMergeAlgorithmsExactCanonicalEquality") {
+		SplitMix64 rng(0x52'7E46'0000'1234ull);
+		const uint32_t chunk_counts[] = {2u, 3u, 5u, 17u, 39u, 127u, 128u, 129u, 157u, 256u};
+		for (uint32_t k : chunk_counts) {
+			const uint32_t num_slots = (k == 157u) ? 5006u : 1241u;
+			const uint32_t total = (k == 157u) ? 264u : 2200u;
+			AlignedBuffer<AlignedBuffer<BroadPhasePair>> raw_chunks, sorted_chunks;
+			REQUIRE(raw_chunks.try_resize(k) == boil::ErrorCode::Ok);
+			REQUIRE(sorted_chunks.try_resize(k) == boil::ErrorCode::Ok);
+			std::vector<BroadPhasePair> expected;
+			expected.reserve(total);
+			for (uint32_t i = 0u; i < total; ++i) {
+				const uint32_t a = (i % 7u == 0u) ? 0u : static_cast<uint32_t>(rng.next_u64() % (num_slots - 1u));
+				const uint32_t span = std::min<uint32_t>(64u, num_slots - 1u - a);
+				const uint32_t b = a + 1u + static_cast<uint32_t>(rng.next_u64() % span);
+				const BroadPhasePair p{a, b};
+				expected.push_back(p);
+				REQUIRE(raw_chunks[i % k].try_push_back(p) == boil::ErrorCode::Ok);
+			}
+			auto cmp = [](const BroadPhasePair &x, const BroadPhasePair &y) noexcept {
+				return ((static_cast<uint64_t>(x.slot_a) << 32u) | x.slot_b) <
+				       ((static_cast<uint64_t>(y.slot_a) << 32u) | y.slot_b);
+			};
+			std::sort(expected.begin(), expected.end(), cmp);
+			uint32_t non_empty = 0u;
+			for (uint32_t c = 0u; c < k; ++c) {
+				if (!raw_chunks[c].empty()) ++non_empty;
+				REQUIRE(sorted_chunks[c].try_resize(raw_chunks[c].size()) == boil::ErrorCode::Ok);
+				std::copy_n(raw_chunks[c].data(), raw_chunks[c].size(), sorted_chunks[c].data());
+				std::sort(sorted_chunks[c].begin(), sorted_chunks[c].end(), cmp);
+			}
+
+			std::vector<BroadPhasePair> out_loser(total), out_count(total), out_radix_ch(total), out_radix(total);
+			AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> counts;
+			AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> ra, rb;
+
+			boil::spatial::bp_detail::loser_tree_merge_pairs(sorted_chunks.span(), non_empty, out_loser.data());
+			REQUIRE(boil::spatial::bp_detail::counting_sort_pairs_by_slot_a(raw_chunks.span(), num_slots, counts, out_count.data()));
+			REQUIRE(boil::spatial::bp_detail::radix_sort_pairs_from_chunks(raw_chunks.span(), total, num_slots - 1u, ra, rb, out_radix_ch.data()));
+			std::copy_n(expected.data(), total, out_radix.data());
+			std::reverse(out_radix.begin(), out_radix.end());
+			REQUIRE(boil::spatial::bp_detail::radix_sort_pairs_dynamic(out_radix.data(), total, num_slots - 1u, ra, rb));
+
+			CHECK(out_loser == expected);
+			CHECK(out_count == expected);
+			CHECK(out_radix_ch == expected);
+			CHECK(out_radix == expected);
+		}
+	}
+
+	TEST_CASE("S2_SingleSectorHighVelGridParityAndCrossThreadDeterminism") {
+		using boil::substrate::JobTier;
+
+		SplitMix64 rng(0x52'F00D'DEAD'BEEFull);
+		BodyStore bodies;
+		std::vector<SpaceBounds> bounds;
+		std::vector<SimdDVec3> vels;
+
+		// 6 thin static walls forming a 100m cube (HighSpeed geometry).
+		constexpr double kHalf = 50.0, kThick = 0.2;
+		const struct { double x, y, z, hx, hy, hz; } walls[6] = {
+			{0, -kHalf, 0, kHalf, kThick, kHalf}, {0, kHalf, 0, kHalf, kThick, kHalf},
+			{0, 0, -kHalf, kHalf, kHalf, kThick}, {0, 0, kHalf, kHalf, kHalf, kThick},
+			{-kHalf, 0, 0, kThick, kHalf, kHalf}, {kHalf, 0, 0, kThick, kHalf, kHalf},
+		};
+		for (const auto &w : walls) {
+			BodyCreateDesc d{};
+			d.motion_type = MotionType::Static;
+			d.start_active = false;
+			d.position = SpacePos::from_cell_and_local(0, 0, 0, w.x, w.y, w.z);
+			d.layer = 0u;
+			d.mask = kAllLayersMask;
+			REQUIRE(bodies.create(d).ok());
+			bounds.push_back(SpaceBounds::from_center_extents(d.position, SimdDVec3(w.hx, w.hy, w.hz)));
+			vels.push_back(SimdDVec3::zero());
+		}
+
+		// 1,200 fast dynamic bodies (incl. 40 sleeping, 1 oversized, mixed layers & collision groups).
+		constexpr uint32_t kDyn = 1200u;
+		std::vector<uint32_t> active_slots;
+		std::vector<SpaceBounds> active_bounds;
+		for (uint32_t i = 0u; i < kDyn; ++i) {
+			const bool sleeping = (i < 40u);
+			BodyCreateDesc d{};
+			d.motion_type = (i % 25u == 0u) ? MotionType::Kinematic : MotionType::Dynamic;
+			d.start_active = !sleeping;
+			d.position = SpacePos::from_cell_and_local(0, 0, 0,
+				rng.next_double(-46.0, 46.0), rng.next_double(-46.0, 46.0), rng.next_double(-46.0, 46.0));
+			d.layer = static_cast<CollisionLayer>(i % 4u);
+			d.mask = (i % 7u == 0u) ? 0b0011ull : kAllLayersMask;
+			d.collision_group = (i % 19u == 0u) ? 7u : 0u;
+			const auto h = bodies.create(d).value();
+			const uint32_t slot = bodies.slot_of(h);
+			const double he = (i == 100u) ? 20.0 : rng.next_double(0.5, 2.2);
+			bounds.push_back(SpaceBounds::from_center_extents(d.position, SimdDVec3(he, he, he)));
+			SimdDVec3 v(rng.next_double(-1.0, 1.0), rng.next_double(-1.0, 1.0), rng.next_double(-1.0, 1.0));
+			v = v.normalized() * 250.0;
+			vels.push_back(sleeping ? SimdDVec3::zero() : v);
+			if (!sleeping) {
+				active_slots.push_back(slot);
+				active_bounds.push_back(bounds.back());
+			}
+		}
+
+		auto brute_with_groups = [&]() {
+			std::vector<BroadPhasePair> out;
+			const auto mts = bodies.motion_types();
+			const auto act = bodies.active_flags();
+			const auto lyr = bodies.layers();
+			const auto msk = bodies.masks();
+			const auto grp = bodies.collision_groups();
+			const uint32_t n = static_cast<uint32_t>(bodies.size());
+			for (uint32_t a = 0u; a < n; ++a) {
+				for (uint32_t b = a + 1u; b < n; ++b) {
+					if (mts[a] == static_cast<uint8_t>(MotionType::Static) &&
+					    mts[b] == static_cast<uint8_t>(MotionType::Static)) continue;
+					if (act[a] == 0u && act[b] == 0u) continue;
+					if (grp[a] != 0u && grp[a] == grp[b]) continue;
+					if (!layers_compatible(lyr[a], msk[a], lyr[b], msk[b])) continue;
+					if (bounds[a].overlaps(bounds[b])) out.push_back(BroadPhasePair{a, b});
+				}
+			}
+			return out;
+		};
+
+		JobSchedulerConfig c_2p4e{}; c_2p4e.perf_workers = 1u; c_2p4e.eff_workers = 4u;
+		JobSchedulerConfig c_6p12e{}; c_6p12e.perf_workers = 5u; c_6p12e.eff_workers = 12u;
+		JobScheduler s_2p4e(c_2p4e), s_6p12e(c_6p12e);
+
+		SpaceBroadphase bp;
+		bp.sync_from_body_store(bodies, bounds);
+		bp.optimize(&s_6p12e, JobTier::All);
+
+		AlignedBuffer<BroadPhasePair> p_1t, p_2p4e, p_6p12e;
+		for (uint32_t tick = 0u; tick < 5u; ++tick) {
+			for (uint32_t i = 0u; i < active_slots.size(); ++i) {
+				const uint32_t s = active_slots[i];
+				bounds[s].center.advance(vels[s] * (1.0 / 60.0));
+				if (std::abs(bounds[s].center.lx) > 46.0) vels[s] = SimdDVec3(-vels[s].x(), vels[s].y(), vels[s].z());
+				if (std::abs(bounds[s].center.ly) > 46.0) vels[s] = SimdDVec3(vels[s].x(), -vels[s].y(), vels[s].z());
+				if (std::abs(bounds[s].center.lz) > 46.0) vels[s] = SimdDVec3(vels[s].x(), vels[s].y(), -vels[s].z());
+				active_bounds[i] = bounds[s];
+			}
+			bp.update_active_bounds_batch(bodies, active_slots, active_bounds, {}, &s_6p12e, JobTier::All, true);
+			bp.optimize(&s_6p12e, JobTier::All);
+
+			const auto oracle = brute_with_groups();
+			REQUIRE(!oracle.empty());
+			bp.find_overlapping_pairs(bodies, p_1t, nullptr);
+			bp.find_overlapping_pairs(bodies, p_2p4e, &s_2p4e, JobTier::All);
+			bp.find_overlapping_pairs(bodies, p_6p12e, &s_6p12e, JobTier::All);
+
+			assert_pairs_match(p_1t, oracle);
+			assert_pairs_match(p_2p4e, oracle);
+			assert_pairs_match(p_6p12e, oracle);
+		}
+		CHECK(bp.static_rebuild_count() == 1u);
+		CHECK(bp.dynamic_sector_count() == 1u);
 	}
 }

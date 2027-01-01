@@ -73,6 +73,23 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
 }
 
+[[nodiscard]] inline bool local_box_broke_out(
+	const geom::LocalBounds &prev_padded,
+	const math::SimdVec3 &raw_lo,
+	const math::SimdVec3 &raw_hi) noexcept {
+	return raw_lo.x() < prev_padded.min.x() || raw_lo.y() < prev_padded.min.y() || raw_lo.z() < prev_padded.min.z() ||
+	       raw_hi.x() > prev_padded.max.x() || raw_hi.y() > prev_padded.max.y() || raw_hi.z() > prev_padded.max.z();
+}
+
+[[nodiscard]] inline bool is_overflow_bounds(const SpaceBounds &b, double overflow_lim) noexcept {
+	return b.half_extents.x() > overflow_lim || b.half_extents.y() > overflow_lim || b.half_extents.z() > overflow_lim;
+}
+
+[[nodiscard]] inline bool same_bounds(const SpaceBounds &a, const SpaceBounds &b) noexcept {
+	return a.center == b.center && a.half_extents.x() == b.half_extents.x() &&
+	       a.half_extents.y() == b.half_extents.y() && a.half_extents.z() == b.half_extents.z();
+}
+
 [[nodiscard]] inline bool overlaps_valid(const SpaceBounds &a, const SpaceBounds &b) noexcept {
 	if (!b.is_valid()) return false;
 	const math::SimdDVec3 d = (a.center - b.center).abs();
@@ -123,6 +140,8 @@ struct Sector {
 	core::AlignedBuffer<ItemMeta, BOIL_SIMD_ALIGN> metas;
 	core::AlignedBuffer<geom::LocalBounds, BOIL_SIMD_ALIGN> local_bounds;
 	geom::Bvh4Tree bvh;
+	uint32_t breakout_count = 0u;
+	uint8_t bloat_skip_refit_steps = 0u;
 	bool needs_rebuild = false, needs_refit = false, layer_dirty = false, bounds_dirty = false;
 };
 
@@ -235,7 +254,9 @@ public:
 
 	/// Flushes dirty dynamic sectors/TLAS (refit or rebuild) and dirty static sectors/TLAS (if any).
 	/// Calling `optimize()` when nothing is dirty performs zero rebuilds.
-	void optimize() noexcept;
+	void optimize(
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 
 	/// Finds all canonical deduplicated overlapping pairs (`slot_a < slot_b`) involving at least one
 	/// active body from `bodies.active_slots()`, respecting mutual layer/mask filtering and exact
@@ -370,13 +391,16 @@ private:
 		CollisionMask overflow_layer_bits_or = 0ull;
 		bool overflow_has_unbounded = false;
 		bool tlas_needs_rebuild = false, tlas_needs_refit = false, overflow_dirty = false;
+		bool last_high_breakout = false;
 
 		explicit TreeLayer(bool static_layer) noexcept : is_static(static_layer) {}
 
 		void clear() noexcept;
 		void refit_tlas_nodes() noexcept;
 		void build_tlas() noexcept;
-		bool flush() noexcept;
+		bool flush(
+			substrate::JobScheduler *scheduler = nullptr,
+			substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 		uint32_t get_or_create_sector(int64_t sx, int64_t sy, int64_t sz) noexcept;
 		void erase_sector_if_empty(uint32_t sec_idx) noexcept;
 
@@ -403,7 +427,15 @@ private:
 		const matter::BodyStore &bodies,
 		core::AlignedBuffer<BroadPhasePair> &out_pairs) const noexcept;
 
-	void flush_dirty() noexcept;
+	[[nodiscard]] bool find_pairs_single_sector_grid(
+		const matter::BodyStore &bodies,
+		core::AlignedBuffer<BroadPhasePair> &out_pairs,
+		substrate::JobScheduler *scheduler,
+		substrate::JobTier tier) noexcept;
+
+	void flush_dirty(
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 
 	TreeLayer *m_static = nullptr;
 	TreeLayer *m_dynamic = nullptr;
@@ -411,6 +443,12 @@ private:
 	core::AlignedBuffer<core::AlignedBuffer<BroadPhasePair>, BOIL_SIMD_ALIGN> m_pair_chunks;
 	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_unbounded_scratch;
 	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_slow_flags_scratch;
+	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> m_count_scratch;
+	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> m_radix_scratch_a;
+	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> m_radix_scratch_b;
+	struct GridScratch;
+	static void delete_grid_scratch(GridScratch *ptr) noexcept;
+	GridScratch *m_grid_scratch = nullptr;
 	uint64_t m_static_rebuild_count = 0u;
 	uint32_t m_body_count = 0u;
 	uint32_t m_dynamic_body_count = 0u;

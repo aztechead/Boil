@@ -96,6 +96,7 @@ set(BOIL_L2_SOURCES
 	src/L2_geometry/gjk_epa.cpp
 	src/L2_geometry/bvh4.cpp
 	src/L2_geometry/bvh4_incremental.cpp
+	src/L2_geometry/bvh4_parallel.cpp
 	src/L2_geometry/convex_hull.cpp
 	src/L2_geometry/triangle_mesh.cpp
 	src/L2_geometry/heightfield_tile.cpp
@@ -112,6 +113,8 @@ set(BOIL_L3_SOURCES
 )
 set(BOIL_L4_SOURCES
 	src/L4_spatial/space_broadphase.cpp
+	src/L4_spatial/space_broadphase_grid.cpp
+	src/L4_spatial/space_broadphase_merge.cpp
 	src/L4_spatial/space_broadphase_query.cpp
 	src/L4_spatial/manifold_cache.cpp
 	src/L4_spatial/manifold_cache_swiss.cpp

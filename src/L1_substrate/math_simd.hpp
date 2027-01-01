@@ -118,16 +118,22 @@ struct alignas(BOIL_SIMD_ALIGN) SimdUVec4 {
 
 	/// Extracts bit 31 of each lane into a 4-bit mask (bit i corresponds to lane i).
 	[[nodiscard]] BOIL_FORCE_INLINE uint32_t movemask() const noexcept {
-		const uint32x4_t sign_bits = vshrq_n_u32(v, 31);
-		static constexpr int32_t kShifts[4] = {0, 1, 2, 3};
-		const uint32x4_t shifted = vshlq_u32(sign_bits, vld1q_s32(kShifts));
-		return vaddvq_u32(shifted);
+		// Arithmetic shift propagates bit 31 across all 32 bits before masking lane weights.
+		const uint32x4_t sign_mask = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(v), 31));
+		static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+		return vaddvq_u32(vandq_u32(sign_mask, vld1q_u32(kBits)));
+	}
+
+	/// Extracts a 4-bit mask from an all-0 / all-1 comparison mask vector (skips shift).
+	[[nodiscard]] BOIL_FORCE_INLINE uint32_t movemask_cmp() const noexcept {
+		static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+		return vaddvq_u32(vandq_u32(v, vld1q_u32(kBits)));
 	}
 
 	/// Extracts a 4-bit mask where bit i is 1 iff lane i is non-zero.
 	[[nodiscard]] BOIL_FORCE_INLINE uint32_t movemask_nz() const noexcept {
 		const uint32x4_t nz = vtstq_u32(v, v);
-		return SimdUVec4(nz).movemask();
+		return SimdUVec4(nz).movemask_cmp();
 	}
 
 	/// True if any lane is non-zero.
@@ -355,47 +361,63 @@ struct alignas(BOIL_SIMD_ALIGN) SimdVec4 {
 	return v * s;
 }
 
-/// BVH4 helper: compacts lanes matching `cond` to the front and sorts them ascending by `io_dist`.
-/// Returns number of true lanes (0..4).
+/// Branchless NEON 5-comparator sorting network for BVH4 traversal:
+/// compacts lanes matching `cond` to the front and sorts them ascending by `io_dist`.
+/// False lanes are placed at the back with `+inf`. Returns number of true lanes (0..4).
 BOIL_FORCE_INLINE uint32_t sort4_true_ascending(const SimdUVec4 &cond, SimdVec4 &io_dist, SimdUVec4 &io_indices) noexcept {
-	alignas(16) float d_orig[4];
-	alignas(16) uint32_t i_orig[4];
-	io_dist.store4(d_orig);
-	io_indices.store4(i_orig);
+	static constexpr uint32_t kOnes[4] = {1u, 1u, 1u, 1u};
+	static constexpr uint32_t kMidMask[4] = {0u, 0xFFFF'FFFFu, 0xFFFF'FFFFu, 0u};
 
-	const uint32_t mask = cond.movemask_nz();
-	alignas(16) float out_d[4];
-	alignas(16) uint32_t out_i[4];
-	uint32_t write = 0;
-	for (uint32_t i = 0; i < 4; ++i) {
-		if ((mask & (1u << i)) != 0u) {
-			out_d[write] = d_orig[i];
-			out_i[write] = i_orig[i];
-			++write;
-		}
-	}
-	uint32_t false_write = write;
-	for (uint32_t i = 0; i < 4; ++i) {
-		if ((mask & (1u << i)) == 0u) {
-			out_d[false_write] = std::numeric_limits<float>::infinity();
-			out_i[false_write] = i_orig[i];
-			++false_write;
-		}
-	}
-	auto cmp_swap = [&](uint32_t a, uint32_t b) noexcept {
-		if (out_d[b] < out_d[a]) {
-			const float td = out_d[a]; out_d[a] = out_d[b]; out_d[b] = td;
-			const uint32_t ti = out_i[a]; out_i[a] = out_i[b]; out_i[b] = ti;
-		}
+	uint32x4_t tmask = vtstq_u32(cond.v, cond.v);
+	const uint32_t hit_count = vaddvq_u32(vandq_u32(tmask, vld1q_u32(kOnes)));
+
+	float32x4_t d = vbslq_f32(tmask, io_dist.v, vdupq_n_f32(std::numeric_limits<float>::infinity()));
+	uint32x4_t idx = io_indices.v;
+
+	auto less_mask = [](float32x4_t dp, float32x4_t da, uint32x4_t tp, uint32x4_t ta) noexcept -> uint32x4_t {
+		const uint32x4_t false_vs_true = vandq_u32(vmvnq_u32(ta), tp);
+		const uint32x4_t both_true_lt = vandq_u32(vandq_u32(ta, tp), vcltq_f32(dp, da));
+		return vorrq_u32(false_vs_true, both_true_lt);
 	};
-	cmp_swap(0, 1);
-	cmp_swap(2, 3);
-	cmp_swap(0, 2);
-	cmp_swap(1, 3);
-	cmp_swap(1, 2);
-	io_dist = SimdVec4::load4(out_d);
-	io_indices = SimdUVec4::load4(out_i);
-	return write;
+
+	// Stage 1: compare-swap pairs (0, 1) and (2, 3).
+	{
+		const float32x4_t d_p = vrev64q_f32(d);
+		const uint32x4_t i_p = vrev64q_u32(idx);
+		const uint32x4_t t_p = vrev64q_u32(tmask);
+		const uint32x4_t lt = less_mask(d_p, d, t_p, tmask);
+		const uint32x4_t sel = vtrn1q_u32(lt, lt);
+		d = vbslq_f32(sel, d_p, d);
+		idx = vbslq_u32(sel, i_p, idx);
+		tmask = vbslq_u32(sel, t_p, tmask);
+	}
+
+	// Stage 2: compare-swap pairs (0, 2) and (1, 3).
+	{
+		const float32x4_t d_p = __builtin_shufflevector(d, d, 2, 3, 0, 1);
+		const uint32x4_t i_p = __builtin_shufflevector(idx, idx, 2, 3, 0, 1);
+		const uint32x4_t t_p = __builtin_shufflevector(tmask, tmask, 2, 3, 0, 1);
+		const uint32x4_t lt = less_mask(d_p, d, t_p, tmask);
+		const uint32x4_t sel = __builtin_shufflevector(lt, lt, 0, 1, 0, 1);
+		d = vbslq_f32(sel, d_p, d);
+		idx = vbslq_u32(sel, i_p, idx);
+		tmask = vbslq_u32(sel, t_p, tmask);
+	}
+
+	// Stage 3: compare-swap middle pair (1, 2).
+	{
+		const float32x4_t d_p = __builtin_shufflevector(d, d, 0, 2, 1, 3);
+		const uint32x4_t i_p = __builtin_shufflevector(idx, idx, 0, 2, 1, 3);
+		const uint32x4_t t_p = __builtin_shufflevector(tmask, tmask, 0, 2, 1, 3);
+		const uint32x4_t lt = less_mask(d_p, d, t_p, tmask);
+		const uint32x4_t sel = vandq_u32(vdupq_laneq_u32(lt, 1), vld1q_u32(kMidMask));
+		d = vbslq_f32(sel, d_p, d);
+		idx = vbslq_u32(sel, i_p, idx);
+	}
+
+	io_dist = SimdVec4(d);
+	io_indices = SimdUVec4(idx);
+	return hit_count;
 }
 
 /// 3D FP32 ARM64 NEON vector stored in a 16-byte aligned `float32x4_t` (lane 3 ignored in geometric ops).

@@ -16,6 +16,11 @@
 #include <span>
 #include <type_traits>
 
+namespace boil::substrate {
+class JobScheduler;
+enum class JobTier : uint8_t;
+} // namespace boil::substrate
+
 namespace boil::geom {
 
 /// 128-byte (1 Apple Silicon cache line) 4-wide SoA BVH node.
@@ -44,10 +49,13 @@ struct Bvh4BuildScratch {
 		uint32_t depth;
 	};
 
-	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> morton_codes;
-	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> morton_codes_tmp;
-	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> indices_tmp;
+	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> packed_morton;
+	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> packed_morton_tmp;
 	core::AlignedBuffer<StackItem, BOIL_SIMD_ALIGN> build_stack;
+	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> chunk_c2_bounds;
+	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> chunk_hist;
+	core::AlignedBuffer<core::AlignedBuffer<Bvh4Node, BOIL_CACHE_LINE_SIZE>, BOIL_SIMD_ALIGN> bucket_nodes;
+	core::AlignedBuffer<core::AlignedBuffer<StackItem, BOIL_SIMD_ALIGN>, BOIL_SIMD_ALIGN> bucket_stacks;
 };
 
 /// Pure 4-wide ARM64 NEON BVH4 acceleration structure with SAH-binned builder and incremental refit.
@@ -69,16 +77,30 @@ public:
 		std::span<const LocalBounds> item_bounds,
 		uint32_t max_leaf_items = kDefaultMaxLeafItems) noexcept;
 
-	/// Fast dynamic 4-wide BVH builder using 30-bit Morton codes and 3-pass 10-bit LSB radix sort.
+	/// Cached subtree descriptor for zero-atomic parallel bottom-up refit.
+	struct RefitSubtree {
+		uint32_t root = 0u;
+		uint32_t node_begin = 0u;
+		uint32_t node_end = 0u; ///< When > node_begin, slice is contiguous for zero-stack reverse scan.
+	};
+
+	/// Fast dynamic 4-wide BVH builder using packed u64 Morton codes and 8-bit LSB radix sort
+	/// (or top-6-bit MSD parallel subtree build when `scheduler != nullptr` and N is large).
 	/// Reuses `scratch` and internal node/index buffers for zero steady-state heap allocations.
 	[[nodiscard]] Result<void> build_fast_dynamic(
 		std::span<const LocalBounds> item_bounds,
 		Bvh4BuildScratch &scratch,
-		uint32_t max_leaf_items = kDefaultMaxLeafItems) noexcept;
+		uint32_t max_leaf_items = kDefaultMaxLeafItems,
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = static_cast<substrate::JobTier>(0)) noexcept;
 
 	/// Bottom-up O(N) refit preserving topology for dynamic or mutated item bounds.
+	/// When `scheduler != nullptr`, refits cached depth-2/3 disjoint subtrees in parallel with zero atomics.
 	/// `item_bounds.size()` must match `item_count()`.
-	[[nodiscard]] Result<void> refit(std::span<const LocalBounds> item_bounds) noexcept;
+	[[nodiscard]] Result<void> refit(
+		std::span<const LocalBounds> item_bounds,
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = static_cast<substrate::JobTier>(0)) noexcept;
 
 	/// Lazily constructs parent-link and item-to-leaf metadata for O(log N) incremental refits.
 	/// Static meshes never allocate these buffers unless requested.
@@ -107,10 +129,7 @@ public:
 	/// `on_leaf_item` may return `void` or `bool` (returning `false` stops traversal early).
 	template <typename Visitor>
 	void query_aabb(const LocalBounds &box, Visitor &&on_leaf_item) const noexcept {
-		if (m_nodes.empty()) {
-			return;
-		}
-		if (!box.is_valid()) {
+		if (m_nodes.empty() || !box.is_valid()) {
 			return;
 		}
 
@@ -120,7 +139,6 @@ public:
 		const math::SimdVec4 q_max_x = math::SimdVec4::splat(box.max.x());
 		const math::SimdVec4 q_max_y = math::SimdVec4::splat(box.max.y());
 		const math::SimdVec4 q_max_z = math::SimdVec4::splat(box.max.z());
-		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
 		static constexpr uint32_t kLaneBits[4] = {1u, 2u, 4u, 8u};
 		const uint32x4_t lane_bits = vld1q_u32(kLaneBits);
 
@@ -128,6 +146,49 @@ public:
 		uint32_t sp = 0u;
 		stack[sp++] = 0u;
 
+		if (BOIL_LIKELY(box.min.is_finite() && box.max.is_finite())) {
+			// Empty lanes hold [+inf, -inf], so finite queries strictly fail the 6-compare NEON slab.
+			while (sp > 0u) {
+				const Bvh4Node &node = m_nodes[stack[--sp]];
+				const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
+				const math::SimdVec4 bmin_y = math::SimdVec4::load4(node.min_y);
+				const math::SimdVec4 bmin_z = math::SimdVec4::load4(node.min_z);
+				const math::SimdVec4 bmax_x = math::SimdVec4::load4(node.max_x);
+				const math::SimdVec4 bmax_y = math::SimdVec4::load4(node.max_y);
+				const math::SimdVec4 bmax_z = math::SimdVec4::load4(node.max_z);
+
+				const uint32x4_t h_x = vandq_u32(bmin_x.cmp_le(q_max_x).v, bmax_x.cmp_ge(q_min_x).v);
+				const uint32x4_t h_y = vandq_u32(bmin_y.cmp_le(q_max_y).v, bmax_y.cmp_ge(q_min_y).v);
+				const uint32x4_t h_z = vandq_u32(bmin_z.cmp_le(q_max_z).v, bmax_z.cmp_ge(q_min_z).v);
+				const uint32x4_t hit = vandq_u32(vandq_u32(h_x, h_y), h_z);
+
+				uint32_t hit_mask = vaddvq_u32(vandq_u32(hit, lane_bits));
+				while (hit_mask != 0u) {
+					const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hit_mask));
+					hit_mask &= (hit_mask - 1u);
+					const uint32_t child = node.children[lane];
+					const uint32_t count = node.counts[lane];
+					if (count > 0u) {
+						for (uint32_t j = 0u; j < count; ++j) {
+							const uint32_t item_idx = m_item_indices[child + j];
+							if constexpr (std::is_convertible_v<std::invoke_result_t<Visitor &, uint32_t>, bool>) {
+								if (!on_leaf_item(item_idx)) {
+									return;
+								}
+							} else {
+								on_leaf_item(item_idx);
+							}
+						}
+					} else if (sp < kMaxTraversalStack) {
+						stack[sp++] = child;
+					}
+				}
+			}
+			return;
+		}
+
+		// Non-finite query box guard (e.g. +/-inf): mask out empty sentinel lanes explicitly.
+		const math::SimdUVec4 k_invalid = math::SimdUVec4::splat(kInvalidIndex);
 		while (sp > 0u) {
 			const Bvh4Node &node = m_nodes[stack[--sp]];
 			const math::SimdVec4 bmin_x = math::SimdVec4::load4(node.min_x);
@@ -578,6 +639,9 @@ private:
 	core::AlignedBuffer<uint8_t, 16> m_parent_lane;
 	core::AlignedBuffer<uint32_t, 16> m_item_to_node;
 	core::AlignedBuffer<uint8_t, 16> m_item_to_lane;
+	core::AlignedBuffer<RefitSubtree, 16> m_refit_subtrees;
+	core::AlignedBuffer<uint32_t, 16> m_refit_top_nodes;
+	core::AlignedBuffer<float, 16> m_refit_sah_scratch;
 	LocalBounds m_root_bounds = LocalBounds::empty();
 	uint32_t m_item_count = 0u;
 	uint32_t m_max_depth = 0u;

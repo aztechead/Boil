@@ -79,7 +79,11 @@ inline constexpr uint8_t kInvalidLane = 0xFFu;
 		return false;
 	}
 
-	const LocalBounds store_b = new_valid ? new_b : LocalBounds::empty();
+	constexpr float kPosInf = std::numeric_limits<float>::infinity();
+	constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+	const LocalBounds store_b = new_valid
+		? new_b
+		: LocalBounds{math::SimdVec3::splat(kPosInf), math::SimdVec3::splat(kNegInf)};
 	node.min_x[lane] = store_b.min.x();
 	node.min_y[lane] = store_b.min.y();
 	node.min_z[lane] = store_b.min.z();

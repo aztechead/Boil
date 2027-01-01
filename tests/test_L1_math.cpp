@@ -110,6 +110,54 @@ TEST_SUITE("L1_Math") {
 		CHECK(bvh_idx.y() == 102u);
 		CHECK(bvh_idx.z() == 100u);
 		CHECK(dist.x() == doctest::Approx(2.5f));
+
+		// Exhaustive 16-mask verification of movemask(), movemask_cmp(), and branchless sort4_true_ascending().
+		const float pos_inf = std::numeric_limits<float>::infinity();
+		const float sample_d[4] = {5.0f, -2.0f, pos_inf, 5.0f};
+		for (uint32_t m = 0u; m < 16u; ++m) {
+			const uint32_t c0 = (m & 1u) ? 0xFFFF'FFFFu : 0u;
+			const uint32_t c1 = (m & 2u) ? 0xFFFF'FFFFu : 0u;
+			const uint32_t c2 = (m & 4u) ? 0xFFFF'FFFFu : 0u;
+			const uint32_t c3 = (m & 8u) ? 0xFFFF'FFFFu : 0u;
+			const SimdUVec4 cmask(c0, c1, c2, c3);
+			CHECK(cmask.movemask() == m);
+			CHECK(cmask.movemask_cmp() == m);
+			// Non-zero lower bits must not affect movemask() (tests bit 31 only).
+			const SimdUVec4 mixed((c0 & 0x8000'0000u) | 0x123u, (c1 & 0x8000'0000u) | 0x456u,
+				(c2 & 0x8000'0000u) | 0x789u, (c3 & 0x8000'0000u) | 0xABCu);
+			CHECK(mixed.movemask() == m);
+
+			SimdVec4 td(sample_d[0], sample_d[1], sample_d[2], sample_d[3]);
+			SimdUVec4 ti(10u, 11u, 12u, 13u);
+			const SimdUVec4 cond((m & 1u) ? 7u : 0u, (m & 2u) ? 1u : 0u, (m & 4u) ? 9u : 0u, (m & 8u) ? 3u : 0u);
+			const uint32_t got_cnt = sort4_true_ascending(cond, td, ti);
+
+			float ref_d[4];
+			uint32_t ref_i[4];
+			uint32_t write = 0u;
+			for (uint32_t k = 0u; k < 4u; ++k) {
+				if ((m & (1u << k)) != 0u) { ref_d[write] = sample_d[k]; ref_i[write] = 10u + k; ++write; }
+			}
+			uint32_t fw = write;
+			for (uint32_t k = 0u; k < 4u; ++k) {
+				if ((m & (1u << k)) == 0u) { ref_d[fw] = pos_inf; ref_i[fw] = 10u + k; ++fw; }
+			}
+			auto cswap = [&](uint32_t a, uint32_t b) {
+				if (ref_d[b] < ref_d[a]) {
+					std::swap(ref_d[a], ref_d[b]);
+					std::swap(ref_i[a], ref_i[b]);
+				}
+			};
+			cswap(0u, 1u); cswap(2u, 3u); cswap(0u, 2u); cswap(1u, 3u); cswap(1u, 2u);
+			CHECK(got_cnt == write);
+			for (uint32_t k = 0u; k < write; ++k) {
+				CHECK(ti[k] == ref_i[k]);
+				CHECK(td[k] == ref_d[k]);
+			}
+			for (uint32_t k = write; k < 4u; ++k) {
+				CHECK(td[k] == pos_inf);
+			}
+		}
 	}
 
 	TEST_CASE("SimdDVec3AstronomicalPrecision") {
