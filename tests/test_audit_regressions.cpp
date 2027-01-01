@@ -853,6 +853,218 @@ TEST_CASE("JoltOptimizationAuditRegressions") {
 		CHECK(w->get_body_linear_velocity(b1).value().x < -100.0);
 		CHECK(w->get_body_linear_velocity(b2).value().x > -500.0);
 	}
+	{ // 11) H1: HighSpeed thin-wall (0.2m half-thick, e=1.0) zero-escape containment & C1 floor t=0 overlap
+		ScopedWorld w(boil::Vec3d{0.0, -9.81, 0.0});
+		constexpr float kHalf = 50.0f, kThick = 0.2f, kS = 0.5f, kSpeed = 250.0f;
+		const auto wm = make_mat(*w, 1.0f, 1.0f, 1.0f);
+		const auto wsh = w->create_box_shape({kHalf, kThick, kHalf}).value();
+		const auto sph = w->create_sphere_shape(kS).value();
+		const auto box = w->create_box_shape({0.5f * kS, kS, kS}).value();
+		const auto cc = w->create_capsule_shape(kS, 0.25f * kS).value();
+		const auto cb = w->create_box_shape({kS, 0.25f * kS, 0.25f * kS}).value();
+		const boil::CompoundChildDesc kids[2] = {
+			{cc, {0.0f, kS, 0.0f}, boil::Quatf::identity(), {1.0f, 1.0f, 1.0f}},
+			{cb, {kS, 0.0f, 0.0f}, boil::Quatf::identity(), {1.0f, 1.0f, 1.0f}},
+		};
+		const auto cmp = w->create_compound_shape(kids).value();
+		const double q = std::sqrt(0.5);
+		const boil::Quatd rx{q, 0.0, 0.0, q}, rz{0.0, 0.0, q, q};
+		(void)add_body(*w, wsh, {0.0, -kHalf, 0.0}, boil::MotionType::Static, boil::Quatd::identity(), wm);
+		(void)add_body(*w, wsh, {0.0, kHalf, 0.0}, boil::MotionType::Static, boil::Quatd::identity(), wm);
+		(void)add_body(*w, wsh, {0.0, 0.0, -kHalf}, boil::MotionType::Static, rx, wm);
+		(void)add_body(*w, wsh, {0.0, 0.0, kHalf}, boil::MotionType::Static, rx, wm);
+		(void)add_body(*w, wsh, {-kHalf, 0.0, 0.0}, boil::MotionType::Static, rz, wm);
+		(void)add_body(*w, wsh, {kHalf, 0.0, 0.0}, boil::MotionType::Static, rz, wm);
+
+		// 11a) Compound with COM inside -Z thin wall (z=-49.65) and arm poking past -50.0 midplane must NOT flip outward.
+		const auto cmp_wall = add_body(*w, cmp, {-41.8, -10.9, -49.65}, boil::MotionType::Dynamic,
+			boil::Quatd{-0.076, 0.725, -0.424, 0.538}, wm, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(cmp_wall, {-21.3, -71.3, 35.4}, {-37.29, 66.41, -119.71}).ok());
+
+		// 11b) Dense 300-body mixed LinearCast swarm at 250 m/s inside +-50 m thin-wall arena with e=1.0.
+		std::vector<boil::BodyHandle> swarm; swarm.reserve(301u);
+		swarm.push_back(cmp_wall);
+		const boil::ShapeHandle sh[3] = {sph, box, cmp};
+		uint32_t rng_s = 0x12345678u;
+		auto next_f = [&]() noexcept {
+			rng_s ^= rng_s << 13u; rng_s ^= rng_s >> 17u; rng_s ^= rng_s << 5u;
+			return static_cast<float>(rng_s & 0xFFFFFFu) / 16777216.0f;
+		};
+		for (uint32_t i = 0u; i < 300u; ++i) {
+			const float px = -45.0f + 90.0f * next_f(), py = -45.0f + 90.0f * next_f(), pz = -45.0f + 90.0f * next_f();
+			float dx = 2.0f * next_f() - 1.0f, dy = 2.0f * next_f() - 1.0f, dz = 2.0f * next_f() - 1.0f;
+			const float inv = kSpeed / std::max(1.0e-4f, std::sqrt(dx * dx + dy * dy + dz * dz));
+			const auto bh = add_body(*w, sh[i % 3u], {px, py, pz}, boil::MotionType::Dynamic,
+				boil::Quatd::identity(), wm, 1.0f, boil::MotionQuality::LinearCast, 0.0f);
+			REQUIRE(w->set_body_velocity(bh, {dx * inv, dy * inv, dz * inv}, boil::Vec3d::zero()).ok());
+			swarm.push_back(bh);
+		}
+		step_n(*w, 60);
+		uint32_t out50 = 0u;
+		for (boil::BodyHandle bh : swarm) {
+			const auto p = w->get_body_pose(bh).value().position;
+			const double mp = std::max({std::abs(p.cell_x * 4096.0 + p.local_x), std::abs(p.cell_y * 4096.0 + p.local_y), std::abs(p.cell_z * 4096.0 + p.local_z)});
+			if (mp > 50.0) ++out50;
+		}
+		CHECK(out50 == 0u);
+	}
+	{ // 12) H1: Large 64m floor rounded-box t=0 overlap must not tunnel at 574 m/s (C1_Hypervelocity5k regression)
+		ScopedWorld w(boil::Vec3d::zero());
+		const auto bm = make_mat(*w, 0.1f, 0.1f, 0.9f);
+		(void)add_body(*w, w->create_box_shape({32.0f, 1.0f, 32.0f}, 0.0f).value(), {0.0, -31.0, 0.0}, boil::MotionType::Static, boil::Quatd::identity(), bm);
+		const auto bx = add_body(*w, w->create_box_shape({0.3f, 0.3f, 0.3f}, 0.02f).value(), {10.73, -29.7019, 4.03},
+			boil::MotionType::Dynamic, boil::Quatd::identity(), bm, 2.0f, boil::MotionQuality::LinearCast, 0.0f);
+		REQUIRE(w->set_body_velocity(bx, {265.0, -574.1, -74.7}, boil::Vec3d::zero()).ok());
+		REQUIRE(w->step(kDt).ok());
+		CHECK(w->get_body_pose(bx).value().position.local_y > -29.8);
+		CHECK(w->get_body_linear_velocity(bx).value().y > 0.0);
+	}
+}
+
+TEST_CASE("LazyContactEventMaterializationParityAndAutoFlush") {
+	auto bits_f = [](float v) noexcept { uint32_t u = 0u; std::memcpy(&u, &v, sizeof(u)); return u; };
+	auto bits_d = [](double v) noexcept { uint64_t u = 0u; std::memcpy(&u, &v, sizeof(u)); return u; };
+	auto check_events_bit_exact = [&](const std::vector<boil::ContactEventReport> &a, const std::vector<boil::ContactEventReport> &b) {
+		REQUIRE(a.size() == b.size());
+		for (std::size_t i = 0u; i < a.size(); ++i) {
+			const auto &x = a[i]; const auto &y = b[i];
+			CHECK(x.body_a == y.body_a); CHECK(x.body_b == y.body_b);
+			CHECK(x.sub_shape_a.bits == y.sub_shape_a.bits); CHECK(x.sub_shape_b.bits == y.sub_shape_b.bits);
+			CHECK(x.material_a == y.material_a); CHECK(x.material_b == y.material_b);
+			CHECK(x.world_point.cell_x == y.world_point.cell_x);
+			CHECK(x.world_point.cell_y == y.world_point.cell_y);
+			CHECK(x.world_point.cell_z == y.world_point.cell_z);
+			CHECK(bits_d(x.world_point.local_x) == bits_d(y.world_point.local_x));
+			CHECK(bits_d(x.world_point.local_y) == bits_d(y.world_point.local_y));
+			CHECK(bits_d(x.world_point.local_z) == bits_d(y.world_point.local_z));
+			CHECK(bits_f(x.world_normal.x) == bits_f(y.world_normal.x));
+			CHECK(bits_f(x.world_normal.y) == bits_f(y.world_normal.y));
+			CHECK(bits_f(x.world_normal.z) == bits_f(y.world_normal.z));
+			CHECK(bits_f(x.normal_impulse) == bits_f(y.normal_impulse));
+			CHECK(bits_f(x.tangent_impulse) == bits_f(y.tangent_impulse));
+			CHECK(bits_f(x.dissipated_energy_j) == bits_f(y.dissipated_energy_j));
+			CHECK(bits_f(x.penetration_depth) == bits_f(y.penetration_depth));
+			CHECK(bits_f(x.closing_speed) == bits_f(y.closing_speed));
+			CHECK(x.is_sensor == y.is_sensor); CHECK(x.is_new == y.is_new);
+		}
+	};
+	auto drain_all = [](boil::World &w, std::size_t chunk = 16384u) {
+		std::vector<boil::ContactEventReport> all, buf(chunk);
+		while (true) {
+			const uint32_t n = w.drain_contact_events(buf);
+			if (n == 0u) break;
+			all.insert(all.end(), buf.begin(), buf.begin() + n);
+		}
+		return all;
+	};
+	struct SceneBodies {
+		boil::BodyHandle box_hit{};
+		boil::BodyHandle box_last{};
+		boil::BodyHandle sensor{};
+		boil::BodyHandle override_box{};
+	};
+	auto populate = [](boil::World &w, bool force_eager, bool with_local_substeps) -> SceneBodies {
+		SceneBodies out{};
+		const auto mat_a = make_mat(w, 0.55f, 0.45f, 0.0f);
+		const auto mat_b = make_mat(w, 0.25f, 0.20f, 0.8f);
+		const auto floor_sh = w.create_plane_shape({0.0f, 1.0f, 0.0f}, 0.0f).value();
+		const auto box_sh = w.create_box_shape({0.5f, 0.5f, 0.5f}, 0.01f).value();
+		const auto sph_sh = w.create_sphere_shape(0.35f).value();
+		(void)add_body(w, floor_sh, {0.0, 0.0, 0.0}, boil::MotionType::Static, boil::Quatd::identity(), mat_a);
+		// Overlapping sensor + sphere so sensor events precede solid contact events.
+		boil::BodyDesc sd{}; sd.shape = box_sh; sd.motion_type = boil::MotionType::Static; sd.is_sensor = true;
+		sd.position = boil::WorldPos::from_meters(-20.0, 2.0, 0.0); sd.material = mat_b;
+		out.sensor = w.create_body(sd).value();
+		(void)add_body(w, sph_sh, {-20.0, 2.0, 0.0}, boil::MotionType::Dynamic, boil::Quatd::identity(), mat_a, 1.0f);
+		// Single connected island with >128 manifolds to exercise parallel writeback and parallel materialization.
+		for (int i = 0; i < 160; ++i) {
+			const int col = i % 16; const int row = i / 16;
+			const boil::Vec3d p{static_cast<double>(col) * 0.995, 0.49 + static_cast<double>(row) * 0.99, 0.0};
+			const auto mat = (i % 2 == 0) ? mat_a : mat_b;
+			const auto bh = add_body(w, box_sh, p, boil::MotionType::Dynamic, boil::Quatd::identity(), mat, 1.0f);
+			if (i == 0) out.box_hit = bh;
+			if (i == 159) out.box_last = bh;
+			if (i == 3) out.override_box = bh;
+			if (row == 0) (void)w.set_body_velocity(bh, {1.5, -4.0, 0.0}, {0.3, 0.2, -0.1});
+		}
+		if (with_local_substeps) REQUIRE(w.set_body_solver_overrides(out.override_box, 0u, 0u, 2u).ok());
+		if (force_eager) {
+			// Far-away thermal body switches on do_thermal without affecting any scene contacts.
+			const auto far_b = add_body(w, sph_sh, {5000.0, 5000.0, 5000.0}, boil::MotionType::Static, boil::Quatd::identity(), mat_a);
+			boil::ThermalBodyDesc td{}; td.body = far_b; td.temperature_k = 0.0;
+			REQUIRE(w.thermal_set_body(td).ok());
+		}
+		return out;
+	};
+
+	// 1) 1-substep lazy (parallel writeback + parallel materialize) vs eager serial reference + partial drain.
+	ScopedWorld w_lazy, w_eager;
+	(void)populate(*w_lazy, false, false);
+	(void)populate(*w_eager, true, false);
+	REQUIRE(w_lazy->step(kDt, 1u).ok());
+	REQUIRE(w_eager->step(kDt, 1u).ok());
+	const auto ev_eager = drain_all(*w_eager);
+	const auto ev_lazy = drain_all(*w_lazy, 17u);
+	REQUIRE(ev_eager.size() > 128u);
+	CHECK(ev_eager.front().is_sensor);
+	CHECK_FALSE(ev_eager.back().is_sensor);
+	bool any_nonzero_energy = false;
+	for (const auto &e : ev_eager) if (e.dissipated_energy_j > 0.0f) { any_nonzero_energy = true; break; }
+	CHECK(any_nonzero_energy);
+	check_events_bit_exact(ev_lazy, ev_eager);
+
+	// 2) Body destruction & swap-remove between step() and drain_contact_events() auto-flushes exact handles/materials.
+	ScopedWorld w_del, w_del_ref;
+	const SceneBodies bd_del = populate(*w_del, false, false);
+	(void)populate(*w_del_ref, true, false);
+	REQUIRE(w_del->step(kDt, 1u).ok());
+	REQUIRE(w_del_ref->step(kDt, 1u).ok());
+	REQUIRE(w_del->destroy_body(bd_del.box_hit));
+	REQUIRE(w_del->destroy_body(bd_del.sensor));
+	const auto ev_del = drain_all(*w_del);
+	const auto ev_del_ref = drain_all(*w_del_ref);
+	check_events_bit_exact(ev_del, ev_del_ref);
+
+	// 3) Pose & velocity mutation between step() and drain_contact_events() preserves post-solve snapshot.
+	ScopedWorld w_mut, w_mut_ref;
+	const SceneBodies bd_mut = populate(*w_mut, false, false);
+	(void)populate(*w_mut_ref, true, false);
+	REQUIRE(w_mut->step(kDt, 1u).ok());
+	REQUIRE(w_mut_ref->step(kDt, 1u).ok());
+	boil::WorldPose moved_pose{}; moved_pose.position = boil::WorldPos::from_meters(999.0, 999.0, 999.0);
+	REQUIRE(w_mut->set_body_pose(bd_mut.box_hit, moved_pose, true).ok());
+	REQUIRE(w_mut->set_body_velocity(bd_mut.box_last, {100.0, 200.0, 300.0}, {10.0, 20.0, 30.0}, true).ok());
+	check_events_bit_exact(drain_all(*w_mut), drain_all(*w_mut_ref));
+
+	// 4) Multi-substep (substeps=2) parallel materialize vs eager serial reference.
+	ScopedWorld w_sub, w_sub_ref;
+	(void)populate(*w_sub, false, false);
+	(void)populate(*w_sub_ref, true, false);
+	REQUIRE(w_sub->step(kDt, 2u).ok());
+	REQUIRE(w_sub_ref->step(kDt, 2u).ok());
+	const auto ev_sub = drain_all(*w_sub);
+	REQUIRE(ev_sub.size() > 128u);
+	check_events_bit_exact(ev_sub, drain_all(*w_sub_ref));
+
+	// 5) Un-drained events from step 1 are discarded cleanly when step 2 runs.
+	ScopedWorld w_skip, w_skip_ref;
+	(void)populate(*w_skip, false, false);
+	(void)populate(*w_skip_ref, true, false);
+	REQUIRE(w_skip->step(kDt, 1u).ok());
+	REQUIRE(w_skip_ref->step(kDt, 1u).ok());
+	REQUIRE(w_skip->step(kDt, 1u).ok());
+	REQUIRE(w_skip_ref->step(kDt, 1u).ok());
+	check_events_bit_exact(drain_all(*w_skip), drain_all(*w_skip_ref));
+
+	// 6) Island with local_substeps > 1 (eager override) preserves exact events and ordering.
+	ScopedWorld w_ovr, w_ovr_ref;
+	(void)populate(*w_ovr, false, true);
+	(void)populate(*w_ovr_ref, true, true);
+	REQUIRE(w_ovr->step(kDt, 1u).ok());
+	REQUIRE(w_ovr_ref->step(kDt, 1u).ok());
+	const auto ev_ovr = drain_all(*w_ovr);
+	REQUIRE(ev_ovr.size() > 128u);
+	check_events_bit_exact(ev_ovr, drain_all(*w_ovr_ref));
 }
 
 } // TEST_SUITE("AuditRegressions")

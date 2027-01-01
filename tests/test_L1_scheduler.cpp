@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -660,5 +661,231 @@ TEST_SUITE("L1_Scheduler") {
 		inline_sched.set_all_core_burst(true);
 		inline_sched.set_all_core_burst(false);
 		verify_parallel_sum(inline_sched, 256u, 0x8000'0000u, JobTier::All);
+	}
+
+	TEST_CASE("HeteroSchedulingMathAndWaitPrimitives") {
+		using boil::substrate::HeteroSchedulingModel;
+		using boil::substrate::compute_all_core_breakeven_multiplier;
+		using boil::substrate::compute_all_core_min_items;
+		using boil::substrate::compute_e_core_tail_cutoff;
+		using boil::substrate::compute_effective_p_cores;
+		using boil::substrate::compute_hetero_chunk;
+		using boil::substrate::should_use_all_cores_items;
+		using boil::substrate::should_use_all_cores_time;
+
+		// Cross-Apple-Silicon topologies: 2P+4E (iPhone), 4P+6E (Air), 6P+12E (M5 Max), 12P+4E (M4 Max), 24P+8E (Ultra).
+		struct TopoSpec {
+			uint32_t p;
+			uint32_t e;
+			float rho;
+		};
+		const std::array<TopoSpec, 5> specs = {{
+			{2u, 4u, 2.5f},
+			{4u, 6u, 2.0f},
+			{6u, 12u, 1.5f},
+			{12u, 4u, 1.5f},
+			{24u, 8u, 1.5f},
+		}};
+		for (const TopoSpec &s : specs) {
+			const double p_eff = compute_effective_p_cores(s.p, s.e, s.rho);
+			CHECK(p_eff > static_cast<double>(s.p));
+			const uint32_t c_p = compute_hetero_chunk(4'096u, s.p, s.e, s.rho, false, 2.0f, 16u, 16u);
+			const uint32_t c_e = compute_hetero_chunk(4'096u, s.p, s.e, s.rho, true, 2.0f, 16u, 16u);
+			CHECK(c_p >= c_e);
+			CHECK(c_p >= 16u);
+			CHECK(c_e >= 16u);
+			// Tapering: smaller remaining work must not produce a larger chunk.
+			const uint32_t c_p_tail = compute_hetero_chunk(256u, s.p, s.e, s.rho, false, 2.0f, 16u, 16u);
+			CHECK(c_p_tail <= c_p);
+			// Uniform alpha=1 produces chunks >= high-variance alpha=2.
+			const uint32_t c_p_uni = compute_hetero_chunk(4'096u, s.p, s.e, s.rho, false, 1.0f, 16u, 16u);
+			CHECK(c_p_uni >= c_p);
+			// Tail cutoff scales monotonically with P_P and rho.
+			const uint32_t cutoff = compute_e_core_tail_cutoff(s.p, s.rho, 16u, 2.0f);
+			CHECK(cutoff > s.p * 16u);
+			// Break-even multiplier > 1.0 whenever E-cores exist.
+			const double mult = compute_all_core_breakeven_multiplier(s.p, s.e, s.rho);
+			CHECK(mult > 1.0);
+			const uint32_t min_items = compute_all_core_min_items(s.p, s.e, s.rho, 32u);
+			CHECK(should_use_all_cores_items(min_items, 32u, s.p, s.e, s.rho, true, true));
+			CHECK_FALSE(should_use_all_cores_items(min_items - 1u, 32u, s.p, s.e, s.rho, true, true));
+			CHECK_FALSE(should_use_all_cores_items(100'000u, 32u, s.p, s.e, s.rho, false, true));
+			CHECK_FALSE(should_use_all_cores_items(100'000u, 32u, s.p, s.e, s.rho, true, false));
+		}
+
+		// HighSpeed NpCollide (~264 pairs) stays on P-cores on 6P+12E (rho=1.5, min_items=336).
+		CHECK_FALSE(should_use_all_cores_items(264u, 32u, 6u, 12u, 1.5f, true, true));
+		CHECK(should_use_all_cores_items(1'240u, 32u, 6u, 12u, 1.5f, true, true));
+		CHECK(compute_e_core_tail_cutoff(0u, 2.0f, 16u, 2.0f) == 0u);
+		CHECK_FALSE(should_use_all_cores_time(20.0, 20.0, 6u, 12u, 1.5f));
+		CHECK(should_use_all_cores_time(100.0, 20.0, 6u, 12u, 1.5f));
+
+		// EMA tracker ignores sub-5us jitter, tracks real samples smoothly, and clamps [1.0, 4.0].
+		HeteroSchedulingModel model{};
+		CHECK(model.current_rho() == doctest::Approx(1.5f));
+		model.record_paired_samples(1'000.0, 100u, 4'000.0, 100u);
+		CHECK(model.current_rho() == doctest::Approx(1.5f));
+		model.record_paired_samples(100'000.0, 100u, 300'000.0, 100u); // obs_rho = 3.0 -> 0.8*1.5 + 0.2*3.0 = 1.8
+		CHECK(model.current_rho() == doctest::Approx(1.8f));
+		for (int i = 0; i < 64; ++i) {
+			model.record_paired_samples(100'000.0, 100u, 1'000'000.0, 100u);
+		}
+		CHECK(model.current_rho() <= 4.0f);
+		CHECK(model.current_rho() >= 3.9f);
+		for (int i = 0; i < 64; ++i) {
+			model.record_paired_samples(100'000.0, 100u, 50'000.0, 100u);
+		}
+		CHECK(model.current_rho() == doctest::Approx(1.0f));
+
+		// Runtime-gated WFE/WFET wakeup correctness.
+		std::printf(
+			"[L1_Scheduler] FEAT_WFxT=%d cntfrq=%llu Hz\n",
+			boil::substrate::cpu_has_wfxt() ? 1 : 0,
+			static_cast<unsigned long long>(boil::substrate::cpu_cntfrq_hz()));
+		std::atomic<uint32_t> flag32{0u};
+		std::thread t32([&]() {
+			std::this_thread::yield();
+			flag32.store(1u, std::memory_order_release);
+		});
+		while (flag32.load(std::memory_order_acquire) == 0u) {
+			boil::substrate::backoff_wait_u32_equal(flag32, 0u, 8u, 1u);
+		}
+		t32.join();
+		CHECK(flag32.load(std::memory_order_acquire) == 1u);
+
+		std::atomic<uint64_t> flag64{0u};
+		std::thread t64([&]() {
+			std::this_thread::yield();
+			flag64.store(7u, std::memory_order_release);
+		});
+		while (flag64.load(std::memory_order_acquire) == 0u) {
+			boil::substrate::wait_u64_if_equal(flag64, 0u, 1u);
+		}
+		t64.join();
+		CHECK(flag64.load(std::memory_order_acquire) == 7u);
+	}
+
+	TEST_CASE("SimulatedMobile2P4EAndDeterminismAcrossConfigs") {
+		auto run_det_kernel = [](JobScheduler &sched, uint32_t n, JobTier tier) -> uint64_t {
+			std::vector<uint64_t> out(n, 0u);
+			sched.parallel_for(
+				n,
+				0u, // auto-grain triggers Hetero-FAC2 + E-core tail cutoff on JobTier::All
+				[&](uint32_t begin, uint32_t end) noexcept {
+					for (uint32_t i = begin; i < end; ++i) {
+						uint64_t x = static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ull + 1u;
+						for (uint32_t k = 0u; k < 24u; ++k) {
+							x ^= x >> 12u;
+							x ^= x << 25u;
+							x ^= x >> 27u;
+							x *= 0x2545F4914F6CDD1Dull;
+						}
+						out[i] = x;
+					}
+				},
+				tier);
+			uint64_t fnv = 14695981039346656037ull;
+			for (uint64_t v : out) {
+				fnv ^= v;
+				fnv *= 1099511628211ull;
+			}
+			return fnv;
+		};
+
+		// Simulated iOS 2P+4E (1 background P worker + caller = 2P, 4 E workers).
+		JobSchedulerConfig ios_cfg{};
+		ios_cfg.perf_workers = 1u;
+		ios_cfg.eff_workers = 4u;
+		JobScheduler ios_sched(ios_cfg);
+		CHECK(ios_sched.perf_worker_count() == 1u);
+		CHECK(ios_sched.eff_worker_count() == 4u);
+		CHECK_FALSE(ios_sched.should_use_all_cores(4'096u, 32u)); // burst disabled
+		ios_sched.set_all_core_burst(true);
+		CHECK_FALSE(ios_sched.should_use_all_cores(32u, 32u)); // below break-even
+		if (ios_sched.topology().has_discrete_perf_tiers()) {
+			CHECK(ios_sched.should_use_all_cores(4'096u, 32u));
+		} else {
+			CHECK_FALSE(ios_sched.should_use_all_cores(4'096u, 32u));
+		}
+		verify_parallel_sum(ios_sched, 4'096u, 0u, JobTier::All);
+		verify_parallel_sum(ios_sched, 127u, 0u, JobTier::All);
+		CHECK(ios_sched.hetero_ratio() >= 1.0f);
+		CHECK(ios_sched.hetero_ratio() <= 4.0f);
+		ios_sched.set_all_core_burst(false);
+		CHECK_FALSE(ios_sched.should_use_all_cores(4'096u, 32u));
+
+		// Determinism across 1, 2+4, 6, and 6+12 thread counts.
+		JobSchedulerConfig cfg_1{};
+		cfg_1.perf_workers = 0u;
+		cfg_1.eff_workers = 0u;
+		JobScheduler sched_1(cfg_1);
+
+		JobSchedulerConfig cfg_6{};
+		cfg_6.perf_workers = 5u;
+		cfg_6.eff_workers = 0u;
+		JobScheduler sched_6(cfg_6);
+
+		JobSchedulerConfig cfg_6_12{};
+		cfg_6_12.perf_workers = 5u;
+		cfg_6_12.eff_workers = 12u;
+		JobScheduler sched_6_12(cfg_6_12);
+		sched_6_12.set_all_core_burst(true);
+		ios_sched.set_all_core_burst(true);
+
+		constexpr uint32_t kDetCount = 4'096u;
+		const uint64_t h1 = run_det_kernel(sched_1, kDetCount, JobTier::Performance);
+		const uint64_t h_2_4_p = run_det_kernel(ios_sched, kDetCount, JobTier::Performance);
+		const uint64_t h_2_4_a = run_det_kernel(ios_sched, kDetCount, JobTier::All);
+		const uint64_t h_6_p = run_det_kernel(sched_6, kDetCount, JobTier::Performance);
+		const uint64_t h_6_12_p = run_det_kernel(sched_6_12, kDetCount, JobTier::Performance);
+		const uint64_t h_6_12_a = run_det_kernel(sched_6_12, kDetCount, JobTier::All);
+
+		CHECK(h_2_4_p == h1);
+		CHECK(h_2_4_a == h1);
+		CHECK(h_6_p == h1);
+		CHECK(h_6_12_p == h1);
+		CHECK(h_6_12_a == h1);
+		CHECK(sched_6_12.hetero_ratio() >= 1.0f);
+		CHECK(sched_6_12.hetero_ratio() <= 4.0f);
+	}
+
+	TEST_CASE("ThermalGovernorOverrideImmediacyAndCachedRead") {
+		ThermalGovernor gov{};
+		OverrideGuard guard(gov);
+
+		// Rapid override transitions take effect immediately on every accessor.
+		gov.set_override_for_testing(ThermalLevel::Critical, true);
+		CHECK(gov.has_override_for_testing());
+		CHECK(gov.query_thermal_level() == ThermalLevel::Critical);
+		CHECK(gov.is_low_power_mode());
+		CHECK_FALSE(gov.evaluate_budget(PowerMode::Performance, true).allow_all_core_fanout);
+
+		gov.set_override_for_testing(ThermalLevel::Nominal, false);
+		CHECK(gov.query_thermal_level() == ThermalLevel::Nominal);
+		CHECK_FALSE(gov.is_low_power_mode());
+		CHECK(gov.evaluate_budget(PowerMode::Performance, true).allow_all_core_fanout);
+
+		gov.set_override_for_testing(ThermalLevel::Serious, false);
+		CHECK(gov.query_thermal_level() == ThermalLevel::Serious);
+		CHECK_FALSE(gov.evaluate_budget(PowerMode::Performance, true).allow_all_core_fanout);
+
+		gov.clear_override_for_testing();
+		CHECK_FALSE(gov.has_override_for_testing());
+
+		// Repeated live reads hit the atomic byte cache with zero Obj-C overhead.
+		const ThermalLevel expected_level = gov.query_thermal_level();
+		const bool expected_lpm = gov.is_low_power_mode();
+		const uint64_t t0 = mach_absolute_time();
+		for (uint32_t i = 0u; i < 10'000u; ++i) {
+			const AdaptiveBudget b = gov.evaluate_budget(PowerMode::Balanced, true);
+			CHECK(b.thermal_level == expected_level);
+			CHECK(b.low_power_mode == expected_lpm);
+		}
+		const uint64_t elapsed_ns = ticks_to_ns(mach_absolute_time() - t0);
+		std::printf(
+			"[L1_Scheduler] Cached ThermalGovernor 10k evaluate_budget: %llu ns (%.2f ns/call)\n",
+			static_cast<unsigned long long>(elapsed_ns),
+			static_cast<double>(elapsed_ns) / 10'000.0);
+		CHECK(elapsed_ns < 50'000'000ull);
 	}
 }

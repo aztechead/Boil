@@ -67,6 +67,8 @@ using bp_detail::to_padded_local_bounds;
 			const double rmin = rel_c - he;
 			const double rmax = rel_c + he;
 			if (d == 0.0) return 0.0 >= rmin && 0.0 <= rmax;
+			if (rmin > 0.0 && d <= 0.0) return false;
+			if (rmax < 0.0 && d >= 0.0) return false;
 			double t0 = rmin / d, t1 = rmax / d;
 			if (t0 > t1) std::swap(t0, t1);
 			tmin = std::max(tmin, t0);
@@ -375,6 +377,31 @@ void SpaceBroadphase::TreeLayer::query_swept_aabb_cb(
 		}
 	}
 	if (sectors.empty()) return;
+	// Flat static-obstacle fast path: bypass BVH4 traversal for small arenas (e.g. 6 walls, 22 walls+pillars).
+	if (is_static && overflow.empty() && sectors.size() <= 8u) {
+		uint32_t total_static = 0u;
+		for (const Sector &sec : sectors) total_static += static_cast<uint32_t>(sec.entries.size());
+		if (total_static <= 32u) {
+			const bool has_ignore = f.ignore_body.is_valid();
+			for (const Sector &sec : sectors) {
+				if ((sec.layer_bits_or & f.layer_mask) == 0ull) continue;
+				const ItemMeta *metas = sec.metas.data();
+				const ItemEntry *entries = sec.entries.data();
+				for (uint32_t i = 0u, n = static_cast<uint32_t>(sec.metas.size()); i < n; ++i) {
+					const ItemMeta &m = metas[i];
+					if ((f.layer_mask & layer_bit(m.layer)) == 0ull) continue;
+					const ItemEntry &e = entries[i];
+					if (has_ignore && e.handle_index == f.ignore_body.index &&
+					    (f.ignore_body.generation == 0u || e.handle_generation == f.ignore_body.generation)) continue;
+					double ht0 = 0.0, ht1 = 0.0;
+					if (intersect_swept_bounds_f64(start, disp, io_max_t, e.bounds, ht0, ht1, false)) {
+						on_slot(user, m.slot, io_max_t);
+					}
+				}
+			}
+			return;
+		}
+	}
 	const double disp_max = max_abs3(disp);
 	const bool he_ok = max_abs3(start.half_extents) <= kMaxLocalQueryRange;
 	const bool tlas_valid = !tlas_needs_rebuild && !tlas_needs_refit;

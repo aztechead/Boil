@@ -5,6 +5,7 @@
 
 #include <boil/platform.hpp>
 
+#include "L1_substrate/job_scheduler_hetero.hpp"
 #include "L1_substrate/thermal_governor.hpp"
 
 #include <cstddef>
@@ -197,8 +198,23 @@ public:
 	}
 
 	/// Dynamically enables or disables all-core burst mode (150 us spin window and,
-	/// on wide desktop Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
+	/// on discrete P+E Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
 	void set_all_core_burst(bool enabled) noexcept;
+
+	/// Returns true when all-core burst mode is currently active.
+	[[nodiscard]] bool all_core_burst_enabled() const noexcept;
+
+	/// Observed E-to-P per-item execution-time ratio rho = t_E / t_P (EMA, clamped [1.0, 4.0]).
+	[[nodiscard]] float hetero_ratio() const noexcept { return m_hetero.current_rho(); }
+
+	/// Dynamic break-even gate: returns true only when allow_all_core_fanout is active,
+	/// hardware has discrete perf tiers, and item_count clears the topology-scaled threshold.
+	[[nodiscard]] bool should_use_all_cores(
+		uint32_t item_count,
+		uint32_t min_work_per_p_core = 32u) const noexcept;
+
+	/// Returns true when executing on an Efficiency/Perf-tier worker thread.
+	[[nodiscard]] static bool is_current_thread_eff() noexcept;
 
 	/// Waits until all async tasks submitted to the specified tier complete (caller helps drain).
 	void wait_tier(JobTier tier) noexcept;
@@ -226,6 +242,7 @@ private:
 	bool enqueue_async(AsyncTask &&task, JobTier tier) noexcept;
 
 	HardwareTopology m_topology{};
+	HeteroSchedulingModel m_hetero{};
 	TierPool *m_perf_pool = nullptr;
 	TierPool *m_eff_pool = nullptr;
 };

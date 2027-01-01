@@ -5,6 +5,7 @@
 
 #include "L5_domains/rigid/relativistic_contact.hpp"
 #include "L6_world/ccd_stage.hpp"
+#include "L6_world/contact_event_lazy.hpp"
 #include "L6_world/domain_stage.hpp"
 #include "L6_world/frame_integration_stage.hpp"
 #include "L6_world/relative_frame_projector.hpp"
@@ -35,7 +36,6 @@ namespace {
 
 inline constexpr uint32_t kHashSlotThreshold = 16u;
 inline constexpr uint32_t kLargeIslandContactThreshold = 256u;
-inline constexpr std::size_t kMaxContactEventsPerStep = 16384u;
 
 [[nodiscard]] bool can_rel_dyn(uint8_t dof, const math::SimdDVec3 &n) noexcept {
 	const uint8_t lin = dof & matter::kDofTranslationMask;
@@ -44,42 +44,6 @@ inline constexpr std::size_t kMaxContactEventsPerStep = 16384u;
 	const double free_sq = mask_linear_dof(n, lin).length_sq();
 	const double locked_sq = std::max(0.0, n.length_sq() - free_sq);
 	return free_sq > 1.0e-12 && locked_sq <= 1.0e-10;
-}
-
-void record_thermal_contact_pair(
-	WorldCore &core, uint32_t slot_a, uint32_t slot_b, BodyHandle body_a, BodyHandle body_b,
-	double dissipated_j, double dt_sub) noexcept {
-	if (dissipated_j > 0.0) core.thermal_rad.record_frictional_heat_pair(body_a, body_b, dissipated_j, &core.bodies);
-	if (!body_a.is_valid() || !body_b.is_valid() || body_a == body_b) return;
-	if (core.thermal_rad.get_temperature(body_a) <= 0.0 || core.thermal_rad.get_temperature(body_b) <= 0.0) return;
-	const uint64_t key = (static_cast<uint64_t>(std::min(slot_a, slot_b)) << 32u) | static_cast<uint64_t>(std::max(slot_a, slot_b));
-	for (const uint64_t prev : core.scratch_thermal_pairs.span()) if (prev == key) return;
-	(void)core.scratch_thermal_pairs.try_push_back(key);
-	core.thermal_rad.conduct_contact_pair(body_a, body_b, dt_sub, &core.bodies);
-}
-
-void append_solved_contacts(
-	WorldCore &core, std::span<const rigid::SolvedContactRecord> records, double dt_sub, bool do_ablation) noexcept {
-	const bool do_thermal = !core.thermal_rad.is_empty();
-	if (records.empty() || (!do_thermal && !do_ablation && core.contact_events.size() >= kMaxContactEventsPerStep)) return;
-	const auto mats = core.bodies.materials(); const std::size_t body_count = core.bodies.size();
-	for (const rigid::SolvedContactRecord &r : records) {
-		const BodyHandle body_a = (r.slot_a < body_count) ? core.bodies.handle_at_slot(r.slot_a) : BodyHandle::invalid();
-		const BodyHandle body_b = (r.slot_b < body_count) ? core.bodies.handle_at_slot(r.slot_b) : BodyHandle::invalid();
-		if (do_thermal) record_thermal_contact_pair(core, r.slot_a, r.slot_b, body_a, body_b, static_cast<double>(r.dissipated_energy_j), dt_sub);
-		const bool want_ev = (core.contact_events.size() < kMaxContactEventsPerStep), want_abl = do_ablation && (r.closing_speed > 5.0f);
-		if (!want_ev && !want_abl) { if (!do_thermal && !do_ablation) break; continue; }
-		matter::ContactEvent ev{};
-		ev.world_point = r.world_point; ev.world_normal = r.world_normal; ev.body_a = body_a; ev.body_b = body_b;
-		ev.sub_shape_a = r.sub_shape_a; ev.sub_shape_b = r.sub_shape_b;
-		ev.material_a = (r.slot_a < body_count) ? mats[r.slot_a] : kDefaultMaterialId;
-		ev.material_b = (r.slot_b < body_count) ? mats[r.slot_b] : kDefaultMaterialId;
-		ev.normal_impulse = r.normal_impulse; ev.tangent_impulse = r.tangent_impulse;
-		ev.dissipated_energy_j = r.dissipated_energy_j; ev.penetration_depth = r.penetration_depth;
-		ev.closing_speed = r.closing_speed; ev.is_sensor = false; ev.is_new = r.is_new;
-		if (want_ev) (void)core.contact_events.try_push_back(ev);
-		if (want_abl) (void)core.scratch_ablation_events.try_push_back(ev);
-	}
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE uint32_t hash_body_slot(uint32_t s) noexcept {
@@ -130,6 +94,8 @@ void solve_single_island(
 	work.global_constraint_idx.resize(island.constraint_count);
 	work.impacts.clear();
 	work.solved_contacts.clear();
+	work.island_origin = island.origin_pos;
+	work.contacts_from_solver_scratch = false;
 
 	const auto all_body_slots = core.islands.body_slots();
 	const auto all_contact_indices = core.islands.contact_indices();
@@ -170,12 +136,14 @@ void solve_single_island(
 	}
 	build_slot_to_local(work, real_lb_span);
 
-	for (uint32_t k = 0u; k < island.contact_count; ++k) {
+	auto remap_contact = [&](uint32_t k) noexcept {
 		spatial::ContactManifold m = core.scratch_manifolds[all_contact_indices[island.contact_offset + k]];
 		m.slot_a = find_local_body_index(work, real_lb_span, m.slot_a);
 		m.slot_b = find_local_body_index(work, real_lb_span, m.slot_b);
 		work.local_manifolds[k] = m;
-	}
+	};
+	if (island.contact_count >= kLargeIslandContactThreshold && inner_scheduler != nullptr) { inner_scheduler->parallel_for(island.contact_count, 64u, [&](uint32_t b, uint32_t e) noexcept { for (uint32_t k = b; k < e; ++k) remap_contact(k); }, substrate::JobTier::Performance); }
+	else { for (uint32_t k = 0u; k < island.contact_count; ++k) remap_contact(k); }
 	uint32_t virtual_cursor = real_body_count;
 	for (uint32_t k = 0u; k < island.constraint_count; ++k) {
 		const uint32_t meta_idx = all_constraint_indices[island.constraint_offset + k];
@@ -235,13 +203,17 @@ void solve_single_island(
 	const uint32_t vel_iters = std::max(std::max(1u, budget.velocity_solver_iters), max_min_vel);
 	const uint32_t pos_iters = std::max(budget.position_solver_iters, max_min_pos);
 	const bool use_parallel = (inner_scheduler != nullptr);
+	const substrate::JobTier solve_tier = core.step_allow_all_cores ? substrate::JobTier::All : substrate::JobTier::Performance;
+	const substrate::JobTier island_tier =
+		(core.step_allow_all_cores && inner_scheduler != nullptr && inner_scheduler->should_use_all_cores(island.contact_count, 64u))
+			? substrate::JobTier::All : substrate::JobTier::Performance;
 
 	auto run_solver_iters = [&](bool parallel_ok) noexcept {
 		if (lc_span.empty()) {
-			work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold);
+			work.solver.solve_velocity(lb_span, work.compiled_contacts, vel_iters, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier);
 		} else {
 			for (uint32_t iter = 0u; iter < vel_iters; ++iter) {
-				work.solver.solve_velocity(lb_span, work.compiled_contacts, 1u, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold);
+				work.solver.solve_velocity(lb_span, work.compiled_contacts, 1u, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier);
 				rigid::ConstraintSolver::solve_velocity(lb_span, lc_span, 1u);
 			}
 		}
@@ -250,29 +222,34 @@ void solve_single_island(
 				for (uint32_t iter = 0u; iter < pos_iters; ++iter) {
 					rigid::ConstraintSolver::solve_position(lb_span, lc_span, 1u, 0.30f);
 					work.solver.solve_position(lb_span, work.compiled_contacts, 1u, cs_cfg.penetration_slop,
-						cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
+						cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold, solve_tier);
 				}
 			} else {
 				work.solver.solve_position(lb_span, work.compiled_contacts, pos_iters, cs_cfg.penetration_slop,
-					cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold);
+					cs_cfg.position_baumgarte, cs_cfg.max_position_correction, &work.splitter, inner_scheduler, cs_cfg.parallel_threshold, solve_tier);
 				rigid::ConstraintSolver::solve_position(lb_span, lc_span, pos_iters, 0.35f);
 			}
 		}
 	};
 
 	if (local_substeps == 1u) {
-		work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold);
+		work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 		rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_f);
 		work.solver.warm_start(lb_span, work.compiled_contacts);
 		rigid::ConstraintSolver::warm_start(lb_span, lc_span);
 		run_solver_iters(use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold);
-		work.solver.write_back_impulses_and_impacts(lb_span, lm_span, work.compiled_contacts, 10.0f, work.impacts, island.origin_pos, &work.solved_contacts);
+		work.contacts_from_solver_scratch = true;
+		if (core.terrains.empty()) {
+			work.solver.write_back_impulses_only(lm_span, work.compiled_contacts, inner_scheduler, cs_cfg.parallel_threshold, solve_tier);
+		} else {
+			work.solver.write_back_impulses_and_impacts(lb_span, lm_span, work.compiled_contacts, 10.0f, work.impacts, island.origin_pos, nullptr);
+		}
 	} else {
 		const double dt_mini = dt_sub / static_cast<double>(local_substeps);
 		const float dt_mini_f = static_cast<float>(dt_mini);
 		for (uint32_t s = 0u; s < local_substeps; ++s) {
 			for (uint32_t b = 0u; b < real_body_count; ++b) work.pos_deltas[b] = lb_span[b].pos;
-			work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold);
+			work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 			rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_mini_f);
 			if (s == 0u) {
 				work.solver.warm_start(lb_span, work.compiled_contacts);
@@ -386,7 +363,7 @@ void solve_single_island(
 		(void)core.manifold_cache.store_impulses_fast(cache_m);
 	};
 	if (island.contact_count >= kLargeIslandContactThreshold && inner_scheduler != nullptr) {
-		inner_scheduler->parallel_for(island.contact_count, 64u, [&](uint32_t begin, uint32_t end) noexcept { for (uint32_t k = begin; k < end; ++k) store_contact(k); }, substrate::JobTier::Performance);
+		inner_scheduler->parallel_for(island.contact_count, 64u, [&](uint32_t begin, uint32_t end) noexcept { for (uint32_t k = begin; k < end; ++k) store_contact(k); }, island_tier);
 	} else { for (uint32_t k = 0u; k < island.contact_count; ++k) store_contact(k); }
 	for (uint32_t k = 0u; k < island.constraint_count; ++k) {
 		if (rigid::ConstraintEntry *dst = core.constraints.find(core.joint_meta[work.global_constraint_idx[k]].handle)) {
@@ -516,6 +493,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	core.telemetry.begin_step();
 	core.constraints.begin_step_reactions();
 	core.contact_events.clear();
+	clear_deferred_contact_events(core);
 	const double dt_sub = dt / static_cast<double>(substeps);
 	const float dt_sub_f = static_cast<float>(dt_sub);
 	substrate::AdaptiveBudget last_budget{};
@@ -762,11 +740,27 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 			(void)core.frames.advance_frames(dt_sub);
 			sync_frame_attached_bodies(core);
 			finish_free_body_verlet_kicks(core, dt_sub);
+			const uint32_t total_islands = large_count + small_count;
 			core.scratch_impacts.clear();
-			for (uint32_t idx = 0u; idx < large_count + small_count; ++idx) {
-				const auto &work = core.scratch_island_work[idx];
-				core.scratch_impacts.insert(core.scratch_impacts.end(), work.impacts.begin(), work.impacts.end());
-				append_solved_contacts(core, work.solved_contacts.span(), dt_sub, any_auto_ablation);
+			if (!core.terrains.empty()) {
+				for (uint32_t idx = 0u; idx < total_islands; ++idx) {
+					const auto &imp = core.scratch_island_work[idx].impacts;
+					core.scratch_impacts.insert(core.scratch_impacts.end(), imp.begin(), imp.end());
+				}
+			}
+			const bool do_thermal = !core.thermal_rad.is_empty();
+			const bool defer_contacts = (substeps == 1u) && !do_thermal && !any_auto_ablation;
+			bool any_eager_island = false;
+			if (defer_contacts) {
+				for (uint32_t idx = 0u; idx < total_islands; ++idx) {
+					if (!core.scratch_island_work[idx].contacts_from_solver_scratch) { any_eager_island = true; break; }
+				}
+			}
+			if (defer_contacts && !any_eager_island) {
+				core.deferred_contact_events_pending = (total_islands > 0u);
+				core.deferred_island_count = total_islands;
+			} else {
+				materialize_islands_contact_events(core, total_islands, do_thermal, any_auto_ablation, dt_sub);
 			}
 			update_post_solve_island_sleep(core, dt_sub_f);
 		}

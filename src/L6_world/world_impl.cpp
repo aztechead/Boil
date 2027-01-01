@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/contact_event_lazy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -658,6 +659,7 @@ bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
 		if (se.body == handle) return false;
 	}
+	flush_deferred_contact_events(core);
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, dead_slot);
 	swap_remove_if(core.joint_meta, [&](const JointMeta &jm) noexcept {
 		if (jm.body_a != handle && jm.body_b != handle) return false;

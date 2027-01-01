@@ -18,35 +18,6 @@ inline constexpr float kMinEffectiveMass = 1e-8f;
 inline constexpr uint32_t kMinParallelBatch = 32u;
 inline constexpr float kInvCountLut[5] = {0.0f, 1.0f, 0.5f, 1.0f / 3.0f, 0.25f};
 
-// Packed 64-bit dynamic phase barrier word for single-launch persistent worker team:
-//   bits 32..63 : monotonically increasing phase index [0, total_phases]
-//   bit  31     : transitioning flag (1 while sole winner advances phase / runs serial tail)
-//   bits  0..30 : remaining workers currently executing this phase
-inline constexpr uint64_t kTeamTransitionBit = uint64_t{1} << 31u;
-inline constexpr uint64_t kTeamRemainingMask = uint64_t{0x7FFF'FFFFu};
-
-[[nodiscard]] constexpr uint64_t pack_team_state(uint32_t phase, bool transitioning, uint32_t remaining) noexcept {
-	return (static_cast<uint64_t>(phase) << 32u) |
-		(transitioning ? kTeamTransitionBit : 0u) |
-		(static_cast<uint64_t>(remaining) & kTeamRemainingMask);
-}
-
-[[nodiscard]] constexpr uint32_t team_phase(uint64_t word) noexcept {
-	return static_cast<uint32_t>(word >> 32u);
-}
-
-[[nodiscard]] constexpr bool team_transitioning(uint64_t word) noexcept {
-	return (word & kTeamTransitionBit) != 0u;
-}
-
-[[nodiscard]] constexpr uint32_t team_remaining(uint64_t word) noexcept {
-	return static_cast<uint32_t>(word & kTeamRemainingMask);
-}
-
-BOIL_FORCE_INLINE void cpu_yield() noexcept {
-	asm volatile("yield" ::: "memory");
-}
-
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 mask_lin_dof(
 	const math::SimdVec3 &v, uint8_t dof) noexcept
 {
@@ -65,12 +36,7 @@ BOIL_FORCE_INLINE void cpu_yield() noexcept {
 	return b.world_inv_inertia.transform_dir(v);
 }
 
-[[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 load_vec3_packed(const float src[3]) noexcept {
-	return math::SimdVec3(vld1q_f32(src));
-}
-
 inline constexpr float kSupportNormalDot = 0.7f;
-inline constexpr float kRestingVnThreshold = 0.5f;
 inline constexpr float kHeavyMassRatio = 8.0f;
 
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdQuat integrate_small_angle_quat(
@@ -87,7 +53,8 @@ void ContactSolver::dispatch_color_phases(
 	uint32_t iterations,
 	PhaseBatchFn batch_fn,
 	PhaseSerialFn serial_fn,
-	void *ctx) const noexcept
+	void *ctx,
+	substrate::JobTier tier) const noexcept
 {
 	if (iterations == 0u) {
 		return;
@@ -100,8 +67,17 @@ void ContactSolver::dispatch_color_phases(
 		return;
 	}
 
-	const uint32_t worker_count = (scheduler != nullptr) ? scheduler->perf_worker_count() : 0u;
-	if (worker_count == 0u || m_cached_max_batch < kMinParallelBatch) {
+	const substrate::JobTier effective_tier =
+		(tier == substrate::JobTier::All &&
+		 scheduler != nullptr &&
+		 scheduler->should_use_all_cores(m_cached_max_batch, kMinParallelBatch))
+			? substrate::JobTier::All
+			: substrate::JobTier::Performance;
+	const uint32_t worker_count = (scheduler != nullptr) ? scheduler->active_worker_count(effective_tier) : 0u;
+	const uint32_t team_size = (worker_count > 0u && m_cached_max_batch >= kMinParallelBatch)
+		? std::min(1u + worker_count, std::max(1u, m_cached_max_batch / kMinParallelBatch))
+		: 1u;
+	if (worker_count == 0u || team_size <= 1u || m_cached_max_batch < kMinParallelBatch) {
 		for (uint32_t iter = 0u; iter < iterations; ++iter) {
 			for (uint32_t bi = 0u; bi < active_count; ++bi) {
 				batch_fn(ctx, m_cached_batches[bi], 0u, m_cached_batches[bi].count);
@@ -133,298 +109,152 @@ void ContactSolver::dispatch_color_phases(
 		return;
 	}
 
-	const uint32_t team_size = worker_count + 1u;
-	alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint64_t> state{pack_team_state(start_phase, false, 0u)};
-	alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint32_t> cursors[2]{{0u}, {0u}};
+	struct alignas(BOIL_CACHE_LINE_SIZE) AlignedCursor {
+		std::atomic<uint32_t> value{0u};
+	};
+	struct alignas(BOIL_CACHE_LINE_SIZE) PhaseSlotState {
+		std::atomic<uint64_t> value{0u}; // bit 63: closed (LDSETAL/LDCLRAL), bits 0..31: active (LDADDAL)
+	};
+	constexpr uint64_t kSlotClosedBit = uint64_t{1} << 63u;
+	constexpr uint64_t kSlotActiveMask = uint64_t{0xFFFF'FFFFu};
+
+	const bool is_all = (effective_tier == substrate::JobTier::All);
+	const uint32_t p_cores = is_all ? std::min(team_size, 1u + scheduler->perf_worker_count()) : team_size;
+	const uint32_t e_cores = is_all ? (team_size - p_cores) : 0u;
+	const float rho = is_all ? scheduler->hetero_ratio() : 1.0f;
+
+	alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint32_t> phase_word{start_phase << 1u};
+	PhaseSlotState slots[2]{};
+	AlignedCursor cursors[2]{};
+
+	auto run_batch_tapered = [&](std::atomic<uint32_t> &cursor,
+								 const LargeIslandSplitter::BatchRange &batch,
+								 bool is_eff) noexcept {
+		const uint32_t bcount = batch.count;
+		const uint32_t tail_cutoff = (is_all && is_eff)
+			? substrate::compute_e_core_tail_cutoff(p_cores, rho, 16u, 1.0f)
+			: 0u;
+		while (true) {
+			uint32_t cur = cursor.load(std::memory_order_relaxed);
+			while (true) {
+				if (cur >= bcount) {
+					return;
+				}
+				const uint32_t rem = bcount - cur;
+				if (is_all && is_eff && rem <= tail_cutoff) {
+					return;
+				}
+				const uint32_t chunk = is_all
+					? substrate::compute_hetero_chunk(rem, p_cores, e_cores, rho, is_eff, 2.0f, 16u, 16u)
+					: std::min<uint32_t>(rem, std::max<uint32_t>(16u, (rem + team_size * 2u - 1u) / (team_size * 2u)));
+				if (cursor.compare_exchange_weak(
+						cur, cur + chunk, std::memory_order_relaxed, std::memory_order_relaxed))
+				{
+					batch_fn(ctx, batch, cur, cur + chunk);
+					break;
+				}
+			}
+		}
+	};
 
 	scheduler->parallel_for(
 		team_size,
 		1u,
-		[&](uint32_t, uint32_t) noexcept {
-			uint32_t my_phase = 0u;
-			bool have_phase = false;
-			while (true) {
-				if (!have_phase) {
-					uint64_t s = state.load(std::memory_order_acquire);
-					const uint32_t p = team_phase(s);
-					if (p >= total_phases) {
-						return;
+		[&](uint32_t slot_begin, uint32_t slot_end) noexcept {
+			if (slot_end - slot_begin > 1u) {
+				for (uint32_t p = start_phase; p < total_phases; ++p) {
+					const uint32_t bi = p % active_count;
+					batch_fn(ctx, m_cached_batches[bi], 0u, m_cached_batches[bi].count);
+					if (bi + 1u == active_count) {
+						serial_fn(ctx);
 					}
-					if (team_transitioning(s)) {
-						cpu_yield();
-						continue;
-					}
-					const uint64_t joined = pack_team_state(p, false, team_remaining(s) + 1u);
-					if (!state.compare_exchange_weak(
-							s, joined, std::memory_order_acq_rel, std::memory_order_acquire))
-					{
-						continue;
-					}
-					my_phase = p;
-					have_phase = true;
 				}
-
-				const LargeIslandSplitter::BatchRange &batch = m_cached_batches[my_phase % active_count];
-				const uint32_t grain = std::max<uint32_t>(
-					16u, (batch.count + team_size * 4u - 1u) / (team_size * 4u));
-				std::atomic<uint32_t> &cursor = cursors[my_phase & 1u];
-
-				while (true) {
-					const uint32_t start = cursor.fetch_add(grain, std::memory_order_relaxed);
-					if (start >= batch.count) {
-						break;
-					}
-					const uint32_t end = (batch.count - start < grain) ? batch.count : (start + grain);
-					batch_fn(ctx, batch, start, end);
-				}
-
-				bool won_transition = false;
-				uint64_t s = state.load(std::memory_order_acquire);
-				while (true) {
-					const uint32_t rem = team_remaining(s);
-					if (rem == 1u) {
-						const uint64_t closed = pack_team_state(my_phase, true, 0u);
-						if (state.compare_exchange_weak(
-								s, closed, std::memory_order_acq_rel, std::memory_order_acquire))
-						{
-							won_transition = true;
-							break;
-						}
-					} else {
-						const uint64_t dec = pack_team_state(my_phase, false, rem - 1u);
-						if (state.compare_exchange_weak(
-								s, dec, std::memory_order_acq_rel, std::memory_order_acquire))
-						{
-							break;
+				return;
+			}
+			if (slot_begin == 0u) {
+				uint32_t cur_phase = start_phase;
+				while (cur_phase < total_phases) {
+					const uint32_t s_idx = cur_phase & 1u;
+					run_batch_tapered(cursors[s_idx].value, m_cached_batches[cur_phase % active_count], false);
+					// Close slot with wait-free LDSETAL, flag transitioning LSB, then drain LDADDAL departures.
+					slots[s_idx].value.fetch_or(kSlotClosedBit, std::memory_order_seq_cst);
+					phase_word.store((cur_phase << 1u) | 1u, std::memory_order_seq_cst);
+					uint64_t st = slots[s_idx].value.load(std::memory_order_acquire);
+					for (uint32_t spins = 0u; (st & kSlotActiveMask) != 0u; st = slots[s_idx].value.load(std::memory_order_acquire)) {
+						if (spins < 16u) {
+							substrate::cpu_yield();
+							++spins;
+						} else {
+							substrate::wait_u64_if_equal(slots[s_idx].value, st, 1u);
 						}
 					}
-				}
-
-				if (won_transition) {
-					uint32_t next_phase = my_phase;
+					uint32_t next_phase = cur_phase;
 					if ((next_phase % active_count) + 1u == active_count) {
 						serial_fn(ctx);
 					}
 					++next_phase;
 					advance_inline(next_phase);
 					if (next_phase >= total_phases) {
-						state.store(pack_team_state(total_phases, true, 0u), std::memory_order_release);
+						phase_word.store(total_phases << 1u, std::memory_order_release);
 						return;
 					}
-					cursors[next_phase & 1u].store(0u, std::memory_order_relaxed);
-					state.store(pack_team_state(next_phase, false, 1u), std::memory_order_release);
-					my_phase = next_phase;
-					have_phase = true;
+					const uint32_t next_slot = next_phase & 1u;
+					cursors[next_slot].value.store(0u, std::memory_order_relaxed);
+					slots[next_slot].value.fetch_and(~kSlotClosedBit, std::memory_order_release);
+					phase_word.store(next_phase << 1u, std::memory_order_release);
+					cur_phase = next_phase;
+				}
+				return;
+			}
+			const bool is_eff_worker = is_all && substrate::JobScheduler::is_current_thread_eff();
+			while (true) {
+				const uint32_t pw = phase_word.load(std::memory_order_acquire);
+				const uint32_t p = pw >> 1u;
+				if (p >= total_phases) {
+					return;
+				}
+				if ((pw & 1u) != 0u) {
+					substrate::backoff_wait_u32_equal(phase_word, pw, 16u, 1u);
 					continue;
 				}
-
-				have_phase = false;
-				while (team_phase(state.load(std::memory_order_relaxed)) == my_phase) {
-					cpu_yield();
+				const uint32_t s_idx = p & 1u;
+				const uint64_t prev = slots[s_idx].value.fetch_add(1u, std::memory_order_seq_cst);
+				if ((prev & kSlotClosedBit) != 0u || phase_word.load(std::memory_order_seq_cst) != pw) {
+					slots[s_idx].value.fetch_sub(1u, std::memory_order_release);
+					substrate::backoff_wait_u32_equal(phase_word, pw, 16u, 1u);
+					continue;
 				}
+				run_batch_tapered(cursors[s_idx].value, m_cached_batches[p % active_count], is_eff_worker);
+				slots[s_idx].value.fetch_sub(1u, std::memory_order_acq_rel);
+				substrate::backoff_wait_u32_equal(phase_word, pw, 16u, 1u);
 			}
 		},
-		substrate::JobTier::Performance);
-}
-
-void ContactSolver::sort_contacts_bottom_up(
-	std::vector<CompiledContactConstraint> &hot) const noexcept
-{
-	const uint32_t count = static_cast<uint32_t>(hot.size());
-	const uint32_t cold_count = static_cast<uint32_t>(m_cold_contacts.size());
-	if (count <= 1u || cold_count == 0u) {
-		return;
-	}
-	m_sort_order.resize(count);
-	m_sort_heights.resize(count);
-	for (uint32_t i = 0u; i < count; ++i) {
-		m_sort_order[i] = i;
-		const uint32_t ci = hot[i].cold_index;
-		m_sort_heights[i] = (ci < cold_count)
-			? math::SimdVec3::dot(math::SimdVec3::load3(m_cold_contacts[ci].friction_point), m_up)
-			: 0.0f;
-	}
-	std::sort(m_sort_order.begin(), m_sort_order.end(), [&](uint32_t lhs, uint32_t rhs) noexcept {
-		const float hl = m_sort_heights[lhs];
-		const float hr = m_sort_heights[rhs];
-		if (hl != hr) { return hl < hr; }
-		const CompiledContactConstraint &al = hot[lhs];
-		const CompiledContactConstraint &ar = hot[rhs];
-		if (al.local_a != ar.local_a) { return al.local_a < ar.local_a; }
-		if (al.local_b != ar.local_b) { return al.local_b < ar.local_b; }
-		const uint32_t ml = (al.cold_index < cold_count) ? m_cold_contacts[al.cold_index].manifold_index : 0u;
-		const uint32_t mr = (ar.cold_index < cold_count) ? m_cold_contacts[ar.cold_index].manifold_index : 0u;
-		return ml < mr;
-	});
-	m_sort_hot.resize(count);
-	m_sort_cold.resize(count);
-	for (uint32_t k = 0u; k < count; ++k) {
-		const uint32_t src = m_sort_order[k];
-		m_sort_hot[k] = hot[src];
-		const uint32_t ci = hot[src].cold_index;
-		m_sort_cold[k] = (ci < cold_count) ? m_cold_contacts[ci] : CompiledContactCold{};
-		m_sort_hot[k].cold_index = k;
-	}
-	hot.swap(m_sort_hot);
-	m_cold_contacts.swap(m_sort_cold);
+		effective_tier);
 }
 
 void ContactSolver::compute_supported(
 	std::span<const matter::LocalSolverBody> bodies,
 	std::span<const CompiledContactConstraint> compiled) const noexcept
 {
-	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
-	m_supported.assign(body_count, 0u);
-	for (uint32_t b = 0u; b < body_count; ++b) {
-		if (!bodies[b].is_dynamic()) { m_supported[b] = 1u; }
+	if (m_shock_prop.has_valid_supported(bodies, compiled, m_supported.size())) {
+		return;
 	}
-	for (const CompiledContactConstraint &c : compiled) {
-		if (c.local_a >= body_count || c.local_b >= body_count) { continue; }
-		const float n_dot_up = math::SimdVec3::dot(load_vec3_packed(c.normal), m_up);
-		if (std::fabs(n_dot_up) <= kSupportNormalDot) { continue; }
-		const bool flip = (n_dot_up < 0.0f);
-		const uint32_t lower = flip ? c.local_b : c.local_a;
-		const uint32_t upper = flip ? c.local_a : c.local_b;
-		if (m_supported[lower] != 0u) { m_supported[upper] = 1u; }
-	}
+	m_shock_prop.compute_supported(bodies, compiled, m_up, m_supported);
 }
 
 void ContactSolver::undo_shock_propagation(std::span<matter::LocalSolverBody> bodies) const noexcept {
-	if (!m_sp_active || m_sp_bodies_ptr != bodies.data() || m_sp_body_count != bodies.size()) {
-		m_sp_active = false;
-		return;
-	}
-	const std::size_t n = bodies.size();
-	for (std::size_t b = 0u; b < n; ++b) {
-		if (bodies[b].is_dynamic()) {
-			bodies[b].vel -= m_sp_dv[b];
-			bodies[b].omega -= m_sp_dw[b];
-		}
-	}
-	m_sp_active = false;
+	m_shock_prop.undo(bodies);
 }
 
 void ContactSolver::apply_shock_propagation(
 	std::span<matter::LocalSolverBody> bodies,
-	std::span<const CompiledContactConstraint> compiled) const noexcept
+	std::span<const CompiledContactConstraint> compiled,
+	substrate::JobScheduler *scheduler) const noexcept
 {
-	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
-	const uint32_t count = static_cast<uint32_t>(compiled.size());
-	if (!m_has_gravity || body_count == 0u || count == 0u) { return; }
-
-	m_supported.assign(body_count, 0u);
-	m_sp_dv.assign(body_count, math::SimdVec3::zero());
-	m_sp_dw.assign(body_count, math::SimdVec3::zero());
-	m_sp_eligible.assign(count, 0u);
-	m_sp_impulses.assign(static_cast<std::size_t>(count) * 4u, 0.0f);
-	for (uint32_t b = 0u; b < body_count; ++b) {
-		if (!bodies[b].is_dynamic()) { m_supported[b] = 1u; }
+	if (!m_has_gravity) {
+		return;
 	}
-
-	bool any_delta = false;
-	for (uint32_t pass = 0u; pass < 2u; ++pass) {
-		for (uint32_t idx = 0u; idx < count; ++idx) {
-			const CompiledContactConstraint &c = compiled[idx];
-			if (c.point_count == 0u || c.local_a >= body_count || c.local_b >= body_count) { continue; }
-			const math::SimdVec3 n = load_vec3_packed(c.normal);
-			const float n_dot_up = math::SimdVec3::dot(n, m_up);
-			if (std::fabs(n_dot_up) <= kSupportNormalDot) { continue; }
-			const bool flip = (n_dot_up < 0.0f);
-			const uint32_t lower = flip ? c.local_b : c.local_a;
-			const uint32_t upper = flip ? c.local_a : c.local_b;
-			const bool lower_dyn = flip ? (c.b_dynamic != 0u) : (c.a_dynamic != 0u);
-			const bool upper_dyn = flip ? (c.a_dynamic != 0u) : (c.b_dynamic != 0u);
-			if (!upper_dyn || m_supported[lower] == 0u) { continue; }
-			if (pass > 0u && m_sp_eligible[idx] == 0u) { continue; }
-
-			matter::LocalSolverBody &bu = bodies[upper];
-			const matter::LocalSolverBody &bl = bodies[lower];
-			const math::SimdVec3 n_up = flip ? -n : n;
-			const math::SimdVec3 t1 = load_vec3_packed(c.tangent1);
-			const math::SimdVec3 t2 = load_vec3_packed(c.tangent2);
-			const math::SimdVec3 u_up1 = load_vec3_packed(flip ? c.u_a1 : c.u_b1);
-			const math::SimdVec3 u_up2 = load_vec3_packed(flip ? c.u_a2 : c.u_b2);
-			const float *const s1_arr = flip ? c.alpha1 : c.beta1;
-			const float *const s2_arr = flip ? c.alpha2 : c.beta2;
-			const float *const l1_arr = flip ? c.beta1 : c.alpha1;
-			const float *const l2_arr = flip ? c.beta2 : c.alpha2;
-			const float s_sign = flip ? -1.0f : 1.0f;
-
-			float vn_lin = math::SimdVec3::dot(bu.vel - bl.vel, n_up);
-			float w_up_t1 = math::SimdVec3::dot(bu.omega, t1);
-			float w_up_t2 = math::SimdVec3::dot(bu.omega, t2);
-			const float w_lo_t1 = math::SimdVec3::dot(bl.omega, t1);
-			const float w_lo_t2 = math::SimdVec3::dot(bl.omega, t2);
-
-			if (pass == 0u) {
-				const bool heavy_on_light = lower_dyn && (bl.inv_mass > kHeavyMassRatio * bu.inv_mass);
-				float min_vn = 1.0e30f;
-				float max_abs_vn = 0.0f;
-				for (uint32_t i = 0u; i < c.point_count; ++i) {
-					const float vn = vn_lin
-						+ s_sign * ((w_up_t1 * s1_arr[i] + w_up_t2 * s2_arr[i]) - (w_lo_t1 * l1_arr[i] + w_lo_t2 * l2_arr[i]));
-					min_vn = std::min(min_vn, vn);
-					max_abs_vn = std::max(max_abs_vn, std::fabs(vn));
-				}
-				const bool eligible = (!lower_dyn || heavy_on_light)
-					? (min_vn < kRestingVnThreshold) : (max_abs_vn < kRestingVnThreshold);
-				if (!eligible) { continue; }
-				m_sp_eligible[idx] = 1u;
-				m_supported[upper] = 1u;
-				float *const init_sp = m_sp_impulses.data() + static_cast<std::size_t>(idx) * 4u;
-				for (uint32_t i = 0u; i < c.point_count; ++i) { init_sp[i] = c.normal_impulse[i]; }
-			}
-
-			const math::SimdVec3 n_up_m = mask_lin_dof(n_up, bu.dof_mask);
-			const bool u_all_lin = (bu.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask;
-			const float inv_m_up = bu.inv_mass;
-			const float inv_m_up_n = u_all_lin ? inv_m_up : (inv_m_up * n_up_m.length_sq());
-			const float m_u11 = math::SimdVec3::dot(u_up1, t1);
-			const float m_u12 = math::SimdVec3::dot(u_up1, t2);
-			const float m_u22 = math::SimdVec3::dot(u_up2, t2);
-			float *const sp_imp = m_sp_impulses.data() + static_cast<std::size_t>(idx) * 4u;
-			math::SimdVec3 dv_u = math::SimdVec3::zero();
-			math::SimdVec3 dw_u = math::SimdVec3::zero();
-			bool changed = false;
-
-			for (uint32_t sweep = 0u; sweep < 2u; ++sweep) {
-				for (uint32_t i = 0u; i < c.point_count; ++i) {
-					const float s1 = s_sign * s1_arr[i];
-					const float s2 = s_sign * s2_arr[i];
-					const float l1 = s_sign * l1_arr[i];
-					const float l2 = s_sign * l2_arr[i];
-					const float vn = vn_lin + (w_up_t1 * s1 + w_up_t2 * s2) - (w_lo_t1 * l1 + w_lo_t2 * l2);
-					const float k_up = inv_m_up_n + s1 * s1 * m_u11 + 2.0f * s1 * s2 * m_u12 + s2 * s2 * m_u22;
-					const float inv_k_up = (k_up > kMinEffectiveMass) ? (1.0f / k_up) : 0.0f;
-					const float old_sp = sp_imp[i];
-					const float new_sp = std::max(0.0f, old_sp - vn * inv_k_up);
-					const float d_sp = new_sp - old_sp;
-					sp_imp[i] = new_sp;
-					if (d_sp != 0.0f) {
-						changed = true;
-						vn_lin += inv_m_up_n * d_sp;
-						const float sn1 = s1 * d_sp, sn2 = s2 * d_sp;
-						w_up_t1 += m_u11 * sn1 + m_u12 * sn2;
-						w_up_t2 += m_u12 * sn1 + m_u22 * sn2;
-						dv_u += n_up_m * (inv_m_up * d_sp);
-						dw_u += u_up1 * sn1 + u_up2 * sn2;
-					}
-				}
-			}
-			if (changed) {
-				bu.vel += dv_u;
-				bu.omega += dw_u;
-				m_sp_dv[upper] += dv_u;
-				m_sp_dw[upper] += dw_u;
-				any_delta = true;
-			}
-		}
-	}
-	if (any_delta) {
-		m_sp_active = true;
-		m_sp_bodies_ptr = bodies.data();
-		m_sp_body_count = bodies.size();
-	}
+	m_shock_prop.apply(bodies, compiled, m_up, m_supported, scheduler);
 }
 
 void ContactSolver::solve_constraint_position(
@@ -551,7 +381,8 @@ void ContactSolver::solve_position(
 	float max_corr,
 	LargeIslandSplitter *splitter,
 	substrate::JobScheduler *scheduler,
-	uint32_t parallel_threshold) noexcept
+	uint32_t parallel_threshold,
+	substrate::JobTier tier) noexcept
 {
 	const uint32_t count = static_cast<uint32_t>(compiled.size());
 	if (count == 0u || iterations == 0u || max_corr <= 0.0f || baumgarte <= 0.0f) {
@@ -574,12 +405,20 @@ void ContactSolver::solve_position(
 	}
 	ensure_color_split(bodies, compiled, splitter);
 
-	// Permute cold contacts into contiguous color order so position iterations stream linearly.
-	m_ordered_cold.resize(count);
-	const uint32_t *const order = m_cached_order.data();
-	for (uint32_t k = 0u; k < count; ++k) {
-		const uint32_t ci = compiled[order[k]].cold_index;
-		m_ordered_cold[k] = (ci < cold_count) ? m_cold_contacts[ci] : CompiledContactCold{};
+	const bool in_place = m_cached_in_color_order && m_cached_compiled_ptr == compiled.data() &&
+		m_cached_count == count;
+	const CompiledContactCold *cold_ptr = nullptr;
+	if (in_place) {
+		cold_ptr = m_cold_contacts.data();
+	} else {
+		// Fallback for callers that did not use color-first compile(): permute cold contacts once.
+		m_ordered_cold.resize(count);
+		const uint32_t *const order = m_cached_order.data();
+		for (uint32_t k = 0u; k < count; ++k) {
+			const uint32_t ci = compiled[order[k]].cold_index;
+			m_ordered_cold[k] = (ci < cold_count) ? m_cold_contacts[ci] : CompiledContactCold{};
+		}
+		cold_ptr = m_ordered_cold.data();
 	}
 
 	struct PosCtx {
@@ -593,7 +432,7 @@ void ContactSolver::solve_position(
 		float max_corr;
 		bool has_gravity;
 	} ctx{
-		bodies, m_ordered_cold.data(), m_cached_serial,
+		bodies, cold_ptr, m_cached_serial,
 		m_has_gravity ? std::span<const uint8_t>(m_supported) : std::span<const uint8_t>{},
 		m_up, slop, gain, max_corr, m_has_gravity,
 	};
@@ -624,7 +463,47 @@ void ContactSolver::solve_position(
 		}
 	};
 
-	dispatch_color_phases(scheduler, iterations, batch_fn, serial_fn, &ctx);
+	dispatch_color_phases(scheduler, iterations, batch_fn, serial_fn, &ctx, tier);
+}
+
+void ContactSolver::write_back_impulses_only(
+	std::span<spatial::ContactManifold> manifolds,
+	std::span<const CompiledContactConstraint> compiled,
+	substrate::JobScheduler *scheduler,
+	uint32_t parallel_threshold,
+	substrate::JobTier tier) const noexcept
+{
+	const uint32_t manifold_count = static_cast<uint32_t>(manifolds.size());
+	const uint32_t cold_count = static_cast<uint32_t>(m_cold_contacts.size());
+	const uint32_t compiled_count = static_cast<uint32_t>(compiled.size());
+	auto write_range = [&](uint32_t begin, uint32_t end) noexcept {
+		for (uint32_t k = begin; k < end; ++k) {
+			const CompiledContactConstraint &c = compiled[k];
+			if (c.cold_index >= cold_count) continue;
+			const uint32_t mi = m_cold_contacts[c.cold_index].manifold_index;
+			if (mi >= manifold_count) continue;
+			spatial::ContactManifold &m = manifolds[mi];
+			const uint32_t count = std::min(c.point_count, m.point_count);
+			if (count == 0u) continue;
+			const float inv_count = kInvCountLut[count];
+			const float t1_share = c.tangent1_impulse * inv_count;
+			const float t2_share = c.tangent2_impulse * inv_count;
+			for (uint32_t i = 0u; i < count; ++i) {
+				m.points[i].normal_impulse = c.normal_impulse[i];
+				m.points[i].tangent1_impulse = t1_share;
+				m.points[i].tangent2_impulse = t2_share;
+			}
+		}
+	};
+	if (scheduler != nullptr && compiled_count >= parallel_threshold) {
+		const substrate::JobTier eff_tier =
+			(tier == substrate::JobTier::All && scheduler->should_use_all_cores(compiled_count, 64u))
+				? substrate::JobTier::All
+				: substrate::JobTier::Performance;
+		scheduler->parallel_for(compiled_count, 64u, write_range, eff_tier);
+	} else {
+		write_range(0u, compiled_count);
+	}
 }
 
 void ContactSolver::write_back_impulses_and_impacts(

@@ -12,6 +12,8 @@
 #include "L3_matter/exchange_buffers.hpp"
 #include "L3_matter/space_coord.hpp"
 #include "L4_spatial/spatial_types.hpp"
+#include "L5_domains/rigid/contact_shock_prop.hpp"
+#include "L5_domains/rigid/contact_sort_color.hpp"
 #include "L5_domains/rigid/large_island_splitter.hpp"
 
 #include <array>
@@ -160,6 +162,8 @@ public:
 		const ContactSolverConfig &config = ContactSolverConfig{}) const noexcept;
 
 	/// Parallel overload of compile(); dispatches via JobScheduler when manifolds.size() >= parallel_threshold.
+	/// When parallel, builds bottom-up keys via O(N) radix sort, colors via LargeIslandSplitter,
+	/// and compiles directly into final color-batched order (eliminating hot/cold permute & scatter).
 	void compile(
 		std::span<const matter::LocalSolverBody> bodies,
 		std::span<const spatial::ContactManifold> manifolds,
@@ -167,7 +171,8 @@ public:
 		const matter::SpacePos &island_origin,
 		const ContactSolverConfig &config,
 		substrate::JobScheduler *scheduler,
-		uint32_t parallel_threshold = 128u) const noexcept;
+		uint32_t parallel_threshold = 128u,
+		LargeIslandSplitter *splitter = nullptr) const noexcept;
 
 	/// Applies warm-start normal and tangent impulses stored in `compiled` directly to `bodies`.
 	void warm_start(
@@ -182,7 +187,8 @@ public:
 		uint32_t iterations,
 		LargeIslandSplitter *splitter = nullptr,
 		substrate::JobScheduler *scheduler = nullptr,
-		uint32_t parallel_threshold = 128u) noexcept;
+		uint32_t parallel_threshold = 128u,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 
 	/// Resolves penetration overlap directly on body pos/rot without injecting rebound velocity (CNT-16).
 	/// Uses fast linearized small-angle quaternion updates and cached cold contact data.
@@ -204,7 +210,17 @@ public:
 		float max_corr,
 		LargeIslandSplitter *splitter,
 		substrate::JobScheduler *scheduler,
-		uint32_t parallel_threshold = 128u) noexcept;
+		uint32_t parallel_threshold = 128u,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
+
+	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting) without
+	/// computing contact telemetry or impact events. Runs in parallel when compiled.size() >= parallel_threshold.
+	void write_back_impulses_only(
+		std::span<spatial::ContactManifold> manifolds,
+		std::span<const CompiledContactConstraint> compiled,
+		substrate::JobScheduler *scheduler = nullptr,
+		uint32_t parallel_threshold = 128u,
+		substrate::JobTier tier = substrate::JobTier::Performance) const noexcept;
 
 	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting), emits
 	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`, and optionally
@@ -238,14 +254,14 @@ private:
 		bool has_gravity,
 		const math::SimdVec3 &up) noexcept;
 
-	void sort_contacts_bottom_up(std::vector<CompiledContactConstraint> &hot) const noexcept;
 	void compute_supported(
 		std::span<const matter::LocalSolverBody> bodies,
 		std::span<const CompiledContactConstraint> compiled) const noexcept;
 	void undo_shock_propagation(std::span<matter::LocalSolverBody> bodies) const noexcept;
 	void apply_shock_propagation(
 		std::span<matter::LocalSolverBody> bodies,
-		std::span<const CompiledContactConstraint> compiled) const noexcept;
+		std::span<const CompiledContactConstraint> compiled,
+		substrate::JobScheduler *scheduler = nullptr) const noexcept;
 
 	void ensure_color_split(
 		std::span<const matter::LocalSolverBody> bodies,
@@ -260,39 +276,31 @@ private:
 		uint32_t iterations,
 		PhaseBatchFn batch_fn,
 		PhaseSerialFn serial_fn,
-		void *ctx) const noexcept;
+		void *ctx,
+		substrate::JobTier tier = substrate::JobTier::Performance) const noexcept;
 
 	mutable std::vector<CompiledContactCold> m_cold_contacts;
-	mutable std::vector<uint8_t> m_valid_flags;
-	mutable std::vector<uint32_t> m_sort_order;
-	mutable std::vector<float> m_sort_heights;
-	mutable std::vector<CompiledContactConstraint> m_sort_hot;
-	mutable std::vector<CompiledContactCold> m_sort_cold;
+	mutable ContactSortColorScratch m_sort_color;
 	mutable std::vector<uint8_t> m_supported;
-	mutable std::vector<uint8_t> m_sp_eligible;
-	mutable std::vector<float> m_sp_impulses;
-	mutable std::vector<math::SimdVec3> m_sp_dv;
-	mutable std::vector<math::SimdVec3> m_sp_dw;
+	mutable ContactShockProp m_shock_prop;
 	mutable math::SimdVec3 m_up = math::SimdVec3::unit_y();
 	mutable bool m_has_gravity = false;
-	mutable bool m_sp_active = false;
-	mutable const matter::LocalSolverBody *m_sp_bodies_ptr = nullptr;
-	mutable std::size_t m_sp_body_count = 0u;
 
 	std::vector<CompiledContactConstraint> m_ordered_hot;
 	std::vector<CompiledContactCold> m_ordered_cold;
 	std::vector<LargeIslandSplitter::EdgeRef> m_edge_scratch;
-	LargeIslandSplitter m_internal_splitter;
+	mutable LargeIslandSplitter m_internal_splitter;
 
-	// Cached color-batch split from solve_velocity() so solve_position() avoids re-splitting.
-	std::array<LargeIslandSplitter::BatchRange, LargeIslandSplitter::kMaxColorBatches> m_cached_batches{};
-	uint32_t m_cached_active_count = 0u;
-	uint32_t m_cached_max_batch = 0u;
-	LargeIslandSplitter::BatchRange m_cached_serial{};
-	std::vector<uint32_t> m_cached_order;
-	const CompiledContactConstraint *m_cached_compiled_ptr = nullptr;
-	uint32_t m_cached_count = 0u;
+	// Cached color-batch split from compile()/solve_velocity() so solve_velocity/solve_position avoid re-splitting.
+	mutable std::array<LargeIslandSplitter::BatchRange, LargeIslandSplitter::kMaxColorBatches> m_cached_batches{};
+	mutable uint32_t m_cached_active_count = 0u;
+	mutable uint32_t m_cached_max_batch = 0u;
+	mutable LargeIslandSplitter::BatchRange m_cached_serial{};
+	mutable std::vector<uint32_t> m_cached_order;
+	mutable const CompiledContactConstraint *m_cached_compiled_ptr = nullptr;
+	mutable uint32_t m_cached_count = 0u;
 	mutable bool m_cached_split_valid = false;
+	mutable bool m_cached_in_color_order = false;
 };
 
 } // namespace boil::rigid

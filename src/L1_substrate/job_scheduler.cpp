@@ -44,21 +44,17 @@ constexpr uint64_t kInFlightMask = uint64_t{0xFFFF'FFFFu};
 	return static_cast<uint32_t>(word & kInFlightMask);
 }
 
-BOIL_FORCE_INLINE void cpu_yield() noexcept {
-	asm volatile("yield" ::: "memory");
+[[nodiscard]] double mach_ticks_to_ns_scale() noexcept {
+	static const double scale = []() noexcept {
+		mach_timebase_info_data_t info{};
+		mach_timebase_info(&info);
+		return (info.denom > 0u) ? (static_cast<double>(info.numer) / static_cast<double>(info.denom)) : 1.0;
+	}();
+	return scale;
 }
 
 [[nodiscard]] uint64_t us_to_mach_ticks(uint32_t us) noexcept {
-	if (us == 0u) {
-		return 0u;
-	}
-	mach_timebase_info_data_t info{};
-	mach_timebase_info(&info);
-	if (info.numer == 0u) {
-		return 0u;
-	}
-	const uint64_t ns = static_cast<uint64_t>(us) * 1'000ull;
-	return (ns * info.denom) / info.numer;
+	return (us == 0u) ? 0u : static_cast<uint64_t>(static_cast<double>(us) * 1'000.0 / mach_ticks_to_ns_scale());
 }
 
 struct ParallelJob {
@@ -67,6 +63,7 @@ struct ParallelJob {
 	uint32_t count = 0u;
 	uint32_t grain = 1u;
 	std::atomic<uint64_t> *cursor = nullptr;
+	const HeteroJobParams *hetero = nullptr;
 };
 
 [[nodiscard]] constexpr uint32_t compute_auto_grain(uint32_t count, uint32_t participants) noexcept {
@@ -80,8 +77,9 @@ struct WorkerArg {
 	uint32_t worker_index = 0u;
 };
 
-// Track whether the current thread belongs to a Boil worker pool to avoid recursive deadlocks.
+// Track worker nesting depth (avoids recursive deadlocks) and E-tier membership.
 thread_local uint32_t t_worker_depth = 0u;
+thread_local bool t_is_eff_worker = false;
 
 class TaskRingQueue {
 public:
@@ -94,46 +92,28 @@ public:
 	[[nodiscard]] bool init(size_t initial_capacity) noexcept {
 		m_capacity = initial_capacity;
 		m_buffer = static_cast<AsyncTask *>(::operator new(sizeof(AsyncTask) * m_capacity, std::nothrow));
-		if (m_buffer == nullptr) {
-			m_capacity = 0u;
-			return false;
-		}
-		for (size_t i = 0u; i < m_capacity; ++i) {
-			::new (static_cast<void *>(&m_buffer[i])) AsyncTask();
-		}
+		if (m_buffer == nullptr) { m_capacity = 0u; return false; }
+		for (size_t i = 0u; i < m_capacity; ++i) { ::new (static_cast<void *>(&m_buffer[i])) AsyncTask(); }
 		return true;
 	}
 
 	void destroy() noexcept {
-		if (m_buffer == nullptr) {
-			return;
-		}
-		for (size_t i = 0u; i < m_capacity; ++i) {
-			m_buffer[i].~AsyncTask();
-		}
+		if (m_buffer == nullptr) { return; }
+		for (size_t i = 0u; i < m_capacity; ++i) { m_buffer[i].~AsyncTask(); }
 		::operator delete(m_buffer);
 		m_buffer = nullptr;
-		m_capacity = 0u;
-		m_head = 0u;
-		m_size = 0u;
+		m_capacity = m_head = m_size = 0u;
 	}
 
 	[[nodiscard]] bool push(AsyncTask &&task) noexcept {
-		if (m_size == m_capacity) {
-			if (!grow()) {
-				return false;
-			}
-		}
-		const size_t idx = (m_head + m_size) % m_capacity;
-		m_buffer[idx] = std::move(task);
+		if (m_size == m_capacity && !grow()) { return false; }
+		m_buffer[(m_head + m_size) % m_capacity] = std::move(task);
 		++m_size;
 		return true;
 	}
 
 	[[nodiscard]] bool pop(AsyncTask &out_task) noexcept {
-		if (m_size == 0u) {
-			return false;
-		}
+		if (m_size == 0u) { return false; }
 		out_task = std::move(m_buffer[m_head]);
 		m_head = (m_head + 1u) % m_capacity;
 		--m_size;
@@ -144,18 +124,10 @@ private:
 	[[nodiscard]] bool grow() noexcept {
 		const size_t new_cap = (m_capacity == 0u) ? 64u : (m_capacity * 2u);
 		AsyncTask *new_buf = static_cast<AsyncTask *>(::operator new(sizeof(AsyncTask) * new_cap, std::nothrow));
-		if (new_buf == nullptr) {
-			return false;
-		}
-		for (size_t i = 0u; i < new_cap; ++i) {
-			::new (static_cast<void *>(&new_buf[i])) AsyncTask();
-		}
-		for (size_t i = 0u; i < m_size; ++i) {
-			new_buf[i] = std::move(m_buffer[(m_head + i) % m_capacity]);
-		}
-		for (size_t i = 0u; i < m_capacity; ++i) {
-			m_buffer[i].~AsyncTask();
-		}
+		if (new_buf == nullptr) { return false; }
+		for (size_t i = 0u; i < new_cap; ++i) { ::new (static_cast<void *>(&new_buf[i])) AsyncTask(); }
+		for (size_t i = 0u; i < m_size; ++i) { new_buf[i] = std::move(m_buffer[(m_head + i) % m_capacity]); }
+		for (size_t i = 0u; i < m_capacity; ++i) { m_buffer[i].~AsyncTask(); }
 		::operator delete(m_buffer);
 		m_buffer = new_buf;
 		m_capacity = new_cap;
@@ -259,6 +231,7 @@ struct JobScheduler::TierPool {
 		pool->wait_async();
 
 		pool->m_shutdown.store(true, std::memory_order_seq_cst);
+		cpu_sev();
 		pthread_mutex_lock(&pool->m_wait_mutex);
 		pthread_cond_broadcast(&pool->m_cv);
 		pthread_mutex_unlock(&pool->m_wait_mutex);
@@ -298,7 +271,22 @@ struct JobScheduler::TierPool {
 		auto fn = job.fn;
 		void *const ctx = job.ctx;
 		std::atomic<uint64_t> &cursor = (job.cursor != nullptr) ? *job.cursor : m_cursor;
-
+		if (job.hetero != nullptr) {
+			const HeteroJobParams &h = *job.hetero;
+			const bool is_eff = (m_qos == QOS_CLASS_UTILITY) && t_is_eff_worker;
+			const uint64_t t0 = (h.stats != nullptr) ? mach_absolute_time() : 0u;
+			const uint32_t done = run_chunks_hetero(
+				cursor, count, h.p_cores, h.e_cores, h.rho, is_eff, 2.0f, h.min_chunk, h.min_chunk, 2.0f,
+				[&](uint32_t b, uint32_t e) noexcept { fn(ctx, b, e); });
+			if (h.stats != nullptr && done > 0u) {
+				const uint64_t dt = mach_absolute_time() - t0;
+				auto &ticks = is_eff ? h.stats->e_ticks : h.stats->p_ticks;
+				auto &items = is_eff ? h.stats->e_items : h.stats->p_items;
+				ticks.fetch_add(dt, std::memory_order_relaxed);
+				items.fetch_add(done, std::memory_order_relaxed);
+			}
+			return;
+		}
 		while (true) {
 			const uint64_t start = cursor.fetch_add(grain, std::memory_order_relaxed);
 			if (start >= count) {
@@ -343,6 +331,7 @@ struct JobScheduler::TierPool {
 		}
 
 		// Dekker pair with worker sleep check (m_async_queued seq_cst vs m_sleepers seq_cst).
+		cpu_sev();
 		if (m_worker_count > 0u) {
 			wake_all_if_sleeping();
 		}
@@ -371,6 +360,7 @@ struct JobScheduler::TierPool {
 		m_job = job;
 		// Publish barrier open with seq_cst so Dekker check against m_sleepers cannot lose wakeups.
 		m_barrier.store(pack_barrier(epoch, true, 0u), std::memory_order_seq_cst);
+		cpu_sev();
 		wake_all_if_sleeping();
 		return epoch;
 	}
@@ -391,9 +381,15 @@ struct JobScheduler::TierPool {
 	}
 
 	void drain_barrier(uint64_t cur) noexcept {
-		// Wait until every worker that joined this job has exited.
+		// Wait until every worker that joined this job has exited (yield backoff -> WFE/WFET).
+		uint32_t yield_spins = 0u;
 		while (barrier_in_flight(cur) != 0u) {
-			cpu_yield();
+			if (yield_spins < 16u) {
+				cpu_yield();
+				++yield_spins;
+			} else {
+				wait_u64_if_equal(m_barrier, cur, 1u);
+			}
 			cur = m_barrier.load(std::memory_order_acquire);
 		}
 	}
@@ -486,6 +482,7 @@ struct JobScheduler::TierPool {
 		pthread_setname_np(thread_name);
 
 		++t_worker_depth;
+		t_is_eff_worker = (pool->m_qos == QOS_CLASS_UTILITY);
 		uint32_t last_epoch = 0u;
 		uint64_t idle_start = 0u;
 		bool spinning_timed = false;
@@ -501,79 +498,53 @@ struct JobScheduler::TierPool {
 				}
 			}
 		};
-		constexpr uint32_t kSpinPollsPerTimeCheck = 64u;
+		constexpr uint32_t kYieldSpins = 16u;
+		cpu_sevl();
 
 		while (!pool->m_shutdown.load(std::memory_order_acquire)) {
 			sync_qos();
-			if (pool->try_join_and_run_barrier(last_epoch)) {
-				spinning_timed = false;
-				continue;
-			}
+			if (pool->try_join_and_run_barrier(last_epoch)) { spinning_timed = false; continue; }
+			if (pool->pop_and_run_one_async()) { spinning_timed = false; continue; }
 
-			if (pool->pop_and_run_one_async()) {
-				spinning_timed = false;
-				continue;
-			}
-
-			// Adaptive spin using lightweight yield + relaxed polls between timestamp queries.
+			// Short yield backoff transitioning to clock-gated WFE/WFET within spin_limit.
 			bool got_work = false;
-			for (uint32_t spin = 0u; spin < kSpinPollsPerTimeCheck; ++spin) {
+			for (uint32_t spin = 0u; spin < kYieldSpins; ++spin) {
 				cpu_yield();
 				const uint64_t word = pool->m_barrier.load(std::memory_order_relaxed);
-				if (barrier_open(word) && barrier_epoch(word) != last_epoch) {
-					if (pool->try_join_and_run_barrier(last_epoch)) {
-						got_work = true;
-						break;
-					}
-				}
-				if (pool->m_async_queued.load(std::memory_order_relaxed) != 0u) {
-					if (pool->pop_and_run_one_async()) {
-						got_work = true;
-						break;
-					}
-				}
-				if (pool->m_shutdown.load(std::memory_order_relaxed)) {
+				if (barrier_open(word) && barrier_epoch(word) != last_epoch && pool->try_join_and_run_barrier(last_epoch)) {
 					got_work = true;
 					break;
 				}
+				if (pool->m_async_queued.load(std::memory_order_relaxed) != 0u && pool->pop_and_run_one_async()) {
+					got_work = true;
+					break;
+				}
+				if (pool->m_shutdown.load(std::memory_order_relaxed)) { got_work = true; break; }
 			}
-			if (got_work) {
-				spinning_timed = false;
-				continue;
-			}
+			if (got_work) { spinning_timed = false; continue; }
 
 			const uint64_t spin_limit = pool->m_spin_ticks.load(std::memory_order_relaxed);
 			if (spin_limit > 0u) {
 				const uint64_t now = mach_absolute_time();
-				if (!spinning_timed) {
-					idle_start = now;
-					spinning_timed = true;
-					continue;
-				}
-				if ((now - idle_start) < spin_limit) {
-					continue;
-				}
+				if (!spinning_timed) { idle_start = now; spinning_timed = true; }
+				if ((now - idle_start) < spin_limit) { cpu_wait_event_us(1u); continue; }
 			}
 
 			// Dekker sleep protocol: increment sleepers before re-checking both work channels.
 			sync_qos();
 			pthread_mutex_lock(&pool->m_wait_mutex);
 			pool->m_sleepers.fetch_add(1u, std::memory_order_seq_cst);
-
 			const uint64_t word = pool->m_barrier.load(std::memory_order_seq_cst);
 			const bool has_barrier = barrier_open(word) && (barrier_epoch(word) != last_epoch);
 			const bool has_async = pool->m_async_queued.load(std::memory_order_seq_cst) != 0u;
 			const bool stopping = pool->m_shutdown.load(std::memory_order_seq_cst);
-
-			if (!has_barrier && !has_async && !stopping) {
-				pthread_cond_wait(&pool->m_cv, &pool->m_wait_mutex);
-			}
-
+			if (!has_barrier && !has_async && !stopping) { pthread_cond_wait(&pool->m_cv, &pool->m_wait_mutex); }
 			pool->m_sleepers.fetch_sub(1u, std::memory_order_relaxed);
 			pthread_mutex_unlock(&pool->m_wait_mutex);
 			spinning_timed = false;
 		}
 
+		t_is_eff_worker = false;
 		--t_worker_depth;
 		return nullptr;
 	}
@@ -600,9 +571,9 @@ JobScheduler::JobScheduler(const JobSchedulerConfig &config) noexcept
 
 	if (eff_workers > 0u) {
 		// Keep E/Perf-tier workers at QOS_CLASS_UTILITY by default so Balanced/BatterySaver and
-		// mobile/base chips never get permanently promoted. Wide desktop chips promote dynamically
-		// inside worker_entry when set_all_core_burst(true) is active.
-		const bool allow_qos_boost = (m_topology.eff_cores >= 8u && m_topology.perf_cores >= 4u);
+		// mobile/base chips never get permanently promoted. Discrete P+E topologies promote
+		// dynamically inside worker_entry strictly while set_all_core_burst(true) is active.
+		const bool allow_qos_boost = m_topology.has_discrete_perf_tiers();
 		m_eff_pool = TierPool::create(
 			eff_workers,
 			QOS_CLASS_UTILITY,
@@ -679,19 +650,33 @@ void JobScheduler::dispatch_parallel_for(
 			burst_active ? m_perf_pool->m_base_spin_ticks : m_eff_pool->m_base_spin_ticks,
 			std::memory_order_relaxed);
 		alignas(BOIL_CACHE_LINE_SIZE) std::atomic<uint64_t> shared_cursor{0u};
-		const ParallelJob shared_job{fn, ctx, count, effective_grain, &shared_cursor};
+		const bool use_hetero = (grain_size == 0u);
+		HeteroJobStats hetero_stats{};
+		const HeteroJobParams hetero_params{
+			1u + m_perf_pool->m_worker_count,
+			m_eff_pool->m_worker_count,
+			m_hetero.current_rho(),
+			std::min<uint32_t>(16u, std::max<uint32_t>(1u, effective_grain)),
+			use_hetero ? &hetero_stats : nullptr,
+		};
+		const ParallelJob shared_job{
+			fn, ctx, count, effective_grain, &shared_cursor, use_hetero ? &hetero_params : nullptr};
 
 		const uint32_t perf_epoch = m_perf_pool->open_barrier(shared_job);
 		const uint32_t eff_epoch = m_eff_pool->open_barrier(shared_job);
-
-		// Caller participates as worker 0 immediately on the shared cursor.
 		m_perf_pool->run_chunks(shared_job);
-
-		// Close both barriers before draining so late sleepers cannot enter a finished job.
 		const uint64_t perf_cur = m_perf_pool->close_barrier(perf_epoch);
 		const uint64_t eff_cur = m_eff_pool->close_barrier(eff_epoch);
 		m_perf_pool->drain_barrier(perf_cur);
 		m_eff_pool->drain_barrier(eff_cur);
+		if (use_hetero) {
+			const double ns_scale = mach_ticks_to_ns_scale();
+			m_hetero.record_paired_samples(
+				static_cast<double>(hetero_stats.p_ticks.load(std::memory_order_relaxed)) * ns_scale,
+				hetero_stats.p_items.load(std::memory_order_relaxed),
+				static_cast<double>(hetero_stats.e_ticks.load(std::memory_order_relaxed)) * ns_scale,
+				hetero_stats.e_items.load(std::memory_order_relaxed));
+		}
 
 		if (!m_eff_pool->m_burst_active.load(std::memory_order_relaxed)) {
 			m_eff_pool->m_spin_ticks.store(m_eff_pool->m_base_spin_ticks, std::memory_order_relaxed);
@@ -722,6 +707,25 @@ void JobScheduler::set_all_core_burst(bool enabled) noexcept {
 		const uint64_t spin = enabled ? m_perf_pool->m_base_spin_ticks : m_eff_pool->m_base_spin_ticks;
 		m_eff_pool->m_spin_ticks.store(spin, std::memory_order_relaxed);
 	}
+}
+
+bool JobScheduler::all_core_burst_enabled() const noexcept {
+	return (m_eff_pool != nullptr) && m_eff_pool->m_burst_active.load(std::memory_order_relaxed);
+}
+
+bool JobScheduler::should_use_all_cores(uint32_t item_count, uint32_t min_work_per_p_core) const noexcept {
+	const uint32_t p_workers = perf_worker_count();
+	const uint32_t e_workers = eff_worker_count();
+	if (p_workers == 0u || e_workers == 0u) {
+		return false;
+	}
+	return should_use_all_cores_items(
+		item_count, min_work_per_p_core, 1u + p_workers, e_workers,
+		m_hetero.current_rho(), all_core_burst_enabled(), m_topology.has_discrete_perf_tiers());
+}
+
+bool JobScheduler::is_current_thread_eff() noexcept {
+	return t_is_eff_worker;
 }
 
 bool JobScheduler::enqueue_async(AsyncTask &&task, JobTier tier) noexcept {

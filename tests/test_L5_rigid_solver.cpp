@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -360,6 +361,141 @@ TEST_SUITE("L5_RigidSolver") {
 		float max_diff = 0.0f;
 		for (size_t i = 0; i < kDyn; ++i) { max_diff = std::max(max_diff, (s_bodies[i].vel - p_bodies[i].vel).length()); }
 		CHECK(max_diff <= 1e-5f);
+	}
+
+	TEST_CASE("HeightRadixSortAndBalancedU32ColorFirstDeterminism") {
+		using boil::rigid::HeightOrderKey;
+		using boil::rigid::float_to_sortable_u32;
+		using boil::rigid::radix_sort_height_keys;
+
+		// 1. Float key monotonicity including negative values, -0.0f/+0.0f normalization, and non-finite.
+		CHECK(float_to_sortable_u32(-100.0f) < float_to_sortable_u32(-0.001f));
+		CHECK(float_to_sortable_u32(-0.001f) < float_to_sortable_u32(0.0f));
+		CHECK(float_to_sortable_u32(-0.0f) == float_to_sortable_u32(+0.0f));
+		CHECK(float_to_sortable_u32(0.0f) < float_to_sortable_u32(0.001f));
+		CHECK(float_to_sortable_u32(0.001f) < float_to_sortable_u32(1000.0f));
+		CHECK(float_to_sortable_u32(std::numeric_limits<float>::quiet_NaN()) == float_to_sortable_u32(0.0f));
+
+		// 2. Radix sort matches exact deterministic (h_key, local_a, local_b, manifold_idx) order
+		//    for both body_count <= 2048 (fast 5-pass path) and > 2048 (general path).
+		for (uint32_t body_span : {500u, 5000u}) {
+			std::vector<HeightOrderKey> keys, scratch, ref;
+			uint32_t or_b = 0u, and_b = ~0u, or_a = 0u, and_a = ~0u, or_h = 0u, and_h = ~0u;
+			const uint32_t n = 300u;
+			for (uint32_t i = 0u; i < n; ++i) {
+				const float h = (i % 7u == 0u) ? 0.0f : (static_cast<float>((i * 37u) % 91u) - 45.0f) * 0.25f;
+				const uint32_t hk = float_to_sortable_u32((i % 14u == 0u) ? -0.0f : h);
+				const uint32_t la = (i * 53u) % body_span;
+				const uint32_t lb = (i * 97u) % body_span;
+				keys.push_back(HeightOrderKey{hk, la, lb, i});
+				or_b |= lb; and_b &= lb; or_a |= la; and_a &= la; or_h |= hk; and_h &= hk;
+			}
+			ref = keys;
+			std::sort(ref.begin(), ref.end(), [](const HeightOrderKey &l, const HeightOrderKey &r) noexcept {
+				if (l.h_key != r.h_key) { return l.h_key < r.h_key; }
+				if (l.local_a != r.local_a) { return l.local_a < r.local_a; }
+				if (l.local_b != r.local_b) { return l.local_b < r.local_b; }
+				return l.manifold_idx < r.manifold_idx;
+			});
+			radix_sort_height_keys(keys, scratch, or_b ^ and_b, or_a ^ and_a, or_h ^ and_h);
+			REQUIRE(keys.size() == ref.size());
+			for (uint32_t i = 0u; i < n; ++i) {
+				CHECK(keys[i].h_key == ref[i].h_key);
+				CHECK(keys[i].local_a == ref[i].local_a);
+				CHECK(keys[i].local_b == ref[i].local_b);
+				CHECK(keys[i].manifold_idx == ref[i].manifold_idx);
+			}
+		}
+
+		// 3. u32 coloring supports degree > 16 with zero serial overflow and zero conflicts,
+		//    and tucks static-dynamic edges into existing open color holes.
+		{
+			constexpr uint32_t kStarLeaves = 22u;
+			std::vector<LargeIslandSplitter::EdgeRef> edges;
+			std::vector<uint8_t> is_dyn(kStarLeaves + 2u, 1u);
+			is_dyn[kStarLeaves + 1u] = 0u; // static floor
+			for (uint32_t i = 1u; i <= kStarLeaves; ++i) {
+				edges.push_back({0u, i}); // star center 0 has degree 22 (> 16!)
+			}
+			for (uint32_t i = 1u; i <= kStarLeaves; ++i) {
+				edges.push_back({kStarLeaves + 1u, i}); // static floor contacts tuck into holes
+			}
+			LargeIslandSplitter splitter;
+			splitter.split(static_cast<uint32_t>(is_dyn.size()), is_dyn, edges);
+			CHECK(splitter.serial_count() == 0u);
+			CHECK(splitter.color_batch_count() == kStarLeaves);
+			CHECK(splitter.edge_count() == edges.size());
+			std::vector<LocalSolverBody> dyn_bodies(is_dyn.size());
+			for (uint32_t i = 0u; i < is_dyn.size(); ++i) {
+				dyn_bodies[i] = is_dyn[i] ? make_box_body(i, SimdVec3::zero(), 1.0f, SimdVec3::splat(0.5f))
+				                          : make_static_body(i);
+			}
+			CHECK(splitter.verify_no_conflicts(dyn_bodies, edges));
+		}
+
+		// 4. Direct color-first parallel compile + solve_velocity + solve_position matches across runs.
+		{
+			constexpr uint32_t kLayers = 6u, kPerLayer = 6u, kDyn = kLayers * kPerLayer;
+			std::vector<LocalSolverBody> base;
+			base.push_back(make_static_body(999u));
+			for (uint32_t y = 0u; y < kLayers; ++y) {
+				for (uint32_t x = 0u; x < kPerLayer; ++x) {
+					LocalSolverBody b = make_box_body(1u + y * kPerLayer + x,
+						SimdVec3(static_cast<float>(x) * 1.0f, 0.5f + static_cast<float>(y) * 1.0f, 0.0f),
+						1.0f, SimdVec3::splat(0.5f));
+					b.grav_delta_v = SimdVec3(0.0f, -9.81f / 60.0f, 0.0f);
+					b.vel = b.grav_delta_v;
+					base.push_back(b);
+				}
+			}
+			std::vector<ContactManifold> manifolds;
+			for (uint32_t x = 0u; x < kPerLayer; ++x) {
+				const uint32_t b = 1u + x;
+				const SimdVec3 pt(static_cast<float>(x), 0.0f, 0.0f);
+				manifolds.push_back(make_contact(0u, b, pt, pt, SimdVec3::unit_y(), 0.02f, 0.0f, 0.5f, 0.45f));
+			}
+			for (uint32_t y = 0u; y + 1u < kLayers; ++y) {
+				for (uint32_t x = 0u; x < kPerLayer; ++x) {
+					const uint32_t a = 1u + y * kPerLayer + x, b = a + kPerLayer;
+					const SimdVec3 pt(static_cast<float>(x), 1.0f + static_cast<float>(y), 0.0f);
+					manifolds.push_back(make_contact(a, b, pt, pt, SimdVec3::unit_y(), 0.02f, 0.0f, 0.5f, 0.45f));
+				}
+			}
+			for (uint32_t y = 0u; y < kLayers; ++y) {
+				for (uint32_t x = 0u; x + 1u < kPerLayer; ++x) {
+					const uint32_t a = 1u + y * kPerLayer + x, b = a + 1u;
+					const SimdVec3 pt(static_cast<float>(x) + 0.5f, 0.5f + static_cast<float>(y), 0.0f);
+					manifolds.push_back(make_contact(a, b, pt, pt, SimdVec3::unit_x(), 0.01f, 0.0f, 0.4f, 0.35f));
+				}
+			}
+			// Reverse input order so bottom-up radix sort must reorder everything properly.
+			std::reverse(manifolds.begin(), manifolds.end());
+
+			auto run_once = [&](uint32_t workers) {
+				boil::substrate::JobSchedulerConfig cfg{};
+				cfg.perf_workers = workers;
+				cfg.eff_workers = 0u;
+				JobScheduler sched(cfg);
+				LargeIslandSplitter sp;
+				ContactSolver solver;
+				std::vector<LocalSolverBody> bodies = base;
+				std::vector<CompiledContactConstraint> compiled;
+				boil::rigid::ContactSolverConfig ccfg{};
+				ccfg.parallel_threshold = 16u;
+				solver.compile(bodies, manifolds, compiled, boil::matter::SpacePos::origin(), ccfg, &sched, ccfg.parallel_threshold, &sp);
+				solver.solve_velocity(bodies, compiled, 12u, &sp, &sched, ccfg.parallel_threshold);
+				solver.solve_position(bodies, compiled, 3u, ccfg.penetration_slop, ccfg.position_baumgarte,
+					ccfg.max_position_correction, &sp, &sched, ccfg.parallel_threshold);
+				return bodies;
+			};
+
+			const auto ref_b = run_once(1u);
+			const auto par_b = run_once(4u);
+			for (uint32_t i = 0u; i <= kDyn; ++i) {
+				CHECK((ref_b[i].vel - par_b[i].vel).length() == 0.0f);
+				CHECK((ref_b[i].pos - par_b[i].pos).length() == 0.0f);
+			}
+		}
 	}
 
 	TEST_CASE("Metal4MassiveRigidBatch16384AndCpuFallback") {

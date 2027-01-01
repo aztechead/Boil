@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/contact_event_lazy.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -766,6 +767,7 @@ Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in
 	core.user_wrenches_snapshotted = false;
 	(void)core.manifold_cache.import_read_entries(manifolds.span());
 	core.contact_events.clear();
+	clear_deferred_contact_events(core);
 	for (std::size_t s = 0u, n = core.bodies.size(); s < n; ++s) {
 		sync_single_body_bounds(core, static_cast<uint32_t>(s));
 	}

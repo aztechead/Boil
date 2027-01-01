@@ -405,45 +405,99 @@ EpaResult epa_penetration(SupportFn a, SupportFn b, const GjkResult &gjk, float 
 	return out;
 }
 
-ShapeCastResult gjk_cast_shape(SupportFn a, SupportFn b, SimdVec3 sweep_a_rel_b, float tolerance, uint32_t max_iterations) noexcept {
+ShapeCastResult gjk_cast_shape(
+	SupportFn a, SupportFn b, SimdVec3 sweep_a_rel_b, float tolerance, uint32_t max_iterations,
+	double max_t, bool skip_t0_overlap_check, float radius_a, float radius_b, bool *out_unresolved_t0) noexcept {
+	if (out_unresolved_t0 != nullptr) *out_unresolved_t0 = false;
 	ShapeCastResult res;
+	if (max_t < 0.0) return res;
 	const SimdVec3 r = sweep_a_rel_b;
 	const SimdDVec3 rd = SimdDVec3::from_vec3f(r);
-	const double tol_sq = static_cast<double>(tolerance) * static_cast<double>(tolerance);
-	double lambda = 0.0; SimdDVec3 x = SimdDVec3::zero(), n = SimdDVec3::zero();
-	SimplexVertD simplex[4]; uint32_t count = 0u; double bary[4] = {};
+	const double ra = std::max(0.0, static_cast<double>(radius_a));
+	const double rb = std::max(0.0, static_cast<double>(radius_b));
+	const double r_sum = ra + rb;
+	const double tol = std::max(1.0e-7, static_cast<double>(tolerance));
+	const double tol_sq = tol * tol;
+	const double hit_tol = r_sum + tol;
+	const double hit_tol_sq = hit_tol * hit_tol;
+	double lambda = 0.0;
+	SimdDVec3 x = SimdDVec3::zero(), n = SimdDVec3::zero();
+	SimplexVertD simplex[4];
+	uint32_t count = 0u;
+	double bary[4] = {};
 	const SimdVec3 init_dir = r.is_near_zero() ? SimdVec3::unit_x() : -r;
 	const SimdDVec3 init_dir_d = SimdDVec3::from_vec3f(init_dir);
 	SimdDVec3 v = x - SimdDVec3::from_vec3f(a(init_dir) - b(-init_dir));
 	if (v.length_sq() <= tol_sq) v = init_dir_d;
 
-	for (uint32_t iter = 0; iter < max_iterations; ++iter) {
-		const SimdVec3 vf = v.normalized_or(init_dir_d, 1.0e-24).to_vec3f();
+	for (uint32_t iter = 0u; iter < max_iterations; ++iter) {
+		const double v_sq_before = v.length_sq();
+		if (v_sq_before <= 1.0e-24) break;
+		const double v_len = std::sqrt(v_sq_before);
+		const SimdDVec3 v_unit = v / v_len;
+		const SimdVec3 vf = v_unit.to_vec3f();
 		const SimdDVec3 sa = SimdDVec3::from_vec3f(a(vf));
 		const SimdDVec3 sb = SimdDVec3::from_vec3f(b(-vf));
 		const SimdDVec3 w = sa - sb;
-		const double v_dot_xw = SimdDVec3::dot(v, x - w);
-		if (v_dot_xw > 0.0) {
-			const double v_dot_r = SimdDVec3::dot(v, rd);
-			if (v_dot_r <= 0.0) return res;
-			lambda += v_dot_xw / v_dot_r;
-			if (lambda > 1.0) return res;
-			x = -rd * lambda; n = v; count = 0u;
+		const double v_unit_xw = SimdDVec3::dot(v_unit, x - w);
+		const double gap = v_unit_xw - r_sum;
+		bool shifted = false;
+		if (gap > 0.0) {
+			const double v_unit_r = SimdDVec3::dot(v_unit, rd);
+			if (v_unit_r <= 0.0) return res;
+			lambda += gap / v_unit_r;
+			if (lambda > max_t) return res;
+			x = -rd * lambda;
+			n = v_unit;
+			shifted = true;
+		} else if (v_len - v_unit_xw <= std::max(tol, 1.0e-6 * v_len)) {
+			break;
 		}
-		const double v_sq_before = v.length_sq();
-		if (count >= 4u) break;
-		if (v_dot_xw <= 0.0) {
-			bool dup = false;
-			for (uint32_t i = 0; i < count; ++i) if ((simplex[i].y - w).length_sq() <= 1.0e-12) { dup = true; break; }
-			if (dup || (v_sq_before - v_dot_xw) <= std::max(tol_sq, 1.0e-6 * v_sq_before)) break;
+		const double dup_eps = 1.0e-12 * std::max(1.0, w.length_sq());
+		bool dup = false;
+		for (uint32_t i = 0u; i < count; ++i) {
+			if ((simplex[i].y - w).length_sq() <= dup_eps) { dup = true; break; }
+		}
+		if (!shifted) {
+			if (dup || count >= 4u) break;
+		} else if (dup) {
+			// van den Bergen (2004) simplex shift: re-project shifted query x onto retained simplex.
+			v = x - solve_simplex_d(simplex, count, bary, x);
+			if (v.length_sq() <= hit_tol_sq) break;
+			if (count > 1u) {
+				simplex[0] = SimplexVertD{w, sa, sb};
+				count = 1u;
+				bary[0] = 1.0;
+				v = x - w;
+			}
+			continue;
+		} else if (count >= 4u) {
+			count = 0u;
 		}
 		simplex[count++] = SimplexVertD{w, sa, sb};
 		v = x - solve_simplex_d(simplex, count, bary, x);
-		if (count == 4u || v.length_sq() <= tol_sq) break;
+		if (count == 4u || v.length_sq() <= hit_tol_sq) break;
 	}
 	if (lambda <= 0.0 && n.length_sq() <= 1.0e-24) {
+		if (skip_t0_overlap_check || r_sum > 0.0) {
+			if (out_unresolved_t0 != nullptr) *out_unresolved_t0 = true;
+			return res;
+		}
 		const float r_len = r.length();
-		const GjkResult gjk = gjk_closest_points(a, b, r.is_near_zero() ? SimdVec3::unit_x() : r, tolerance, max_iterations);
+		GjkResult gjk;
+		if (count == 4u && v.length_sq() <= tol_sq) {
+			// Reuse the exact FP64 origin-enclosing simplex instead of re-running FP32 GJK,
+			// which can falsely report separation on large faces (e.g. 64 m floors).
+			gjk.intersecting = true;
+			gjk.distance = 0.0f;
+			gjk.simplex_size = 4u;
+			for (uint32_t i = 0u; i < 4u; ++i) {
+				gjk.simplex_a[i] = simplex[i].a.to_vec3f();
+				gjk.simplex_b[i] = simplex[i].b.to_vec3f();
+			}
+		} else {
+			gjk = gjk_closest_points(a, b, r.is_near_zero() ? SimdVec3::unit_x() : r, tolerance, max_iterations);
+		}
 		if (gjk.intersecting) {
 			const EpaResult epa = epa_penetration(a, b, gjk, tolerance, max_iterations);
 			const SimdVec3 cn = epa.valid ? epa.normal.normalized_or(SimdVec3::zero()) : SimdVec3::zero();
@@ -456,13 +510,19 @@ ShapeCastResult gjk_cast_shape(SupportFn a, SupportFn b, SimdVec3 sweep_a_rel_b,
 	}
 	const SimdVec3 hit_n = n.normalized_or(SimdDVec3::zero(), 1.0e-24).to_vec3f();
 	if (hit_n.is_near_zero()) return res;
-	const double lam_clamped = clampd(lambda, 0.0, 1.0);
-	res.hit = true; res.t = static_cast<float>(lam_clamped);
+	const double lam_clamped = clampd(lambda, 0.0, max_t);
+	res.hit = true;
+	res.t = static_cast<float>(lam_clamped);
 	res.normal = hit_n;
 	if (count > 0u) {
 		SimdDVec3 pa = SimdDVec3::zero(), pb = SimdDVec3::zero();
-		for (uint32_t i = 0; i < count; ++i) { pa += simplex[i].a * bary[i]; pb += simplex[i].b * bary[i]; }
-		res.point_a = (pa + rd * lam_clamped).to_vec3f(); res.point_b = pb.to_vec3f();
+		for (uint32_t i = 0u; i < count; ++i) {
+			pa += simplex[i].a * bary[i];
+			pb += simplex[i].b * bary[i];
+		}
+		const SimdDVec3 nd = SimdDVec3::from_vec3f(hit_n);
+		res.point_a = (pa + rd * lam_clamped + nd * ra).to_vec3f();
+		res.point_b = (pb - nd * rb).to_vec3f();
 	}
 	return res;
 }
