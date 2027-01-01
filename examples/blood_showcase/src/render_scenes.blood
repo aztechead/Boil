@@ -21,6 +21,7 @@ pub fn build_scene_tris(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine
         .OrbitalEvaDock => draw_orbital_eva_dock(s, w, h, mut out),
         .UniversalLab => draw_universal_lab(s, w, h, mut out),
         .ContinuumLab => draw_continuum_lab(s, w, h, mut out),
+        .Driftfall2x => draw_driftfall_2x(s, w, h, mut out),
     }
 }
 

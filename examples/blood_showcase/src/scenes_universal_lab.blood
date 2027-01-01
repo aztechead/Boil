@@ -4,12 +4,12 @@ namespace blood_showcase
 // Spatially isolated quadrants so no subsystem perturbs another:
 // - s.world (zero uniform gravity, relativity enabled with c = 100.0 m/s):
 //   * (0, 0, 0)    Relativistic 0.95c elastic scattering (gamma=3.2026, opening angle ~69.21 deg)
-//   * (500, 0, 0)  Dynamic equal-mass binary N-body mutual gravity (mu=64, R=4, vy=+-2.0 m/s)
-//   * (1500, 0, 0) Oblate J2 planet (mu=200, R=2, j2=0.08, eq_r=2.5) + 45 deg inclined satellite
-//   * (2500, 0, 0) Spherical J2=0 reference planet + identical inclined satellite
-//   * (3500, 0, 0) Uniform B=(0,0,2.0 T) sphere (r=40 m): Boris cyclotron & eddy-current brake
-//   * (3552, 0, 0) Torque-free head-to-tail magnetic dipole pair outside B region (exact attraction)
-//   * (5500, 0, 0) Directional star (1e6 W/m^2, +X), planet occluder (r=12), eclipse cooling sat,
+//   * (1e6, 0, 0)     Dynamic equal-mass binary N-body mutual gravity (mu=64, R=4, vy=+-2.0 m/s)
+//   * (2e6, 0, 0)     Oblate J2 planet (mu=200, R=2, j2=0.08, eq_r=2.5) + 45 deg inclined satellite
+//   * (3e6, 0, 0)     Spherical J2=0 reference planet + identical inclined satellite
+//   * (4e6, 0, 0)     Uniform B=(0,0,2.0 T) sphere (r=40 m): Boris cyclotron & eddy-current brake
+//   * (4000052, 0, 0) Torque-free head-to-tail magnetic dipole pair outside B region (exact attraction)
+//   * (5e6, 0, 0)     Directional star (1e6 W/m^2, +X), planet occluder (r=12), eclipse cooling sat,
 //                  illuminated solar sail (y=+22), and isolated conduction pair (y=-25)
 // - s.aux_world (Earth gravity -9.80665, non-relativistic):
 //   * Static floor y=0 with rolling/spin friction comparison lanes (z=0,5,10,15)
@@ -20,29 +20,29 @@ pub const U17_REL_V0: f64 = 95.0
 pub const U17_REL_IMPACT_B: f64 = 0.7071067811865475
 pub const U17_REL_START_X: f64 = -2.5
 
-pub const U17_BIN_CX: f64 = 500.0
+pub const U17_BIN_CX: f64 = 1000000.0
 pub const U17_BIN_R: f64 = 4.0
 pub const U17_BIN_MU: f64 = 64.0
 pub const U17_BIN_MASS: f32 = 1.0e12
 
-pub const U17_J2_CX: f64 = 1500.0
-pub const U17_J2_REF_CX: f64 = 2500.0
+pub const U17_J2_CX: f64 = 2000000.0
+pub const U17_J2_REF_CX: f64 = 3000000.0
 pub const U17_J2_MU: f64 = 200.0
 pub const U17_J2_R0: f64 = 6.0
 pub const U17_J2_COEFF: f64 = 0.08
 pub const U17_J2_EQ_R: f64 = 2.5
 
-pub const U17_EM_CX: f64 = 3500.0
+pub const U17_EM_CX: f64 = 4000000.0
 pub const U17_EM_RADIUS: f64 = 40.0
 pub const U17_EM_BZ: f64 = 2.0
 pub const U17_CYC_R0: f64 = 5.0
 pub const U17_CYC_V0: f64 = 10.0
-pub const U17_DIP_MID_X: f64 = 3552.0
-pub const U17_EDDY_X0: f64 = 3488.0
+pub const U17_DIP_MID_X: f64 = 4000052.0
+pub const U17_EDDY_X0: f64 = 3999988.0
 pub const U17_EDDY_Y0: f64 = -4.0
 pub const U17_EDDY_V0: f64 = 12.0
 
-pub const U17_TH_CX: f64 = 5500.0
+pub const U17_TH_CX: f64 = 5000000.0
 pub const U17_OCC_R: f64 = 12.0
 pub const U17_TH_CA: f64 = 1000.0
 pub const U17_TH_CB: f64 = 2000.0
@@ -244,7 +244,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
     if BoilHandle.is_valid(s.u17_rel_a) { let _ = s.world.body_set_can_sleep(s.u17_rel_a, false) }
     if BoilHandle.is_valid(s.u17_rel_b) { let _ = s.world.body_set_can_sleep(s.u17_rel_b, false) }
 
-    // ---- 2. Quad 2A: Equal-Mass Binary Mutual Gravity @ (500, 0, 0) ----
+    // ---- 2. Quad 2A: Equal-Mass Binary Mutual Gravity @ (1e6, 0, 0) ----
     let bin_v = std.f64.sqrt(U17_BIN_MU / (4.0 * U17_BIN_R))
     s.u17_bin_a = s.world.create_sphere_ex(
         0.6,
@@ -295,7 +295,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
         )
     }
 
-    // ---- 3. Quad 2B: Oblate J2 Planet @ (1500, 0, 0) vs Reference J2=0 @ (2500, 0, 0) ----
+    // ---- 3. Quad 2B: Oblate J2 Planet @ (2e6, 0, 0) vs Reference J2=0 @ (3e6, 0, 0) ----
     let j2_vc = std.f64.sqrt(U17_J2_MU / U17_J2_R0)
     let j2_vy = j2_vc * U17_REL_IMPACT_B
     let j2_vz = j2_vc * U17_REL_IMPACT_B
@@ -344,7 +344,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
     if BoilHandle.is_valid(s.u17_j2_sat) { let _ = s.world.body_set_can_sleep(s.u17_j2_sat, false) }
     if BoilHandle.is_valid(s.u17_j2_ref) { let _ = s.world.body_set_can_sleep(s.u17_j2_ref, false) }
 
-    // ---- 4. Quad 3: Electromagnetism @ (3500, 0, 0) + Torque-Free Dipoles @ (3552, 0, 0) ----
+    // ---- 4. Quad 3: Electromagnetism @ (4e6, 0, 0) + Torque-Free Dipoles @ (4000052, 0, 0) ----
     let _ = s.world.em_add_field_region(
         BoilWorldPos.local(U17_EM_CX, 0.0, 0.0),
         U17_EM_RADIUS,
@@ -434,7 +434,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
         })
     }
 
-    // ---- 5. Quad 4A: Thermal Conduction, Eclipse Umbra Cooling & Solar Sail @ (5500, 0, 0) ----
+    // ---- 5. Quad 4A: Thermal Conduction, Eclipse Umbra Cooling & Solar Sail @ (5e6, 0, 0) ----
     let _ = s.world.thermal_add_star(
         BoilWorldPos.local(U17_TH_CX - 1000.0, 0.0, 0.0),
         3.828e26,
@@ -479,7 +479,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
         let _ = s.world.thermal_add_link(s.u17_th_a, s.u17_th_b, 500.0)
     }
 
-    // Eclipse cooling satellite inside planet umbra at (5525, 0, 0)
+    // Eclipse cooling satellite inside planet umbra at (5000025, 0, 0)
     s.u17_ecl_sat = s.world.create_sphere_ex(
         0.5,
         BoilWorldPos.local(U17_TH_CX + 25.0, 0.0, 0.0),
@@ -496,7 +496,7 @@ pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
         let _ = s.world.thermal_set_body(u17_make_thermal_desc(s.u17_ecl_sat, 100.0, 0.9, 0.9, 0.0, 2.0, 0.0, U17_ECL_T0, 0.0))
     }
 
-    // Illuminated solar sail above planet occluder at (5500, 22, 0)
+    // Illuminated solar sail above planet occluder at (5e6, 22, 0)
     s.u17_sail_body = s.world.create_sphere_ex(
         0.5,
         BoilWorldPos.local(U17_TH_CX, 22.0, 0.0),
@@ -836,7 +836,7 @@ fn draw_u17_trail(mut out: Vec<ui.engine.TriInst>, pts: [OrbitPt], cx: f32, cy: 
 }
 
 fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u17_rel_collided && s.u17_rel_angle_deg < 78.0 && s.u17_rel_e_err < 1.0e-3
+    let ok = s.u17_rel_collided && s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0 && s.u17_rel_e_err < 1.0e-3
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(78u8, 212u8, 255u8, 0.88), lamp)
 
@@ -917,7 +917,7 @@ fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
 }
 
 fn draw_u17_grav_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u17_bary_err < 0.05 && s.u17_roll_vx < s.u17_roll_ctrl_vx && s.u17_spin_wy < s.u17_spin_ctrl_wy
+    let ok = s.u17_bary_err < 1.0e-3 && s.u17_j2_prec_deg > 0.5 && s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3 && s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(168u8, 146u8, 255u8, 0.85), lamp)
 
@@ -968,7 +968,7 @@ fn draw_u17_grav_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut 
 }
 
 fn draw_u17_em_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u17_cyc_v_err < 0.05 && s.u17_dip_dist < 4.0 && s.u17_eddy_vx < U17_EDDY_V0
+    let ok = s.u17_cyc_v_err < 1.0e-3 && s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0 && s.u17_eddy_vx >= 0.0 && s.u17_eddy_vx < 6.0
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(72u8, 232u8, 184u8, 0.85), lamp)
 
@@ -1028,7 +1028,7 @@ fn draw_u17_em_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut ou
 }
 
 fn draw_u17_thermal_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u17_ecl_in_shadow && s.u17_ecl_temp < U17_ECL_T0 && s.u17_sail_vx > 0.05 && s.u17_th_cons_err < 1.0e-4
+    let ok = s.u17_ecl_in_shadow && s.u17_ecl_temp < U17_ECL_T0 && s.u17_sail_vx > 0.05 && s.u17_th_cons_err < 1.0e-3 && s.u17_skid_temp > 300.3
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(255u8, 168u8, 78u8, 0.88), lamp)
 
@@ -1088,7 +1088,7 @@ fn draw_u17_thermal_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, m
     tri_rect_outline(mut out, x0 + 32.0 + blk_w, b_top, x0 + 32.0 + blk_w * 2.0, b_top + blk_h, 1.2, ui.Color.srgb(240u8, 246u8, 255u8, 0.7))
     let eq_qual = 1.0 - std.f32.min(1.0, (s.u17_th_cons_err * 10000.0).to_f32())
     u17_bar(mut out, x0 + 14.0, y1 - 19.0, mid_x - x0 - 28.0, 9.0, eq_qual,
-        if s.u17_th_cons_err < 1.0e-4 { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 188u8, 62u8, 0.95) })
+        if s.u17_th_cons_err < 1.0e-3 { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 188u8, 62u8, 0.95) })
 
     // Lower-right: Frictional skid heating slab rendered from live body position & temperature
     let sx0 = mid_x + 14.0

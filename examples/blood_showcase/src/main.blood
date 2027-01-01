@@ -93,6 +93,7 @@ fn register_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 47u32 }, nom, Msg.SelectScene { kind: .OrbitalEvaDock }) // /
     v.key(.Char { ch: 59u32 }, nom, Msg.SelectScene { kind: .UniversalLab })   // ;
     v.key(.Char { ch: 39u32 }, nom, Msg.SelectScene { kind: .ContinuumLab })   // '
+    v.key(.Char { ch: 92u32 }, nom, Msg.SelectScene { kind: .Driftfall2x })    // \
 }
 
 fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
@@ -144,14 +145,14 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             } else {
                 "METAL 4 IDLE"
             }
-            let run_tag = if !s.running { "PAUSED" } else if s.scene == .DiversStress { "LIVE 120Hz" } else { "LIVE 60Hz" }
+            let run_tag = if !s.running { "PAUSED" } else if s.scene == .DiversStress || s.scene == .Driftfall2x { "LIVE 120Hz" } else { "LIVE 60Hz" }
             v.text("badge", "${run_tag}  |  ${gpu_tag}  |  ABI v${s.abi_version}", mono_st)
         }
 
-        // Main Body: Scrollable Sidebar (18 scenes in 2-col compact grid + controls + live readout) + Uncapped TriInst Viewport
+        // Main Body: Scrollable Sidebar (19 scenes: 9x2 grid + highlighted Driftfall 2x button + controls + live readout) + Uncapped TriInst Viewport
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.scroll("sidebar_scroll", ui.Box { style: panel_st, w: .Fixed { pt: 276.0 }, h: .Fill, gap: 5.0 }) { mut v =>
-                v.text("lbl_sc", "SCENES (18 MODES)", sub_st)
+                v.text("lbl_sc", "SCENES (19 MODES)", sub_st)
                 let row_i: u32 = 0u32
                 while row_i < 9u32 {
                     let i0 = row_i * 2u32
@@ -164,6 +165,10 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                     }
                     row_i = row_i + 1u32
                 }
+                let df_active = s.scene == .Driftfall2x
+                let df_bg = if df_active { ui.Color.srgb(28u8, 108u8, 148u8, 1.0) } else { ui.Color.srgb(38u8, 48u8, 24u8, 1.0) }
+                let df_bd = if df_active { c_accent() } else { ui.Color.srgb(255u8, 198u8, 86u8, 1.0) }
+                ctrl_btn(mut v, "sc_18", SceneKind.short_label(.Driftfall2x), df_bg, df_bd, Msg.SelectScene { kind: .Driftfall2x })
 
                 v.text("lbl_act", "CONTROLS", sub_st)
                 ctrl_btn(mut v, "btn_act", SceneKind.action_label(s.scene), c_action_bg(), ui.Color.srgb(255u8, 152u8, 96u8, 1.0), Msg.SceneAction)
@@ -367,6 +372,16 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro5", "Auto ejecta: ${s.u18_ejecta_cnt}", mono_st)
                         v.text("ro6", "Moon cloth min r: ${fmt_fixed(s.u18_planet_cloth_min_r, 2)} m", mono_st)
                     }
+                    .Driftfall2x => {
+                        v.text("ro1", "Budget: ${fmt_fixed(s.df2x_avg_ms, 2)} / ${fmt_fixed(s.df2x_p95_ms, 2)} ms (4.0)", mono_st)
+                        v.text("ro2", "Q1: ${df2x_phase_name(s.df2x_q1_phase)} dP=${fmt_fixed(s.df2x_q1_split_p_err, 4)}", mono_st)
+                        v.text("ro3", "Q2: 12W ack=${fmt_fixed(s.df2x_q2_ack_diff.to_f64(), 3)} rut=${fmt_fixed(s.df2x_q2_rut_depth.to_f64(), 2)}m", mono_st)
+                        v.text("ro4", "Q3: L/D=${fmt_fixed(s.df2x_q3_ld, 1)} alt=${fmt_fixed(s.df2x_q3_plane_y, 1)}m", mono_st)
+                        v.text("ro5", "Q4: ${s.df2x_q4_crafts.len()}+${s.df2x_q4_divers.len()} cr=${s.df2x_q4_craters} ej=${s.df2x_q4_ejecta_cnt}", mono_st)
+                        v.text("ro6", "Bodies: ${s.df2x_total_bodies} (${s.df2x_active_bodies} act / ${s.df2x_sleeping_bodies} slp)", mono_st)
+                        v.text("ro7", "Splash Q1/Q4: ${s.df2x_q1_splashed}/${s.df2x_q4_splashes} eta=${fmt_fixed(s.df2x_q4_water_peak_eta.to_f64(), 2)}m", mono_st)
+                        v.text("ro8", "[Space] Salvo+Relaunch | [R] Reset", sub_st)
+                    }
                 }
             }
 
@@ -407,6 +422,11 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                 let right_c = "step:${fmt_fixed(t.step_time_us, 1)}us soft:${fmt_fixed(t.soft_us, 1)} act:${t.active_bodies} f:${s.frame}"
                 v.text("tel_l", left_c, mono_st)
                 v.text("tel_r", right_c, mono_st)
+            } else if s.scene == .Driftfall2x {
+                let left_df = "Q1:${df2x_phase_name(s.df2x_q1_phase)}(ch=${s.df2x_q1_chutes.len()}) | Q2:12W+2EVA(20v) | Q3:L/D=${fmt_fixed(s.df2x_q3_ld, 1)} | Q4:${s.df2x_q4_crafts.len()}art+${s.df2x_q4_divers.len()}ccd cr=${s.df2x_q4_craters} ej=${s.df2x_q4_ejecta_cnt}"
+                let right_df = "120Hz | avg:${fmt_fixed(s.df2x_avg_ms, 2)}ms p95:${fmt_fixed(s.df2x_p95_ms, 2)}ms / 4.00ms | b:${s.df2x_total_bodies} act:${s.df2x_active_bodies}"
+                v.text("tel_l", left_df, mono_st)
+                v.text("tel_r", right_df, mono_st)
             } else {
                 let left_t = "step:${fmt_fixed(t.step_time_us, 1)}us  bp:${fmt_fixed(t.broadphase_us, 1)}  np:${fmt_fixed(t.narrowphase_us, 1)}  slv:${fmt_fixed(t.solver_us, 1)}  soft:${fmt_fixed(t.soft_us, 1)}  fl:${fmt_fixed(t.fluid_us, 1)}  ter:${fmt_fixed(t.terrain_us, 1)}"
                 v.text("tel_l", left_t, mono_st)
@@ -434,7 +454,7 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
         .SetWindSpeed { speed } => {
             s.wind_speed = speed
             if s.scene == .AeroGlider { let _ = s.world.set_wind(vec3f(-speed, 0.0, 0.0)) }
-            if s.scene == .SoftHair && s.wind_enabled { let _ = s.world.set_wind(vec3f(speed, 0.0, speed)) }
+            if s.scene == .SoftHair && s.wind_enabled { let w = speed * 0.70710678; let _ = s.world.set_wind(vec3f(w, 0.0, w)) }
         }
         .SetStressTarget { count } => { s.stress_target = count; if s.scene == .StressBench { s.load_scene(.StressBench) } }
         .ToggleLeft => {
@@ -485,7 +505,7 @@ pub fn main() -> u8 {
         while r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (18 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (19 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },

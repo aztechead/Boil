@@ -1,0 +1,1947 @@
+namespace blood_showcase
+
+// Scene 19: Driftfall 2x — Representative World, Hybrid Craft & 4.0 ms Budget @ 120 Hz
+// All 4 quadrants simulate simultaneously inside ONE live Boil world at 120 Hz
+// (two 1/120 s ticks per 60 Hz display frame), measuring real Boil step latency
+// against Driftfall's 4.0 ms CPU physics budget. ZERO scripted fakes!
+//
+// - Quad 1 (TL, x ~ -300): 2x Flagship welded compound rocket/lander with launch clamp,
+//   propellant burn (eject_mass + live mass/COM shift), fairing detachment, atomic
+//   body_split_conserving stage separation, 6x XPBD soft parachutes + splashdown WaterSolver.
+// - Quad 2 (TR, x ~ 0): 2x Nomad 12-wheel Ackermann compound rover over deformable regolith
+//   with hardened concrete pad, wheel ruts, 2x 164 kg CharacterVirtual EVA astronauts,
+//   and 2x 20-vertex soft-body catenary tethers.
+// - Quad 3 (BL, z ~ 220): 2x Skylark welded compound spaceplane with coupled wing + tailplane
+//   aero surfaces (zero artificial damping) in a 2-layer hydrostatic lapse atmosphere.
+// - Quad 4 (BR, x ~ +300): 2x multi-craft fleet (16 articulated hinged craft + 16 LinearCast
+//   hypervelocity divers at 150-350 m/s) over auto-ablating coastal headland + WaterSolver ocean.
+
+pub const DF2X_DT: f64 = 1.0 / 120.0
+pub const DF2X_BUDGET_MS: f64 = 4.0
+
+// Quad 1 — Flagship Rocket / Lander + 6x Parachutes + Splashdown Water
+pub const DF2X_Q1_OX: f64 = -300.0
+pub const DF2X_Q1_PAD_TOP_Y: f64 = 0.50
+pub const DF2X_Q1_MASS0: f64 = 8000.0
+pub const DF2X_Q1_BURN_DM: f64 = 0.85
+pub const DF2X_Q1_EXHAUST_SPD: f64 = 3100.0
+pub const DF2X_Q1_RELEASE_TICK: u64 = 24u64
+pub const DF2X_Q1_SPLIT_TICK: u64 = 108u64
+pub const DF2X_Q1_GIMBAL_SIN: f64 = 0.40
+pub const DF2X_Q1_GIMBAL_COS: f64 = 0.91651514
+pub const DF2X_Q1_SPLIT_FRAC_A: f64 = 0.65
+pub const DF2X_Q1_SPLIT_OFF_A_Y: f64 = -0.50
+pub const DF2X_Q1_SEP_IMPULSE: f64 = -10000.0
+pub const DF2X_Q1_WATER_OX: f64 = -262.0
+pub const DF2X_Q1_WATER_CELL: f32 = 2.0
+pub const DF2X_Q1_WATER_DX: u32 = 30u32 // x in [-292, -232]
+pub const DF2X_Q1_WATER_DY: u32 = 6u32
+pub const DF2X_Q1_WATER_DZ: u32 = 12u32 // z in [-12, +12]
+pub const DF2X_Q1_CHUTE_COUNT: u32 = 6u32
+pub const DF2X_Q1_CHUTE_N: u32 = 4u32 // 4x4 = 16 verts per canopy -> 96 total
+pub const DF2X_Q1_CHUTE_SP: f32 = 1.0
+pub const DF2X_Q1_CHUTE_RING_R: f64 = 4.6
+pub const DF2X_Q1_CHUTE_DROP_H: f64 = 6.8
+
+// Quad 2 — 12-Wheel Ackermann Rover + 2x 164 kg EVA Astronauts + 2x 20-Vert Tethers
+pub const DF2X_Q2_TERR_OX: f64 = -28.0
+pub const DF2X_Q2_TERR_OZ: f64 = -16.0
+pub const DF2X_Q2_TERR_W: u32 = 56u32
+pub const DF2X_Q2_TERR_H: u32 = 32u32
+pub const DF2X_Q2_PAD_X: f64 = 16.0
+pub const DF2X_Q2_PAD_Y: f32 = 0.35
+pub const DF2X_Q2_PYLON_X: f64 = 16.0
+pub const DF2X_Q2_PYLON_Y: f64 = 1.35
+pub const DF2X_Q2_PYLON_Z: f64 = 0.0
+pub const DF2X_Q2_ROVER_X0: f64 = -16.0
+pub const DF2X_Q2_ROVER_Y0: f64 = 1.55
+pub const DF2X_Q2_CABLE_VERTS: u32 = 20u32
+pub const DF2X_Q2_TETHER_MAX: f32 = 6.2
+pub const DF2X_Q2_WHEEL_COUNT: u32 = 12u32
+
+// Quad 3 — 2x Skylark Spaceplane (isolated in +Z)
+pub const DF2X_Q3_X0: f64 = -20.0
+pub const DF2X_Q3_Y0: f64 = 80.0
+pub const DF2X_Q3_Z0: f64 = 220.0
+pub const DF2X_Q3_VX0: f64 = 20.0
+
+// Quad 4 — Coastal Headland + Ocean + 16 Articulated Craft + 16 Real-CCD Divers
+pub const DF2X_Q4_TERR_OX: f64 = 210.0
+pub const DF2X_Q4_TERR_OZ: f64 = -28.0
+pub const DF2X_Q4_TERR_W: u32 = 44u32 // x in [210, 382]
+pub const DF2X_Q4_TERR_H: u32 = 15u32 // z in [-28, +28]
+pub const DF2X_Q4_CELL: f32 = 4.0
+pub const DF2X_Q4_SHORE_X: f32 = 300.0
+pub const DF2X_Q4_WATER_OX: f64 = 342.0 // x in [302, 382]
+pub const DF2X_Q4_WATER_DX: u32 = 20u32
+pub const DF2X_Q4_WATER_DY: u32 = 6u32
+pub const DF2X_Q4_WATER_DZ: u32 = 14u32
+pub const DF2X_Q4_CRAFT_COUNT: u32 = 16u32
+pub const DF2X_Q4_DIVER_COUNT: u32 = 16u32
+pub const DF2X_Q4_MAX_EJECTA: u32 = 240u32
+
+pub fn df2x_phase_name(phase: u32) -> str {
+    match phase {
+        0u32 => "CLAMPED",
+        1u32 => "BURN",
+        2u32 => "CHUTES",
+        _ => "SPLASH",
+    }
+}
+
+fn df2x_next_rng(state: u64) -> u64 {
+    // Pure xorshift64 — zero overflowing multiply under Blood checked arithmetic!
+    let x = state ^ (state >> 12u64)
+    let y = x ^ (x << 25u64)
+    let z = y ^ (y >> 27u64)
+    if z == 0u64 { 1469598103934665603u64 } else { z }
+}
+
+fn df2x_rng_u01(mut s: ShowcaseState) -> f64 {
+    s.df2x_rng = df2x_next_rng(s.df2x_rng)
+    (s.df2x_rng & 16777215u64).to_f64() / 16777216.0
+}
+
+fn df2x_trim_trail(src: [OrbitPt], x: f32, y: f32, cap: u64) -> Vec<OrbitPt> {
+    let out: Vec<OrbitPt> = Vec.new()
+    let start = if src.len >= cap { src.len - cap + 1u64 } else { 0u64 }
+    let i = start
+    while i < src.len {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    out.push(OrbitPt { x, y })
+    out
+}
+
+fn df2x_cross(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> BoilVec3d {
+    vec3d(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+}
+
+fn df2x_len3(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+fn df2x_compute_p95(samples: [f32]) -> f64 {
+    if samples.len == 0u64 { return 0.0 }
+    let sorted: Vec<f32> = Vec.new()
+    let i: u64 = 0u64
+    while i < samples.len {
+        sorted.push(samples[i])
+        i = i + 1u64
+    }
+    // Insertion sort (<= 240 entries, fast and deterministic).
+    let a: u64 = 1u64
+    while a < sorted.len() {
+        let key = sorted[a]
+        let b = a
+        while b > 0u64 && sorted[b - 1u64] > key {
+            sorted[b] = sorted[b - 1u64]
+            b = b - 1u64
+        }
+        sorted[b] = key
+        a = a + 1u64
+    }
+    let idx = ((sorted.len() - 1u64) * 95u64) / 100u64
+    sorted[idx].to_f64()
+}
+
+fn df2x_q2_height(wx: f32, wz: f32) -> f32 {
+    0.28 + 0.12 * std.f32.sin(wx * 0.22) + 0.06 * std.f32.cos(wz * 0.30)
+}
+
+fn df2x_q4_headland_height(wx: f32) -> f32 {
+    if wx >= DF2X_Q4_SHORE_X {
+        let t = (wx - DF2X_Q4_SHORE_X) / 82.0
+        let tc = if t > 1.0 { 1.0 } else { t }
+        return -10.5 * (tc * tc * (3.0 - 2.0 * tc)) - 0.5 * tc
+    }
+    let u = (DF2X_Q4_SHORE_X - wx) / 90.0
+    let uc = if u > 1.0 { 1.0 } else if u < 0.0 { 0.0 } else { u }
+    let base = 32.0 * std.f32.pow(uc, 0.85)
+    let crag = 2.0 * std.f32.sin(wx * 0.11 + 0.3) * (0.25 + 0.75 * uc)
+    let h = base + crag
+    if h < 0.4 { 0.4 } else { h }
+}
+
+fn df2x_clear_q1_dynamic(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.df2x_q1_clamp) {
+        let _ = s.world.destroy_joint(s.df2x_q1_clamp)
+        s.df2x_q1_clamp = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_j_fair_l) {
+        let _ = s.world.destroy_joint(s.df2x_q1_j_fair_l)
+        s.df2x_q1_j_fair_l = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_j_fair_r) {
+        let _ = s.world.destroy_joint(s.df2x_q1_j_fair_r)
+        s.df2x_q1_j_fair_r = BoilHandle.invalid()
+    }
+    let ci: u64 = 0u64
+    while ci < s.df2x_q1_chutes.len() {
+        let sb = s.df2x_q1_chutes[ci]
+        if BoilHandle.is_valid(sb) {
+            let _ = BoilC.soft_destroy(s.world.handle, move sb)
+        }
+        ci = ci + 1u64
+    }
+    s.df2x_q1_chutes.clear()
+    s.df2x_q1_chute_verts.clear()
+    if BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let _ = s.world.destroy_body(s.df2x_q1_rocket)
+        s.df2x_q1_rocket = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_booster) {
+        let _ = s.world.destroy_body(s.df2x_q1_booster)
+        s.df2x_q1_booster = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_lander) {
+        let _ = s.world.destroy_body(s.df2x_q1_lander)
+        s.df2x_q1_lander = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_l) {
+        let _ = s.world.destroy_body(s.df2x_q1_fairing_l)
+        s.df2x_q1_fairing_l = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_r) {
+        let _ = s.world.destroy_body(s.df2x_q1_fairing_r)
+        s.df2x_q1_fairing_r = BoilHandle.invalid()
+    }
+}
+
+fn df2x_spawn_q1_rocket(mut s: ShowcaseState) needs { BoilC } {
+    df2x_clear_q1_dynamic(mut s)
+    s.df2x_q1_phase = 0u32
+    s.df2x_q1_phase_tick = 0u64
+    s.df2x_q1_prop_burned = 0.0
+    s.df2x_q1_clamp_reaction_n = 0.0
+    s.df2x_q1_split_p_err = 0.0
+    s.df2x_q1_split_l_err = 0.0
+    s.df2x_q1_splashed = false
+    s.df2x_q1_trail.clear()
+
+    // Reuse cached welded compound flagship rocket shape (created once in setup_driftfall_2x)
+    let r_desc = BoilC.body_desc_default()
+    r_desc.shape = s.df2x_q1_sh_rocket
+    r_desc.position = BoilWorldPos.local(DF2X_Q1_OX, 2.72, 0.0)
+    r_desc.rotation = BoilQuatd {}
+    r_desc.motion_type = .Dynamic
+    r_desc.motion_quality = .Discrete
+    r_desc.mass = DF2X_Q1_MASS0.to_f32()
+    r_desc.inertia_diag = vec3f(18000.0, 7500.0, 18000.0)
+    r_desc.linear_damping = 0.0
+    r_desc.angular_damping = 0.08
+    r_desc.start_active = true
+    let rkt = BoilHandle.invalid()
+    if BoilHandle.is_valid(s.df2x_q1_sh_rocket) && BoilC.body_create(s.world.handle, r_desc, mut rkt) == .Ok {
+        s.df2x_q1_rocket = rkt
+        let _ = s.world.body_set_can_sleep(rkt, false)
+        let _ = s.world.body_set_solver_overrides(rkt, 12u8, 6u8, 2u8)
+    }
+
+    // Launch clamp holding welded rocket firmly to concrete pad
+    if BoilHandle.is_valid(s.df2x_q1_pad) && BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let cj = BoilC.joint_desc_default()
+        cj.kind = JOINT_FIXED
+        cj.body_a = s.df2x_q1_pad
+        cj.body_b = s.df2x_q1_rocket
+        cj.local_pos_a = vec3f(0.0, 0.27, 0.0)
+        cj.local_pos_b = vec3f(0.0, -2.20, 0.0)
+        cj.break_force = 1.0e30
+        cj.break_torque = 1.0e30
+        s.df2x_q1_clamp = s.world.create_joint(cj)
+    }
+
+    // Reuse cached fairing half-shell shape (zero shape leaks on [Space] relaunch)
+    let f_desc = BoilC.body_desc_default()
+    f_desc.shape = s.df2x_q1_sh_fairing
+    f_desc.rotation = BoilQuatd {}
+    f_desc.motion_type = .Dynamic
+    f_desc.motion_quality = .Discrete
+    f_desc.mass = 150.0
+    let inv12_f: f32 = 150.0 / 12.0
+    let f_sx: f32 = 0.80
+    let f_sy: f32 = 1.80
+    f_desc.inertia_diag = vec3f(inv12_f * (f_sy * f_sy + f_sx * f_sx), inv12_f * (f_sx * f_sx + f_sx * f_sx), inv12_f * (f_sx * f_sx + f_sy * f_sy))
+    f_desc.linear_damping = 0.01
+    f_desc.angular_damping = 0.05
+    f_desc.start_active = true
+    if BoilHandle.is_valid(s.df2x_q1_sh_fairing) {
+        let fl = BoilHandle.invalid()
+        f_desc.position = BoilWorldPos.local(DF2X_Q1_OX - 0.46, 5.88, 0.0)
+        if BoilC.body_create(s.world.handle, f_desc, mut fl) == .Ok { s.df2x_q1_fairing_l = fl }
+        let fr = BoilHandle.invalid()
+        f_desc.position = BoilWorldPos.local(DF2X_Q1_OX + 0.46, 5.88, 0.0)
+        if BoilC.body_create(s.world.handle, f_desc, mut fr) == .Ok { s.df2x_q1_fairing_r = fr }
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_l) && BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let _ = s.world.body_set_can_sleep(s.df2x_q1_fairing_l, false)
+        let jf = BoilC.joint_desc_default()
+        jf.kind = JOINT_FIXED
+        jf.body_a = s.df2x_q1_rocket
+        jf.body_b = s.df2x_q1_fairing_l
+        jf.local_pos_a = vec3f(-0.46, 2.26, 0.0)
+        jf.local_pos_b = vec3f(0.0, -0.90, 0.0)
+        jf.break_force = 1.0e30
+        jf.break_torque = 1.0e30
+        s.df2x_q1_j_fair_l = s.world.create_joint(jf)
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_r) && BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let _ = s.world.body_set_can_sleep(s.df2x_q1_fairing_r, false)
+        let jf = BoilC.joint_desc_default()
+        jf.kind = JOINT_FIXED
+        jf.body_a = s.df2x_q1_rocket
+        jf.body_b = s.df2x_q1_fairing_r
+        jf.local_pos_a = vec3f(0.46, 2.26, 0.0)
+        jf.local_pos_b = vec3f(0.0, -0.90, 0.0)
+        jf.break_force = 1.0e30
+        jf.break_torque = 1.0e30
+        s.df2x_q1_j_fair_r = s.world.create_joint(jf)
+    }
+
+    s.df2x_q1_rocket_x = DF2X_Q1_OX
+    s.df2x_q1_rocket_y = 2.72
+    s.df2x_q1_rocket_ang = 0.0
+    s.df2x_q1_booster_x = DF2X_Q1_OX
+    s.df2x_q1_booster_y = 2.0
+    s.df2x_q1_booster_ang = 0.0
+    s.df2x_q1_lander_x = DF2X_Q1_OX
+    s.df2x_q1_lander_y = 5.0
+    s.df2x_q1_lander_vy = 0.0
+    s.df2x_q1_lander_ang = 0.0
+    s.df2x_q1_fair_l_x = DF2X_Q1_OX - 0.46
+    s.df2x_q1_fair_l_y = 5.88
+    s.df2x_q1_fair_r_x = DF2X_Q1_OX + 0.46
+    s.df2x_q1_fair_r_y = 5.88
+}
+
+fn df2x_q1_separate_and_deploy_chutes(mut s: ShowcaseState) needs { BoilC } {
+    if !BoilHandle.is_valid(s.df2x_q1_rocket) { return }
+
+    // 1. Release fairing joints and apply equal-and-opposite fairing jettison impulses
+    if BoilHandle.is_valid(s.df2x_q1_j_fair_l) {
+        let _ = s.world.destroy_joint(s.df2x_q1_j_fair_l)
+        s.df2x_q1_j_fair_l = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_j_fair_r) {
+        let _ = s.world.destroy_joint(s.df2x_q1_j_fair_r)
+        s.df2x_q1_j_fair_r = BoilHandle.invalid()
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_l) {
+        let _ = s.world.apply_impulse(s.df2x_q1_fairing_l, vec3d(-1100.0, 420.0, 0.0))
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_r) {
+        let _ = s.world.apply_impulse(s.df2x_q1_fairing_r, vec3d(1100.0, 420.0, 0.0))
+    }
+
+    // 2. Snapshot parent momentum prior to atomic conserving stage split
+    let p_par = s.world.pose(s.df2x_q1_rocket)
+    let v_par = s.world.velocity(s.df2x_q1_rocket)
+    let w_par = s.world.angular_velocity(s.df2x_q1_rocket)
+    let m_par = DF2X_Q1_MASS0 - s.df2x_q1_prop_burned
+    let frac_a = DF2X_Q1_SPLIT_FRAC_A
+    let frac_b = 1.0 - frac_a
+    let m_a = m_par * frac_a
+    let m_b = m_par * frac_b
+    let off_b_y = DF2X_Q1_SPLIT_OFF_A_Y * (-m_a / m_b)
+    let px0 = m_par * v_par.x
+    let py0 = m_par * v_par.y
+    let pz0 = m_par * v_par.z
+    let m_ratio = m_par / DF2X_Q1_MASS0
+    let ip_xx = 18000.0 * m_ratio
+    let ip_yy = 7500.0 * m_ratio
+    let wl_par = quat_inv_rotate_vec3d(p_par.rotation, w_par.x, w_par.y, w_par.z)
+    let l0 = quat_rotate_vec3d(p_par.rotation, ip_xx * wl_par.x, ip_yy * wl_par.y, ip_xx * wl_par.z)
+
+    let sep_j_world = quat_rotate_vec3d(p_par.rotation, 0.0, DF2X_Q1_SEP_IMPULSE, 0.0)
+    let (st, child_a, child_b) = s.world.body_split_conserving(
+        s.df2x_q1_rocket,
+        frac_a,
+        vec3d(0.0, DF2X_Q1_SPLIT_OFF_A_Y, 0.0),
+        sep_j_world,
+        s.df2x_q1_sh_booster,
+        s.df2x_q1_sh_lander,
+    )
+    if st != .Ok || !BoilHandle.is_valid(child_a) || !BoilHandle.is_valid(child_b) { return }
+
+    s.df2x_q1_rocket = BoilHandle.invalid()
+    s.df2x_q1_booster = child_a
+    s.df2x_q1_lander = child_b
+    s.df2x_q1_phase = 2u32
+    let _ = s.world.body_set_can_sleep(child_a, false)
+    let _ = s.world.body_set_can_sleep(child_b, false)
+
+    // Verify exact post-split linear & angular momentum conservation
+    let pa = s.world.pose(child_a)
+    let va = s.world.velocity(child_a)
+    let wa = s.world.angular_velocity(child_a)
+    let pb = s.world.pose(child_b)
+    let vb = s.world.velocity(child_b)
+    let wb = s.world.angular_velocity(child_b)
+
+    let px1 = m_a * va.x + m_b * vb.x
+    let py1 = m_a * va.y + m_b * vb.y
+    let pz1 = m_a * va.z + m_b * vb.z
+    s.df2x_q1_split_p_err = df2x_len3(px1 - px0, py1 - py0, pz1 - pz0)
+
+    let rax = world_pos_x(pa.position) - world_pos_x(p_par.position)
+    let ray = world_pos_y(pa.position) - world_pos_y(p_par.position)
+    let raz = world_pos_z(pa.position) - world_pos_z(p_par.position)
+    let rbx = world_pos_x(pb.position) - world_pos_x(p_par.position)
+    let rby = world_pos_y(pb.position) - world_pos_y(p_par.position)
+    let rbz = world_pos_z(pb.position) - world_pos_z(p_par.position)
+    let i_res_xx = ip_xx - m_a * (DF2X_Q1_SPLIT_OFF_A_Y * DF2X_Q1_SPLIT_OFF_A_Y) - m_b * (off_b_y * off_b_y)
+    let i_safe_xx = if i_res_xx < 1.0 { 1.0 } else { i_res_xx }
+    let ia_xx = i_safe_xx * frac_a
+    let ib_xx = i_safe_xx * frac_b
+    let ia_yy = ip_yy * frac_a
+    let ib_yy = ip_yy * frac_b
+    let wl_a = quat_inv_rotate_vec3d(pa.rotation, wa.x, wa.y, wa.z)
+    let wl_b = quat_inv_rotate_vec3d(pb.rotation, wb.x, wb.y, wb.z)
+    let la_spin = quat_rotate_vec3d(pa.rotation, ia_xx * wl_a.x, ia_yy * wl_a.y, ia_xx * wl_a.z)
+    let lb_spin = quat_rotate_vec3d(pb.rotation, ib_xx * wl_b.x, ib_yy * wl_b.y, ib_xx * wl_b.z)
+    let la_orb = df2x_cross(rax, ray, raz, m_a * va.x, m_a * va.y, m_a * va.z)
+    let lb_orb = df2x_cross(rbx, rby, rbz, m_b * vb.x, m_b * vb.y, m_b * vb.z)
+    s.df2x_q1_split_l_err = df2x_len3(
+        la_orb.x + lb_orb.x + la_spin.x + lb_spin.x - l0.x,
+        la_orb.y + lb_orb.y + la_spin.y + lb_spin.y - l0.y,
+        la_orb.z + lb_orb.z + la_spin.z + lb_spin.z - l0.z,
+    )
+
+    // 3. Deploy 6x real XPBD soft-body parachutes in a non-overlapping hex ring above lander!
+    let lx = world_pos_x(pb.position)
+    let ly = world_pos_y(pb.position)
+    let lz = world_pos_z(pb.position)
+    let half_span = ((DF2X_Q1_CHUTE_N - 1u32).to_f32() * DF2X_Q1_CHUTE_SP) * 0.5
+    let init_v = vec3f(vb.x.to_f32(), vb.y.to_f32(), vb.z.to_f32())
+    let corner_v = [0u32, DF2X_Q1_CHUTE_N - 1u32, (DF2X_Q1_CHUTE_N - 1u32) * DF2X_Q1_CHUTE_N, DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N - 1u32]
+    let ci: u32 = 0u32
+    while ci < DF2X_Q1_CHUTE_COUNT {
+        let ang = ci.to_f64() * (TWO_PI_F.to_f64() / DF2X_Q1_CHUTE_COUNT.to_f64())
+        let cx = lx + std.f64.cos(ang) * DF2X_Q1_CHUTE_RING_R
+        let cy = ly + DF2X_Q1_CHUTE_DROP_H
+        let cz = lz + std.f64.sin(ang) * DF2X_Q1_CHUTE_RING_R
+        let ox = cx - half_span.to_f64()
+        let oz = cz - half_span.to_f64()
+        let sb = s.world.create_cloth(
+            BoilWorldPos.local(ox, cy, oz),
+            DF2X_Q1_CHUTE_N, DF2X_Q1_CHUTE_N, DF2X_Q1_CHUTE_SP,
+            14.0, false, true,
+        )
+        if BoilHandle.is_valid(sb) {
+            let _ = s.world.soft_set_floor(sb, true, -cy.to_f32())
+            let _ = s.world.soft_set_params(sb, 0.22, 0.0, 3.2, 0.14, 2u32, 4u32)
+            let _ = s.world.soft_set_water_buoyancy(sb, 0.0020, 5.0)
+            let _ = s.world.soft_set_velocity(sb, init_v)
+            let anchor_l = vec3f((std.f64.cos(ang) * 0.45).to_f32(), 0.72, (std.f64.sin(ang) * 0.45).to_f32())
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let vi = corner_v[k]
+                let rx = ox + (vi % DF2X_Q1_CHUTE_N).to_f64() * DF2X_Q1_CHUTE_SP.to_f64() - (lx + anchor_l.x.to_f64())
+                let ry = cy - (ly + anchor_l.y.to_f64())
+                let rz = oz + (vi / DF2X_Q1_CHUTE_N).to_f64() * DF2X_Q1_CHUTE_SP.to_f64() - (lz + anchor_l.z.to_f64())
+                let rest = std.f64.sqrt(rx * rx + ry * ry + rz * rz).to_f32()
+                let _ = s.world.soft_tether_vertex(sb, vi, child_b, anchor_l, rest, 1.0e-5, true)
+                k = k + 1u64
+            }
+            s.df2x_q1_chutes.push(sb)
+        }
+        ci = ci + 1u32
+    }
+}
+
+fn df2x_is_protected_q4_body(s: ShowcaseState, h: BoilHandle) -> bool {
+    let wi: u64 = 0u64
+    while wi < s.df2x_q4_walls.len() {
+        if s.df2x_q4_walls[wi] == h { return true }
+        wi = wi + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < s.df2x_q4_crafts.len() {
+        if s.df2x_q4_crafts[ci].core == h || s.df2x_q4_crafts[ci].pod == h { return true }
+        ci = ci + 1u64
+    }
+    let di: u64 = 0u64
+    while di < s.df2x_q4_divers.len() {
+        if s.df2x_q4_divers[di].handle == h { return true }
+        di = di + 1u64
+    }
+    false
+}
+
+fn df2x_retire_q4_ejecta(mut s: ShowcaseState) needs { BoilC } {
+    let ov: Vec<BoilHandle> = Vec.new()
+    let oi: u32 = 0u32
+    while oi < 256u32 { ov.push(BoilHandle.invalid()); oi = oi + 1u32 }
+    let hn = s.world.overlap_sphere(BoilWorldPos.local(258.0, 20.0, 0.0), 58.0, mut ov.view_of_mut())
+    let hi: u32 = 0u32
+    while hi < hn {
+        let bh = ov[hi.to_u64()]
+        if BoilHandle.is_valid(bh) && !df2x_is_protected_q4_body(s, bh) {
+            let bp = s.world.pose(bh).position
+            let bx = world_pos_x(bp)
+            let by = world_pos_y(bp)
+            let bz = world_pos_z(bp)
+            let near_terr_origin = std.f64.abs(bx - DF2X_Q4_TERR_OX) < 2.0 && std.f64.abs(bz - DF2X_Q4_TERR_OZ) < 2.0
+            if !near_terr_origin && bx > 211.0 && bx < 312.0 && by > -2.0 && by < 60.0 && std.f64.abs(bz) < 28.0 {
+                if s.world.destroy_body(bh) {
+                    s.df2x_q4_ejecta_retired = s.df2x_q4_ejecta_retired + 1u32
+                }
+            }
+        }
+        hi = hi + 1u32
+    }
+    s.df2x_q4_ejecta_pts.clear()
+}
+
+fn df2x_clear_q4_divers(mut s: ShowcaseState) needs { BoilC } {
+    let i: u64 = 0u64
+    while i < s.df2x_q4_divers.len() {
+        let h = s.df2x_q4_divers[i].handle
+        if BoilHandle.is_valid(h) {
+            let _ = s.world.destroy_body(h)
+        }
+        i = i + 1u64
+    }
+    s.df2x_q4_divers.clear()
+}
+
+fn df2x_spawn_q4_diver_salvo(mut s: ShowcaseState) needs { BoilC } {
+    df2x_clear_q4_divers(mut s)
+    if !BoilHandle.is_valid(s.df2x_q4_sh_diver) { return }
+    let i: u32 = 0u32
+    while i < DF2X_Q4_DIVER_COUNT {
+        let over_sea = (i % 3u32) == 2u32
+        let u_aim = df2x_rng_u01(mut s)
+        let aim_x = if over_sea { 312.0 + u_aim * 58.0 } else { 224.0 + u_aim * 68.0 }
+        let aim_z = (df2x_rng_u01(mut s) - 0.5) * 32.0
+        let gh = s.world.terrain_sample_height(s.df2x_q4_terrain, BoilWorldPos.local(aim_x, 0.0, aim_z))
+        let aim_y = if over_sea || gh < 0.0 { 0.0 } else { gh }
+
+        let angle_deg = 55.0 + df2x_rng_u01(mut s) * 23.0
+        let angle_rad = angle_deg * (PI_F.to_f64() / 180.0)
+        let speed = 150.0 + df2x_rng_u01(mut s) * 200.0
+        let alt = 48.0 + i.to_f64() * 8.5
+        let side = if (i % 2u32) == 0u32 { -1.0 } else { 1.0 }
+        let horiz = alt / (std.f64.sin(angle_rad) / std.f64.cos(angle_rad))
+        let sx_raw = aim_x + side * horiz * 0.6
+        let sx = if sx_raw < 214.0 { 214.0 } else if sx_raw > 376.0 { 376.0 } else { sx_raw }
+        let sy = aim_y + alt
+        let sz = if aim_z < -22.0 { -22.0 } else if aim_z > 22.0 { 22.0 } else { aim_z }
+
+        let dx = aim_x - sx
+        let dy = aim_y - sy
+        let dz = aim_z - sz
+        let inv = 1.0 / df2x_len3(dx, dy, dz)
+        let vel = vec3d(dx * inv * speed, dy * inv * speed, dz * inv * speed)
+        let pitch_z = std.f64.atan2(dy * inv, dx * inv)
+        let rot = quat_from_axis_angle_d(0.0, 0.0, 1.0, pitch_z)
+
+        let body = s.world.create_body_from_shape(
+            s.df2x_q4_sh_diver,
+            BoilWorldPos.local(sx, sy, sz),
+            rot, vel,
+            320.0, .Dynamic, .LinearCast, 0.005, 0.02, 0u32,
+        )
+        if BoilHandle.is_valid(body) {
+            let _ = s.world.body_set_can_sleep(body, false)
+            let trail: Vec<OrbitPt> = Vec.new()
+            trail.push(OrbitPt { x: sx.to_f32(), y: sy.to_f32() })
+            s.df2x_q4_divers.push(Df2xDiver {
+                handle: body, alive: true,
+                x: sx, y: sy, z: sz, vx: vel.x, vy: vel.y,
+                prev_y: sy, prev_spd: speed, angle_z: pitch_z.to_f32(), trail,
+            })
+            if speed > s.df2x_q4_max_speed { s.df2x_q4_max_speed = speed }
+        }
+        i = i + 1u32
+    }
+    s.df2x_q4_salvo_count = s.df2x_q4_salvo_count + 1u32
+}
+
+fn df2x_sample_q2_profile(mut s: ShowcaseState, mut out: Vec<f32>) needs { BoilC } {
+    out.clear()
+    if !BoilHandle.is_valid(s.df2x_q2_terrain) { return }
+    let i: u32 = 0u32
+    while i < DF2X_Q2_TERR_W {
+        let wx = DF2X_Q2_TERR_OX + i.to_f64()
+        let h = s.world.terrain_sample_height(s.df2x_q2_terrain, BoilWorldPos.local(wx, 0.0, 0.0))
+        out.push(h.to_f32())
+        i = i + 1u32
+    }
+}
+
+fn df2x_sample_q4_terrain(mut s: ShowcaseState, mut out: Vec<f32>) needs { BoilC } {
+    out.clear()
+    if !BoilHandle.is_valid(s.df2x_q4_terrain) { return }
+    let i: u32 = 0u32
+    while i < DF2X_Q4_TERR_W {
+        let wx = DF2X_Q4_TERR_OX + i.to_f64() * DF2X_Q4_CELL.to_f64()
+        let h = s.world.terrain_sample_height(s.df2x_q4_terrain, BoilWorldPos.local(wx, 0.0, 0.0))
+        out.push(h.to_f32())
+        i = i + 1u32
+    }
+}
+
+fn df2x_sample_q4_water(mut s: ShowcaseState) needs { BoilC } {
+    s.df2x_q4_water_surface.clear()
+    if !BoilHandle.is_valid(s.df2x_q4_water) { return }
+    let peak: f32 = 0.0
+    let i: u32 = 0u32
+    while i < 20u32 {
+        let wx = 304.0 + i.to_f64() * 4.0
+        let ws = s.world.sample_water(s.df2x_q4_water, BoilWorldPos.local(wx, -0.5, 0.0))
+        let eta = if std.f32.is_finite(ws.surface_y) { ws.surface_y } else { 0.0 }
+        let ae = std.f32.abs(eta)
+        if ae > peak { peak = ae }
+        s.df2x_q4_water_surface.push(eta)
+        i = i + 1u32
+    }
+    if peak > s.df2x_q4_water_peak_eta { s.df2x_q4_water_peak_eta = peak }
+}
+
+pub fn ShowcaseState.setup_driftfall_2x(mut s: ShowcaseState) needs { BoilC } {
+    s.bodies.clear()
+    s.df2x_ticks = 0u64
+    s.df2x_rng = 2718281828u64
+    s.df2x_last_ms = 0.0
+    s.df2x_avg_ms = 0.0
+    s.df2x_p95_ms = 0.0
+    s.df2x_peak_ms = 0.0
+    s.df2x_step_sum_ms = 0.0
+    s.df2x_step_ms_samples.clear()
+    s.df2x_total_bodies = 0u32
+    s.df2x_active_bodies = 0u32
+    s.df2x_sleeping_bodies = 0u32
+    s.df2x_actions = 0u32
+
+    // World atmosphere: 2-layer hydrostatic lapse atmosphere (model 2) for ALL quadrants
+    let atmo = BoilAtmosphereDesc {
+        spherical: false,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(0.0, 0.0, 0.0),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 4.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+    let _ = s.world.configure_air_physics(2u8, 0.0065, 11000.0, 9.80665, false, false, false, true)
+
+    // =========================================================================
+    // QUAD 1 (TL, x ~ -300): Welded Rocket/Lander + 6x Soft Parachutes + Water
+    // =========================================================================
+    let _ = s.world.create_box(vec3f(12.0, 0.5, 14.0), BoilWorldPos.local(-304.0, -0.5, 0.0), 0.0, .Static, 0.0, 0.0)
+    s.df2x_q1_pad = s.world.create_box(vec3f(5.5, 0.25, 5.5), BoilWorldPos.local(DF2X_Q1_OX, 0.25, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(31.0, 0.5, 13.0), BoilWorldPos.local(DF2X_Q1_WATER_OX, -6.5, 0.0), 0.0, .Static, 0.0, 0.0)
+    s.df2x_q1_water = s.world.create_water(
+        BoilWorldPos.local(DF2X_Q1_WATER_OX, 0.0, 0.0),
+        DF2X_Q1_WATER_CELL,
+        DF2X_Q1_WATER_DX, DF2X_Q1_WATER_DY, DF2X_Q1_WATER_DZ,
+        0.0, 1025.0, false,
+    )
+    let sh_bst = BoilHandle.invalid()
+    let sh_lnd = BoilHandle.invalid()
+    let sh_core = BoilHandle.invalid()
+    let sh_side = BoilHandle.invalid()
+    let sh_skirt = BoilHandle.invalid()
+    let sh_fair = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.85, 1.15, 0.85), 0.02, mut sh_bst)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.80, 0.72, 0.80), 0.02, mut sh_lnd)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.85, 2.20, 0.85), 0.03, mut sh_core)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.35, 1.40, 0.35), 0.02, mut sh_side)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.92, 0.30, 0.92), 0.02, mut sh_skirt)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.40, 0.90, 0.40), 0.02, mut sh_fair)
+    let r_children: Vec<BoilCompoundChildDesc> = Vec.new()
+    if BoilHandle.is_valid(sh_core) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_core, local_pos: vec3f(0.0, 0.0, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_side) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_side, local_pos: vec3f(-1.26, -0.55, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+        r_children.push(BoilCompoundChildDesc { shape: sh_side, local_pos: vec3f(1.26, -0.55, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_skirt) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_skirt, local_pos: vec3f(0.0, 1.85, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    s.df2x_q1_sh_rocket = s.world.shape_create_compound(r_children.view_of())
+    s.df2x_q1_sh_fairing = sh_fair
+    s.df2x_q1_sh_booster = sh_bst
+    s.df2x_q1_sh_lander = sh_lnd
+    df2x_spawn_q1_rocket(mut s)
+
+    // =========================================================================
+    // QUAD 2 (TR, x ~ 0): 12W Ackermann Rover + 2x 164 kg EVA + 2x 20v Tethers
+    // =========================================================================
+    let q2_heights: Vec<f32> = Vec.new()
+    let q2z: u32 = 0u32
+    while q2z < DF2X_Q2_TERR_H {
+        let wz = DF2X_Q2_TERR_OZ.to_f32() + q2z.to_f32()
+        let q2x: u32 = 0u32
+        while q2x < DF2X_Q2_TERR_W {
+            let wx = DF2X_Q2_TERR_OX.to_f32() + q2x.to_f32()
+            q2_heights.push(df2x_q2_height(wx, wz))
+            q2x = q2x + 1u32
+        }
+        q2z = q2z + 1u32
+    }
+    s.df2x_q2_terrain = s.world.create_terrain(
+        BoilWorldPos.local(DF2X_Q2_TERR_OX, 0.0, DF2X_Q2_TERR_OZ),
+        DF2X_Q2_TERR_W, DF2X_Q2_TERR_H,
+        vec3f(1.0, 1.0, 1.0),
+        Option.Some(q2_heights.view_of()),
+        true,
+    )
+    s.df2x_q2_pad_cells = s.world.terrain_apply_level_pad(
+        s.df2x_q2_terrain,
+        BoilWorldPos.local(DF2X_Q2_PAD_X, 0.0, 0.0),
+        5.0, 2.0, DF2X_Q2_PAD_Y, true,
+    )
+    let q2_base: Vec<f32> = Vec.new()
+    df2x_sample_q2_profile(mut s, mut q2_base)
+    s.df2x_q2_base_profile = move q2_base
+
+    // Compound 12-wheel Nomad rover (rotated +90 deg Y so local +Z faces world +X)
+    let sh_rhull = BoilHandle.invalid()
+    let sh_rcab = BoilHandle.invalid()
+    let sh_rbat = BoilHandle.invalid()
+    let sh_rbmp = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.05, 0.30, 3.20), 0.02, mut sh_rhull)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.85, 0.36, 1.00), 0.02, mut sh_rcab)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.88, 0.30, 1.05), 0.02, mut sh_rbat)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.10, 0.16, 0.22), 0.02, mut sh_rbmp)
+    let r_children: Vec<BoilCompoundChildDesc> = Vec.new()
+    if BoilHandle.is_valid(sh_rhull) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_rhull, local_pos: vec3f(0.0, 0.0, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_rcab) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_rcab, local_pos: vec3f(0.0, 0.62, 1.35), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_rbat) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_rbat, local_pos: vec3f(0.0, 0.56, -1.60), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_rbmp) {
+        r_children.push(BoilCompoundChildDesc { shape: sh_rbmp, local_pos: vec3f(0.0, -0.04, 3.35), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    let sh_rover = s.world.shape_create_compound(r_children.view_of())
+    let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+    let rv_desc = BoilC.body_desc_default()
+    rv_desc.shape = sh_rover
+    rv_desc.position = BoilWorldPos.local(DF2X_Q2_ROVER_X0, DF2X_Q2_ROVER_Y0, 0.0)
+    rv_desc.rotation = rot_y90
+    rv_desc.motion_type = .Dynamic
+    rv_desc.motion_quality = .Discrete
+    rv_desc.mass = 1800.0
+    rv_desc.inertia_diag = vec3f(6200.0, 6800.0, 1400.0)
+    rv_desc.linear_damping = 0.04
+    rv_desc.angular_damping = 0.08
+    rv_desc.start_active = true
+    let rover_b = BoilHandle.invalid()
+    if BoilC.body_create(s.world.handle, rv_desc, mut rover_b) == .Ok {
+        s.df2x_q2_rover = rover_b
+    }
+
+    let wheels: Vec<BoilWheelDesc> = Vec.new()
+    let widths: Vec<f32> = Vec.new()
+    let hbrakes: Vec<bool> = Vec.new()
+    let steers: Vec<f32> = Vec.new()
+    let axle_z = [2.75f32, 1.65f32, 0.55f32, -0.55f32, -1.65f32, -2.75f32]
+    let axle_steer = [1.0f32, 0.55f32, 0.0f32, 0.0f32, -0.55f32, -1.0f32]
+    let ai: u64 = 0u64
+    while ai < 6u64 {
+        let side_i: u32 = 0u32
+        while side_i < 2u32 {
+            let lx: f32 = if side_i == 0u32 { -1.12 } else { 1.12 }
+            let wd = BoilC.wheel_desc_default()
+            wd.local_attach = vec3f(lx, -0.08, axle_z[ai])
+            wd.min_len = 0.12
+            wd.max_len = 0.62
+            wd.spring_k = 20000.0
+            wd.damper_c = 2800.0
+            wd.wheel_radius = 0.42
+            wd.max_steer_rad = 0.50
+            wd.is_driven = true
+            wd.is_steerable = ai != 2u64 && ai != 3u64
+            wheels.push(wd)
+            widths.push(0.42)
+            hbrakes.push(ai >= 4u64)
+            steers.push(axle_steer[ai])
+            side_i = side_i + 1u32
+        }
+        ai = ai + 1u64
+    }
+    s.df2x_q2_vehicle = s.world.vehicle_create_ex(
+        VEHICLE_WHEELED, s.df2x_q2_rover,
+        wheels.view_of(),
+        Option.Some(widths.view_of()),
+        Option.Some(hbrakes.view_of()),
+        Option.Some(steers.view_of()),
+        14000.0, true, true, 0.08,
+    )
+    let wi: u32 = 0u32
+    while wi < DF2X_Q2_WHEEL_COUNT { s.df2x_q2_wheels.push(BoilWheelState {}); wi = wi + 1u32 }
+    s.df2x_q2_rover_x = DF2X_Q2_ROVER_X0
+    s.df2x_q2_rover_y = DF2X_Q2_ROVER_Y0
+    s.df2x_q2_rover_z = 0.0
+    s.df2x_q2_rover_ang = 0.0
+    s.df2x_q2_ack_diff = 0.0
+    s.df2x_q2_rut_depth = 0.0
+
+    // Tether pylon + 2x 164 kg CharacterVirtual EVA astronauts + 2x 20-vert soft tethers
+    s.df2x_q2_pylon = s.world.create_box(vec3f(0.28, 1.0, 0.28), BoilWorldPos.local(DF2X_Q2_PYLON_X, DF2X_Q2_PYLON_Y, DF2X_Q2_PYLON_Z), 0.0, .Static, 0.0, 0.0)
+    let ch_a = BoilC.character_desc_default()
+    ch_a.position = BoilWorldPos.local(13.8, 1.65, -3.5)
+    ch_a.half_height = 0.55
+    ch_a.radius = 0.32
+    ch_a.mass = 164.0
+    ch_a.collision_mask = 1u64
+    s.df2x_q2_astro_a = s.world.create_character(ch_a)
+
+    let ch_b = BoilC.character_desc_default()
+    ch_b.position = BoilWorldPos.local(18.6, 1.65, 3.5)
+    ch_b.half_height = 0.55
+    ch_b.radius = 0.32
+    ch_b.mass = 164.0
+    ch_b.collision_mask = 1u64
+    s.df2x_q2_astro_b = s.world.create_character(ch_b)
+
+    let anch_sh = BoilHandle.invalid()
+    if BoilC.shape_create_sphere(s.world.handle, 0.06, mut anch_sh) == .Ok {
+        let ad = BoilC.body_desc_default()
+        ad.shape = anch_sh
+        ad.motion_type = .Kinematic
+        ad.layer = 2u16
+        ad.collision_mask = 0u64
+        ad.mass = 0.0
+        ad.start_active = true
+        ad.position = BoilWorldPos.local(13.8, 1.65, -3.5)
+        let aa = BoilHandle.invalid()
+        if BoilC.body_create(s.world.handle, ad, mut aa) == .Ok {
+            s.df2x_q2_anchor_a = aa
+            let _ = s.world.body_set_can_sleep(aa, false)
+        }
+        ad.position = BoilWorldPos.local(18.6, 1.65, 3.5)
+        let ab = BoilHandle.invalid()
+        if BoilC.body_create(s.world.handle, ad, mut ab) == .Ok {
+            s.df2x_q2_anchor_b = ab
+            let _ = s.world.body_set_can_sleep(ab, false)
+        }
+    }
+
+    let pylon_pos = BoilWorldPos.local(DF2X_Q2_PYLON_X, DF2X_Q2_PYLON_Y + 0.6, DF2X_Q2_PYLON_Z)
+    s.df2x_q2_tether_a = s.world.soft_create_cable(
+        pylon_pos, DF2X_Q2_CABLE_VERTS,
+        vec3f(0.0, 0.0, 0.0), vec3f(-2.2, -0.3, -3.5),
+        1.8, 1.0e-4, 0.05, true,
+    )
+    if BoilHandle.is_valid(s.df2x_q2_tether_a) {
+        let _ = s.world.soft_pin_vertex(s.df2x_q2_tether_a, 0u32, s.df2x_q2_pylon, vec3f(0.0, 0.6, 0.0), 1.0e-6)
+        let _ = s.world.soft_tether_vertex(s.df2x_q2_tether_a, DF2X_Q2_CABLE_VERTS - 1u32, s.df2x_q2_anchor_a, vec3f(0.0, 0.0, 0.0), 0.10, 1.0e-5, true)
+    }
+    s.df2x_q2_tether_b = s.world.soft_create_cable(
+        pylon_pos, DF2X_Q2_CABLE_VERTS,
+        vec3f(0.0, 0.0, 0.0), vec3f(2.6, -0.3, 3.5),
+        1.8, 1.0e-4, 0.05, true,
+    )
+    if BoilHandle.is_valid(s.df2x_q2_tether_b) {
+        let _ = s.world.soft_pin_vertex(s.df2x_q2_tether_b, 0u32, s.df2x_q2_pylon, vec3f(0.0, 0.6, 0.0), 1.0e-6)
+        let _ = s.world.soft_tether_vertex(s.df2x_q2_tether_b, DF2X_Q2_CABLE_VERTS - 1u32, s.df2x_q2_anchor_b, vec3f(0.0, 0.0, 0.0), 0.10, 1.0e-5, true)
+    }
+    let tv: u32 = 0u32
+    while tv < DF2X_Q2_CABLE_VERTS {
+        s.df2x_q2_tether_a_verts.push(BoilVec3f {})
+        s.df2x_q2_tether_b_verts.push(BoilVec3f {})
+        tv = tv + 1u32
+    }
+
+    // =========================================================================
+    // QUAD 3 (BL, z ~ 220): 2x Skylark Welded Spaceplane (ZERO artificial damp)
+    // =========================================================================
+    let sh_pf = BoilHandle.invalid()
+    let sh_pn = BoilHandle.invalid()
+    let sh_pv = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.10, 0.14, 0.30), 0.02, mut sh_pf)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.36, 0.10, 0.20), 0.02, mut sh_pn)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.24, 0.36, 0.04), 0.01, mut sh_pv)
+    let p_children: Vec<BoilCompoundChildDesc> = Vec.new()
+    if BoilHandle.is_valid(sh_pf) {
+        p_children.push(BoilCompoundChildDesc { shape: sh_pf, local_pos: vec3f(0.0, 0.0, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_pn) {
+        p_children.push(BoilCompoundChildDesc { shape: sh_pn, local_pos: vec3f(1.28, -0.02, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_pv) {
+        p_children.push(BoilCompoundChildDesc { shape: sh_pv, local_pos: vec3f(-0.92, 0.34, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    let sh_plane = s.world.shape_create_compound(p_children.view_of())
+    let p_desc = BoilC.body_desc_default()
+    p_desc.shape = sh_plane
+    p_desc.position = BoilWorldPos.local(DF2X_Q3_X0, DF2X_Q3_Y0, DF2X_Q3_Z0)
+    p_desc.rotation = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.044)
+    p_desc.linear_velocity = vec3d(DF2X_Q3_VX0, 0.0, 0.0)
+    p_desc.motion_type = .Dynamic
+    p_desc.motion_quality = .Discrete
+    p_desc.mass = 16.0
+    p_desc.inertia_diag = vec3f(2.4, 4.0, 2.8)
+    p_desc.linear_damping = 0.0
+    p_desc.angular_damping = 0.0
+    p_desc.start_active = true
+    let plane_b = BoilHandle.invalid()
+    if BoilC.body_create(s.world.handle, p_desc, mut plane_b) == .Ok {
+        s.df2x_q3_plane = plane_b
+        let _ = s.world.body_set_can_sleep(plane_b, false)
+        let wing = BoilC.aero_surface_ex_desc_default()
+        wing.body = plane_b
+        wing.local_cp = vec3f(0.035, 0.0, 0.0)
+        wing.local_normal = vec3f(0.0, 1.0, 0.0)
+        wing.local_chord = vec3f(1.0, 0.0, 0.0)
+        wing.area = 1.20
+        wing.cl_slope = 5.2
+        wing.stall_angle_rad = 0.28
+        wing.cd0 = 0.014
+        wing.aspect_ratio = 8.0
+        wing.oswald_efficiency = 0.85
+        let (_ws, w_idx) = s.world.add_aero_surface_ex(wing)
+        s.df2x_q3_wing_idx = w_idx
+
+        let ti: f64 = -0.066148
+        let s_ti = std.f64.sin(ti).to_f32()
+        let c_ti = std.f64.cos(ti).to_f32()
+        let tail = BoilC.aero_surface_ex_desc_default()
+        tail.body = plane_b
+        tail.local_cp = vec3f(-0.70, 0.04, 0.0)
+        tail.local_normal = vec3f(-s_ti, c_ti, 0.0)
+        tail.local_chord = vec3f(c_ti, s_ti, 0.0)
+        tail.area = 0.24
+        tail.cl_slope = 4.0
+        tail.stall_angle_rad = 0.28
+        tail.cd0 = 0.012
+        tail.aspect_ratio = 4.0
+        tail.oswald_efficiency = 0.85
+        let (_ts, t_idx) = s.world.add_aero_surface_ex(tail)
+        s.df2x_q3_tail_idx = t_idx
+    }
+    s.df2x_q3_plane_x = DF2X_Q3_X0
+    s.df2x_q3_plane_y = DF2X_Q3_Y0
+    s.df2x_q3_plane_vx = DF2X_Q3_VX0
+    s.df2x_q3_plane_vy = 0.0
+    s.df2x_q3_pitch_deg = 2.52
+    s.df2x_q3_aoa_deg = 0.0
+    s.df2x_q3_ld = 0.0
+    s.df2x_q3_airspeed = DF2X_Q3_VX0
+    s.df2x_q3_diag = BoilAeroSurfaceDiag {}
+    s.df2x_q3_trail.clear()
+
+    // =========================================================================
+    // QUAD 4 (BR, x ~ +300): Coastal Headland + Auto-Ablation + Ocean + 32 Fleet
+    // =========================================================================
+    let q4_heights: Vec<f32> = Vec.new()
+    let q4z: u32 = 0u32
+    while q4z < DF2X_Q4_TERR_H {
+        let q4x: u32 = 0u32
+        while q4x < DF2X_Q4_TERR_W {
+            let wx = DF2X_Q4_TERR_OX.to_f32() + q4x.to_f32() * DF2X_Q4_CELL
+            q4_heights.push(df2x_q4_headland_height(wx))
+            q4x = q4x + 1u32
+        }
+        q4z = q4z + 1u32
+    }
+    s.df2x_q4_terrain = s.world.create_terrain(
+        BoilWorldPos.local(DF2X_Q4_TERR_OX, 0.0, DF2X_Q4_TERR_OZ),
+        DF2X_Q4_TERR_W, DF2X_Q4_TERR_H,
+        vec3f(DF2X_Q4_CELL, 1.0, DF2X_Q4_CELL),
+        Option.Some(q4_heights.view_of()),
+        true,
+    )
+    if BoilHandle.is_valid(s.df2x_q4_terrain) {
+        let _ = s.world.terrain_set_auto_ablation(s.df2x_q4_terrain, true, 1.0e4, 0.15)
+        s.df2x_q4_terrain_rev_init = s.world.terrain_revision(s.df2x_q4_terrain)
+        s.df2x_q4_terrain_rev_cur = s.df2x_q4_terrain_rev_init
+    }
+    let q4_base: Vec<f32> = Vec.new()
+    df2x_sample_q4_terrain(mut s, mut q4_base)
+    s.df2x_q4_base_profile = move q4_base
+
+    // Static perimeter walls around coastal basin (recorded so ejecta retirement never destroys walls!)
+    s.df2x_q4_walls.clear()
+    s.df2x_q4_walls.push(s.world.create_box(vec3f(3.0, 90.0, 34.0), BoilWorldPos.local(207.0, 70.0, 0.0), 0.0, .Static, 0.0, 0.0))
+    s.df2x_q4_walls.push(s.world.create_box(vec3f(3.0, 90.0, 34.0), BoilWorldPos.local(385.0, 70.0, 0.0), 0.0, .Static, 0.0, 0.0))
+    s.df2x_q4_walls.push(s.world.create_box(vec3f(92.0, 90.0, 3.0), BoilWorldPos.local(296.0, 70.0, -31.0), 0.0, .Static, 0.0, 0.0))
+    s.df2x_q4_walls.push(s.world.create_box(vec3f(92.0, 90.0, 3.0), BoilWorldPos.local(296.0, 70.0, 31.0), 0.0, .Static, 0.0, 0.0))
+    s.df2x_q4_walls.push(s.world.create_box(vec3f(92.0, 3.0, 34.0), BoilWorldPos.local(296.0, -14.5, 0.0), 0.0, .Static, 0.0, 0.0))
+
+    s.df2x_q4_water = s.world.create_water(
+        BoilWorldPos.local(DF2X_Q4_WATER_OX, 0.0, 0.0),
+        DF2X_Q4_CELL,
+        DF2X_Q4_WATER_DX, DF2X_Q4_WATER_DY, DF2X_Q4_WATER_DZ,
+        0.0, 1025.0, false,
+    )
+
+    let sh_d = BoilHandle.invalid()
+    let sh_c = BoilHandle.invalid()
+    let sh_p = BoilHandle.invalid()
+    let _ = BoilC.shape_create_capsule(s.world.handle, 0.85, 0.48, mut sh_d)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.95, 0.42, 0.55), 0.02, mut sh_c)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.45, 0.25, 0.40), 0.02, mut sh_p)
+    s.df2x_q4_sh_diver = sh_d
+    s.df2x_q4_sh_core = sh_c
+    s.df2x_q4_sh_pod = sh_p
+
+    // 16 Articulated multi-body craft (core + hinged pod) cruising above the coast
+    let ci: u32 = 0u32
+    while ci < DF2X_Q4_CRAFT_COUNT {
+        let col = (ci % 8u32).to_f64()
+        let row = (ci / 8u32).to_f64()
+        let cx = 224.0 + col * 18.5
+        let cy = 62.0 + row * 11.0 + (ci % 3u32).to_f64() * 2.5
+        let cz = -14.0 + row * 28.0
+        let vx = if row < 0.5 { 4.2 } else { -4.2 }
+        let core = s.world.create_body_from_shape(
+            s.df2x_q4_sh_core,
+            BoilWorldPos.local(cx, cy, cz),
+            BoilQuatd {}, vec3d(vx, 3.0, 0.0),
+            180.0, .Dynamic, .Discrete, 0.04, 0.08, 0u32,
+        )
+        let pod = s.world.create_body_from_shape(
+            s.df2x_q4_sh_pod,
+            BoilWorldPos.local(cx + 1.55, cy, cz),
+            BoilQuatd {}, vec3d(vx, 3.0, 0.0),
+            45.0, .Dynamic, .Discrete, 0.04, 0.08, 0u32,
+        )
+        let jd = BoilC.joint_desc_default()
+        jd.kind = JOINT_HINGE
+        jd.body_a = core
+        jd.body_b = pod
+        jd.local_pos_a = vec3f(0.95, 0.0, 0.0)
+        jd.local_pos_b = vec3f(-0.60, 0.0, 0.0)
+        jd.local_axis_a = vec3f(0.0, 0.0, 1.0)
+        jd.local_axis_b = vec3f(0.0, 0.0, 1.0)
+        jd.has_limits = true
+        jd.min_limit = -0.85
+        jd.max_limit = 0.85
+        let jh = s.world.create_joint(jd)
+        s.df2x_q4_crafts.push(Df2xCraft { core, pod, joint: jh, x: cx, y: cy, z: cz, angle_z: 0.0 })
+        ci = ci + 1u32
+    }
+
+    // 16 Real-CCD Hypervelocity Divers (150-350 m/s)
+    df2x_spawn_q4_diver_salvo(mut s)
+    df2x_sample_q4_water(mut s)
+    s.world.optimize_broadphase()
+
+    s.df2x_total_bodies = s.world.body_count()
+    s.df2x_active_bodies = s.world.active_body_count()
+    s.df2x_sleeping_bodies = if s.df2x_total_bodies >= s.df2x_active_bodies { s.df2x_total_bodies - s.df2x_active_bodies } else { 0u32 }
+}
+
+pub fn ShowcaseState.step_driftfall_2x_tick(mut s: ShowcaseState) needs { BoilC } {
+    if !s.world.is_valid() { return }
+    let tck = s.df2x_ticks
+
+    // ---- Quad 1: Rocket launch clamp -> burn (eject_mass + mass/COM shift) -> atomic split + 6x chutes ----
+    if s.df2x_q1_phase == 0u32 && BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let p = s.world.pose(s.df2x_q1_rocket)
+        let exh = quat_rotate_vec3d(p.rotation, 0.0, -DF2X_Q1_EXHAUST_SPD, 0.0)
+        let _ = s.world.body_eject_mass(s.df2x_q1_rocket, DF2X_Q1_BURN_DM, vec3d(0.0, -2.15, 0.0), exh)
+        s.df2x_q1_prop_burned = s.df2x_q1_prop_burned + DF2X_Q1_BURN_DM
+        if BoilHandle.is_valid(s.df2x_q1_clamp) {
+            let rx = s.world.joint_get_reaction_ex(s.df2x_q1_clamp)
+            if rx.linear_impulse > s.df2x_q1_clamp_reaction_n {
+                s.df2x_q1_clamp_reaction_n = rx.linear_impulse
+            }
+        }
+        if s.df2x_q1_phase_tick >= DF2X_Q1_RELEASE_TICK {
+            if BoilHandle.is_valid(s.df2x_q1_clamp) {
+                let _ = s.world.destroy_joint(s.df2x_q1_clamp)
+                s.df2x_q1_clamp = BoilHandle.invalid()
+            }
+            s.df2x_q1_phase = 1u32
+        }
+    } else if s.df2x_q1_phase == 1u32 && BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let p = s.world.pose(s.df2x_q1_rocket)
+        let exh = quat_rotate_vec3d(
+            p.rotation,
+            -DF2X_Q1_GIMBAL_SIN * DF2X_Q1_EXHAUST_SPD,
+            -DF2X_Q1_GIMBAL_COS * DF2X_Q1_EXHAUST_SPD,
+            0.0,
+        )
+        let _ = s.world.body_eject_mass(s.df2x_q1_rocket, DF2X_Q1_BURN_DM, vec3d(0.0, -2.15, 0.0), exh)
+        s.df2x_q1_prop_burned = s.df2x_q1_prop_burned + DF2X_Q1_BURN_DM
+        // Live COM/inertia shift as bottom tank propellant drains
+        let m_rem = DF2X_Q1_MASS0 - s.df2x_q1_prop_burned
+        if m_rem > 2500.0 && (s.df2x_q1_phase_tick % 12u64) == 0u64 {
+            let ratio = (m_rem / DF2X_Q1_MASS0).to_f32()
+            let _ = s.world.body_set_mass_props_conserving(
+                s.df2x_q1_rocket,
+                m_rem.to_f32(),
+                vec3f(18000.0 * ratio, 7500.0 * ratio, 18000.0 * ratio),
+                vec3d(0.0, 0.008, 0.0),
+            )
+        }
+        if s.df2x_q1_phase_tick >= DF2X_Q1_SPLIT_TICK {
+            df2x_q1_separate_and_deploy_chutes(mut s)
+        }
+    } else if s.df2x_q1_phase == 2u32 && BoilHandle.is_valid(s.df2x_q1_lander) && BoilHandle.is_valid(s.df2x_q1_water) {
+        let lp = s.world.pose(s.df2x_q1_lander)
+        let ws = s.world.sample_water(s.df2x_q1_water, lp.position)
+        if ws.submerged && ws.depth > 0.05 {
+            s.df2x_q1_splashed = true
+            s.df2x_q1_phase = 3u32
+        }
+    }
+    s.df2x_q1_phase_tick = s.df2x_q1_phase_tick + 1u64
+
+    // ---- Quad 2: 12-wheel rover cruise + soil ruts + 2x 164 kg EVA astronauts & tethers ----
+    if BoilHandle.is_valid(s.df2x_q2_vehicle) {
+        let vx = s.world.velocity(s.df2x_q2_rover).x
+        let throttle: f32 = if s.df2x_q2_rover_x < 11.5 && vx < 5.2 { 0.68 } else { 0.0 }
+        let brake: f32 = if s.df2x_q2_rover_x >= 13.0 { 0.85 } else { 0.0 }
+        let steer: f32 = if s.df2x_q2_rover_x < 11.0 { 0.42 * std.f32.sin(tck.to_f32() * 0.045) } else { 0.0 }
+        let _ = s.world.vehicle_set_input(s.df2x_q2_vehicle, BoilVehicleInput { throttle, brake, steer, handbrake: 0.0 })
+    }
+    // Carve wheel ruts ONLY beneath grounded wheels at their true yaw-rotated world contact positions
+    if tck > 0u64 && (tck % 6u64) == 0u64 && s.df2x_q2_rover_x < 11.5 && BoilHandle.is_valid(s.df2x_q2_rover) && s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64() {
+        let rp = s.world.pose(s.df2x_q2_rover)
+        let axle_z = [2.75f64, 1.65f64, 0.55f64, -0.55f64, -1.65f64, -2.75f64]
+        let wi: u64 = 0u64
+        while wi < DF2X_Q2_WHEEL_COUNT.to_u64() {
+            let ws = s.df2x_q2_wheels[wi]
+            if ws.grounded {
+                let lx: f64 = if (wi % 2u64) == 0u64 { -1.12 } else { 1.12 }
+                let lz = axle_z[wi / 2u64]
+                let sl = if ws.suspension_len > 0.05 { ws.suspension_len.to_f64() } else { 0.42 }
+                let off = quat_rotate_vec3d(rp.rotation, lx, -0.08 - sl - 0.42, lz)
+                let cx = world_pos_x(rp.position) + off.x
+                let cy = world_pos_y(rp.position) + off.y
+                let cz = world_pos_z(rp.position) + off.z
+                if cx < 11.5 {
+                    let _ = s.world.terrain_carve_rut(s.df2x_q2_terrain, BoilWorldPos.local(cx, cy, cz), 0.42, 0.06)
+                }
+            }
+            wi = wi + 1u64
+        }
+    }
+    let phase_f = tck.to_f64() * 0.025
+    if BoilHandle.is_valid(s.df2x_q2_astro_a) {
+        let _ = s.world.character_set_velocity(s.df2x_q2_astro_a, vec3d(std.f64.sin(phase_f) * 0.9, 0.0, std.f64.cos(phase_f * 0.7) * 0.4), true)
+        if (tck % 140u64) == 40u64 { let _ = s.world.character_jump(s.df2x_q2_astro_a, 3.2) }
+        let _ = s.world.character_solve_tether(s.df2x_q2_astro_a, s.df2x_q2_pylon, vec3f(0.0, 0.6, 0.0), DF2X_Q2_TETHER_MAX, 1.0e-4, DF2X_DT)
+    }
+    if BoilHandle.is_valid(s.df2x_q2_astro_b) {
+        let _ = s.world.character_set_velocity(s.df2x_q2_astro_b, vec3d(-std.f64.sin(phase_f * 0.85) * 0.9, 0.0, std.f64.sin(phase_f * 0.6) * 0.4), true)
+        if (tck % 140u64) == 100u64 { let _ = s.world.character_jump(s.df2x_q2_astro_b, 3.2) }
+        let _ = s.world.character_solve_tether(s.df2x_q2_astro_b, s.df2x_q2_pylon, vec3f(0.0, 0.6, 0.0), DF2X_Q2_TETHER_MAX, 1.0e-4, DF2X_DT)
+    }
+
+    // ---- Step ONE unified Boil world at 120 Hz ----
+    let _ = s.world.step(DF2X_DT, 1u32)
+    s.df2x_ticks = s.df2x_ticks + 1u64
+
+    // Sync kinetic tether backpack anchors right after step
+    if BoilHandle.is_valid(s.df2x_q2_astro_a) && BoilHandle.is_valid(s.df2x_q2_anchor_a) {
+        let st_a = s.world.character_state(s.df2x_q2_astro_a)
+        let _ = s.world.set_pose(s.df2x_q2_anchor_a, BoilWorldPose { position: st_a.position, rotation: BoilQuatd {} }, true)
+    }
+    if BoilHandle.is_valid(s.df2x_q2_astro_b) && BoilHandle.is_valid(s.df2x_q2_anchor_b) {
+        let st_b = s.world.character_state(s.df2x_q2_astro_b)
+        let _ = s.world.set_pose(s.df2x_q2_anchor_b, BoilWorldPose { position: st_b.position, rotation: BoilQuatd {} }, true)
+    }
+
+    // Record real Boil CPU latency vs 4.0 ms Driftfall budget
+    let t = s.world.telemetry()
+    s.telemetry = t
+    let ms = t.step_time_us / 1000.0
+    s.df2x_last_ms = ms
+    s.df2x_step_sum_ms = s.df2x_step_sum_ms + ms
+    s.df2x_avg_ms = s.df2x_step_sum_ms / s.df2x_ticks.to_f64()
+    if ms > s.df2x_peak_ms { s.df2x_peak_ms = ms }
+    s.df2x_step_ms_samples.push(ms.to_f32())
+    if s.df2x_step_ms_samples.len() > 240u64 {
+        let trimmed: Vec<f32> = Vec.new()
+        let si: u64 = 1u64
+        while si < s.df2x_step_ms_samples.len() {
+            trimmed.push(s.df2x_step_ms_samples[si])
+            si = si + 1u64
+        }
+        s.df2x_step_ms_samples = move trimmed
+    }
+
+    // Age Quad 4 crater/splash markers
+    let live_m: Vec<CraterMarker> = Vec.new()
+    let mi: u64 = 0u64
+    while mi < s.df2x_q4_markers.len() {
+        let mk = s.df2x_q4_markers[mi]
+        if mk.age + 1u32 < 240u32 {
+            live_m.push(CraterMarker { x: mk.x, y: mk.y, radius: mk.radius, age: mk.age + 1u32, is_water: mk.is_water })
+        }
+        mi = mi + 1u64
+    }
+    s.df2x_q4_markers = move live_m
+
+    // Detect real auto-ablation crater events via terrain revision
+    if BoilHandle.is_valid(s.df2x_q4_terrain) {
+        let rev = s.world.terrain_revision(s.df2x_q4_terrain)
+        if rev > s.df2x_q4_terrain_rev_cur {
+            s.df2x_q4_craters = s.df2x_q4_craters + 1u32
+            s.df2x_q4_terrain_rev_cur = rev
+        }
+    }
+
+    // Cap live auto-ablation ejecta so sustained 120 Hz runs never exhaust body capacity
+    let ej_total = s.world.world_auto_ejecta_count()
+    let ej_live = if ej_total > s.df2x_q4_ejecta_retired { ej_total - s.df2x_q4_ejecta_retired } else { 0u32 }
+    if ej_live >= DF2X_Q4_MAX_EJECTA && BoilHandle.is_valid(s.df2x_q4_terrain) {
+        let _ = s.world.terrain_set_auto_ablation(s.df2x_q4_terrain, false, 1.0e4, 0.15)
+    }
+
+    // Track real diver hits & splashes (no scripted fake explosions!)
+    let di: u64 = 0u64
+    while di < s.df2x_q4_divers.len() {
+        if s.df2x_q4_divers[di].alive {
+            let dh = s.df2x_q4_divers[di].handle
+            if BoilHandle.is_valid(dh) {
+                let dp = s.world.pose(dh)
+                if is_finite_pose(dp) {
+                    let wx = world_pos_x(dp.position)
+                    let wy = world_pos_y(dp.position)
+                    let wz = world_pos_z(dp.position)
+                    let dv = s.world.velocity(dh)
+                    let spd = df2x_len3(dv.x, dv.y, dv.z)
+                    let prev_y = s.df2x_q4_divers[di].prev_y
+                    let prev_spd = s.df2x_q4_divers[di].prev_spd
+                    let gh = s.world.terrain_sample_height(s.df2x_q4_terrain, BoilWorldPos.local(wx, 0.0, wz))
+                    let over_sea = wx >= DF2X_Q4_SHORE_X.to_f64()
+                    let hit_land = !over_sea && ((wy <= gh + 2.5) || (prev_spd - spd > 45.0 && wy <= gh + 8.0))
+                    let hit_sea = over_sea && ((wy <= 1.2) || (prev_y > 0.0 && wy <= 2.0))
+                    if hit_land {
+                        s.df2x_q4_divers[di].alive = false
+                        s.df2x_q4_crashes = s.df2x_q4_crashes + 1u32
+                        s.df2x_q4_markers.push(CraterMarker { x: wx.to_f32(), y: gh.to_f32(), radius: 6.5, age: 0u32, is_water: false })
+                    } else if hit_sea {
+                        s.df2x_q4_divers[di].alive = false
+                        s.df2x_q4_splashes = s.df2x_q4_splashes + 1u32
+                        s.df2x_q4_markers.push(CraterMarker { x: wx.to_f32(), y: 0.0, radius: 6.5, age: 0u32, is_water: true })
+                    }
+                    s.df2x_q4_divers[di].x = wx
+                    s.df2x_q4_divers[di].y = wy
+                    s.df2x_q4_divers[di].z = wz
+                    s.df2x_q4_divers[di].vx = dv.x
+                    s.df2x_q4_divers[di].vy = dv.y
+                    s.df2x_q4_divers[di].prev_y = wy
+                    s.df2x_q4_divers[di].prev_spd = spd
+                    s.df2x_q4_divers[di].angle_z = quat_z_angle(dp.rotation)
+                    s.df2x_q4_divers[di].trail = df2x_trim_trail(s.df2x_q4_divers[di].trail.view_of(), wx.to_f32(), wy.to_f32(), 18u64)
+                }
+            }
+        }
+        di = di + 1u64
+    }
+
+    // Auto-relaunch Skylark spaceplane only if it eventually reaches low altitude during long interactive viewing
+    if BoilHandle.is_valid(s.df2x_q3_plane) {
+        let pp = s.world.pose(s.df2x_q3_plane)
+        if world_pos_y(pp.position) < 8.0 || world_pos_x(pp.position) > 220.0 {
+            let _ = s.world.set_pose(
+                s.df2x_q3_plane,
+                BoilWorldPose { position: BoilWorldPos.local(DF2X_Q3_X0, DF2X_Q3_Y0, DF2X_Q3_Z0), rotation: quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.044) },
+                true,
+            )
+            let _ = s.world.set_velocity(s.df2x_q3_plane, vec3d(DF2X_Q3_VX0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+            s.df2x_q3_trail.clear()
+        }
+    }
+}
+
+pub fn ShowcaseState.sync_driftfall_2x(mut s: ShowcaseState) needs { BoilC } {
+    let all_ok = true
+    s.df2x_p95_ms = df2x_compute_p95(s.df2x_step_ms_samples.view_of())
+    if !std.f64.is_finite(s.df2x_avg_ms) || !std.f64.is_finite(s.df2x_p95_ms) { all_ok = false }
+
+    // Sync Quad 1 poses & 6x parachute vertices
+    if BoilHandle.is_valid(s.df2x_q1_rocket) {
+        let rp = s.world.pose(s.df2x_q1_rocket)
+        if !is_finite_pose(rp) { all_ok = false }
+        s.df2x_q1_rocket_x = world_pos_x(rp.position)
+        s.df2x_q1_rocket_y = world_pos_y(rp.position)
+        s.df2x_q1_rocket_ang = quat_z_angle(rp.rotation)
+        s.df2x_q1_trail = df2x_trim_trail(s.df2x_q1_trail.view_of(), s.df2x_q1_rocket_x.to_f32(), s.df2x_q1_rocket_y.to_f32(), 60u64)
+    }
+    if BoilHandle.is_valid(s.df2x_q1_booster) {
+        let bp = s.world.pose(s.df2x_q1_booster)
+        if !is_finite_pose(bp) { all_ok = false }
+        s.df2x_q1_booster_x = world_pos_x(bp.position)
+        s.df2x_q1_booster_y = world_pos_y(bp.position)
+        s.df2x_q1_booster_ang = quat_z_angle(bp.rotation)
+    }
+    if BoilHandle.is_valid(s.df2x_q1_lander) {
+        let lp = s.world.pose(s.df2x_q1_lander)
+        if !is_finite_pose(lp) { all_ok = false }
+        s.df2x_q1_lander_x = world_pos_x(lp.position)
+        s.df2x_q1_lander_y = world_pos_y(lp.position)
+        s.df2x_q1_lander_vy = s.world.velocity(s.df2x_q1_lander).y
+        s.df2x_q1_lander_ang = quat_z_angle(lp.rotation)
+        s.df2x_q1_trail = df2x_trim_trail(s.df2x_q1_trail.view_of(), s.df2x_q1_lander_x.to_f32(), s.df2x_q1_lander_y.to_f32(), 60u64)
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_l) {
+        let fp = s.world.pose(s.df2x_q1_fairing_l)
+        if !is_finite_pose(fp) { all_ok = false }
+        s.df2x_q1_fair_l_x = world_pos_x(fp.position)
+        s.df2x_q1_fair_l_y = world_pos_y(fp.position)
+    }
+    if BoilHandle.is_valid(s.df2x_q1_fairing_r) {
+        let fp = s.world.pose(s.df2x_q1_fairing_r)
+        if !is_finite_pose(fp) { all_ok = false }
+        s.df2x_q1_fair_r_x = world_pos_x(fp.position)
+        s.df2x_q1_fair_r_y = world_pos_y(fp.position)
+    }
+    s.df2x_q1_chute_verts.clear()
+    let ci: u64 = 0u64
+    let tmp_v: Vec<BoilVec3f> = Vec.new()
+    let k: u32 = 0u32
+    while k < DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N { tmp_v.push(BoilVec3f {}); k = k + 1u32 }
+    while ci < s.df2x_q1_chutes.len() {
+        let sb = s.df2x_q1_chutes[ci]
+        if BoilHandle.is_valid(sb) {
+            let ox = 0.0
+            let oy = 0.0
+            let oz = 0.0
+            match s.world.soft_get_origin(sb) {
+                .Some(op) => { ox = world_pos_x(op); oy = world_pos_y(op); oz = world_pos_z(op) },
+                .None => (),
+            }
+            let cnt = s.world.soft_get_vertices(sb, mut tmp_v.view_of_mut())
+            let vi: u32 = 0u32
+            while vi < cnt {
+                let lv = tmp_v[vi.to_u64()]
+                let wx = (ox + lv.x.to_f64()).to_f32()
+                let wy = (oy + lv.y.to_f64()).to_f32()
+                let wz = (oz + lv.z.to_f64()).to_f32()
+                if !std.f32.is_finite(wx) || !std.f32.is_finite(wy) || !std.f32.is_finite(wz) { all_ok = false }
+                s.df2x_q1_chute_verts.push(vec3f(wx, wy, wz))
+                vi = vi + 1u32
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    // Sync Quad 2 rover, terrain profile, 12 wheels, 2 astronauts & 2x 20-vert tethers
+    if BoilHandle.is_valid(s.df2x_q2_rover) {
+        let rp = s.world.pose(s.df2x_q2_rover)
+        if !is_finite_pose(rp) { all_ok = false }
+        s.df2x_q2_rover_x = world_pos_x(rp.position)
+        s.df2x_q2_rover_y = world_pos_y(rp.position)
+        s.df2x_q2_rover_z = world_pos_z(rp.position)
+        let fwd = quat_rotate_vec3d(rp.rotation, 0.0, 0.0, 1.0)
+        let hz = std.f64.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        s.df2x_q2_rover_ang = std.f64.atan2(fwd.y, if hz > 1.0e-6 { hz } else { 1.0e-6 }).to_f32()
+    }
+    if BoilHandle.is_valid(s.df2x_q2_vehicle) && s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64() {
+        let _ = s.world.vehicle_get_wheels(s.df2x_q2_vehicle, mut s.df2x_q2_wheels.view_of_mut())
+        let d_ack = std.f32.abs(s.df2x_q2_wheels[0u64].steer_angle_rad - s.df2x_q2_wheels[1u64].steer_angle_rad)
+        if d_ack > s.df2x_q2_ack_diff { s.df2x_q2_ack_diff = d_ack }
+    }
+    let q2_cur: Vec<f32> = Vec.new()
+    df2x_sample_q2_profile(mut s, mut q2_cur)
+    s.df2x_q2_terrain_profile = move q2_cur
+    let max_rut: f32 = 0.0
+    if s.df2x_q2_terrain_profile.len() == s.df2x_q2_base_profile.len() {
+        let z_lanes = [-2.0f32, -1.1f32, 0.0f32, 1.1f32, 2.0f32]
+        let ri: u64 = 0u64
+        while ri < s.df2x_q2_base_profile.len() {
+            let wx = DF2X_Q2_TERR_OX + ri.to_f64()
+            if wx < 11.5 {
+                let zi: u64 = 0u64
+                while zi < 5u64 {
+                    let wz = z_lanes[zi]
+                    let h0 = df2x_q2_height(wx.to_f32(), wz)
+                    let hc = s.world.terrain_sample_height(s.df2x_q2_terrain, BoilWorldPos.local(wx, 0.0, wz.to_f64())).to_f32()
+                    let d = h0 - hc
+                    if d > max_rut { max_rut = d }
+                    zi = zi + 1u64
+                }
+            }
+            ri = ri + 1u64
+        }
+    }
+    if max_rut > s.df2x_q2_rut_depth { s.df2x_q2_rut_depth = max_rut }
+
+    if BoilHandle.is_valid(s.df2x_q2_astro_a) {
+        let st = s.world.character_state(s.df2x_q2_astro_a)
+        let ax = world_pos_x(st.position).to_f32()
+        let ay = world_pos_y(st.position).to_f32()
+        let az = world_pos_z(st.position).to_f32()
+        if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) { all_ok = false }
+        s.df2x_q2_astro_a_pos = vec3f(ax, ay, az)
+    }
+    if BoilHandle.is_valid(s.df2x_q2_astro_b) {
+        let st = s.world.character_state(s.df2x_q2_astro_b)
+        let bx = world_pos_x(st.position).to_f32()
+        let by = world_pos_y(st.position).to_f32()
+        let bz = world_pos_z(st.position).to_f32()
+        if !std.f32.is_finite(bx) || !std.f32.is_finite(by) { all_ok = false }
+        s.df2x_q2_astro_b_pos = vec3f(bx, by, bz)
+    }
+    if BoilHandle.is_valid(s.df2x_q2_tether_a) && s.df2x_q2_tether_a_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64() {
+        let ox = DF2X_Q2_PYLON_X
+        let oy = DF2X_Q2_PYLON_Y + 0.6
+        let oz = DF2X_Q2_PYLON_Z
+        match s.world.soft_get_origin(s.df2x_q2_tether_a) {
+            .Some(op) => { ox = world_pos_x(op); oy = world_pos_y(op); oz = world_pos_z(op) },
+            .None => (),
+        }
+        let cnt = s.world.soft_get_vertices(s.df2x_q2_tether_a, mut s.df2x_q2_tether_a_verts.view_of_mut())
+        let vi: u32 = 0u32
+        while vi < cnt {
+            let lv = s.df2x_q2_tether_a_verts[vi.to_u64()]
+            let wx = (ox + lv.x.to_f64()).to_f32()
+            let wy = (oy + lv.y.to_f64()).to_f32()
+            let wz = (oz + lv.z.to_f64()).to_f32()
+            if !std.f32.is_finite(wx) || !std.f32.is_finite(wy) { all_ok = false }
+            s.df2x_q2_tether_a_verts[vi.to_u64()] = vec3f(wx, wy, wz)
+            vi = vi + 1u32
+        }
+    }
+    if BoilHandle.is_valid(s.df2x_q2_tether_b) && s.df2x_q2_tether_b_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64() {
+        let ox = DF2X_Q2_PYLON_X
+        let oy = DF2X_Q2_PYLON_Y + 0.6
+        let oz = DF2X_Q2_PYLON_Z
+        match s.world.soft_get_origin(s.df2x_q2_tether_b) {
+            .Some(op) => { ox = world_pos_x(op); oy = world_pos_y(op); oz = world_pos_z(op) },
+            .None => (),
+        }
+        let cnt = s.world.soft_get_vertices(s.df2x_q2_tether_b, mut s.df2x_q2_tether_b_verts.view_of_mut())
+        let vi: u32 = 0u32
+        while vi < cnt {
+            let lv = s.df2x_q2_tether_b_verts[vi.to_u64()]
+            let wx = (ox + lv.x.to_f64()).to_f32()
+            let wy = (oy + lv.y.to_f64()).to_f32()
+            let wz = (oz + lv.z.to_f64()).to_f32()
+            if !std.f32.is_finite(wx) || !std.f32.is_finite(wy) { all_ok = false }
+            s.df2x_q2_tether_b_verts[vi.to_u64()] = vec3f(wx, wy, wz)
+            vi = vi + 1u32
+        }
+    }
+
+    // Sync Quad 3 Skylark spaceplane + coupled wing/tail aero diagnostics
+    if BoilHandle.is_valid(s.df2x_q3_plane) {
+        let pp = s.world.pose(s.df2x_q3_plane)
+        if !is_finite_pose(pp) { all_ok = false }
+        let pv = s.world.velocity(s.df2x_q3_plane)
+        s.df2x_q3_plane_x = world_pos_x(pp.position)
+        s.df2x_q3_plane_y = world_pos_y(pp.position)
+        s.df2x_q3_plane_vx = pv.x
+        s.df2x_q3_plane_vy = pv.y
+        s.df2x_q3_pitch_deg = quat_z_angle(pp.rotation).to_f64() * 57.2957795
+        s.df2x_q3_airspeed = df2x_len3(pv.x, pv.y, pv.z)
+        s.df2x_q3_trail = df2x_trim_trail(s.df2x_q3_trail.view_of(), s.df2x_q3_plane_x.to_f32(), s.df2x_q3_plane_y.to_f32(), 80u64)
+
+        let wd = s.world.get_aero_surface_diag(s.df2x_q3_wing_idx)
+        let td = s.world.get_aero_surface_diag(s.df2x_q3_tail_idx)
+        let lx = wd.lift_world.x + td.lift_world.x
+        let ly = wd.lift_world.y + td.lift_world.y
+        let lz = wd.lift_world.z + td.lift_world.z
+        let dx = wd.drag_world.x + td.drag_world.x
+        let dy = wd.drag_world.y + td.drag_world.y
+        let dz = wd.drag_world.z + td.drag_world.z
+        s.df2x_q3_diag = BoilAeroSurfaceDiag {
+            force_world: vec3d(wd.force_world.x + td.force_world.x, wd.force_world.y + td.force_world.y, wd.force_world.z + td.force_world.z),
+            lift_world: vec3d(lx, ly, lz),
+            drag_world: vec3d(dx, dy, dz),
+            cl: wd.cl, cd: wd.cd, aoa_rad: wd.aoa_rad, q_dyn: wd.q_dyn,
+            valid: wd.valid || td.valid,
+        }
+        s.df2x_q3_aoa_deg = wd.aoa_rad.to_f64() * 57.2957795
+        let l_mag = df2x_len3(lx, ly, lz)
+        let d_mag = df2x_len3(dx, dy, dz)
+        s.df2x_q3_ld = if wd.q_dyn > 1.0 && d_mag > 1.0e-4 { l_mag / d_mag } else { 0.0 }
+        if !std.f64.is_finite(s.df2x_q3_ld) { all_ok = false }
+    }
+
+    // Sync Quad 4 fleet craft, coastal headland, waves & auto-ablation ejecta
+    let ci4: u64 = 0u64
+    while ci4 < s.df2x_q4_crafts.len() {
+        let ch = s.df2x_q4_crafts[ci4].core
+        if BoilHandle.is_valid(ch) {
+            let cp = s.world.pose(ch)
+            if !is_finite_pose(cp) { all_ok = false }
+            s.df2x_q4_crafts[ci4].x = world_pos_x(cp.position)
+            s.df2x_q4_crafts[ci4].y = world_pos_y(cp.position)
+            s.df2x_q4_crafts[ci4].z = world_pos_z(cp.position)
+            s.df2x_q4_crafts[ci4].angle_z = quat_z_angle(cp.rotation)
+        }
+        ci4 = ci4 + 1u64
+    }
+    let q4_cur: Vec<f32> = Vec.new()
+    df2x_sample_q4_terrain(mut s, mut q4_cur)
+    s.df2x_q4_terrain_profile = move q4_cur
+    df2x_sample_q4_water(mut s)
+    s.df2x_q4_ejecta_cnt = s.world.world_auto_ejecta_count()
+    s.df2x_q4_ejecta_pts.clear()
+    let ov: Vec<BoilHandle> = Vec.new()
+    let oi: u32 = 0u32
+    while oi < 64u32 { ov.push(BoilHandle.invalid()); oi = oi + 1u32 }
+    let hn = s.world.overlap_sphere(BoilWorldPos.local(260.0, 20.0, 0.0), 48.0, mut ov.view_of_mut())
+    let hi: u32 = 0u32
+    while hi < hn {
+        let bh = ov[hi.to_u64()]
+        if BoilHandle.is_valid(bh) {
+            let bp = s.world.pose(bh).position
+            let bx = world_pos_x(bp)
+            let by = world_pos_y(bp)
+            if std.f64.is_finite(bx) && std.f64.is_finite(by) && bx >= 210.0 && bx <= 306.0 && by >= 0.0 && by <= 55.0 {
+                s.df2x_q4_ejecta_pts.push(OrbitPt { x: bx.to_f32(), y: by.to_f32() })
+            }
+        }
+        hi = hi + 1u32
+    }
+
+    s.df2x_total_bodies = s.world.body_count()
+    s.df2x_active_bodies = s.world.active_body_count()
+    s.df2x_sleeping_bodies = if s.df2x_total_bodies >= s.df2x_active_bodies { s.df2x_total_bodies - s.df2x_active_bodies } else { 0u32 }
+    s.stress_finite_ok = all_ok
+}
+
+pub fn ShowcaseState.trigger_driftfall_2x_action(mut s: ShowcaseState) needs { BoilC } {
+    s.df2x_actions = s.df2x_actions + 1u32
+    // Relaunch flagship welded rocket cleanly on pad (old booster/lander/chutes destroyed first!)
+    df2x_spawn_q1_rocket(mut s)
+    // Relaunch Skylark spaceplane back to cruise trim start
+    if BoilHandle.is_valid(s.df2x_q3_plane) {
+        let _ = s.world.set_pose(
+            s.df2x_q3_plane,
+            BoilWorldPose { position: BoilWorldPos.local(DF2X_Q3_X0, DF2X_Q3_Y0, DF2X_Q3_Z0), rotation: quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.044) },
+            true,
+        )
+        let _ = s.world.set_velocity(s.df2x_q3_plane, vec3d(DF2X_Q3_VX0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+        s.df2x_q3_trail.clear()
+    }
+    // Fire fresh 16-diver CCD salvo after retiring old ejecta & re-enabling auto-ablation!
+    df2x_retire_q4_ejecta(mut s)
+    if BoilHandle.is_valid(s.df2x_q4_terrain) {
+        let _ = s.world.terrain_set_auto_ablation(s.df2x_q4_terrain, true, 1.0e4, 0.15)
+    }
+    df2x_spawn_q4_diver_salvo(mut s)
+}
+
+// =============================================================================
+// 4-Quadrant Live Visualization
+// =============================================================================
+
+fn df2x_panel(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, accent: ui.Color, lamp: ui.Color) {
+    tri_quad(mut out, x0, y0, x1, y1, ui.Color.srgb(9u8, 14u8, 24u8, 0.92))
+    tri_quad(mut out, x0, y0, x1, y0 + 18.0, ui.Color.srgb(18u8, 28u8, 46u8, 0.96))
+    tri_line(mut out, x0, y0 + 18.0, x1, y0 + 18.0, 1.1, accent)
+    tri_rect_outline(mut out, x0, y0, x1, y1, 1.4, accent)
+    tri_disc(mut out, x0 + 11.0, y0 + 9.0, 4.0, lamp, 10i64)
+}
+
+fn df2x_bar(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, bw: f32, bh: f32, frac: f32, fill: ui.Color) {
+    let t = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    tri_quad(mut out, x0, y0, x0 + bw, y0 + bh, ui.Color.srgb(20u8, 28u8, 42u8, 0.96))
+    if t > 0.005 {
+        tri_quad(mut out, x0 + 1.0, y0 + 1.0, x0 + 1.0 + (bw - 2.0) * t, y0 + bh - 1.0, fill)
+    }
+    tri_rect_outline(mut out, x0, y0, x0 + bw, y0 + bh, 1.0, ui.Color.srgb(68u8, 96u8, 134u8, 0.92))
+}
+
+fn draw_df2x_q1(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.df2x_q1_phase >= 2u32 &&
+        s.df2x_q1_clamp_reaction_n > 100.0 &&
+        s.df2x_q1_prop_burned > 50.0 &&
+        s.df2x_q1_split_p_err >= 0.0 && s.df2x_q1_split_p_err < 1.0e-2 &&
+        s.df2x_q1_split_l_err >= 0.0 && s.df2x_q1_split_l_err < 1.0e-2 &&
+        s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64() &&
+        s.df2x_q1_chute_verts.len() == (DF2X_Q1_CHUTE_COUNT * DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N).to_u64()
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else if s.df2x_q1_phase == 1u32 { ui.Color.srgb(255u8, 198u8, 72u8, 1.0) } else { ui.Color.srgb(88u8, 196u8, 255u8, 1.0) }
+    df2x_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(255u8, 148u8, 68u8, 0.88), lamp)
+
+    let pw = x1 - x0
+    let ph = y1 - y0 - 28.0
+    let gy = y1 - 30.0
+    let sc = std.f32.min(pw / 82.0, ph / 42.0)
+    let ox = x0 + 38.0 - (DF2X_Q1_OX.to_f32() * sc)
+    let wx0 = x0 + 4.0
+    let wx1 = x1 - 4.0
+
+    // Sky horizon & splashdown ocean basin
+    let sea_x0 = ox + (-292.0) * sc
+    let sea_x1 = std.f32.min(wx1, ox + (-232.0) * sc)
+    tri_quad(mut out, wx0, gy, wx1, y1 - 4.0, ui.Color.srgb(26u8, 34u8, 48u8, 0.92))
+    if sea_x1 > sea_x0 {
+        tri_quad(mut out, sea_x0, gy, sea_x1, y1 - 4.0, ui.Color.srgb(22u8, 86u8, 152u8, 0.90))
+        tri_line(mut out, sea_x0, gy, sea_x1, gy, 2.0, ui.Color.srgb(96u8, 212u8, 255u8, 0.95))
+    }
+
+    // Launch pad slab
+    let px = ox + DF2X_Q1_OX.to_f32() * sc
+    tri_quad(mut out, px - 5.5 * sc, gy - 0.5 * sc, px + 5.5 * sc, gy, ui.Color.srgb(122u8, 134u8, 152u8, 1.0))
+
+    // Ascent / descent trail
+    let ti: u64 = 0u64
+    while ti + 1u64 < s.df2x_q1_trail.len() {
+        let p0 = s.df2x_q1_trail[ti]
+        let p1 = s.df2x_q1_trail[ti + 1u64]
+        let tx0 = ox + p0.x * sc
+        let ty0 = gy - p0.y * sc
+        let tx1 = ox + p1.x * sc
+        let ty1 = gy - p1.y * sc
+        if tx0 > wx0 && tx1 < wx1 && ty0 > y0 + 20.0 && ty1 > y0 + 20.0 {
+            tri_line(mut out, tx0, ty0, tx1, ty1, 1.6, ui.Color.srgb(255u8, 198u8, 112u8, 0.65))
+        }
+        ti = ti + 1u64
+    }
+
+    if s.df2x_q1_phase <= 1u32 {
+        let rx = ox + s.df2x_q1_rocket_x.to_f32() * sc
+        let ry = gy - s.df2x_q1_rocket_y.to_f32() * sc
+        // Exhaust flame plume during clamp hold-down & ascent burn
+        let fl_h = if s.df2x_q1_phase == 0u32 { 2.8 * sc } else { 4.2 * sc }
+        tri_solid(mut out, rx - 0.6 * sc, ry + 2.2 * sc, rx + 0.6 * sc, ry + 2.2 * sc, rx - 0.8 * sc, ry + 2.2 * sc + fl_h, ui.Color.srgb(255u8, 186u8, 56u8, 0.92))
+        tri_rot_box(mut out, rx, ry, 0.85 * sc, 2.2 * sc, s.df2x_q1_rocket_ang, ui.Color.srgb(228u8, 236u8, 248u8, 0.98), ui.Color.srgb(255u8, 128u8, 62u8, 0.95))
+        tri_rot_box(mut out, rx - 1.26 * sc, ry + 0.55 * sc, 0.35 * sc, 1.4 * sc, s.df2x_q1_rocket_ang, ui.Color.srgb(196u8, 108u8, 68u8, 0.95), ui.Color.srgb(255u8, 212u8, 148u8, 0.9))
+        tri_rot_box(mut out, rx + 1.26 * sc, ry + 0.55 * sc, 0.35 * sc, 1.4 * sc, s.df2x_q1_rocket_ang, ui.Color.srgb(196u8, 108u8, 68u8, 0.95), ui.Color.srgb(255u8, 212u8, 148u8, 0.9))
+    } else {
+        // Separated booster + lander + fairing shards + 6x draped canopies
+        let bx = ox + s.df2x_q1_booster_x.to_f32() * sc
+        let by = gy - s.df2x_q1_booster_y.to_f32() * sc
+        tri_rot_box(mut out, bx, by, 0.85 * sc, 1.15 * sc, s.df2x_q1_booster_ang, ui.Color.srgb(186u8, 108u8, 72u8, 0.95), ui.Color.srgb(255u8, 198u8, 128u8, 0.9))
+
+        let lx = ox + s.df2x_q1_lander_x.to_f32() * sc
+        let ly = gy - s.df2x_q1_lander_y.to_f32() * sc
+        tri_rot_box(mut out, lx, ly, 0.80 * sc, 0.72 * sc, s.df2x_q1_lander_ang, ui.Color.srgb(228u8, 240u8, 255u8, 0.98), ui.Color.srgb(72u8, 224u8, 255u8, 0.95))
+
+        // Fairing shards
+        let flx = ox + s.df2x_q1_fair_l_x.to_f32() * sc
+        let fly = gy - s.df2x_q1_fair_l_y.to_f32() * sc
+        let frx = ox + s.df2x_q1_fair_r_x.to_f32() * sc
+        let fry = gy - s.df2x_q1_fair_r_y.to_f32() * sc
+        tri_rot_box(mut out, flx, fly, 0.40 * sc, 0.90 * sc, 0.35, ui.Color.srgb(245u8, 198u8, 88u8, 0.9), ui.Color.srgb(255u8, 240u8, 188u8, 0.9))
+        tri_rot_box(mut out, frx, fry, 0.40 * sc, 0.90 * sc, -0.35, ui.Color.srgb(245u8, 198u8, 88u8, 0.9), ui.Color.srgb(255u8, 240u8, 188u8, 0.9))
+
+        // 6x live XPBD canopies + shroud lines
+        let vn = s.df2x_q1_chute_verts.len()
+        let ci: u64 = 0u64
+        while ci < 6u64 && (ci + 1u64) * 16u64 <= vn {
+            let base = ci * 16u64
+            let c_col = if (ci % 2u64) == 0u64 { ui.Color.srgb(255u8, 134u8, 62u8, 0.92) } else { ui.Color.srgb(242u8, 246u8, 255u8, 0.90) }
+            // Draw shroud lines from corners to lander top
+            let corners = [0u64, 3u64, 12u64, 15u64]
+            let ki: u64 = 0u64
+            while ki < 4u64 {
+                let cv = s.df2x_q1_chute_verts[base + corners[ki]]
+                tri_line(mut out, ox + cv.x * sc, gy - cv.y * sc, lx, ly - 0.65 * sc, 0.9, ui.Color.srgb(198u8, 214u8, 232u8, 0.60))
+                ki = ki + 1u64
+            }
+            // Draw canopy grid lines
+            let r: u64 = 0u64
+            while r < 4u64 {
+                let c: u64 = 0u64
+                while c < 4u64 {
+                    let v0 = s.df2x_q1_chute_verts[base + r * 4u64 + c]
+                    let sx0 = ox + v0.x * sc
+                    let sy0 = gy - v0.y * sc
+                    if c + 1u64 < 4u64 {
+                        let v1 = s.df2x_q1_chute_verts[base + r * 4u64 + c + 1u64]
+                        tri_line(mut out, sx0, sy0, ox + v1.x * sc, gy - v1.y * sc, 1.5, c_col)
+                    }
+                    if r + 1u64 < 4u64 {
+                        let v2 = s.df2x_q1_chute_verts[base + (r + 1u64) * 4u64 + c]
+                        tri_line(mut out, sx0, sy0, ox + v2.x * sc, gy - v2.y * sc, 1.2, c_col)
+                    }
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            ci = ci + 1u64
+        }
+    }
+
+    // Phase progress bar (0..3 -> CLAMPED/BURN/CHUTES/SPLASH)
+    df2x_bar(mut out, x0 + 12.0, y1 - 16.0, pw - 24.0, 9.0, (s.df2x_q1_phase.to_f32() + 1.0) / 4.0, lamp)
+}
+
+fn draw_df2x_q2(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.df2x_q2_pad_cells > 0u32 &&
+        s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64() &&
+        s.df2x_q2_rover_x > DF2X_Q2_ROVER_X0 + 1.5 &&
+        s.df2x_q2_ack_diff > 0.002 &&
+        s.df2x_q2_rut_depth > 0.01 &&
+        s.df2x_q2_tether_a_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64() &&
+        s.df2x_q2_tether_b_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64()
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    df2x_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(88u8, 206u8, 255u8, 0.88), lamp)
+
+    let pw = x1 - x0 - 20.0
+    let gy = y1 - 52.0
+    let sc = pw / 55.0
+    let ox = x0 + 10.0 - DF2X_Q2_TERR_OX.to_f32() * sc
+    let h_sc: f32 = 16.0
+
+    // Deformable regolith profile
+    let pn = s.df2x_q2_terrain_profile.len()
+    if pn >= 2u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < pn {
+            let wx0 = DF2X_Q2_TERR_OX.to_f32() + i.to_f32()
+            let wx1 = wx0 + 1.0
+            let sx0 = ox + wx0 * sc
+            let sx1 = ox + wx1 * sc
+            let sy0 = gy - s.df2x_q2_terrain_profile[i] * h_sc
+            let sy1 = gy - s.df2x_q2_terrain_profile[i + 1u64] * h_sc
+            let on_pad = wx0 >= 11.0 && wx0 <= 21.0
+            let fill_c = if on_pad { ui.Color.srgb(104u8, 114u8, 128u8, 0.96) } else { ui.Color.srgb(112u8, 86u8, 62u8, 0.92) }
+            let top_c = if on_pad { ui.Color.srgb(186u8, 204u8, 224u8, 0.96) } else { ui.Color.srgb(198u8, 152u8, 102u8, 0.96) }
+            tri_solid(mut out, sx0, sy0, sx1, sy1, sx1, y1 - 24.0, fill_c)
+            tri_solid(mut out, sx0, sy0, sx1, y1 - 24.0, sx0, y1 - 24.0, fill_c)
+            tri_line(mut out, sx0, sy0, sx1, sy1, 2.0, top_c)
+            i = i + 1u64
+        }
+    }
+
+    // 12-wheel Nomad rover silhouette
+    let rx = ox + s.df2x_q2_rover_x.to_f32() * sc
+    let ry = gy - s.df2x_q2_rover_y.to_f32() * h_sc
+    tri_rot_box(mut out, rx, ry, 3.2 * sc, 6.0, s.df2x_q2_rover_ang, ui.Color.srgb(220u8, 232u8, 246u8, 0.96), ui.Color.srgb(72u8, 198u8, 255u8, 0.95))
+    tri_rot_box(mut out, rx + 1.35 * sc, ry - 9.0, 1.0 * sc, 5.5, s.df2x_q2_rover_ang, ui.Color.srgb(96u8, 182u8, 255u8, 0.92), ui.Color.srgb(218u8, 242u8, 255u8, 0.9))
+    let axle_x = [2.75f32, 1.65f32, 0.55f32, -0.55f32, -1.65f32, -2.75f32]
+    let ai: u64 = 0u64
+    while ai < 6u64 {
+        let wx = rx + axle_x[ai] * sc
+        let wy = ry + 9.0
+        tri_disc(mut out, wx, wy, 4.0, ui.Color.srgb(42u8, 48u8, 58u8, 1.0), 10i64)
+        tri_ring(mut out, wx, wy, 4.0, 1.2, ui.Color.srgb(198u8, 214u8, 236u8, 0.92), 10i64)
+        ai = ai + 1u64
+    }
+
+    // Tether pylon + 2x 20-vert real catenary tethers + 2x 164 kg EVA astronauts
+    let px = ox + DF2X_Q2_PYLON_X.to_f32() * sc
+    let py = gy - (DF2X_Q2_PYLON_Y.to_f32() + 0.6) * h_sc
+    tri_line(mut out, px, gy - 0.35 * h_sc, px, py, 4.0, ui.Color.srgb(168u8, 184u8, 206u8, 1.0))
+
+    let ta = s.df2x_q2_tether_a_verts.view_of()
+    let ti: u64 = 0u64
+    while ti + 1u64 < ta.len {
+        let a0 = ta[ti]; let a1 = ta[ti + 1u64]
+        tri_line(mut out, ox + a0.x * sc, gy - a0.y * h_sc, ox + a1.x * sc, gy - a1.y * h_sc, 1.8, ui.Color.srgb(255u8, 216u8, 86u8, 0.95))
+        ti = ti + 1u64
+    }
+    let tb = s.df2x_q2_tether_b_verts.view_of()
+    ti = 0u64
+    while ti + 1u64 < tb.len {
+        let b0 = tb[ti]; let b1 = tb[ti + 1u64]
+        tri_line(mut out, ox + b0.x * sc, gy - b0.y * h_sc, ox + b1.x * sc, gy - b1.y * h_sc, 1.8, ui.Color.srgb(96u8, 248u8, 206u8, 0.95))
+        ti = ti + 1u64
+    }
+
+    let ax = ox + s.df2x_q2_astro_a_pos.x * sc
+    let ay = gy - s.df2x_q2_astro_a_pos.y * h_sc
+    let bx = ox + s.df2x_q2_astro_b_pos.x * sc
+    let by = gy - s.df2x_q2_astro_b_pos.y * h_sc
+    tri_capsule_segment(mut out, ax, ay - 7.0, ax, ay + 7.0, 4.0, ui.Color.srgb(255u8, 232u8, 168u8, 0.98), ui.Color.srgb(255u8, 162u8, 52u8, 0.95))
+    tri_capsule_segment(mut out, bx, by - 7.0, bx, by + 7.0, 4.0, ui.Color.srgb(198u8, 248u8, 255u8, 0.98), ui.Color.srgb(72u8, 224u8, 206u8, 0.95))
+
+    // Rut depth bar
+    df2x_bar(mut out, x0 + 12.0, y1 - 16.0, pw, 9.0, s.df2x_q2_rut_depth / 0.14, lamp)
+}
+
+fn draw_df2x_q3(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.df2x_q3_diag.valid && s.df2x_q3_ld > 2.0 && s.df2x_q3_plane_x > DF2X_Q3_X0 + 20.0 && s.df2x_q3_plane_y > 10.0
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    df2x_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(138u8, 244u8, 178u8, 0.88), lamp)
+
+    let pw = x1 - x0 - 24.0
+    let cy = (y0 + 22.0 + y1 - 24.0) * 0.5
+    let sx = (x0 + x1) * 0.5
+    let sc_x: f32 = 3.2
+    let sc_y: f32 = 4.2
+
+    // Relative-to-aircraft scrolling altitude reference lines
+    let alt_rel = s.df2x_q3_plane_y.to_f32()
+    let band_i: i64 = -2i64
+    while band_i <= 2i64 {
+        let ly = cy + band_i.to_f32() * 34.0
+        if ly > y0 + 24.0 && ly < y1 - 24.0 {
+            tri_line(mut out, x0 + 10.0, ly, x1 - 10.0, ly, 0.8, ui.Color.srgb(42u8, 62u8, 86u8, 0.55))
+        }
+        band_i = band_i + 1i64
+    }
+
+    // Real glide trail centered on spaceplane
+    let tn = s.df2x_q3_trail.len()
+    let ti: u64 = 0u64
+    while ti + 1u64 < tn {
+        let p0 = s.df2x_q3_trail[ti]
+        let p1 = s.df2x_q3_trail[ti + 1u64]
+        let ax = sx + (p0.x - s.df2x_q3_plane_x.to_f32()) * sc_x
+        let ay = cy - (p0.y - alt_rel) * sc_y
+        let bx = sx + (p1.x - s.df2x_q3_plane_x.to_f32()) * sc_x
+        let by = cy - (p1.y - alt_rel) * sc_y
+        if ax > x0 + 8.0 && bx > x0 + 8.0 && ax < x1 - 8.0 && bx < x1 - 8.0 {
+            let alpha = (ti + 1u64).to_f32() / tn.to_f32()
+            tri_line(mut out, ax, ay, bx, by, 2.2, ui.Color.srgb(96u8, 224u8, 255u8, alpha * 0.85))
+        }
+        ti = ti + 1u64
+    }
+
+    // Live green Lift vector & red Drag vector from BoilAeroSurfaceDiag
+    let l_mag = std.f64.sqrt(s.df2x_q3_diag.lift_world.x * s.df2x_q3_diag.lift_world.x + s.df2x_q3_diag.lift_world.y * s.df2x_q3_diag.lift_world.y).to_f32()
+    let d_mag = std.f64.sqrt(s.df2x_q3_diag.drag_world.x * s.df2x_q3_diag.drag_world.x + s.df2x_q3_diag.drag_world.y * s.df2x_q3_diag.drag_world.y).to_f32()
+    let l_len = std.f32.min(72.0, std.f32.max(12.0, l_mag * 0.34))
+    let d_len = std.f32.min(58.0, std.f32.max(8.0, d_mag * 1.4))
+    tri_line(mut out, sx, cy, sx, cy - l_len, 3.2, ui.Color.srgb(88u8, 248u8, 152u8, 0.96))
+    tri_disc(mut out, sx, cy - l_len, 4.0, ui.Color.srgb(88u8, 248u8, 152u8, 1.0), 8i64)
+    tri_line(mut out, sx, cy, sx - d_len, cy, 3.2, ui.Color.srgb(255u8, 96u8, 88u8, 0.96))
+    tri_disc(mut out, sx - d_len, cy, 4.0, ui.Color.srgb(255u8, 96u8, 88u8, 1.0), 8i64)
+
+    // Spaceplane welded compound silhouette
+    let pang = (s.df2x_q3_pitch_deg * 0.0174532925).to_f32()
+    tri_rot_box(mut out, sx, cy, 32.0, 5.5, pang, ui.Color.srgb(232u8, 240u8, 255u8, 0.98), ui.Color.srgb(72u8, 198u8, 255u8, 0.95))
+    tri_rot_box(mut out, sx + 28.0, cy + 1.0, 9.0, 3.5, pang, ui.Color.srgb(255u8, 148u8, 72u8, 0.95), ui.Color.srgb(255u8, 224u8, 156u8, 0.9))
+    tri_rot_box(mut out, sx - 26.0, cy - 11.0, 7.0, 10.0, pang, ui.Color.srgb(96u8, 198u8, 255u8, 0.94), ui.Color.srgb(220u8, 248u8, 255u8, 0.9))
+
+    // L/D gauge bar (target >= 8)
+    df2x_bar(mut out, x0 + 12.0, y1 - 16.0, pw, 9.0, s.df2x_q3_ld.to_f32() / 22.0, lamp)
+}
+
+fn draw_df2x_q4(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let budget_ok = s.df2x_p95_ms < DF2X_BUDGET_MS
+    let budget_col = if s.df2x_p95_ms < 2.8 {
+        ui.Color.srgb(76u8, 240u8, 152u8, 1.0)
+    } else if s.df2x_p95_ms < DF2X_BUDGET_MS {
+        ui.Color.srgb(255u8, 198u8, 68u8, 1.0)
+    } else {
+        ui.Color.srgb(255u8, 86u8, 78u8, 1.0)
+    }
+    let ok = budget_ok &&
+        s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64() &&
+        s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64() &&
+        s.df2x_q4_craters > 0u32 && s.df2x_q4_ejecta_cnt > 0u32
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else if !budget_ok { ui.Color.srgb(255u8, 86u8, 78u8, 1.0) } else { ui.Color.srgb(255u8, 198u8, 68u8, 1.0) }
+    df2x_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(198u8, 138u8, 255u8, 0.88), lamp)
+
+    let pw = x1 - x0 - 16.0
+    let ph = y1 - y0 - 58.0
+    let sea_y = y1 - 54.0
+    let sc_x = pw / 172.0
+    let sc_y = ph / 145.0
+    let ox = x0 + 8.0 - DF2X_Q4_TERR_OX.to_f32() * sc_x
+
+    // Ocean surface waves
+    let wn = s.df2x_q4_water_surface.len()
+    if wn >= 2u64 {
+        let wi: u64 = 0u64
+        while wi + 1u64 < wn {
+            let sx0 = ox + (304.0 + wi.to_f32() * 4.0) * sc_x
+            let sx1 = ox + (304.0 + (wi + 1u64).to_f32() * 4.0) * sc_x
+            let sy0 = sea_y - s.df2x_q4_water_surface[wi] * 3.0
+            let sy1 = sea_y - s.df2x_q4_water_surface[wi + 1u64] * 3.0
+            tri_solid(mut out, sx0, sy0, sx1, sy1, sx1, y1 - 30.0, ui.Color.srgb(22u8, 88u8, 156u8, 0.88))
+            tri_solid(mut out, sx0, sy0, sx1, y1 - 30.0, sx0, y1 - 30.0, ui.Color.srgb(22u8, 88u8, 156u8, 0.88))
+            tri_line(mut out, sx0, sy0, sx1, sy1, 2.0, ui.Color.srgb(98u8, 218u8, 255u8, 0.96))
+            wi = wi + 1u64
+        }
+    }
+
+    // Coastal deformable headland profile
+    let pn = s.df2x_q4_terrain_profile.len()
+    if pn >= 2u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < pn {
+            let sx0 = ox + (DF2X_Q4_TERR_OX.to_f32() + i.to_f32() * DF2X_Q4_CELL) * sc_x
+            let sx1 = ox + (DF2X_Q4_TERR_OX.to_f32() + (i + 1u64).to_f32() * DF2X_Q4_CELL) * sc_x
+            let sy0 = sea_y - s.df2x_q4_terrain_profile[i] * sc_y * 1.4
+            let sy1 = sea_y - s.df2x_q4_terrain_profile[i + 1u64] * sc_y * 1.4
+            let cy0 = std.f32.min(y1 - 30.0, std.f32.max(y0 + 20.0, sy0))
+            let cy1 = std.f32.min(y1 - 30.0, std.f32.max(y0 + 20.0, sy1))
+            let d_h = if i < s.df2x_q4_base_profile.len() { s.df2x_q4_base_profile[i] - s.df2x_q4_terrain_profile[i] } else { 0.0 }
+            let crest = if d_h > 0.3 { ui.Color.srgb(255u8, 152u8, 72u8, 0.98) } else { ui.Color.srgb(168u8, 148u8, 122u8, 0.95) }
+            tri_solid(mut out, sx0, cy0, sx1, cy1, sx1, y1 - 30.0, ui.Color.srgb(76u8, 66u8, 56u8, 0.94))
+            tri_solid(mut out, sx0, cy0, sx1, y1 - 30.0, sx0, y1 - 30.0, ui.Color.srgb(76u8, 66u8, 56u8, 0.94))
+            tri_line(mut out, sx0, cy0, sx1, cy1, 1.8, crest)
+            i = i + 1u64
+        }
+    }
+
+    // 16 Articulated multi-body craft
+    let ci: u64 = 0u64
+    while ci < s.df2x_q4_crafts.len() {
+        let cf = s.df2x_q4_crafts[ci]
+        let cx = ox + cf.x.to_f32() * sc_x
+        let cy = sea_y - cf.y.to_f32() * sc_y
+        if cx > x0 + 6.0 && cx < x1 - 6.0 && cy > y0 + 22.0 && cy < y1 - 32.0 {
+            tri_rot_box(mut out, cx, cy, 4.5, 2.2, cf.angle_z, ui.Color.srgb(112u8, 224u8, 255u8, 0.92), ui.Color.srgb(228u8, 248u8, 255u8, 0.88))
+        }
+        ci = ci + 1u64
+    }
+
+    // 16 Real-CCD Hypervelocity Divers & trails
+    let di: u64 = 0u64
+    while di < s.df2x_q4_divers.len() {
+        let dv = s.df2x_q4_divers[di]
+        if dv.alive {
+            let ti: u64 = 0u64
+            while ti + 1u64 < dv.trail.len() {
+                let p0 = dv.trail[ti]; let p1 = dv.trail[ti + 1u64]
+                let ax = ox + p0.x * sc_x; let ay = sea_y - p0.y * sc_y
+                let bx = ox + p1.x * sc_x; let by = sea_y - p1.y * sc_y
+                if ax > x0 + 4.0 && bx < x1 - 4.0 && ay > y0 + 20.0 && by < y1 - 30.0 {
+                    tri_line(mut out, ax, ay, bx, by, 1.5, ui.Color.srgb(255u8, 128u8, 62u8, 0.65))
+                }
+                ti = ti + 1u64
+            }
+            let dx = ox + dv.x.to_f32() * sc_x
+            let dy = sea_y - dv.y.to_f32() * sc_y
+            if dx > x0 + 4.0 && dx < x1 - 4.0 && dy > y0 + 20.0 && dy < y1 - 30.0 {
+                tri_disc(mut out, dx, dy, 3.0, ui.Color.srgb(255u8, 212u8, 112u8, 1.0), 8i64)
+            }
+        }
+        di = di + 1u64
+    }
+
+    // Real auto-ablation ejecta dots
+    let ei: u64 = 0u64
+    while ei < s.df2x_q4_ejecta_pts.len() {
+        let ep = s.df2x_q4_ejecta_pts[ei]
+        let ex = ox + ep.x * sc_x
+        let ey = sea_y - ep.y * sc_y * 1.4
+        if ex > x0 + 4.0 && ex < x1 - 4.0 && ey > y0 + 20.0 && ey < y1 - 30.0 {
+            tri_disc(mut out, ex, ey, 2.0, ui.Color.srgb(255u8, 168u8, 72u8, 0.92), 6i64)
+        }
+        ei = ei + 1u64
+    }
+
+    // Expanding crater / splash markers
+    let mi: u64 = 0u64
+    while mi < s.df2x_q4_markers.len() {
+        let mk = s.df2x_q4_markers[mi]
+        let frac = mk.age.to_f32() / 240.0
+        let alpha = (1.0 - frac) * 0.85
+        let mx = ox + mk.x * sc_x
+        let my = sea_y - mk.y * sc_y * 1.4
+        let col = if mk.is_water { ui.Color.srgb(122u8, 232u8, 255u8, alpha) } else { ui.Color.srgb(255u8, 186u8, 88u8, alpha) }
+        tri_ring(mut out, mx, my, 4.0 + frac * 18.0, 1.8, col, 14i64)
+        mi = mi + 1u64
+    }
+
+    // Live 4.0 ms Driftfall CPU Budget Meter (bottom bar of Q4, gated on p95_ms)
+    df2x_bar(mut out, x0 + 10.0, y1 - 20.0, pw, 12.0, (s.df2x_p95_ms / DF2X_BUDGET_MS).to_f32(), budget_col)
+}
+
+pub fn draw_driftfall_2x(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
+    tri_quad_vgrad(
+        mut out, 0.0, 0.0, w, h,
+        ui.Color.srgb(7u8, 11u8, 21u8, 1.0),
+        ui.Color.srgb(13u8, 19u8, 34u8, 1.0),
+    )
+    let pad: f32 = 12.0
+    let mid_x = w * 0.50
+    let mid_y = h * 0.50
+    draw_df2x_q1(s, pad, pad, mid_x - pad * 0.5, mid_y - pad * 0.5, mut out)
+    draw_df2x_q2(s, mid_x + pad * 0.5, pad, w - pad, mid_y - pad * 0.5, mut out)
+    draw_df2x_q3(s, pad, mid_y + pad * 0.5, mid_x - pad * 0.5, h - pad, mut out)
+    draw_df2x_q4(s, mid_x + pad * 0.5, mid_y + pad * 0.5, w - pad, h - pad, mut out)
+}

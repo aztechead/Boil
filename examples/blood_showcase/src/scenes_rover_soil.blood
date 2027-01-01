@@ -17,7 +17,7 @@ pub const RVR_WATER_SURFACE_Y: f32 = -0.3
 pub const RVR_PLUME_Y: f64 = 6.0
 pub const RVR_PLUME_THRUST_N: f32 = 95000.0
 pub const RVR_PLUME_EXIT_R: f32 = 0.45
-pub const RVR_PLUME_DT: f32 = 0.12
+pub const RVR_PLUME_DT: f32 = 0.04
 pub const RVR_BEKKER_CRR: f32 = 0.08 // Dimensionless Bekker compaction rolling resistance coeff
 
 fn rvr_terrain_height(wx: f32) -> f32 {
@@ -158,12 +158,12 @@ pub fn ShowcaseState.setup_rover_soil_plume(mut s: ShowcaseState) needs { BoilC 
         true,
     )
 
-    // Shallow coastal water basin centered at x = 35.0 m covering x in [27, 43], z in [-12, 12].
+    // Shallow coastal water basin centered at x = 35.0 m covering x in [27, 43], z in [-12, 12] (depth ~3.3 m).
     s.rvr_water = s.world.create_water(
         BoilWorldPos.local(35.0, 0.0, 0.0),
         1.0,
         16u32,
-        6u32,
+        4u32,
         24u32,
         RVR_WATER_SURFACE_Y,
         1000.0,
@@ -405,7 +405,8 @@ pub fn ShowcaseState.sync_rover_soil_plume(mut s: ShowcaseState) needs { BoilC }
         s.rvr_y = world_pos_y(p.position)
         s.rvr_z = world_pos_z(p.position)
         let fwd = quat_rotate_vec3d(p.rotation, 0.0, 0.0, 1.0)
-        s.rvr_angle = std.f64.atan2(fwd.y, fwd.x).to_f32()
+        let horiz = std.f64.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        s.rvr_angle = std.f64.atan2(fwd.y, if horiz > 1.0e-6 { horiz } else { 1.0e-6 }).to_f32()
     }
     if BoilHandle.is_valid(s.rvr_vehicle) && s.rvr_wheels.len() == 6u64 {
         let _ = s.world.vehicle_get_wheels(s.rvr_vehicle, mut s.rvr_wheels.view_of_mut())

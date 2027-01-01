@@ -419,7 +419,7 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
     s.u18_ejecta_pts.clear()
     let ov_buf: Vec<BoilHandle> = Vec.new()
     let oi: u32 = 0u32
-    while oi < 32u32 {
+    while oi < 64u32 {
         ov_buf.push(BoilHandle.invalid())
         oi = oi + 1u32
     }
@@ -595,7 +595,7 @@ fn u18_edge_strain(a: BoilVec3f, b: BoilVec3f, rest_len: f32) -> f32 {
 }
 
 fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let dented = s.u18_fem_stats.max_plastic_strain > 0.05
+    let dented = s.u18_fem_stats.max_plastic_strain > 0.02
     let lamp = if dented { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u18_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(255u8, 158u8, 72u8, 0.85), lamp)
 
@@ -786,7 +786,7 @@ fn u18_water_sy(ty_top: f32, th: f32, wy: f32) -> f32 {
 }
 
 fn draw_u18_water_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let floating = s.u18_water_cloth_mean_y > -1.0
+    let floating = s.u18_water_cloth_mean_y > -1.5
     let separated = s.u18_am_auto_y > s.u18_am_plain_y + 0.05
     let lamp = if floating && separated {
         ui.Color.srgb(76u8, 240u8, 152u8, 1.0)
@@ -909,7 +909,7 @@ fn draw_u18_water_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut
 }
 
 fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u18_ejecta_cnt > 0u32 && s.u18_planet_cloth_min_r >= U18_MOON_R - 0.5
+    let ok = s.u18_ejecta_cnt > 0u32 && s.u18_planet_cloth_min_r > U18_MOON_R - 1.0
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u18_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(198u8, 148u8, 255u8, 0.85), lamp)
 
@@ -1002,7 +1002,7 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
     }
 
     // Live 5x5 soft cloth vertices projected directly from real spherical-terrain readback
-    let cloth_ok = s.u18_planet_cloth_min_r >= U18_MOON_R - 0.5
+    let cloth_ok = s.u18_planet_cloth_min_r > U18_MOON_R - 1.0
     let cloth_c = if cloth_ok { ui.Color.srgb(108u8, 248u8, 196u8, 0.96) } else { ui.Color.srgb(255u8, 98u8, 86u8, 0.96) }
     if s.u18_planet_cloth_verts.len() == U18_PLANET_CLOTH_VERTS.to_u64() {
         let pz: u32 = 0u32

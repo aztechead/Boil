@@ -442,6 +442,121 @@ pub fn create_state_with_metallib(initial: SceneKind, metallib_path: str, metall
         u18_planet_cloth: BoilHandle.invalid(),
         u18_planet_cloth_verts: Vec.new(),
         u18_planet_cloth_min_r: 0.0,
+
+        df2x_ticks: 0u64,
+        df2x_rng: 2718281828u64,
+        df2x_last_ms: 0.0,
+        df2x_avg_ms: 0.0,
+        df2x_p95_ms: 0.0,
+        df2x_peak_ms: 0.0,
+        df2x_step_sum_ms: 0.0,
+        df2x_step_ms_samples: Vec.new(),
+        df2x_total_bodies: 0u32,
+        df2x_active_bodies: 0u32,
+        df2x_sleeping_bodies: 0u32,
+        df2x_actions: 0u32,
+
+        df2x_q1_pad: BoilHandle.invalid(),
+        df2x_q1_water: BoilHandle.invalid(),
+        df2x_q1_rocket: BoilHandle.invalid(),
+        df2x_q1_clamp: BoilHandle.invalid(),
+        df2x_q1_fairing_l: BoilHandle.invalid(),
+        df2x_q1_fairing_r: BoilHandle.invalid(),
+        df2x_q1_j_fair_l: BoilHandle.invalid(),
+        df2x_q1_j_fair_r: BoilHandle.invalid(),
+        df2x_q1_booster: BoilHandle.invalid(),
+        df2x_q1_lander: BoilHandle.invalid(),
+        df2x_q1_sh_booster: BoilHandle.invalid(),
+        df2x_q1_sh_lander: BoilHandle.invalid(),
+        df2x_q1_sh_rocket: BoilHandle.invalid(),
+        df2x_q1_sh_fairing: BoilHandle.invalid(),
+        df2x_q1_chutes: Vec.new(),
+        df2x_q1_chute_verts: Vec.new(),
+        df2x_q1_phase: 0u32,
+        df2x_q1_phase_tick: 0u64,
+        df2x_q1_prop_burned: 0.0,
+        df2x_q1_clamp_reaction_n: 0.0,
+        df2x_q1_split_p_err: 0.0,
+        df2x_q1_split_l_err: 0.0,
+        df2x_q1_rocket_x: -300.0,
+        df2x_q1_rocket_y: 2.72,
+        df2x_q1_rocket_ang: 0.0,
+        df2x_q1_booster_x: -300.0,
+        df2x_q1_booster_y: 2.0,
+        df2x_q1_booster_ang: 0.0,
+        df2x_q1_lander_x: -300.0,
+        df2x_q1_lander_y: 5.0,
+        df2x_q1_lander_vy: 0.0,
+        df2x_q1_lander_ang: 0.0,
+        df2x_q1_fair_l_x: -300.46,
+        df2x_q1_fair_l_y: 5.88,
+        df2x_q1_fair_r_x: -299.54,
+        df2x_q1_fair_r_y: 5.88,
+        df2x_q1_splashed: false,
+        df2x_q1_trail: Vec.new(),
+
+        df2x_q2_terrain: BoilHandle.invalid(),
+        df2x_q2_rover: BoilHandle.invalid(),
+        df2x_q2_vehicle: BoilHandle.invalid(),
+        df2x_q2_wheels: Vec.new(),
+        df2x_q2_terrain_profile: Vec.new(),
+        df2x_q2_base_profile: Vec.new(),
+        df2x_q2_rover_x: -16.0,
+        df2x_q2_rover_y: 1.55,
+        df2x_q2_rover_z: 0.0,
+        df2x_q2_rover_ang: 0.0,
+        df2x_q2_ack_diff: 0.0,
+        df2x_q2_rut_depth: 0.0,
+        df2x_q2_pad_cells: 0u32,
+        df2x_q2_astro_a: BoilHandle.invalid(),
+        df2x_q2_astro_b: BoilHandle.invalid(),
+        df2x_q2_anchor_a: BoilHandle.invalid(),
+        df2x_q2_anchor_b: BoilHandle.invalid(),
+        df2x_q2_pylon: BoilHandle.invalid(),
+        df2x_q2_tether_a: BoilHandle.invalid(),
+        df2x_q2_tether_b: BoilHandle.invalid(),
+        df2x_q2_astro_a_pos: BoilVec3f {},
+        df2x_q2_astro_b_pos: BoilVec3f {},
+        df2x_q2_tether_a_verts: Vec.new(),
+        df2x_q2_tether_b_verts: Vec.new(),
+
+        df2x_q3_plane: BoilHandle.invalid(),
+        df2x_q3_wing_idx: BOIL_INVALID_INDEX,
+        df2x_q3_tail_idx: BOIL_INVALID_INDEX,
+        df2x_q3_plane_x: -20.0,
+        df2x_q3_plane_y: 80.0,
+        df2x_q3_plane_vx: 20.0,
+        df2x_q3_plane_vy: 0.0,
+        df2x_q3_pitch_deg: 2.52,
+        df2x_q3_aoa_deg: 0.0,
+        df2x_q3_ld: 0.0,
+        df2x_q3_airspeed: 20.0,
+        df2x_q3_diag: BoilAeroSurfaceDiag {},
+        df2x_q3_trail: Vec.new(),
+
+        df2x_q4_terrain: BoilHandle.invalid(),
+        df2x_q4_water: BoilHandle.invalid(),
+        df2x_q4_sh_diver: BoilHandle.invalid(),
+        df2x_q4_sh_core: BoilHandle.invalid(),
+        df2x_q4_sh_pod: BoilHandle.invalid(),
+        df2x_q4_walls: Vec.new(),
+        df2x_q4_crafts: Vec.new(),
+        df2x_q4_divers: Vec.new(),
+        df2x_q4_base_profile: Vec.new(),
+        df2x_q4_terrain_profile: Vec.new(),
+        df2x_q4_water_surface: Vec.new(),
+        df2x_q4_ejecta_pts: Vec.new(),
+        df2x_q4_markers: Vec.new(),
+        df2x_q4_terrain_rev_init: 0u64,
+        df2x_q4_terrain_rev_cur: 0u64,
+        df2x_q4_ejecta_cnt: 0u32,
+        df2x_q4_ejecta_retired: 0u32,
+        df2x_q4_crashes: 0u32,
+        df2x_q4_splashes: 0u32,
+        df2x_q4_craters: 0u32,
+        df2x_q4_max_speed: 0.0,
+        df2x_q4_water_peak_eta: 0.0,
+        df2x_q4_salvo_count: 0u32,
     }
     s.load_scene(initial)
     s
@@ -507,6 +622,24 @@ pub fn ShowcaseState.destroy(mut s: ShowcaseState) needs { BoilC } {
     s.u18_terr_profile.clear()
     s.u18_ejecta_pts.clear()
     s.u18_planet_cloth_verts.clear()
+    s.df2x_step_ms_samples.clear()
+    s.df2x_q1_chutes.clear()
+    s.df2x_q1_chute_verts.clear()
+    s.df2x_q1_trail.clear()
+    s.df2x_q2_wheels.clear()
+    s.df2x_q2_terrain_profile.clear()
+    s.df2x_q2_base_profile.clear()
+    s.df2x_q2_tether_a_verts.clear()
+    s.df2x_q2_tether_b_verts.clear()
+    s.df2x_q3_trail.clear()
+    s.df2x_q4_walls.clear()
+    s.df2x_q4_crafts.clear()
+    s.df2x_q4_divers.clear()
+    s.df2x_q4_base_profile.clear()
+    s.df2x_q4_terrain_profile.clear()
+    s.df2x_q4_water_surface.clear()
+    s.df2x_q4_ejecta_pts.clear()
+    s.df2x_q4_markers.clear()
 }
 
 pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { BoilC } {
@@ -814,6 +947,89 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     s.u18_planet_cloth_verts.clear()
     s.u18_planet_cloth_min_r = 0.0
 
+    s.df2x_step_ms_samples.clear()
+    s.df2x_q1_chutes.clear()
+    s.df2x_q1_chute_verts.clear()
+    s.df2x_q1_trail.clear()
+    s.df2x_q2_wheels.clear()
+    s.df2x_q2_terrain_profile.clear()
+    s.df2x_q2_base_profile.clear()
+    s.df2x_q2_tether_a_verts.clear()
+    s.df2x_q2_tether_b_verts.clear()
+    s.df2x_q3_trail.clear()
+    s.df2x_q4_walls.clear()
+    s.df2x_q4_crafts.clear()
+    s.df2x_q4_divers.clear()
+    s.df2x_q4_base_profile.clear()
+    s.df2x_q4_terrain_profile.clear()
+    s.df2x_q4_water_surface.clear()
+    s.df2x_q4_ejecta_pts.clear()
+    s.df2x_q4_markers.clear()
+    s.df2x_ticks = 0u64
+    s.df2x_last_ms = 0.0
+    s.df2x_avg_ms = 0.0
+    s.df2x_p95_ms = 0.0
+    s.df2x_peak_ms = 0.0
+    s.df2x_step_sum_ms = 0.0
+    s.df2x_total_bodies = 0u32
+    s.df2x_active_bodies = 0u32
+    s.df2x_sleeping_bodies = 0u32
+    s.df2x_actions = 0u32
+    s.df2x_q1_pad = BoilHandle.invalid()
+    s.df2x_q1_water = BoilHandle.invalid()
+    s.df2x_q1_rocket = BoilHandle.invalid()
+    s.df2x_q1_clamp = BoilHandle.invalid()
+    s.df2x_q1_fairing_l = BoilHandle.invalid()
+    s.df2x_q1_fairing_r = BoilHandle.invalid()
+    s.df2x_q1_j_fair_l = BoilHandle.invalid()
+    s.df2x_q1_j_fair_r = BoilHandle.invalid()
+    s.df2x_q1_booster = BoilHandle.invalid()
+    s.df2x_q1_lander = BoilHandle.invalid()
+    s.df2x_q1_sh_booster = BoilHandle.invalid()
+    s.df2x_q1_sh_lander = BoilHandle.invalid()
+    s.df2x_q1_sh_rocket = BoilHandle.invalid()
+    s.df2x_q1_sh_fairing = BoilHandle.invalid()
+    s.df2x_q1_phase = 0u32
+    s.df2x_q1_phase_tick = 0u64
+    s.df2x_q1_prop_burned = 0.0
+    s.df2x_q1_clamp_reaction_n = 0.0
+    s.df2x_q1_split_p_err = 0.0
+    s.df2x_q1_split_l_err = 0.0
+    s.df2x_q1_splashed = false
+    s.df2x_q2_terrain = BoilHandle.invalid()
+    s.df2x_q2_rover = BoilHandle.invalid()
+    s.df2x_q2_vehicle = BoilHandle.invalid()
+    s.df2x_q2_ack_diff = 0.0
+    s.df2x_q2_rut_depth = 0.0
+    s.df2x_q2_pad_cells = 0u32
+    s.df2x_q2_astro_a = BoilHandle.invalid()
+    s.df2x_q2_astro_b = BoilHandle.invalid()
+    s.df2x_q2_anchor_a = BoilHandle.invalid()
+    s.df2x_q2_anchor_b = BoilHandle.invalid()
+    s.df2x_q2_pylon = BoilHandle.invalid()
+    s.df2x_q2_tether_a = BoilHandle.invalid()
+    s.df2x_q2_tether_b = BoilHandle.invalid()
+    s.df2x_q3_plane = BoilHandle.invalid()
+    s.df2x_q3_wing_idx = BOIL_INVALID_INDEX
+    s.df2x_q3_tail_idx = BOIL_INVALID_INDEX
+    s.df2x_q3_ld = 0.0
+    s.df2x_q3_diag = BoilAeroSurfaceDiag {}
+    s.df2x_q4_terrain = BoilHandle.invalid()
+    s.df2x_q4_water = BoilHandle.invalid()
+    s.df2x_q4_sh_diver = BoilHandle.invalid()
+    s.df2x_q4_sh_core = BoilHandle.invalid()
+    s.df2x_q4_sh_pod = BoilHandle.invalid()
+    s.df2x_q4_terrain_rev_init = 0u64
+    s.df2x_q4_terrain_rev_cur = 0u64
+    s.df2x_q4_ejecta_cnt = 0u32
+    s.df2x_q4_ejecta_retired = 0u32
+    s.df2x_q4_crashes = 0u32
+    s.df2x_q4_splashes = 0u32
+    s.df2x_q4_craters = 0u32
+    s.df2x_q4_max_speed = 0.0
+    s.df2x_q4_water_peak_eta = 0.0
+    s.df2x_q4_salvo_count = 0u32
+
     let gravity = match kind {
         .SpaceOrbit => vec3d(0.0, 0.0, 0.0),
         .OrbitalEvaDock => vec3d(0.0, 0.0, 0.0),
@@ -824,6 +1040,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
     let max_b: u32 = match kind {
         .StressBench => 8192u32,
         .DiversStress => 8192u32,
+        .Driftfall2x => 4096u32,
         _ => 1024u32,
     }
     let want_gpu = s.enable_metal_gpu && s.gpu_metallib_found
@@ -854,6 +1071,7 @@ pub fn ShowcaseState.load_scene(mut s: ShowcaseState, kind: SceneKind) needs { B
         .OrbitalEvaDock => s.setup_orbital_eva_dock(),
         .UniversalLab => s.setup_universal_lab(),
         .ContinuumLab => s.setup_continuum_lab(),
+        .Driftfall2x => s.setup_driftfall_2x(),
     }
     s.sync_from_boil()
 }
@@ -878,6 +1096,7 @@ pub fn ShowcaseState.trigger_action(mut s: ShowcaseState) needs { BoilC } {
         .OrbitalEvaDock => s.trigger_eva_dock_action(),
         .UniversalLab => s.trigger_universal_lab_action(),
         .ContinuumLab => s.trigger_continuum_lab_action(),
+        .Driftfall2x => s.trigger_driftfall_2x_action(),
     }
     s.sync_from_boil()
 }
@@ -908,6 +1127,14 @@ pub fn ShowcaseState.step_frame(mut s: ShowcaseState) needs { BoilC } {
         // 120 Hz fixed physics step: 2 ticks per 60 FPS visual frame!
         s.step_divers_tick()
         s.step_divers_tick()
+        s.frame = s.frame + 1u64
+        s.sync_from_boil()
+        return
+    }
+    if s.scene == .Driftfall2x {
+        // 120 Hz fixed physics step: 2 ticks per 60 FPS visual frame!
+        s.step_driftfall_2x_tick()
+        s.step_driftfall_2x_tick()
         s.frame = s.frame + 1u64
         s.sync_from_boil()
         return
@@ -1122,6 +1349,7 @@ pub fn ShowcaseState.sync_from_boil(mut s: ShowcaseState) needs { BoilC } {
         .OrbitalEvaDock => s.sync_orbital_eva_dock(),
         .UniversalLab => s.sync_universal_lab(),
         .ContinuumLab => s.sync_continuum_lab(),
+        .Driftfall2x => s.sync_driftfall_2x(),
         _ => {}
     }
 }
@@ -1142,7 +1370,7 @@ pub fn ShowcaseState.average_y_of(s: ShowcaseState, kind: BodyVisualKind) -> f64
 
 pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: bool) -> u8 needs { BoilC, std.sys.Stdio } {
     let abi = World.abi_version()
-    print_str("Boil Physics Showcase — Blood 0.0.28 (18-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
+    print_str("Boil Physics Showcase — Blood 0.0.28 (19-Scene Strict Motion-Quality Verification, ABI v${abi})\n")
     let sep = "-------------------------------------------------------------------------------------------------------------\n"
     print_str(sep)
 
@@ -1693,9 +1921,10 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
     }
     let ok17 = u17_finite &&
         s.u17_rel_collided && s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0 && s.u17_rel_e_err < 1.0e-3 &&
-        s.u17_bary_err < 0.05 && s.u17_j2_prec_deg > 0.5 &&
+        s.u17_bary_err < 1.0e-3 && s.u17_j2_prec_deg > 0.5 &&
         s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3 && s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0 &&
-        s.u17_cyc_v_err < 1.0e-3 && s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0 && s.u17_eddy_vx < 6.0 &&
+        s.u17_cyc_v_err < 1.0e-3 && s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0 &&
+        s.u17_eddy_vx >= 0.0 && s.u17_eddy_vx < 6.0 &&
         s.u17_th_cons_err < 1.0e-3 && s.u17_skid_temp > 300.3 &&
         s.u17_ecl_in_shadow && s.u17_ecl_temp < 800.0 && s.u17_sail_vx > 0.05
     if !ok17 { all_ok = false }
@@ -1723,6 +1952,36 @@ pub fn run_headless_showcase_with_metallib(metallib_path: str, metallib_found: b
         s.u18_planet_cloth_min_r > 499.0
     if !ok18 { all_ok = false }
     print_str("18. ContLab  | fem_eps=${fmt_fixed(s.u18_fem_stats.max_plastic_strain.to_f64(), 4)} torn=${s.u18_torn_edges} wcloth_y=${fmt_fixed(s.u18_water_cloth_mean_y, 2)}m am_dy=${fmt_fixed(s.u18_am_auto_y - s.u18_am_plain_y, 3)}m ejecta=${s.u18_ejecta_cnt} moon_r=${fmt_fixed(s.u18_planet_cloth_min_r, 2)}m | ok=${ok18}\n")
+
+    // 19. Driftfall 2x (Representative World, Hybrid Craft & 4.0 ms Budget @ 120 Hz, 240 ticks = 2.0 s)
+    s.load_scene(.Driftfall2x)
+    let df2x_finite = true
+    f = 0u64
+    while f < 120u64 {
+        s.step_frame()
+        if !s.stress_finite_ok { df2x_finite = false }
+        f = f + 1u64
+    }
+    let ok19 = df2x_finite &&
+        s.df2x_q1_phase >= 2u32 && s.df2x_q1_clamp_reaction_n > 100.0 &&
+        s.df2x_q1_prop_burned > 50.0 &&
+        s.df2x_q1_split_p_err >= 0.0 && s.df2x_q1_split_p_err < 1.0e-2 &&
+        s.df2x_q1_split_l_err >= 0.0 && s.df2x_q1_split_l_err < 1.0e-2 &&
+        s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64() &&
+        s.df2x_q1_chute_verts.len() == (DF2X_Q1_CHUTE_COUNT * DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N).to_u64() &&
+        s.df2x_q2_pad_cells > 0u32 && s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64() &&
+        s.df2x_q2_rover_x > DF2X_Q2_ROVER_X0 + 1.5 &&
+        s.df2x_q2_ack_diff > 0.002 && s.df2x_q2_rut_depth > 0.01 &&
+        s.df2x_q2_tether_a_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64() &&
+        s.df2x_q2_tether_b_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64() &&
+        s.df2x_q3_diag.valid && s.df2x_q3_ld > 2.0 &&
+        s.df2x_q3_plane_x > DF2X_Q3_X0 + 20.0 && s.df2x_q3_plane_y > 10.0 &&
+        s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64() &&
+        s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64() &&
+        s.df2x_q4_craters > 0u32 && s.df2x_q4_ejecta_cnt > 0u32 &&
+        s.df2x_p95_ms < DF2X_BUDGET_MS
+    if !ok19 { all_ok = false }
+    print_str("19. Drift2x  | avg=${fmt_fixed(s.df2x_avg_ms, 2)}ms p95=${fmt_fixed(s.df2x_p95_ms, 2)}ms q1=${df2x_phase_name(s.df2x_q1_phase)}(ch=${s.df2x_q1_chutes.len()}) q2_ack=${fmt_fixed(s.df2x_q2_ack_diff.to_f64(), 3)} rut=${fmt_fixed(s.df2x_q2_rut_depth.to_f64(), 2)}m q3_LD=${fmt_fixed(s.df2x_q3_ld, 1)} q4_cr=${s.df2x_q4_craters} ej=${s.df2x_q4_ejecta_cnt} spl=${s.df2x_q4_splashes} b=${s.df2x_total_bodies} | ok=${ok19}\n")
 
     print_str(sep)
     print_str("Thermal: ${thermal_state_name(s.telemetry.thermal_state)} | Profile: ${power_profile_name(s.profile)} | GPU: ${s.enable_metal_gpu} | Result: ${if all_ok { "PASS" } else { "FAIL" }}\n")

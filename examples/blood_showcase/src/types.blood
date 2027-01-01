@@ -31,7 +31,10 @@ pub enum SceneKind {
     OrbitalEvaDock
     UniversalLab
     ContinuumLab
+    Driftfall2x
 }
+
+pub const SCENE_COUNT: u32 = 19u32
 
 pub fn SceneKind.title(k: SceneKind) -> str {
     match k {
@@ -53,6 +56,7 @@ pub fn SceneKind.title(k: SceneKind) -> str {
         .OrbitalEvaDock => "16. Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA",
         .UniversalLab => "17. Universal Lab (Relativity, J2, Roll/Spin, EM & Thermal)",
         .ContinuumLab => "18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)",
+        .Driftfall2x => "19. Driftfall 2x (Representative World, Hybrid Craft & 4.0 ms Budget)",
     }
 }
 
@@ -76,6 +80,7 @@ pub fn SceneKind.short_label(k: SceneKind) -> str {
         .OrbitalEvaDock => "16. Orbit & EVA",
         .UniversalLab => "17. Universal",
         .ContinuumLab => "18. Continuum",
+        .Driftfall2x => "19. Driftfall 2x",
     }
 }
 
@@ -99,6 +104,7 @@ pub fn SceneKind.action_label(k: SceneKind) -> str {
         .OrbitalEvaDock => "Warp / EVA Pulse [Space]",
         .UniversalLab => "Fire 0.95c & Skid [Space]",
         .ContinuumLab => "Strike FEM & Meteor [Space]",
+        .Driftfall2x => "Salvo + Relaunch [Space]",
     }
 }
 
@@ -122,6 +128,7 @@ pub fn scene_at(idx: u32) -> SceneKind {
         15u32 => .OrbitalEvaDock,
         16u32 => .UniversalLab,
         17u32 => .ContinuumLab,
+        18u32 => .Driftfall2x,
         _ => .OrbitalEvaDock,
     }
 }
@@ -233,6 +240,30 @@ pub struct DiverCraft {
     pub aim_x: f64
     pub age_ticks: u32
     pub trail: Vec<OrbitPt>
+}
+
+pub struct Df2xDiver {
+    pub handle: BoilHandle
+    pub alive: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub prev_y: f64
+    pub prev_spd: f64
+    pub angle_z: f32
+    pub trail: Vec<OrbitPt>
+}
+
+pub struct Df2xCraft {
+    pub core: BoilHandle
+    pub pod: BoilHandle
+    pub joint: BoilHandle
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub angle_z: f32
 }
 
 pub struct ShowcaseState {
@@ -695,6 +726,122 @@ pub struct ShowcaseState {
     pub u18_planet_cloth: BoilHandle
     pub u18_planet_cloth_verts: Vec<BoilVec3f>
     pub u18_planet_cloth_min_r: f64
+
+    // 19. Driftfall 2x (Representative World, Hybrid Craft & 4.0 ms Budget @ 120 Hz)
+    pub df2x_ticks: u64
+    pub df2x_rng: u64
+    pub df2x_last_ms: f64
+    pub df2x_avg_ms: f64
+    pub df2x_p95_ms: f64
+    pub df2x_peak_ms: f64
+    pub df2x_step_sum_ms: f64
+    pub df2x_step_ms_samples: Vec<f32>
+    pub df2x_total_bodies: u32
+    pub df2x_active_bodies: u32
+    pub df2x_sleeping_bodies: u32
+    pub df2x_actions: u32
+
+    pub df2x_q1_pad: BoilHandle
+    pub df2x_q1_water: BoilHandle
+    pub df2x_q1_rocket: BoilHandle
+    pub df2x_q1_clamp: BoilHandle
+    pub df2x_q1_fairing_l: BoilHandle
+    pub df2x_q1_fairing_r: BoilHandle
+    pub df2x_q1_j_fair_l: BoilHandle
+    pub df2x_q1_j_fair_r: BoilHandle
+    pub df2x_q1_booster: BoilHandle
+    pub df2x_q1_lander: BoilHandle
+    pub df2x_q1_sh_booster: BoilHandle
+    pub df2x_q1_sh_lander: BoilHandle
+    pub df2x_q1_sh_rocket: BoilHandle
+    pub df2x_q1_sh_fairing: BoilHandle
+    pub df2x_q1_chutes: Vec<BoilHandle>
+    pub df2x_q1_chute_verts: Vec<BoilVec3f>
+    pub df2x_q1_phase: u32
+    pub df2x_q1_phase_tick: u64
+    pub df2x_q1_prop_burned: f64
+    pub df2x_q1_clamp_reaction_n: f32
+    pub df2x_q1_split_p_err: f64
+    pub df2x_q1_split_l_err: f64
+    pub df2x_q1_rocket_x: f64
+    pub df2x_q1_rocket_y: f64
+    pub df2x_q1_rocket_ang: f32
+    pub df2x_q1_booster_x: f64
+    pub df2x_q1_booster_y: f64
+    pub df2x_q1_booster_ang: f32
+    pub df2x_q1_lander_x: f64
+    pub df2x_q1_lander_y: f64
+    pub df2x_q1_lander_vy: f64
+    pub df2x_q1_lander_ang: f32
+    pub df2x_q1_fair_l_x: f64
+    pub df2x_q1_fair_l_y: f64
+    pub df2x_q1_fair_r_x: f64
+    pub df2x_q1_fair_r_y: f64
+    pub df2x_q1_splashed: bool
+    pub df2x_q1_trail: Vec<OrbitPt>
+
+    pub df2x_q2_terrain: BoilHandle
+    pub df2x_q2_rover: BoilHandle
+    pub df2x_q2_vehicle: BoilHandle
+    pub df2x_q2_wheels: Vec<BoilWheelState>
+    pub df2x_q2_terrain_profile: Vec<f32>
+    pub df2x_q2_base_profile: Vec<f32>
+    pub df2x_q2_rover_x: f64
+    pub df2x_q2_rover_y: f64
+    pub df2x_q2_rover_z: f64
+    pub df2x_q2_rover_ang: f32
+    pub df2x_q2_ack_diff: f32
+    pub df2x_q2_rut_depth: f32
+    pub df2x_q2_pad_cells: u32
+    pub df2x_q2_astro_a: BoilHandle
+    pub df2x_q2_astro_b: BoilHandle
+    pub df2x_q2_anchor_a: BoilHandle
+    pub df2x_q2_anchor_b: BoilHandle
+    pub df2x_q2_pylon: BoilHandle
+    pub df2x_q2_tether_a: BoilHandle
+    pub df2x_q2_tether_b: BoilHandle
+    pub df2x_q2_astro_a_pos: BoilVec3f
+    pub df2x_q2_astro_b_pos: BoilVec3f
+    pub df2x_q2_tether_a_verts: Vec<BoilVec3f>
+    pub df2x_q2_tether_b_verts: Vec<BoilVec3f>
+
+    pub df2x_q3_plane: BoilHandle
+    pub df2x_q3_wing_idx: u32
+    pub df2x_q3_tail_idx: u32
+    pub df2x_q3_plane_x: f64
+    pub df2x_q3_plane_y: f64
+    pub df2x_q3_plane_vx: f64
+    pub df2x_q3_plane_vy: f64
+    pub df2x_q3_pitch_deg: f64
+    pub df2x_q3_aoa_deg: f64
+    pub df2x_q3_ld: f64
+    pub df2x_q3_airspeed: f64
+    pub df2x_q3_diag: BoilAeroSurfaceDiag
+    pub df2x_q3_trail: Vec<OrbitPt>
+
+    pub df2x_q4_terrain: BoilHandle
+    pub df2x_q4_water: BoilHandle
+    pub df2x_q4_sh_diver: BoilHandle
+    pub df2x_q4_sh_core: BoilHandle
+    pub df2x_q4_sh_pod: BoilHandle
+    pub df2x_q4_walls: Vec<BoilHandle>
+    pub df2x_q4_crafts: Vec<Df2xCraft>
+    pub df2x_q4_divers: Vec<Df2xDiver>
+    pub df2x_q4_base_profile: Vec<f32>
+    pub df2x_q4_terrain_profile: Vec<f32>
+    pub df2x_q4_water_surface: Vec<f32>
+    pub df2x_q4_ejecta_pts: Vec<OrbitPt>
+    pub df2x_q4_markers: Vec<CraterMarker>
+    pub df2x_q4_terrain_rev_init: u64
+    pub df2x_q4_terrain_rev_cur: u64
+    pub df2x_q4_ejecta_cnt: u32
+    pub df2x_q4_ejecta_retired: u32
+    pub df2x_q4_crashes: u32
+    pub df2x_q4_splashes: u32
+    pub df2x_q4_craters: u32
+    pub df2x_q4_max_speed: f64
+    pub df2x_q4_water_peak_eta: f32
+    pub df2x_q4_salvo_count: u32
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {

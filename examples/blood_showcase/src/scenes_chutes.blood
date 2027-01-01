@@ -443,11 +443,11 @@ pub fn ShowcaseState.sync_parachute_cluster(mut s: ShowcaseState) needs { BoilC 
         s.chute_span_x = max_x - min_x
     }
 
-    // Track flight phase: DESCENT -> TOUCHDOWN -> DRAPE
+    // Track flight phase: DESCENT -> TOUCHDOWN -> DRAPE (real canopy descent & floor contact)
     if s.chute_phase == CHUTE_PHASE_DESCENT && s.chute_craft_y < 2.10 && std.f64.abs(s.chute_craft_vy) < 4.5 {
         s.chute_phase = CHUTE_PHASE_TOUCHDOWN
         s.chute_touchdown_frame = s.frame
-    } else if s.chute_phase == CHUTE_PHASE_TOUCHDOWN && (s.frame > s.chute_touchdown_frame + 36u64 || s.chute_canopy_mean_y < 7.0) {
+    } else if s.chute_phase == CHUTE_PHASE_TOUCHDOWN && s.chute_canopy_min_y < 0.35 && s.chute_canopy_mean_y < 8.5 {
         s.chute_phase = CHUTE_PHASE_DRAPE
     }
 }

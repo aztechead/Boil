@@ -47,8 +47,8 @@ test "scene17_universal_relativity_nbody_em_thermal" {
         assert s.u17_rel_e_err >= 0.0 && s.u17_rel_e_err < 1.0e-3
         assert s.u17_rel_trail_a.len() > 0u64 && s.u17_rel_trail_b.len() > 0u64
 
-        // N-body binary barycenter conservation & J2 nodal precession
-        assert s.u17_bary_err < 0.05
+        // N-body binary barycenter conservation (zero cross-quadrant gravity bleed!) & J2 nodal precession
+        assert s.u17_bary_err < 1.0e-3
         assert s.u17_bin_trail_a.len() > 0u64 && s.u17_bin_trail_b.len() > 0u64
         assert s.u17_j2_prec_deg > 0.5
         assert s.u17_j2_trail.len() > 0u64
@@ -57,12 +57,12 @@ test "scene17_universal_relativity_nbody_em_thermal" {
         assert s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3
         assert s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0
 
-        // EM: cyclotron energy preservation, dipole attraction, eddy braking
+        // EM: cyclotron energy preservation, dipole attraction, eddy braking (strictly non-negative!)
         assert s.u17_cyc_r > 0.0
         assert s.u17_cyc_v_err < 1.0e-3
         assert s.u17_cyc_trail.len() > 0u64
         assert s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0
-        assert s.u17_eddy_vx < 6.0
+        assert s.u17_eddy_vx >= 0.0 && s.u17_eddy_vx < 6.0
 
         // Thermal: conduction conservation, skid friction heating, eclipse cooling, solar sail thrust
         assert s.u17_th_ta > 0.0 && s.u17_th_tb > 0.0
@@ -149,6 +149,96 @@ test "scene18_continuum_fem_tearing_water_ablation" {
             s.step_frame()
             assert s.stress_finite_ok
             f = f + 1u64
+        }
+    }
+}
+
+test "scene19_driftfall_2x_representative" {
+    provide { BoilC } {
+        let s = create_state(.Driftfall2x)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.df2x_q1_rocket)
+        assert BoilHandle.is_valid(s.df2x_q1_pad)
+        assert BoilHandle.is_valid(s.df2x_q1_water)
+        assert BoilHandle.is_valid(s.df2x_q2_terrain)
+        assert BoilHandle.is_valid(s.df2x_q2_rover)
+        assert BoilHandle.is_valid(s.df2x_q2_vehicle)
+        assert BoilHandle.is_valid(s.df2x_q2_astro_a)
+        assert BoilHandle.is_valid(s.df2x_q2_astro_b)
+        assert BoilHandle.is_valid(s.df2x_q2_tether_a)
+        assert BoilHandle.is_valid(s.df2x_q2_tether_b)
+        assert BoilHandle.is_valid(s.df2x_q3_plane)
+        assert BoilHandle.is_valid(s.df2x_q4_terrain)
+        assert BoilHandle.is_valid(s.df2x_q4_water)
+        assert s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64()
+        assert s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64()
+
+        // 120 display frames = 240 physics ticks @ 120 Hz (2.0 s simulated)
+        let f: u64 = 0u64
+        while f < 120u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            assert std.f64.is_finite(s.df2x_avg_ms)
+            assert std.f64.is_finite(s.df2x_p95_ms)
+            assert std.f64.is_finite(s.df2x_q1_split_p_err)
+            assert std.f64.is_finite(s.df2x_q3_ld)
+            f = f + 1u64
+        }
+
+        // Quad 1: Pad clamp reaction, burn, conserving split, 6x soft-body parachutes
+        assert s.df2x_q1_phase >= 2u32
+        assert s.df2x_q1_clamp_reaction_n > 100.0
+        assert s.df2x_q1_prop_burned > 50.0
+        assert s.df2x_q1_split_p_err >= 0.0 && s.df2x_q1_split_p_err < 1.0e-2
+        assert s.df2x_q1_split_l_err >= 0.0 && s.df2x_q1_split_l_err < 1.0e-2
+        assert s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64()
+        assert s.df2x_q1_chute_verts.len() == (DF2X_Q1_CHUTE_COUNT * DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N).to_u64()
+
+        // Quad 2: 12W Ackermann rover, hardened concrete pad, wheel ruts, 2x 164 kg EVA + 2x 20-vert tethers
+        assert s.df2x_q2_pad_cells > 0u32
+        assert s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64()
+        assert s.df2x_q2_rover_x > DF2X_Q2_ROVER_X0 + 1.5
+        assert s.df2x_q2_ack_diff > 0.002
+        assert s.df2x_q2_rut_depth > 0.01
+        assert s.df2x_q2_tether_a_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64()
+        assert s.df2x_q2_tether_b_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64()
+
+        // Quad 3: 2x Skylark spaceplane coupled wing/tail aero with zero damping
+        assert s.df2x_q3_diag.valid
+        assert s.df2x_q3_ld > 2.0
+        assert s.df2x_q3_plane_x > DF2X_Q3_X0 + 20.0
+        assert s.df2x_q3_plane_y > 10.0
+
+        // Quad 4: 16 articulated craft + 16 LinearCast divers + auto-ablation craters & ejecta + ocean
+        assert s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64()
+        assert s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64()
+        assert s.df2x_q4_max_speed >= 150.0 && s.df2x_q4_max_speed <= 360.0
+        assert s.df2x_q4_terrain_rev_cur > s.df2x_q4_terrain_rev_init
+        assert s.df2x_q4_craters > 0u32
+        assert s.df2x_q4_ejecta_cnt > 0u32
+        assert s.df2x_p95_ms < DF2X_BUDGET_MS
+
+        // Verify 2 consecutive [Space] salvos retire ejecta, reuse cached shapes, stay finite, and keep body count bounded!
+        let bodies_after_wave0 = s.df2x_total_bodies
+        let salvo: u32 = 0u32
+        while salvo < 2u32 {
+            s.trigger_driftfall_2x_action()
+            assert s.df2x_actions == salvo + 1u32
+            assert s.df2x_q1_phase == 0u32
+            assert BoilHandle.is_valid(s.df2x_q1_rocket)
+            assert s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64()
+            let sf: u64 = 0u64
+            while sf < 90u64 {
+                s.step_frame()
+                assert s.stress_finite_ok
+                sf = sf + 1u64
+            }
+            assert s.df2x_q1_phase >= 2u32
+            assert s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64()
+            assert s.df2x_q1_split_p_err < 1.0e-2
+            assert s.df2x_p95_ms < DF2X_BUDGET_MS
+            assert s.df2x_total_bodies <= bodies_after_wave0 + 96u32
+            salvo = salvo + 1u32
         }
     }
 }

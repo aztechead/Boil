@@ -23,12 +23,11 @@ pub const DIVERS_MAX_DEBRIS: u32 = 3200u32
 pub const DIVERS_SCHEDULE_TARGET: u32 = 12u32
 
 fn divers_next_rng(state: u64) -> u64 {
-    // Deterministic 64-bit LCG (Knuth MMIX constants, avoids unsigned overflow quirks via mask).
+    // Deterministic full-period 64-bit xorshift64 (overflow-safe under Blood checked arithmetic).
     let x = state ^ (state >> 12u64)
     let y = x ^ (x << 25u64)
     let z = y ^ (y >> 27u64)
-    let out = z ^ 2685821657u64
-    if out == 0u64 { 1469598103934665603u64 } else { out }
+    if z == 0u64 { 1469598103934665603u64 } else { z }
 }
 
 fn divers_rng_u01(mut s: ShowcaseState) -> f64 {
