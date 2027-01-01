@@ -11,9 +11,46 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace boil::substrate {
+
+/// Apple Silicon cluster names probed from `hw.perflevel*.name` (distinguishes M5 Super+Performance vs P+E).
+struct PerfTierNames {
+	char level0[32]{};
+	char level1[32]{};
+	bool is_super_plus_perf = false;
+};
+
+[[nodiscard]] inline const PerfTierNames &probe_perf_tier_names() noexcept {
+	static const PerfTierNames info = []() noexcept {
+		PerfTierNames out{};
+		size_t s0 = sizeof(out.level0) - 1u;
+		if (sysctlbyname("hw.perflevel0.name", out.level0, &s0, nullptr, 0) != 0) {
+			out.level0[0] = '\0';
+		} else {
+			out.level0[std::min(s0, sizeof(out.level0) - 1u)] = '\0';
+		}
+		size_t s1 = sizeof(out.level1) - 1u;
+		if (sysctlbyname("hw.perflevel1.name", out.level1, &s1, nullptr, 0) != 0) {
+			out.level1[0] = '\0';
+		} else {
+			out.level1[std::min(s1, sizeof(out.level1) - 1u)] = '\0';
+		}
+		out.is_super_plus_perf =
+			(std::strcmp(out.level0, "Super") == 0) &&
+			(std::strcmp(out.level1, "Performance") == 0);
+		return out;
+	}();
+	return info;
+}
+
+/// Refcounted NSActivityUserInitiated | NSActivityLatencyCritical process activity token.
+void acquire_latency_activity() noexcept;
+void release_latency_activity() noexcept;
+/// Posts live thermal + power-state notifications and waits with a bounded timeout (deadlock regression test).
+[[nodiscard]] bool test_thermal_observer_notification_roundtrip() noexcept;
 
 // --- Runtime-gated ARM64 wait/event primitives (SEVL / WFE / FEAT_WFxT) ---
 

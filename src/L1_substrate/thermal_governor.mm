@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "thermal_governor.hpp"
+#include "L1_substrate/job_scheduler_hetero.hpp"
 
 #import <Foundation/Foundation.h>
+#include <os/lock.h>
 #include <sys/sysctl.h>
 
 #include <atomic>
@@ -50,6 +52,9 @@ std::atomic<uint8_t> g_cached_system_state{0u};
 NSOperationQueue *g_observer_queue = nil;
 id<NSObject> g_thermal_observer = nil;
 id<NSObject> g_power_observer = nil;
+os_unfair_lock g_activity_lock = OS_UNFAIR_LOCK_INIT;
+id<NSObject> g_latency_activity = nil;
+uint32_t g_latency_activity_refs = 0u;
 
 [[nodiscard]] inline ThermalLevel map_thermal_state(NSProcessInfoThermalState state) noexcept {
 	switch (state) {
@@ -100,18 +105,14 @@ void ensure_system_thermal_observer() noexcept {
 							object:nil
 							 queue:queue
 						usingBlock:^(__unused NSNotification *note) {
-							[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
-				publish_system_state();
-			}]] waitUntilFinished:YES];
+							publish_system_state();
 						}];
 			g_power_observer = [center
 				addObserverForName:NSProcessInfoPowerStateDidChangeNotification
 							object:nil
 							 queue:queue
 						usingBlock:^(__unused NSNotification *note) {
-							[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
-				publish_system_state();
-			}]] waitUntilFinished:YES];
+							publish_system_state();
 						}];
 
 			[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
@@ -138,6 +139,7 @@ inline void store_override_release(uint32_t &slot, uint32_t value) noexcept {
 
 HardwareTopology HardwareTopology::probe() noexcept {
 	HardwareTopology topo{};
+	(void)probe_perf_tier_names();
 
 	const uint64_t p_cores = read_sysctl_u64("hw.perflevel0.physicalcpu");
 	const uint64_t e_cores = read_sysctl_u64("hw.perflevel1.physicalcpu");
@@ -229,6 +231,55 @@ void ThermalGovernor::clear_override_for_testing() noexcept {
 
 bool ThermalGovernor::has_override_for_testing() const noexcept {
 	return (load_override_acquire(m_override_state) & kOverrideActiveBit) != 0u;
+}
+
+void acquire_latency_activity() noexcept {
+	os_unfair_lock_lock(&g_activity_lock);
+	if (g_latency_activity_refs == 0u) {
+		@autoreleasepool {
+			g_latency_activity = [[NSProcessInfo processInfo]
+				beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+								  reason:@"Boil real-time physics simulation"];
+		}
+	}
+	++g_latency_activity_refs;
+	os_unfair_lock_unlock(&g_activity_lock);
+}
+
+void release_latency_activity() noexcept {
+	os_unfair_lock_lock(&g_activity_lock);
+	if (g_latency_activity_refs > 0u) {
+		--g_latency_activity_refs;
+		if (g_latency_activity_refs == 0u && g_latency_activity != nil) {
+			id<NSObject> token = g_latency_activity;
+			g_latency_activity = nil;
+			os_unfair_lock_unlock(&g_activity_lock);
+			@autoreleasepool {
+				[[NSProcessInfo processInfo] endActivity:token];
+			}
+			return;
+		}
+	}
+	os_unfair_lock_unlock(&g_activity_lock);
+}
+
+bool test_thermal_observer_notification_roundtrip() noexcept {
+	ensure_system_thermal_observer();
+	NSOperationQueue *const queue = g_observer_queue;
+	if (queue == nil) {
+		return false;
+	}
+	@autoreleasepool {
+		NSNotificationCenter *const center = [NSNotificationCenter defaultCenter];
+		[center postNotificationName:NSProcessInfoThermalStateDidChangeNotification object:nil];
+		[center postNotificationName:NSProcessInfoPowerStateDidChangeNotification object:nil];
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		[queue addOperationWithBlock:^{
+			dispatch_semaphore_signal(done);
+		}];
+		const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2ll * NSEC_PER_SEC);
+		return dispatch_semaphore_wait(done, deadline) == 0;
+	}
 }
 
 } // namespace boil::substrate

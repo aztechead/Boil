@@ -545,7 +545,7 @@ void update_post_solve_island_sleep_fast(WorldCore &core, float dt_sub_f) noexce
 		}
 	}
 
-	if (any_slept) core.broadphase.optimize();
+	(void)any_slept;
 }
 
 void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {

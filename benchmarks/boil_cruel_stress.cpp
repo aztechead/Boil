@@ -718,7 +718,7 @@ std::vector<CruelResult> run_c6_metal4_breaking_point(const char *metallib) {
 				c.gz = rng.uniform(64.0f, 1984.0f);
 				c.radius_cells = rng.uniform(8.0f, 24.0f);
 				c.depth = rng.uniform(1.0f, 4.0f);
-				c.rim_factor = 1.45f;
+				c.rim_factor = 0.25f;
 				c.compaction = 0.2f;
 			}
 			boil::terrain::MetalTerrainAccelerator accel;

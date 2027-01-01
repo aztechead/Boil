@@ -27,7 +27,12 @@ namespace bp_detail {
 
 inline constexpr float kBvhLocalMinPad = 0.02f;
 inline constexpr float kBvhLocalRelPad = 1.0e-5f;
+inline constexpr float kMaxAdaptiveVelPad = 2.0f;
 inline constexpr float kDynamicSahBloatThreshold = 2.0f;
+inline constexpr float kRotationTriggerBloatRatio = 1.2f;
+inline constexpr uint32_t kPendingDynamicMaxCapacity = 256u;
+inline constexpr uint32_t kPendingDynamicDrainThreshold = 64u;
+inline constexpr uint32_t kDefaultRotationBudget = 64u;
 inline constexpr double kMaxLocalQueryRange = 1.0e5;
 inline constexpr double kUnboundedHalfExtent = 1.0e15;
 inline constexpr uint32_t kParallelGrainSize = 32u;
@@ -55,6 +60,17 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 
 [[nodiscard]] inline geom::LocalBounds pad_local_box(math::SimdVec3 lo, math::SimdVec3 hi) noexcept {
 	const math::SimdVec3 min_pad = math::SimdVec3::splat(kBvhLocalMinPad);
+	const math::SimdVec3 rel_pad = math::SimdVec3::splat(kBvhLocalRelPad);
+	return geom::LocalBounds{
+		lo - math::SimdVec3::fma(lo.abs(), rel_pad, min_pad),
+		hi + math::SimdVec3::fma(hi.abs(), rel_pad, min_pad),
+	};
+}
+
+[[nodiscard]] inline geom::LocalBounds pad_local_box_adaptive(
+	math::SimdVec3 lo, math::SimdVec3 hi, float speed_ms, float dt_s) noexcept {
+	const float vel_pad = std::min(kMaxAdaptiveVelPad, 2.0f * std::max(0.0f, speed_ms) * std::max(0.0f, dt_s));
+	const math::SimdVec3 min_pad = math::SimdVec3::splat(kBvhLocalMinPad + vel_pad);
 	const math::SimdVec3 rel_pad = math::SimdVec3::splat(kBvhLocalRelPad);
 	return geom::LocalBounds{
 		lo - math::SimdVec3::fma(lo.abs(), rel_pad, min_pad),
@@ -129,6 +145,7 @@ struct ItemEntry {
 	CollisionLayer layer = 0u;
 	uint8_t is_kinematic = 0u;
 	uint8_t is_unbounded = 0u;
+	uint8_t is_pending = 0u;
 };
 
 struct Sector {
@@ -141,7 +158,7 @@ struct Sector {
 	core::AlignedBuffer<geom::LocalBounds, BOIL_SIMD_ALIGN> local_bounds;
 	geom::Bvh4Tree bvh;
 	uint32_t breakout_count = 0u;
-	uint8_t bloat_skip_refit_steps = 0u;
+	uint32_t opath = 0u;
 	bool needs_rebuild = false, needs_refit = false, layer_dirty = false, bounds_dirty = false;
 };
 
@@ -340,8 +357,14 @@ public:
 		query_swept_aabb(start_bounds, disp, filter, io_max_t, thunk, static_cast<void *>(std::addressof(fn)));
 	}
 
-	// Diagnostics
+	// Diagnostics & step pacing hints
+	void set_step_hints(float dt_s, uint32_t rotation_budget) noexcept {
+		m_step_dt_s = (std::isfinite(dt_s) && dt_s > 0.0f) ? dt_s : (1.0f / 120.0f);
+		m_rotation_budget = rotation_budget;
+	}
 	[[nodiscard]] uint64_t static_rebuild_count() const noexcept { return m_static_rebuild_count; }
+	[[nodiscard]] uint64_t dynamic_rebuild_count() const noexcept { return m_dynamic_rebuild_count; }
+	[[nodiscard]] uint32_t pending_dynamic_count() const noexcept;
 	[[nodiscard]] uint32_t dynamic_sector_count() const noexcept;
 	[[nodiscard]] uint32_t static_sector_count() const noexcept;
 	[[nodiscard]] uint32_t overflow_body_count() const noexcept;
@@ -378,6 +401,7 @@ private:
 		uint8_t is_kinematic = 0u;
 		uint8_t in_overflow = 0u;
 		uint8_t is_unbounded = 0u;
+		uint8_t is_pending = 0u;
 	};
 
 	struct TreeLayer {
@@ -389,6 +413,8 @@ private:
 		geom::Bvh4BuildScratch build_scratch;
 		SpaceBounds overflow_bounds = SpaceBounds::empty();
 		CollisionMask overflow_layer_bits_or = 0ull;
+		uint32_t pending_count = 0u;
+		bool pending_added_this_flush = false;
 		bool overflow_has_unbounded = false;
 		bool tlas_needs_rebuild = false, tlas_needs_refit = false, overflow_dirty = false;
 		bool last_high_breakout = false;
@@ -398,9 +424,26 @@ private:
 		void clear() noexcept;
 		void refit_tlas_nodes() noexcept;
 		void build_tlas() noexcept;
+		bool try_buffer_pending_dynamic(
+			const bp_detail::ItemEntry &entry,
+			const SectorKey &key,
+			uint32_t &out_local_index) noexcept;
+		void update_pending_dynamic(
+			uint32_t local_index,
+			const bp_detail::ItemEntry &entry) noexcept;
+		void remove_pending_dynamic(
+			uint32_t local_index,
+			std::span<BodyRecord> records) noexcept;
+		void drain_pending_dynamic(
+			std::span<BodyRecord> records,
+			bool force_all,
+			bool high_breakout) noexcept;
 		bool flush(
 			substrate::JobScheduler *scheduler = nullptr,
-			substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
+			substrate::JobTier tier = substrate::JobTier::Performance,
+			std::span<BodyRecord> records = {},
+			uint32_t rotation_budget = bp_detail::kDefaultRotationBudget,
+			uint64_t *out_rebuild_count = nullptr) noexcept;
 		uint32_t get_or_create_sector(int64_t sx, int64_t sy, int64_t sz) noexcept;
 		void erase_sector_if_empty(uint32_t sec_idx) noexcept;
 
@@ -420,7 +463,8 @@ private:
 		uint32_t handle_index,
 		uint32_t handle_generation,
 		uint32_t collision_group,
-		bool is_unbounded) noexcept;
+		bool is_unbounded,
+		float speed_ms = 0.0f) noexcept;
 
 	void collect_pairs_for_slot(
 		uint32_t slot_a,
@@ -450,6 +494,9 @@ private:
 	static void delete_grid_scratch(GridScratch *ptr) noexcept;
 	GridScratch *m_grid_scratch = nullptr;
 	uint64_t m_static_rebuild_count = 0u;
+	uint64_t m_dynamic_rebuild_count = 0u;
+	float m_step_dt_s = 1.0f / 120.0f;
+	uint32_t m_rotation_budget = bp_detail::kDefaultRotationBudget;
 	uint32_t m_body_count = 0u;
 	uint32_t m_dynamic_body_count = 0u;
 };

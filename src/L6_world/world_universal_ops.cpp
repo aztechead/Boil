@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/crater_stage.hpp"
 #include "L6_world/domain_stage.hpp"
 #include "L3_matter/relativity.hpp"
 
@@ -368,7 +369,7 @@ static void spawn_ablation_chunks(
 	const geom::ShapeRecord *rec = core.shapes.find(core.bodies.shapes()[imp_slot]);
 	const double imp_r = (rec != nullptr && rec->local_bounds.is_valid())
 		? static_cast<double>(std::max({0.1f, rec->local_bounds.half_extents().x(), rec->local_bounds.half_extents().y(), rec->local_bounds.half_extents().z()})) : 0.5;
-	matter::EjectaSpawn spawns[12]{};
+	matter::EjectaSpawn spawns[24]{};
 	rebind_terrain_entry(core, core.terrains.handle_at(ti), te);
 	const terrain::AblationResult res = te.terrain.evaluate_impact_ablation(wp, surf_n, surf_n * (-v_in), imp_mass, imp_r, te.material, seed, spawns);
 	const uint32_t t_slot = core.bodies.slot_of(te.body);
@@ -378,32 +379,14 @@ static void spawn_ablation_chunks(
 		for (const matter::ImpactEvent &prev : core.scratch_ccd_impacts) if (prev.terrain_slot == t_slot && prev.impactor_slot == imp_slot) { carved = true; break; }
 		if (!carved) {
 			const matter::ImpactEvent cr_ev{wp, surf_n.to_vec3f(), static_cast<float>(imp_mass * v_in), static_cast<float>(0.5 * imp_mass * v_in * v_in), static_cast<float>(imp_r), imp_slot, t_slot, te.material};
-			route_terrain_impacts(core, std::span<const matter::ImpactEvent>(&cr_ev, 1u));
+			route_terrain_impacts_batched(core, std::span<const matter::ImpactEvent>(&cr_ev, 1u), {});
 		}
 	}
-	const double max_v_rel = core.enable_relativity ? (core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq)) : 0.0;
-	const uint32_t spawn_n = std::min(res.ejecta_count, 12u);
+	const uint32_t spawn_n = std::min(res.ejecta_count, 24u);
 	math::SimdDVec3 total_ej_p = math::SimdDVec3::zero();
-	for (uint32_t k = 0u; k < spawn_n && core.bodies.size() < core.bodies.capacity(); ++k) {
-		const matter::EjectaSpawn &sp = spawns[k];
-		if (!std::isfinite(sp.mass) || sp.mass <= 0.0f || !std::isfinite(sp.radius) || sp.radius <= 0.0f) continue;
-		const auto sr = core.shapes.add_primitive(geom::ConvexPrimitive::make_sphere(sp.radius));
-		if (!sr.ok()) break;
-		math::SimdDVec3 ej_v = sp.velocity;
-		if (core.enable_relativity && ej_v.length_sq() >= max_v_rel * max_v_rel) {
-			ej_v = ej_v * (max_v_rel / ej_v.length());
-		}
-		matter::BodyCreateDesc bcd{};
-		bcd.position = sp.world_pos; bcd.linear_velocity = ej_v; bcd.angular_velocity = sp.angular_velocity;
-		bcd.shape = sr.value(); bcd.material = core.materials.is_valid(sp.material) ? sp.material : te.material;
-		bcd.motion_type = matter::MotionType::Dynamic; bcd.mass = sp.mass;
-		bcd.inertia_diag = math::SimdVec3::splat(std::max(0.4f * sp.mass * sp.radius * sp.radius, 1.0e-5f));
-		const auto br = core.bodies.create(bcd);
-		if (!br.ok()) { (void)core.shapes.remove(sr.value()); break; }
-		sync_single_body_bounds(core, core.bodies.slot_of(br.value()));
-		total_ej_p += ej_v * static_cast<double>(sp.mass);
-		++core.auto_ejecta_count; spawned_any = true;
-	}
+	const uint32_t emitted = core.ejecta_pool.spawn_batch(
+		core, std::span<const matter::EjectaSpawn>(spawns, spawn_n), te.material, true, total_ej_p);
+	if (emitted > 0u) spawned_any = true;
 	if (res.recoil_impulse_ns.is_finite() && res.recoil_impulse_ns.length_sq() > 0.0 && total_ej_p.length_sq() > 0.0) {
 		const double rec_len = res.recoil_impulse_ns.length();
 		const double cap = imp_mass * v_in * 0.25;
@@ -466,7 +449,7 @@ void process_auto_ablation(
 			spawn_ablation_chunks(core, te, ti, ev.world_point, surf_n, imp_slot, static_cast<double>(ev.closing_speed), seed, spawned_any);
 		}
 	}
-	if (spawned_any) core.broadphase.optimize();
+	(void)spawned_any;
 }
 
 // ---- Electromagnetism ----

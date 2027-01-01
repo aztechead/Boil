@@ -247,4 +247,213 @@ void Bvh4Tree::refit_items(
 	}
 }
 
+namespace {
+
+[[nodiscard]] inline bool is_lane_occupied(const Bvh4Node &node, uint32_t lane) noexcept {
+	return node.counts[lane] > 0u || node.children[lane] != kInvalidIndex;
+}
+
+inline void write_lane_raw(Bvh4Node &node, uint32_t lane, const LocalBounds &b, uint32_t child, uint32_t count) noexcept {
+	constexpr float kPosInf = std::numeric_limits<float>::infinity();
+	constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+	const bool v = b.is_valid();
+	node.min_x[lane] = v ? b.min.x() : kPosInf;
+	node.min_y[lane] = v ? b.min.y() : kPosInf;
+	node.min_z[lane] = v ? b.min.z() : kPosInf;
+	node.max_x[lane] = v ? b.max.x() : kNegInf;
+	node.max_y[lane] = v ? b.max.y() : kNegInf;
+	node.max_z[lane] = v ? b.max.z() : kNegInf;
+	node.children[lane] = child;
+	node.counts[lane] = count;
+}
+
+inline void write_lane_bounds_only(Bvh4Node &node, uint32_t lane, const LocalBounds &b) noexcept {
+	constexpr float kPosInf = std::numeric_limits<float>::infinity();
+	constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+	const bool v = b.is_valid();
+	node.min_x[lane] = v ? b.min.x() : kPosInf;
+	node.min_y[lane] = v ? b.min.y() : kPosInf;
+	node.min_z[lane] = v ? b.min.z() : kPosInf;
+	node.max_x[lane] = v ? b.max.x() : kNegInf;
+	node.max_y[lane] = v ? b.max.y() : kNegInf;
+	node.max_z[lane] = v ? b.max.z() : kNegInf;
+}
+
+[[nodiscard]] inline LocalBounds union_bounds_pair(const LocalBounds &a, const LocalBounds &b) noexcept {
+	if (!a.is_valid()) return b;
+	if (!b.is_valid()) return a;
+	return LocalBounds{math::SimdVec3::min(a.min, b.min), math::SimdVec3::max(a.max, b.max)};
+}
+
+[[nodiscard]] inline double safe_surface_area_d(const LocalBounds &b) noexcept {
+	if (!b.is_valid()) return 0.0;
+	const math::SimdVec3 e = b.max - b.min;
+	const double sa = 2.0 * (static_cast<double>(e.x()) * e.y() +
+	                         static_cast<double>(e.y()) * e.z() +
+	                         static_cast<double>(e.z()) * e.x());
+	return sa > 0.0 ? sa : 0.0;
+}
+
+} // namespace
+
+uint32_t Bvh4Tree::optimize_incremental_rotations(uint32_t max_rotations, uint32_t &io_opath) noexcept {
+	if (m_nodes.size() <= 1u || max_rotations == 0u || m_item_count == 0u) {
+		return 0u;
+	}
+	if (!ensure_incremental_index().ok()) {
+		return 0u;
+	}
+
+	const uint32_t node_count = static_cast<uint32_t>(m_nodes.size());
+	const uint32_t *const indices = m_item_indices.data();
+	const std::size_t index_count = m_item_indices.size();
+
+	auto update_backptr = [&](uint32_t dst_node, uint32_t dst_lane, uint32_t child, uint32_t count) noexcept {
+		if (count > 0u) {
+			if (child <= index_count && count <= index_count - child) {
+				for (uint32_t j = 0u; j < count; ++j) {
+					const uint32_t item = indices[child + j];
+					if (item < m_item_count) {
+						m_item_to_node[item] = dst_node;
+						m_item_to_lane[item] = static_cast<uint8_t>(dst_lane);
+					}
+				}
+			}
+		} else if (child != kInvalidIndex && child < node_count) {
+			m_parent_node[child] = dst_node;
+			m_parent_lane[child] = static_cast<uint8_t>(dst_lane);
+		}
+	};
+
+	auto swap_lanes = [&](uint32_t na, uint32_t la, uint32_t nb, uint32_t lb) noexcept {
+		Bvh4Node &a = m_nodes[na];
+		Bvh4Node &b = m_nodes[nb];
+		const uint32_t ch_a = a.children[la], cnt_a = a.counts[la];
+		const LocalBounds ba = load_lane_bounds(a, la);
+		const uint32_t ch_b = b.children[lb], cnt_b = b.counts[lb];
+		const LocalBounds bb = load_lane_bounds(b, lb);
+		write_lane_raw(a, la, bb, ch_b, cnt_b);
+		write_lane_raw(b, lb, ba, ch_a, cnt_a);
+		update_backptr(na, la, ch_b, cnt_b);
+		update_backptr(nb, lb, ch_a, cnt_a);
+	};
+
+	uint32_t applied = 0u;
+	double cur_sah = static_cast<double>(m_cur_sah_cost);
+
+	for (uint32_t step = 0u; step < max_rotations; ++step) {
+		uint32_t cur = 0u;
+		uint32_t path = io_opath++;
+		for (uint32_t depth = 0u; depth < 8u; ++depth) {
+			const uint32_t lane = path & 3u;
+			path >>= 2u;
+			const Bvh4Node &nd = m_nodes[cur];
+			uint32_t chosen = lane;
+			if (nd.counts[chosen] != 0u || nd.children[chosen] == kInvalidIndex) {
+				bool found = false;
+				for (uint32_t k = 0u; k < 4u; ++k) {
+					const uint32_t l = (lane + k) & 3u;
+					if (nd.counts[l] == 0u && nd.children[l] != kInvalidIndex) {
+						chosen = l;
+						found = true;
+						break;
+					}
+				}
+				if (!found) break;
+			}
+
+			const uint32_t ci = nd.children[chosen];
+			if (ci >= node_count || ci == cur) break;
+
+			// 1) Sibling 16-pair lane swap between two internal children of `cur`.
+			uint32_t sl = kInvalidIndex;
+			for (uint32_t k = 1u; k < 4u; ++k) {
+				const uint32_t l = (chosen + k) & 3u;
+				if (nd.counts[l] == 0u && nd.children[l] != kInvalidIndex && nd.children[l] < node_count && nd.children[l] != ci) {
+					sl = l;
+					break;
+				}
+			}
+			if (sl != kInvalidIndex) {
+				const uint32_t cj = nd.children[sl];
+				const Bvh4Node &ni = m_nodes[ci];
+				const Bvh4Node &nj = m_nodes[cj];
+				const double base_sa = safe_surface_area_d(load_lane_bounds(nd, chosen)) +
+				                       safe_surface_area_d(load_lane_bounds(nd, sl));
+				double best_gain = 1.0e-4;
+				uint32_t best_a = 0u, best_b = 0u;
+				for (uint32_t la = 0u; la < 4u; ++la) {
+					if (!is_lane_occupied(ni, la)) continue;
+					const LocalBounds ba = load_lane_bounds(ni, la);
+					LocalBounds a_rest = LocalBounds::empty();
+					for (uint32_t x = 0u; x < 4u; ++x) {
+						if (x != la && is_lane_occupied(ni, x)) a_rest = union_bounds_pair(a_rest, load_lane_bounds(ni, x));
+					}
+					for (uint32_t lb = 0u; lb < 4u; ++lb) {
+						if (!is_lane_occupied(nj, lb)) continue;
+						const LocalBounds bb = load_lane_bounds(nj, lb);
+						LocalBounds b_rest = LocalBounds::empty();
+						for (uint32_t x = 0u; x < 4u; ++x) {
+							if (x != lb && is_lane_occupied(nj, x)) b_rest = union_bounds_pair(b_rest, load_lane_bounds(nj, x));
+						}
+						const double new_sa = safe_surface_area_d(union_bounds_pair(a_rest, bb)) +
+						                      safe_surface_area_d(union_bounds_pair(b_rest, ba));
+						const double gain = base_sa - new_sa;
+						if (gain > best_gain) { best_gain = gain; best_a = la; best_b = lb; }
+					}
+				}
+				if (best_gain > 1.0e-4) {
+					swap_lanes(ci, best_a, cj, best_b);
+					const LocalBounds ub_i = compute_node_bounds_safe(m_nodes[ci]);
+					const LocalBounds ub_j = compute_node_bounds_safe(m_nodes[cj]);
+					write_lane_bounds_only(m_nodes[cur], chosen, ub_i);
+					write_lane_bounds_only(m_nodes[cur], sl, ub_j);
+					cur_sah = std::max(0.0, cur_sah + (safe_surface_area_d(ub_i) + safe_surface_area_d(ub_j) - base_sa));
+					++applied;
+					break;
+				}
+			}
+
+			// 2) Parent-child 12-pair lane swap (strictly preserves `cur` union bounds).
+			const Bvh4Node &ni = m_nodes[ci];
+			const double child_sa = safe_surface_area_d(load_lane_bounds(nd, chosen));
+			double best_gain = 1.0e-4;
+			uint32_t best_pl = 0u, best_cl = 0u;
+			for (uint32_t pl = 0u; pl < 4u; ++pl) {
+				if (pl == chosen || !is_lane_occupied(nd, pl)) continue;
+				const LocalBounds bp = load_lane_bounds(nd, pl);
+				for (uint32_t cl = 0u; cl < 4u; ++cl) {
+					if (!is_lane_occupied(ni, cl)) continue;
+					LocalBounds c_rest = LocalBounds::empty();
+					for (uint32_t x = 0u; x < 4u; ++x) {
+						if (x != cl && is_lane_occupied(ni, x)) c_rest = union_bounds_pair(c_rest, load_lane_bounds(ni, x));
+					}
+					const double new_sa = safe_surface_area_d(union_bounds_pair(c_rest, bp));
+					const double gain = child_sa - new_sa;
+					if (gain > best_gain) { best_gain = gain; best_pl = pl; best_cl = cl; }
+				}
+			}
+			if (best_gain > 1.0e-4) {
+				swap_lanes(cur, best_pl, ci, best_cl);
+				const LocalBounds ub_i = compute_node_bounds_safe(m_nodes[ci]);
+				write_lane_bounds_only(m_nodes[cur], chosen, ub_i);
+				cur_sah = std::max(0.0, cur_sah + (safe_surface_area_d(ub_i) - child_sa));
+				++applied;
+				break;
+			}
+
+			cur = ci;
+		}
+	}
+
+	if (applied > 0u) {
+		m_cur_sah_cost = static_cast<float>(cur_sah);
+		// Mark rotated topology via sentinel so refit() uses BFS post-order instead of linear index order.
+		m_refit_subtrees.clear();
+		m_refit_top_nodes.clear();
+		(void)m_refit_top_nodes.try_push_back(kInvalidIndex);
+	}
+	return applied;
+}
+
 } // namespace boil::geom

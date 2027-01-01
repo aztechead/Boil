@@ -7,6 +7,7 @@
 #include "L5_domains/rigid/relativistic_contact.hpp"
 #include "L6_world/ccd_stage.hpp"
 #include "L6_world/contact_event_lazy.hpp"
+#include "L6_world/crater_stage.hpp"
 #include "L6_world/domain_stage.hpp"
 #include "L6_world/frame_integration_stage.hpp"
 #include "L6_world/island_fast_paths.hpp"
@@ -166,8 +167,9 @@ void solve_single_island(
 		} else {
 			for (uint32_t iter = 0u; iter < vel_iters; ++iter) {
 				work.solver.solve_velocity(lb_span, work.compiled_contacts, 1u, &work.splitter, parallel_ok ? inner_scheduler : nullptr, cs_cfg.parallel_threshold, solve_tier);
-				rigid::ConstraintSolver::solve_velocity(lb_span, lc_span, 1u);
+				rigid::ConstraintSolver::solve_velocity(lb_span, lc_span, 1u, false);
 			}
+			rigid::ConstraintSolver::finalize_reactions(lb_span, lc_span);
 		}
 		if (pos_iters > 0u) {
 			if (!lc_span.empty() && !work.compiled_contacts.empty()) {
@@ -374,10 +376,13 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	substrate::AdaptiveBudget last_budget{};
 	core.user_wrenches_snapshotted = false;
 	if (substeps > 1u) snapshot_user_wrenches(core);
+	substrate::FrameActiveWindowGuard frame_win(core.scheduler);
 
 	for (uint32_t sub = 0u; sub < substeps; ++sub) {
 		last_budget = core.thermal.evaluate_budget(to_power_mode(core.power_profile), core.gpu_render_active);
 		core.step_allow_all_cores = last_budget.allow_all_core_fanout; core.scheduler.set_all_core_burst(core.step_allow_all_cores);
+		core.broadphase.set_step_hints(dt_sub_f, (last_budget.low_power_mode || last_budget.power_mode == substrate::PowerMode::BatterySaver) ? 32u : 64u);
+		core.ejecta_pool.begin_step();
 		const substrate::JobTier all_tier = core.step_allow_all_cores ? substrate::JobTier::All : substrate::JobTier::Performance;
 		core.telemetry.set_thermal_state(to_thermal_state(last_budget.thermal_level));
 		core.telemetry.set_low_power_mode(last_budget.low_power_mode);
@@ -412,7 +417,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 		{
 			core::ScopedTimer timer(core.telemetry, core::StepPhase::Broadphase);
 			core.broadphase.find_overlapping_pairs(core.bodies, core.scratch_pairs, &core.scheduler,
-				(core.bodies.active_count() >= 512u) ? all_tier : substrate::JobTier::Performance);
+				(core.step_allow_all_cores && core.scheduler.should_use_all_cores(static_cast<uint32_t>(core.bodies.active_count()), 128u)) ? all_tier : substrate::JobTier::Performance);
 		}
 		bool any_auto_ablation = false;
 		for (const TerrainEntry &te : core.terrains.dense_span()) if (te.terrain.auto_ablation_enabled()) { any_auto_ablation = true; break; }
@@ -615,7 +620,8 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 				const uint32_t perf_workers = 1u + core.scheduler.perf_worker_count();
 				const substrate::JobTier conc_tier =
 					(core.step_allow_all_cores && conc_total > perf_workers &&
-					 (conc_total >= 16u || (conc_large >= 2u && core.scheduler.should_use_all_cores(conc_total, 2u))))
+					 (core.scheduler.should_use_all_cores(conc_total, 8u) ||
+					  (conc_large >= 2u && core.scheduler.should_use_all_cores(conc_large, 2u))))
 						? substrate::JobTier::All : substrate::JobTier::Performance;
 				core.scheduler.parallel_for(conc_total, 1u, [&](uint32_t begin, uint32_t end) noexcept {
 					for (uint32_t k = begin; k < end; ++k) {
@@ -686,8 +692,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 		core.scratch_broken_joints.clear();
 		(void)rigid::ConstraintSolver::check_breakage(core.constraints.dense_span(), dt_sub_f, core.scratch_broken_joints);
 		core.scratch_dirty_terrain.clear();
-		route_terrain_impacts(core, core.scratch_ccd_impacts.span());
-		route_terrain_impacts(core, core.scratch_impacts);
+		route_terrain_impacts_batched(core, core.scratch_ccd_impacts.span(), core.scratch_impacts);
 		if (any_auto_ablation && (!core.scratch_ablation_events.empty() || !core.scratch_ccd_impacts.empty())) {
 			process_auto_ablation(core, core.scratch_ablation_events.span(), core.scratch_ccd_impacts.span());
 		}

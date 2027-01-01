@@ -543,6 +543,12 @@ CraterResult DeformableTerrain::apply_impact(
 			const double h_orig = m_patch_orig_heights[idx];
 			const double h_new = quantize_f32(h_orig - depth_in_h * bw[k]);
 			if (h_new < h_orig) {
+				if ((m_patch_flags[idx] & kFlagRim) != 0u) {
+					m_patch_flags[idx] &= static_cast<uint8_t>(~kFlagRim);
+					rim_weighted_sum = std::max(0.0, rim_weighted_sum - m_patch_rim_shape[idx] * scale_y * m_patch_weights[idx]);
+					m_patch_rim_shape[idx] = 0.0;
+					if (rim_vertices > 0u) --rim_vertices;
+				}
 				m_patch_heights[idx] = h_new;
 				m_patch_flags[idx] |= kFlagBowl;
 				excavated_vol += (h_orig - h_new) * scale_y * m_patch_weights[idx];
@@ -589,7 +595,7 @@ CraterResult DeformableTerrain::apply_impact(
 		const double rim_scale = target_rim_vol / rim_weighted_sum;
 		const size_t count = static_cast<size_t>(patch_w) * static_cast<size_t>(patch_h);
 		for (size_t i = 0u; i < count; ++i) {
-			if ((m_patch_flags[i] & kFlagRim) == 0u) {
+			if ((m_patch_flags[i] & kFlagRim) == 0u || (m_patch_flags[i] & kFlagBowl) != 0u) {
 				continue;
 			}
 			const double h_orig = m_patch_orig_heights[i];

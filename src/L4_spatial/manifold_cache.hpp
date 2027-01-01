@@ -13,7 +13,8 @@
 #include "L4_spatial/manifold_cache_swiss.hpp"
 #include "L4_spatial/spatial_types.hpp"
 
-#include <atomic>
+#include <os/lock.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -165,6 +166,14 @@ public:
 	/// Call before `remap_slot(last_slot, body_slot)` when performing swap-remove in BodyStore.
 	void invalidate_slot(uint32_t body_slot) noexcept;
 
+	/// Removes only manifolds referencing `body_slot` whose contact points touch `region`,
+	/// preserving warm-start manifolds for distant resting craft. Scans each table ONCE.
+	/// When `body_positions` is non-empty, `local_a`/`local_b` are translated from `body_positions[key.slot_a]`.
+	uint32_t invalidate_slot_in_bounds(
+		uint32_t body_slot,
+		const SpaceBounds &region,
+		std::span<const matter::SpacePos> body_positions = {}) noexcept;
+
 	/// Rewrites all manifolds referencing `old_slot` to `new_slot` in both read and write buffers,
 	/// re-canonicalizing key order (swapping local anchors, negating normal/tangent1/tangent2_impulse).
 	ErrorCode remap_slot(uint32_t old_slot, uint32_t new_slot) noexcept;
@@ -207,7 +216,7 @@ private:
 	};
 
 	struct alignas(BOIL_CACHE_LINE_SIZE) PendingShard {
-		std::atomic_flag lock{};
+		os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 		uint32_t next_seq = 0u;
 		core::AlignedBuffer<PendingOp, BOIL_SIMD_ALIGN> ops;
 	};

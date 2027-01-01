@@ -171,7 +171,8 @@ public:
 	static void begin_step_reactions(std::span<ConstraintEntry> entries) noexcept;
 	static void setup_velocity_constraints(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, float dt) noexcept;
 	static void warm_start(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
-	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept;
+	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, bool finalize_reactions = true) noexcept;
+	static void finalize_reactions(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
 	static void solve_position(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, float baumgarte = 0.2f) noexcept;
 	static uint32_t check_breakage(std::span<ConstraintEntry> entries, float dt, core::AlignedBuffer<ConstraintHandle> &out_broken_handles) noexcept;
 };

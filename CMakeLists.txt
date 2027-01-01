@@ -115,6 +115,7 @@ set(BOIL_L4_SOURCES
 	src/L4_spatial/space_broadphase.cpp
 	src/L4_spatial/space_broadphase_grid.cpp
 	src/L4_spatial/space_broadphase_merge.cpp
+	src/L4_spatial/space_broadphase_pending.cpp
 	src/L4_spatial/space_broadphase_query.cpp
 	src/L4_spatial/manifold_cache.cpp
 	src/L4_spatial/manifold_cache_swiss.cpp
@@ -144,6 +145,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/soft/soft_collision.cpp
 	src/L5_domains/soft/fem_solid.cpp
 	src/L5_domains/soft/hair_sim.cpp
+	src/L5_domains/terrain/crater_batch.cpp
 	src/L5_domains/terrain/deformable_terrain.cpp
 	src/L5_domains/terrain/terrain_ablation.cpp
 	src/L5_domains/terrain/terrain_metal4.cpp
@@ -181,6 +183,8 @@ set(BOIL_L6_SOURCES
 	src/L6_world/ccd_grid.cpp
 	src/L6_world/ccd_wave_resolver.cpp
 	src/L6_world/contact_event_lazy.cpp
+	src/L6_world/crater_stage.cpp
+	src/L6_world/ejecta_pool.cpp
 	src/L6_world/step_pipeline.cpp
 )
 set(BOIL_L7_SOURCES
@@ -292,6 +296,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_driftfall_2x_representative.cpp
 		tests/test_universal_physics_proofs.cpp
 		tests/test_unified_audit_waves.cpp
+		tests/test_tail_latency_burst.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

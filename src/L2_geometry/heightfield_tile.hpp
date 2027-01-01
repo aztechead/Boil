@@ -20,6 +20,10 @@
 #include <span>
 #include <utility>
 
+namespace boil::substrate {
+class JobScheduler;
+} // namespace boil::substrate
+
 namespace boil::geom {
 
 struct TileCoord {
@@ -104,6 +108,20 @@ public:
 	/// bumps `revision()` atomically if any tile was dirty. Returns count of refitted tiles.
 	size_t commit_dirty_tiles() noexcept;
 	size_t commit_dirty_tiles(core::AlignedBuffer<TileCoord> &out_dirty_tiles) noexcept;
+
+	/// Deterministically drains up to `max_tiles_budget` (0 = all) dirty tiles from the intrusive
+	/// dirty list, sorted canonically by `(ty, tx)`, refits them in parallel on `JobTier::Performance`,
+	/// updates cached global extreme bounds in O(dirty tiles), and bumps `revision()` atomically.
+	size_t commit_dirty_tiles_parallel(
+		substrate::JobScheduler *scheduler,
+		uint32_t max_tiles_budget,
+		core::AlignedBuffer<TileCoord> &out_dirty_tiles) noexcept;
+
+	/// Reads tile `(tx, ty)` root `[min_y, max_y]` directly from the quadtree root (O(1), zero rescan).
+	[[nodiscard]] std::pair<float, float> tile_root_bounds(uint32_t tx, uint32_t ty) const noexcept;
+
+	/// Diagnostic counter: number of full-tile scans performed to recompute global `[min_y, max_y]`.
+	[[nodiscard]] uint32_t global_bounds_rescan_count() const noexcept { return m_global_rescan_count; }
 
 	/// Refits tile `(tx, ty)` min/max quadtree unconditionally (thread-safe across distinct tiles
 	/// when heights are immutable during refit). Call `finish_dirty_commit` once all tiles finish.
@@ -209,6 +227,7 @@ private:
 	struct alignas(BOIL_SIMD_ALIGN) TileData {
 		alignas(BOIL_SIMD_ALIGN) float min_y[kQuadNodeCount];
 		alignas(BOIL_SIMD_ALIGN) float max_y[kQuadNodeCount];
+		uint32_t next_dirty = kInvalidIndex;
 		bool dirty = false;
 	};
 
@@ -235,6 +254,7 @@ private:
 	void mark_sample_dirty(uint32_t gx, uint32_t gy) noexcept;
 	void refit_tile(uint32_t tx, uint32_t ty) noexcept;
 	void recompute_global_bounds() noexcept;
+	void apply_cached_global_bounds() noexcept;
 
 	bool ray_cast_tile(
 		uint32_t tx,
@@ -357,6 +377,13 @@ private:
 	core::AlignedBuffer<float> m_heights;
 	core::AlignedBuffer<MaterialId> m_materials;
 	core::AlignedBuffer<TileData> m_tiles;
+	uint32_t m_dirty_head = kInvalidIndex;
+	uint32_t m_dirty_count = 0u;
+	uint32_t m_min_owner_tile = kInvalidIndex;
+	uint32_t m_max_owner_tile = kInvalidIndex;
+	float m_global_min_y = std::numeric_limits<float>::infinity();
+	float m_global_max_y = -std::numeric_limits<float>::infinity();
+	uint32_t m_global_rescan_count = 0u;
 	std::atomic<uint64_t> m_revision{0u};
 	bool m_has_sdf_layer = false;
 };

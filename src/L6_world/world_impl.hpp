@@ -36,8 +36,10 @@
 #include "L5_domains/soft/hair_sim.hpp"
 #include "L5_domains/soft/soft_body.hpp"
 #include "L2_geometry/spherical_terrain.hpp"
+#include "L5_domains/terrain/crater_batch.hpp"
 #include "L5_domains/terrain/deformable_terrain.hpp"
 #include "L5_domains/terrain/soil_and_scour.hpp"
+#include "L6_world/ejecta_pool.hpp"
 #include "L6_world/persistent_islands.hpp"
 
 #include <boil/desc.hpp>
@@ -192,6 +194,9 @@ struct WorldCore {
 	fields::EmSolver em;
 	fields::ThermalRadiationSolver thermal_rad;
 	core::AlignedBuffer<fields::RadiationStarDesc, BOIL_SIMD_ALIGN> thermal_stars;
+	EjectaRingPool ejecta_pool;
+	terrain::CraterBatchScratch scratch_crater_batch;
+	core::AlignedBuffer<terrain::PreparedCraterOp> pending_crater_ops;
 	uint32_t auto_ejecta_count = 0u;
 
 	IslandBuilder islands;

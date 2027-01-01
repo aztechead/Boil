@@ -585,10 +585,10 @@ Result<void> build_fast_dynamic_impl(
 		top_sah += refit_node_and_sah(dst_nodes, n - 1u, idx_out, item_bounds.data());
 	}
 
-	// Deterministic total SAH matching serial reverse scan over all nodes.
-	float total_sah = top_sah;
+	// Deterministic double-accumulated total SAH invariant across 1T / 6T / 18T.
+	double total_sah = static_cast<double>(top_sah);
 	for (uint32_t k = 0u; k < internal_bucket_count; ++k) {
-		total_sah += bucket_sah[internal_buckets[k]];
+		total_sah += static_cast<double>(bucket_sah[internal_buckets[k]]);
 	}
 
 	// Cache contiguous zero-stack subtree ranges for parallel refit!
@@ -610,7 +610,7 @@ Result<void> build_fast_dynamic_impl(
 	}
 
 	out_root_bounds = compute_node_bounds(dst_nodes[0u]);
-	out_build_sah = total_sah;
+	out_build_sah = static_cast<float>(total_sah);
 	out_max_depth = max_depth;
 	return Result<void>::success();
 }
@@ -629,6 +629,14 @@ Result<void> refit_impl(
 	if (nodes.empty()) {
 		out_sah_cost = 0.0f;
 		out_root_bounds = LocalBounds::empty();
+		return Result<void>::success();
+	}
+
+	// Rotated topology sentinel: BFS post-order refit preserves exact bounds after arbitrary lane swaps.
+	if (io_refit_top_nodes.size() == 1u && io_refit_top_nodes[0u] == kInvalidIndex) {
+		core::AlignedBuffer<uint32_t, 16> fallback_order;
+		out_sah_cost = refit_general_subtree(nodes.data(), 0u, item_indices.data(), item_bounds.data(), fallback_order);
+		out_root_bounds = compute_node_bounds(nodes[0u]);
 		return Result<void>::success();
 	}
 
@@ -674,16 +682,16 @@ Result<void> refit_impl(
 		}
 	}, tier);
 
-	float top_sah = 0.0f;
+	double top_sah = 0.0;
 	for (uint32_t ni : io_refit_top_nodes.span()) {
-		top_sah += refit_node_and_sah(node_ptr, ni, idx_ptr, bnd_ptr);
+		top_sah += static_cast<double>(refit_node_and_sah(node_ptr, ni, idx_ptr, bnd_ptr));
 	}
 
-	float total_sah = top_sah;
+	double total_sah = top_sah;
 	for (uint32_t s = 0u; s < subtree_count; ++s) {
-		total_sah += sah_out[s];
+		total_sah += static_cast<double>(sah_out[s]);
 	}
-	out_sah_cost = total_sah;
+	out_sah_cost = static_cast<float>(total_sah);
 	out_root_bounds = compute_node_bounds(node_ptr[0u]);
 	return Result<void>::success();
 }

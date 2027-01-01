@@ -738,7 +738,7 @@ void ConstraintSolver::warm_start(std::span<LocalSolverBody> bodies, std::span<C
 	}
 }
 
-void ConstraintSolver::solve_velocity(std::span<LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept {
+void ConstraintSolver::solve_velocity(std::span<LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, bool finalize_reactions_flag) noexcept {
 	for (uint32_t iter = 0u; iter < iterations; ++iter) {
 		for (ConstraintEntry &e : entries) {
 			if (!e.desc.enabled || e.reaction.broken || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) continue;
@@ -746,6 +746,10 @@ void ConstraintSolver::solve_velocity(std::span<LocalSolverBody> bodies, std::sp
 			solve_velocity_entry((e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a], (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b], e);
 		}
 	}
+	if (finalize_reactions_flag) finalize_reactions(bodies, entries);
+}
+
+void ConstraintSolver::finalize_reactions(std::span<const LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept {
 	for (ConstraintEntry &e : entries) {
 		if (!e.desc.enabled || e.reaction.broken || !is_valid_pair(e.desc.body_a, e.desc.body_b, bodies.size())) continue;
 		const LocalSolverBody ground = detail::make_ground_body(e.desc.ground_pos, e.desc.ground_rot);
