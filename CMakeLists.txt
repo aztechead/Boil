@@ -102,6 +102,7 @@ set(BOIL_L2_SOURCES
 	src/L2_geometry/heightfield_tile.cpp
 	src/L2_geometry/spherical_terrain.cpp
 	src/L2_geometry/sdf_volume.cpp
+	src/L2_geometry/sdf_checkpoint.cpp
 	src/L2_geometry/submerged_volume.cpp
 )
 set(BOIL_L3_SOURCES
@@ -155,6 +156,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/fluid/thermal_heating.cpp
 	src/L5_domains/fluid/compressible_aero.cpp
 	src/L5_domains/fluid/water_solver.cpp
+	src/L5_domains/fluid/water_checkpoint.cpp
 	src/L5_domains/fluid/air_wake_grid.cpp
 	src/L5_domains/fluid/air_solver.cpp
 	src/L5_domains/fields/em_solver.cpp
@@ -297,6 +299,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_universal_physics_proofs.cpp
 		tests/test_unified_audit_waves.cpp
 		tests/test_tail_latency_burst.cpp
+		tests/test_checkpoint_sdf_water.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

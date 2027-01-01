@@ -213,8 +213,25 @@ public:
 	[[nodiscard]] std::span<float> shallow_vx_mut() noexcept { return m_vx.span(); }
 	[[nodiscard]] std::span<float> shallow_vz_mut() noexcept { return m_vz.span(); }
 	[[nodiscard]] uint64_t gpu_memory_bytes() const noexcept { return m_gpu_total_bytes; }
+	[[nodiscard]] uint32_t active_3d_dim_x() const noexcept { return m_active_3d_x; }
+	[[nodiscard]] uint32_t active_3d_dim_y() const noexcept { return m_active_3d_y; }
+	[[nodiscard]] uint32_t active_3d_dim_z() const noexcept { return m_active_3d_z; }
+	[[nodiscard]] bool last_p_in_b() const noexcept { return m_last_p_in_b; }
+	[[nodiscard]] bool has_3d_checkpoint_state() const noexcept {
+		return m_gpu_ready && m_runtime != nullptr && m_active_3d_x > 0u && m_active_3d_y > 0u && m_active_3d_z > 0u;
+	}
+	void sync_3d_gpu() const noexcept {
+		if (m_runtime != nullptr && m_runtime->is_deferred_batch_active()) (void)m_runtime->flush_deferred_batch();
+	}
 
 private:
+	friend struct WaterCheckpointAccess;
+	friend Result<uint64_t> compute_water_3d_checkpoint_bytes(const WaterSolver &) noexcept;
+	friend Result<uint64_t> write_water_3d_checkpoint(const WaterSolver &, std::span<uint8_t>) noexcept;
+	friend ErrorCode validate_water_3d_checkpoint(const WaterSolver &, std::span<const uint8_t>) noexcept;
+	friend void apply_water_3d_checkpoint(WaterSolver &, std::span<const uint8_t>) noexcept;
+	friend void clear_water_3d_state(WaterSolver &) noexcept;
+
 	[[nodiscard]] Result<void> init_gpu(gpu::MetalRuntime *external_runtime, const char *shader_path) noexcept;
 	void release_gpu() noexcept;
 	void clear_3d_buffers() noexcept;

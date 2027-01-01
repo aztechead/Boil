@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_checkpoint_ext.hpp"
+#include "L2_geometry/sdf_checkpoint.hpp"
+#include "L5_domains/fluid/water_checkpoint.hpp"
 
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 
 namespace boil::world {
 namespace {
@@ -13,6 +16,8 @@ namespace {
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kExtHeaderBytes = 6u * sizeof(uint32_t);
+inline constexpr uint64_t kV5TrailerHeaderBytes = 2u * sizeof(uint32_t);
+inline constexpr uint64_t kV5SectionEntryHeaderBytes = kHandleBytes + sizeof(uint64_t);
 inline constexpr uint64_t kFemHeaderBytes = kHandleBytes + kSpacePosBytes + 2u * sizeof(uint32_t);
 inline constexpr uint64_t kFemVertexBytes = 7u * sizeof(float);
 inline constexpr uint64_t kFemTetBytes = 14u * sizeof(float);
@@ -54,6 +59,7 @@ struct ExtWriter {
 	}
 	void u8(uint8_t v) noexcept { put(&v, 1u); }
 	void u32(uint32_t v) noexcept { put(&v, 4u); }
+	void u64(uint64_t v) noexcept { put(&v, 8u); }
 	void i64(int64_t v) noexcept { put(&v, 8u); }
 	void f32(float v) noexcept { put(&v, 4u); }
 	void f64(double v) noexcept { put(&v, 8u); }
@@ -73,6 +79,7 @@ struct ExtReader {
 	}
 	[[nodiscard]] bool u8(uint8_t &v) noexcept { return get(&v, 1u); }
 	[[nodiscard]] bool u32(uint32_t &v) noexcept { return get(&v, 4u); }
+	[[nodiscard]] bool u64(uint64_t &v) noexcept { return get(&v, 8u); }
 	[[nodiscard]] bool i64(int64_t &v) noexcept { return get(&v, 8u); }
 	[[nodiscard]] bool f32(float &v) noexcept { return get(&v, 4u); }
 	[[nodiscard]] bool f64(double &v) noexcept { return get(&v, 8u); }
@@ -87,10 +94,11 @@ struct ExtReader {
 	for (const TerrainEntry &te : core.terrains.dense_span()) {
 		if (te.sdf_payload == kInvalidIndex) continue;
 		const geom::SdfVolume *sdf = core.shapes.sdf(te.sdf_payload);
-		if (sdf != nullptr && (sdf->mixed_brick_count() > 0u || sdf->uniform_brick_count() > 0u)) return true;
+		if (sdf != nullptr && (sdf->mixed_brick_count() > 0u || sdf->uniform_brick_count() > 0u ||
+		                       sdf->unloaded_brick_count() > 0u)) return true;
 	}
 	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
-		if (ws.last_stats().used_3d_gpu) return true;
+		if (ws.has_3d_checkpoint_state() || ws.last_stats().used_3d_gpu) return true;
 	}
 	return false;
 }
@@ -272,7 +280,6 @@ template <bool Apply>
 } // namespace
 
 Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
-	if (has_unsupported_gpu_voxel_state(core)) return ErrorCode::UnsupportedOperation;
 	uint64_t total = kExtHeaderBytes, prod = 0u;
 	for (const soft::FemSolidSim &fem : core.fem_solids.dense_span()) {
 		if (!checked_add(total, kFemHeaderBytes, total) ||
@@ -290,6 +297,26 @@ Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
 	}
 	if (!checked_mul(core.characters.count(), kCharacterStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	if (!checked_mul(core.constraints.size(), kConstraintExtBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	// BCK1 v5 trailer: sparse SdfVolume S2 sections + Metal 4 FP16 3D WaterSolver W2 sections.
+	if (!checked_add(total, kV5TrailerHeaderBytes, total)) return ErrorCode::OutOfCapacity;
+	for (const TerrainEntry &te : core.terrains.dense_span()) {
+		if (te.sdf_payload == kInvalidIndex) continue;
+		const geom::SdfVolume *sdf = core.shapes.sdf(te.sdf_payload);
+		if (sdf == nullptr || !sdf->is_initialized()) return ErrorCode::InvalidState;
+		const Result<uint64_t> sb = geom::compute_sdf_checkpoint_bytes(*sdf);
+		if (!sb.ok()) return sb.error();
+		if (!checked_add(total, kV5SectionEntryHeaderBytes, total) || !checked_add(total, sb.value(), total)) {
+			return ErrorCode::OutOfCapacity;
+		}
+	}
+	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+		if (!ws.has_3d_checkpoint_state()) continue;
+		const Result<uint64_t> wb = fluid::compute_water_3d_checkpoint_bytes(ws);
+		if (!wb.ok()) return wb.error();
+		if (!checked_add(total, kV5SectionEntryHeaderBytes, total) || !checked_add(total, wb.value(), total)) {
+			return ErrorCode::OutOfCapacity;
+		}
+	}
 	return total;
 }
 
@@ -360,23 +387,143 @@ bool write_checkpoint_ext(const WorldCore &core, uint8_t *dst, std::size_t cap, 
 		}
 		w.f32(e.motor_linear_extra[0].total_lambda); w.f32(e.motor_linear_extra[1].total_lambda);
 	}
+	// BCK1 v5 trailer: sparse SdfVolume S2 sections + Metal 4 FP16 3D WaterSolver W2 sections.
+	uint32_t sdf_n = 0u, w3d_n = 0u;
+	const auto terrain_span = core.terrains.dense_span();
+	for (const TerrainEntry &te : terrain_span) if (te.sdf_payload != kInvalidIndex) ++sdf_n;
+	const auto water_span = core.waters.dense_span();
+	for (const fluid::WaterSolver &ws : water_span) if (ws.has_3d_checkpoint_state()) ++w3d_n;
+	w.u32(sdf_n); w.u32(w3d_n);
+	for (std::size_t i = 0u; i < terrain_span.size() && w.ok; ++i) {
+		const TerrainEntry &te = terrain_span[i];
+		if (te.sdf_payload == kInvalidIndex) continue;
+		const geom::SdfVolume *sdf = core.shapes.sdf(te.sdf_payload);
+		if (sdf == nullptr || !sdf->is_initialized()) { w.ok = false; break; }
+		w.h(core.terrains.handle_at(i));
+		const std::size_t len_off = w.pos; w.u64(0u);
+		if (!w.ok) break;
+		const Result<uint64_t> written = geom::write_sdf_checkpoint(*sdf, std::span<uint8_t>(w.dst + w.pos, w.cap - w.pos));
+		if (!written.ok() || written.value() > w.cap - w.pos) { w.ok = false; break; }
+		const uint64_t n = written.value();
+		std::memcpy(w.dst + len_off, &n, sizeof(n));
+		w.pos += static_cast<std::size_t>(n);
+	}
+	for (std::size_t i = 0u; i < water_span.size() && w.ok; ++i) {
+		const fluid::WaterSolver &ws = water_span[i];
+		if (!ws.has_3d_checkpoint_state()) continue;
+		w.h(core.waters.handle_at(i));
+		const std::size_t len_off = w.pos; w.u64(0u);
+		if (!w.ok) break;
+		const Result<uint64_t> written = fluid::write_water_3d_checkpoint(ws, std::span<uint8_t>(w.dst + w.pos, w.cap - w.pos));
+		if (!written.ok() || written.value() > w.cap - w.pos) { w.ok = false; break; }
+		const uint64_t n = written.value();
+		std::memcpy(w.dst + len_off, &n, sizeof(n));
+		w.pos += static_cast<std::size_t>(n);
+	}
 	io_pos = w.pos;
 	return w.ok;
 }
 
-ErrorCode validate_checkpoint_ext(const WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos) noexcept {
-	if (has_unsupported_gpu_voxel_state(core)) return ErrorCode::UnsupportedOperation;
+ErrorCode validate_checkpoint_ext(
+	const WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos,
+	uint32_t version, CheckpointExtPlans *out_plans) noexcept {
+	if (version == 4u && has_unsupported_gpu_voxel_state(core)) return ErrorCode::UnsupportedOperation;
 	ExtReader r{src, size, io_pos};
-	const ErrorCode err = process_ext<false>(const_cast<WorldCore &>(core), r);
+	if (const ErrorCode err = process_ext<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) {
+		io_pos = r.pos; return err;
+	}
+	if (out_plans != nullptr) { out_plans->sdf_plans.clear(); out_plans->water_plans.clear(); out_plans->end_pos = r.pos; }
+	if (version == 5u) {
+		uint32_t sdf_n = 0u, w3d_n = 0u;
+		if (!r.u32(sdf_n) || !r.u32(w3d_n)) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
+		const auto terrain_span = core.terrains.dense_span();
+		uint32_t live_sdf_n = 0u;
+		for (const TerrainEntry &te : terrain_span) if (te.sdf_payload != kInvalidIndex) ++live_sdf_n;
+		if (sdf_n != live_sdf_n || w3d_n > core.waters.size()) { io_pos = r.pos; return ErrorCode::InvalidState; }
+		for (std::size_t i = 0u; i < terrain_span.size(); ++i) {
+			const TerrainEntry &te = terrain_span[i];
+			if (te.sdf_payload == kInvalidIndex) continue;
+			TerrainHandle th{}; uint64_t sec_len = 0u;
+			if (!r.h(th) || !r.u64(sec_len) || sec_len > r.size - r.pos) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
+			if (th != core.terrains.handle_at(i)) { io_pos = r.pos; return ErrorCode::InvalidState; }
+			const geom::SdfVolume *sdf = core.shapes.sdf(te.sdf_payload);
+			if (sdf == nullptr || !sdf->is_initialized()) { io_pos = r.pos; return ErrorCode::InvalidState; }
+			geom::SdfCheckpointPlan plan{};
+			if (const ErrorCode err = geom::validate_sdf_checkpoint(std::span<const uint8_t>(r.src + r.pos, static_cast<std::size_t>(sec_len)), plan);
+			    err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+			if (out_plans != nullptr) {
+				if (const ErrorCode err = out_plans->sdf_plans.try_push_back(SdfCheckpointExtEntry{i, r.pos, static_cast<std::size_t>(sec_len), plan});
+				    err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+			}
+			r.pos += static_cast<std::size_t>(sec_len);
+		}
+		const auto water_span = core.waters.dense_span();
+		std::size_t next_wi = 0u;
+		for (uint32_t j = 0u; j < w3d_n; ++j) {
+			FluidHandle fh{}; uint64_t sec_len = 0u;
+			if (!r.h(fh) || !r.u64(sec_len) || sec_len > r.size - r.pos) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
+			std::size_t match_wi = water_span.size();
+			for (std::size_t wi = next_wi; wi < water_span.size(); ++wi) {
+				if (core.waters.handle_at(wi) == fh) { match_wi = wi; break; }
+			}
+			if (match_wi >= water_span.size()) { io_pos = r.pos; return ErrorCode::InvalidState; }
+			if (const ErrorCode err = fluid::validate_water_3d_checkpoint(
+			        water_span[match_wi], std::span<const uint8_t>(r.src + r.pos, static_cast<std::size_t>(sec_len)));
+			    err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+			if (out_plans != nullptr) {
+				if (const ErrorCode err = out_plans->water_plans.try_push_back(Water3dCheckpointExtEntry{match_wi, r.pos, static_cast<std::size_t>(sec_len)});
+				    err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+			}
+			next_wi = match_wi + 1u;
+			r.pos += static_cast<std::size_t>(sec_len);
+		}
+	}
+	if (out_plans != nullptr) out_plans->end_pos = r.pos;
 	io_pos = r.pos;
-	return err;
+	return ErrorCode::Ok;
 }
 
-ErrorCode apply_checkpoint_ext(WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos) noexcept {
+ErrorCode reserve_checkpoint_ext(WorldCore &core, const CheckpointExtPlans &plans) noexcept {
+	const auto terrain_span = core.terrains.dense_span();
+	for (const SdfCheckpointExtEntry &e : plans.sdf_plans.span()) {
+		if (e.terrain_index >= terrain_span.size()) return ErrorCode::InvalidState;
+		geom::SdfVolume *sdf = core.shapes.sdf_mut(terrain_span[e.terrain_index].sdf_payload);
+		if (sdf == nullptr) return ErrorCode::InvalidState;
+		if (const ErrorCode err = geom::reserve_sdf_checkpoint(*sdf, e.plan); err != ErrorCode::Ok) return err;
+	}
+	return ErrorCode::Ok;
+}
+
+ErrorCode apply_checkpoint_ext(
+	WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos,
+	uint32_t version, const CheckpointExtPlans *plans) noexcept {
 	ExtReader r{src, size, io_pos};
 	const ErrorCode err = process_ext<true>(core, r);
+	if (err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+	if (version == 5u && plans != nullptr) {
+		auto terrain_span = core.terrains.dense_span();
+		for (const SdfCheckpointExtEntry &e : plans->sdf_plans.span()) {
+			TerrainEntry &te = terrain_span[e.terrain_index];
+			geom::SdfVolume *sdf = core.shapes.sdf_mut(te.sdf_payload);
+			geom::apply_sdf_checkpoint(*sdf, std::span<const uint8_t>(src + e.blob_offset, e.blob_bytes), e.plan);
+			core.shapes.refresh_bounds(te.sdf_shape);
+		}
+		auto water_span = core.waters.dense_span();
+		std::size_t wp_idx = 0u;
+		const auto wp_span = plans->water_plans.span();
+		for (std::size_t wi = 0u; wi < water_span.size(); ++wi) {
+			if (wp_idx < wp_span.size() && wp_span[wp_idx].water_index == wi) {
+				const Water3dCheckpointExtEntry &we = wp_span[wp_idx++];
+				fluid::apply_water_3d_checkpoint(water_span[wi], std::span<const uint8_t>(src + we.blob_offset, we.blob_bytes));
+			} else if (water_span[wi].gpu_ready()) {
+				fluid::clear_water_3d_state(water_span[wi]);
+			}
+		}
+		io_pos = plans->end_pos;
+		return ErrorCode::Ok;
+	}
 	io_pos = r.pos;
-	return err;
+	return ErrorCode::Ok;
 }
 
 } // namespace boil::world

@@ -518,7 +518,7 @@ Result<void> WaterSolver::step_3d_gpu(float dt, const substrate::AdaptiveBudget 
 	auto push2 = [&](gpu::PipelineHandle pso, gpu::BufferHandle b0, gpu::BufferHandle b1) noexcept { binds[b] = {0u, b0, 0u}; binds[b + 1u] = {1u, b1, 0u}; descs[d++] = {pso, ex, ey, ez, kGroupX, kGroupY, kGroupZ, &binds[b], 2u, &params, sizeof(params), 2u}; b += 2u; };
 	auto push3 = [&](gpu::PipelineHandle pso, gpu::BufferHandle b0, gpu::BufferHandle b1, gpu::BufferHandle b2) noexcept { binds[b] = {0u, b0, 0u}; binds[b + 1u] = {1u, b1, 0u}; binds[b + 2u] = {2u, b2, 0u}; descs[d++] = {pso, ex, ey, ez, kGroupX, kGroupY, kGroupZ, &binds[b], 3u, &params, sizeof(params), 3u}; b += 3u; };
 	push2(m_pso_advect, m_buf_vel_a, m_buf_vel_b); push2(m_pso_divergence, m_buf_vel_b, m_buf_div);
-	bool p_in_b = false;
+	bool p_in_b = m_last_p_in_b;
 	for (uint32_t i = 0u; i < jacobi_iters; ++i) { push3(m_pso_jacobi, p_in_b ? m_buf_p_b : m_buf_p_a, m_buf_div, p_in_b ? m_buf_p_a : m_buf_p_b); p_in_b = !p_in_b; }
 	m_last_p_in_b = p_in_b; push3(m_pso_project, m_buf_vel_b, p_in_b ? m_buf_p_b : m_buf_p_a, m_buf_vel_a);
 	double gpu_ms = 0.0;

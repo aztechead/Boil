@@ -678,14 +678,29 @@ TEST_CASE("UnifiedAudit_Wave5_CheckpointV4Completeness") {
 		CHECK(abs_y(w->get_character_state(ch).value().position) == abs_y(ch_ref.position));
 	}
 
-	// P1-6: Exporting checkpoint with mutated live terrain SDF returns UnsupportedOperation.
+	// P1-6 / Track 2: BCK1 v5 exports and round-trips mutated live terrain SDF bit-exactly.
 	{
 		ScopedWorld w;
 		boil::TerrainDesc td{}; td.origin = boil::WorldPos::from_meters(-8.0, 0.0, -8.0);
 		td.width = 16u; td.height = 16u; td.attach_sdf_layer = true; td.sdf_voxel_size = 0.5f;
 		const auto t = w->create_terrain(td).value();
 		REQUIRE(w->carve_terrain_tunnel(t, boil::WorldPos::from_meters(-2.0, -2.0, 0.0), boil::WorldPos::from_meters(2.0, -2.0, 0.0), 1.0f).ok());
-		CHECK(w->export_checkpoint({}).error() == boil::ErrorCode::UnsupportedOperation);
+		const uint32_t ck_sz = w->export_checkpoint({}).value();
+		REQUIRE(ck_sz > 64u);
+		std::vector<uint8_t> ck(ck_sz);
+		REQUIRE(w->export_checkpoint(ck).value() == ck_sz);
+		uint32_t version = 0u;
+		std::memcpy(&version, ck.data() + 4u, 4u);
+		CHECK(version == 5u);
+		const boil::RayHitReport hit_ref = w->ray_cast(boil::WorldPos::from_meters(0.0, -2.0, 0.0), {1.0, 0.0, 0.0}, 10.0);
+		REQUIRE(w->carve_terrain_tunnel(t, boil::WorldPos::from_meters(-4.0, -2.0, 0.0), boil::WorldPos::from_meters(4.0, -2.0, 0.0), 1.5f).ok());
+		REQUIRE(w->import_checkpoint(ck).ok());
+		const boil::RayHitReport hit_rep = w->ray_cast(boil::WorldPos::from_meters(0.0, -2.0, 0.0), {1.0, 0.0, 0.0}, 10.0);
+		CHECK(hit_rep.hit == hit_ref.hit);
+		CHECK(hit_rep.distance == hit_ref.distance);
+		CHECK(hit_rep.normal.x == hit_ref.normal.x);
+		CHECK(hit_rep.normal.y == hit_ref.normal.y);
+		CHECK(hit_rep.normal.z == hit_ref.normal.z);
 	}
 }
 

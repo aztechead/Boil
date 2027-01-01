@@ -4,6 +4,7 @@
 #include "L6_world/world_impl.hpp"
 #include "L6_world/world_checkpoint_ext.hpp"
 #include "L6_world/contact_event_lazy.hpp"
+#include "L0_core/xxh3.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -19,7 +20,8 @@ namespace {
 static_assert(sizeof(float) == 4u && sizeof(double) == 8u);
 
 inline constexpr uint8_t kMagic[4] = {'B', 'C', 'K', '1'};
-inline constexpr uint32_t kCheckpointVersion = 4u;
+inline constexpr uint32_t kCheckpointVersionV4 = 4u;
+inline constexpr uint32_t kCheckpointVersion = 5u;
 inline constexpr uint32_t kHeaderBytes = 64u;
 inline constexpr std::size_t kChecksumOffset = 12u;
 inline constexpr uint64_t kFnvOffsetBasis = 0xCBF2'9CE4'8422'2325ull;
@@ -387,8 +389,9 @@ void write_payload(
 
 template <bool Apply>
 [[nodiscard]] ErrorCode process_payload(
-	WorldCore &core, ByteReader &r, uint32_t manifold_count,
-	core::AlignedBuffer<spatial::SerializedManifoldEntry> *out_manifolds) noexcept {
+	WorldCore &core, ByteReader &r, uint32_t manifold_count, uint32_t version,
+	core::AlignedBuffer<spatial::SerializedManifoldEntry> *out_manifolds,
+	CheckpointExtPlans *ext_plans) noexcept {
 	math::SimdDVec3 gravity{}; uint8_t rel_en = 0u; double rel_c = 0.0, air_t = 0.0;
 	if (!r.get_d3(gravity) || !fin_d3(gravity) || !r.get_u8(rel_en) || !r.get_f64(rel_c) || !r.get_f64(air_t) ||
 	    rel_en > 1u || !fin_d(rel_c) || (rel_en != 0u && rel_c <= 0.0) || !fin_d(air_t) || air_t < 0.0) {
@@ -697,8 +700,8 @@ template <bool Apply>
 		}
 	}
 	const ErrorCode ext_err = Apply
-		? apply_checkpoint_ext(core, r.src, r.size, r.pos)
-		: validate_checkpoint_ext(core, r.src, r.size, r.pos);
+		? apply_checkpoint_ext(core, r.src, r.size, r.pos, version, ext_plans)
+		: validate_checkpoint_ext(core, r.src, r.size, r.pos, version, ext_plans);
 	if (ext_err != ErrorCode::Ok) return ext_err;
 	return (r.pos == r.size) ? ErrorCode::Ok : ErrorCode::InvalidArgument;
 }
@@ -720,7 +723,7 @@ Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t
 	CheckpointHeader h{};
 	std::memcpy(h.magic, kMagic, sizeof(kMagic));
 	h.version = kCheckpointVersion;
-	h.payload_bytes = static_cast<uint32_t>(payload_bytes);
+	h.payload_bytes = static_cast<uint32_t>(payload_bytes & 0xFFFFFFFFull);
 	h.step_count = core.step_count;
 	h.body_count = static_cast<uint32_t>(core.bodies.size());
 	h.constraint_count = static_cast<uint32_t>(core.constraints.size());
@@ -730,14 +733,14 @@ Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t
 	h.frame_count = static_cast<uint32_t>(core.frames.frame_count());
 	h.water_count = static_cast<uint32_t>(core.waters.size());
 	h.manifold_count = static_cast<uint32_t>(manifolds.size());
-	h.reserved = 0u;
+	h.reserved = static_cast<uint32_t>((payload_bytes >> 32u) & 0xFFFFu);
 
 	ByteWriter w{out_bytes.data(), static_cast<std::size_t>(total_bytes), 0u, true};
 	write_header(w, h);
 	write_payload(core, manifolds.span(), w);
 	if (!w.ok || w.pos != static_cast<std::size_t>(total_bytes)) return ErrorCode::InvalidState;
 
-	const uint64_t checksum = fnv1a_64(out_bytes.subspan(kHeaderBytes, static_cast<std::size_t>(payload_bytes)));
+	const uint64_t checksum = core::xxh3_64(out_bytes.subspan(kHeaderBytes, static_cast<std::size_t>(payload_bytes)));
 	std::memcpy(out_bytes.data() + kChecksumOffset, &checksum, sizeof(checksum));
 	return static_cast<uint32_t>(total_bytes);
 }
@@ -747,32 +750,34 @@ Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in
 	ByteReader hr{in_bytes.data(), in_bytes.size(), 0u};
 	CheckpointHeader h{};
 	if (!read_header(hr, h)) return ErrorCode::InvalidArgument;
-	if (std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0 || h.version != kCheckpointVersion || h.reserved != 0u) {
+	const bool is_v4 = (h.version == kCheckpointVersionV4 && h.reserved == 0u);
+	const bool is_v5 = (h.version == kCheckpointVersion && (h.reserved >> 16u) == 0u);
+	if (std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0 || (!is_v4 && !is_v5)) return ErrorCode::InvalidArgument;
+	const uint64_t payload_bytes = is_v5 ? (uint64_t{h.payload_bytes} | (uint64_t{h.reserved & 0xFFFFu} << 32u)) : uint64_t{h.payload_bytes};
+	if (payload_bytes > std::numeric_limits<uint64_t>::max() - kHeaderBytes || kHeaderBytes + payload_bytes != in_bytes.size()) {
 		return ErrorCode::InvalidArgument;
 	}
-	if (static_cast<uint64_t>(kHeaderBytes) + h.payload_bytes != in_bytes.size()) {
-		return ErrorCode::InvalidArgument;
-	}
-	const std::span<const uint8_t> payload = in_bytes.subspan(kHeaderBytes, h.payload_bytes);
-	if (fnv1a_64(payload) != h.fnv1a_checksum) return ErrorCode::InvalidArgument;
+	const std::span<const uint8_t> payload = in_bytes.subspan(kHeaderBytes, static_cast<std::size_t>(payload_bytes));
+	const uint64_t calc_csum = is_v5 ? core::xxh3_64(payload) : fnv1a_64(payload);
+	if (calc_csum != h.fnv1a_checksum) return ErrorCode::InvalidArgument;
 	if (h.body_count != core.bodies.size() || h.constraint_count != core.constraints.size() ||
 	    h.soft_count != core.soft_bodies.size() || h.terrain_count != core.terrains.size() ||
 	    h.spherical_terrain_count != core.spherical_terrains.size() || h.frame_count != core.frames.frame_count() ||
-	    h.water_count != core.waters.size()) {
-		return ErrorCode::InvalidState;
-	}
+	    h.water_count != core.waters.size()) return ErrorCode::InvalidState;
 
 	// Pass 1: full structural & numerical validation before mutating any live state.
 	core::AlignedBuffer<spatial::SerializedManifoldEntry> manifolds;
+	CheckpointExtPlans ext_plans{};
 	ByteReader vr{payload.data(), payload.size(), 0u};
-	if (const ErrorCode err = process_payload<false>(core, vr, h.manifold_count, &manifolds); err != ErrorCode::Ok) return err;
+	if (const ErrorCode err = process_payload<false>(core, vr, h.manifold_count, h.version, &manifolds, &ext_plans); err != ErrorCode::Ok) return err;
 	if (!manifolds.empty()) {
 		if (const ErrorCode err = core.manifold_cache.reserve_for_entries(manifolds.span()); err != ErrorCode::Ok) return err;
 	}
+	if (const ErrorCode err = reserve_checkpoint_ext(core, ext_plans); err != ErrorCode::Ok) return err;
 
 	// Pass 2: atomic commit of validated checkpoint state.
 	ByteReader ar{payload.data(), payload.size(), 0u};
-	(void)process_payload<true>(core, ar, h.manifold_count, nullptr);
+	(void)process_payload<true>(core, ar, h.manifold_count, h.version, nullptr, &ext_plans);
 	core.step_count = h.step_count;
 	core.user_wrenches_snapshotted = false;
 	(void)core.manifold_cache.import_read_entries(manifolds.span());

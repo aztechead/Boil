@@ -111,6 +111,8 @@ SdfVolume &SdfVolume::operator=(SdfVolume &&other) noexcept {
 		m_domain_bounds = std::exchange(other.m_domain_bounds, LocalBounds::empty());
 		m_active_bounds_dirty = std::exchange(other.m_active_bounds_dirty, false);
 		m_has_domain_bounds = std::exchange(other.m_has_domain_bounds, false);
+		m_needs_full_dirty_resync = std::exchange(other.m_needs_full_dirty_resync, false);
+		m_oom_inject = std::exchange(other.m_oom_inject, 0u);
 		m_revision.store(other.m_revision.exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
 	}
 	return *this;
@@ -140,7 +142,7 @@ void SdfVolume::release() noexcept {
 	m_slots.release(); m_brick_pool.release(); m_free_pool_indices.release(); m_dirty_bricks.release();
 	m_occupied_slots = m_tombstone_slots = m_mixed_brick_count = m_uniform_brick_count = m_unloaded_brick_count = 0u;
 	m_active_bounds = m_domain_bounds = LocalBounds::empty();
-	m_active_bounds_dirty = m_has_domain_bounds = false;
+	m_active_bounds_dirty = m_has_domain_bounds = m_needs_full_dirty_resync = false; m_oom_inject = 0u;
 	m_revision.store(0u, std::memory_order_release);
 }
 void SdfVolume::set_domain_bounds(const LocalBounds &bounds) noexcept {
@@ -184,7 +186,7 @@ bool SdfVolume::ensure_table_capacity(size_t extra) noexcept {
 int64_t SdfVolume::find_or_insert_slot(const BrickCoord &coord, bool &out_inserted) noexcept {
 	out_inserted = false;
 	if (const int64_t existing = find_slot(coord); existing >= 0) return existing;
-	if (!ensure_table_capacity(1u)) return -1;
+	if (m_oom_inject == 1u || !ensure_table_capacity(1u)) return -1;
 	const size_t cap = m_slots.size(), mask = cap - 1u;
 	size_t idx = static_cast<size_t>(hash_brick(coord)) & mask;
 	int64_t first_tomb = -1;
@@ -210,6 +212,7 @@ int64_t SdfVolume::find_or_insert_slot(const BrickCoord &coord, bool &out_insert
 }
 
 uint32_t SdfVolume::allocate_brick_data(float fill_value) noexcept {
+	if (m_oom_inject == 2u) return kInvalidIndex;
 	uint32_t idx = kInvalidIndex;
 	if (!m_free_pool_indices.empty()) {
 		idx = m_free_pool_indices.back();
@@ -235,7 +238,7 @@ void SdfVolume::release_slot_payload(HashSlot &slot) noexcept {
 		--m_mixed_brick_count;
 	} else if (slot.occupancy == OccupancyState::Unloaded) {
 		--m_unloaded_brick_count;
-	} else {
+	} else if (slot.occupancy != background_state()) {
 		--m_uniform_brick_count;
 	}
 }
@@ -278,7 +281,7 @@ bool SdfVolume::commit_uniform_brick(const BrickCoord &coord, int64_t existing, 
 
 void SdfVolume::record_dirty(const BrickCoord &coord, HashSlot *slot_or_null) noexcept {
 	if (slot_or_null != nullptr) {
-		if (slot_or_null->dirty != 0u) return;
+		if (m_needs_full_dirty_resync || slot_or_null->dirty != 0u) return;
 		slot_or_null->dirty = 1u;
 	}
 	(void)m_dirty_bricks.try_push_back(coord);
@@ -448,11 +451,10 @@ double SdfVolume::apply_csg_op(const LocalBounds &primitive_bounds, SdfFn &&eval
 					}
 				}
 				if (!changed) continue;
-				volume_delta += brick_delta * voxel_vol;
-				any_changed = true;
-
 				if (new_min >= band || new_max <= -band) {
-					(void)commit_uniform_brick(coord, existing, (new_max <= -band) ? OccupancyState::Solid : OccupancyState::Empty);
+					if (commit_uniform_brick(coord, existing, (new_max <= -band) ? OccupancyState::Solid : OccupancyState::Empty)) {
+						volume_delta += brick_delta * voxel_vol; any_changed = true;
+					}
 					continue;
 				}
 				if (temp_buf) {
@@ -465,16 +467,14 @@ double SdfVolume::apply_csg_op(const LocalBounds &primitive_bounds, SdfFn &&eval
 					for (uint32_t i = 0u; i < kBrickVoxels; i += 4u) math::SimdVec4::load4(scratch + i).store4(dst + i);
 					HashSlot &slot = m_slots[static_cast<size_t>(sidx)];
 					if (!inserted) release_slot_payload(slot);
-					slot.pool_index = pool_idx;
-					slot.occupancy = OccupancyState::Mixed;
-					slot.min_val = new_min; slot.max_val = new_max;
-					++m_mixed_brick_count;
+					slot.pool_index = pool_idx; slot.occupancy = OccupancyState::Mixed;
+					slot.min_val = new_min; slot.max_val = new_max; ++m_mixed_brick_count;
 					if (!m_active_bounds_dirty) expand_active_bounds(coord);
-					record_dirty(coord, &slot);
+					record_dirty(coord, &slot); volume_delta += brick_delta * voxel_vol; any_changed = true;
 				} else {
 					HashSlot &slot = m_slots[static_cast<size_t>(existing)];
 					slot.min_val = new_min; slot.max_val = new_max;
-					record_dirty(coord, &slot);
+					record_dirty(coord, &slot); volume_delta += brick_delta * voxel_vol; any_changed = true;
 				}
 			}
 		}
@@ -776,12 +776,20 @@ double SdfVolume::compute_solid_volume(const LocalBounds &region_in) const noexc
 
 size_t SdfVolume::consume_dirty_bricks(core::AlignedBuffer<BrickCoord> &out_dirty) noexcept {
 	out_dirty.clear();
+	if (m_needs_full_dirty_resync) {
+		(void)out_dirty.try_reserve(m_occupied_slots + m_dirty_bricks.size());
+		for (size_t i = 0u; i < m_slots.size(); ++i) {
+			if (m_slots[i].slot_state == kSlotOccupied) { m_slots[i].dirty = 0u; (void)out_dirty.try_push_back(m_slots[i].coord); }
+		}
+		for (size_t i = 0u; i < m_dirty_bricks.size(); ++i) if (find_slot(m_dirty_bricks[i]) < 0) (void)out_dirty.try_push_back(m_dirty_bricks[i]);
+		m_dirty_bricks.clear(); m_needs_full_dirty_resync = false;
+		return out_dirty.size();
+	}
 	const size_t n = m_dirty_bricks.size();
 	if (n == 0u) return 0u;
 	(void)out_dirty.try_reserve(n);
 	for (size_t i = 0u; i < n; ++i) {
-		const BrickCoord c = m_dirty_bricks[i];
-		(void)out_dirty.try_push_back(c);
+		const BrickCoord c = m_dirty_bricks[i]; (void)out_dirty.try_push_back(c);
 		if (const int64_t sidx = find_slot(c); sidx >= 0) m_slots[static_cast<size_t>(sidx)].dirty = 0u;
 	}
 	m_dirty_bricks.clear();
