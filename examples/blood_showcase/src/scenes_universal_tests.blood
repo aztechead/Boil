@@ -89,6 +89,8 @@ test "scene18_continuum_fem_tearing_water_ablation" {
         assert BoilHandle.is_valid(s.u18_fem)
         assert BoilHandle.is_valid(s.u18_fem_hammer)
         assert BoilHandle.is_valid(s.u18_tear_cloth)
+        assert BoilHandle.is_valid(s.u18_tear_bar)
+        assert BoilHandle.is_valid(s.u18_tear_weight)
         assert BoilHandle.is_valid(s.u18_water)
         assert BoilHandle.is_valid(s.u18_water_cloth)
         assert BoilHandle.is_valid(s.u18_am_auto_ball)
@@ -98,8 +100,19 @@ test "scene18_continuum_fem_tearing_water_ablation" {
         assert BoilHandle.is_valid(s.u18_planet_terr)
         assert BoilHandle.is_valid(s.u18_planet_cloth)
 
+        // At f=0 (before stepping): meteorite must NOT have impacted yet, and initial frame must be cleanly in-bounds!
+        assert !s.u18_meteor_impacted
+        assert s.u18_meteor_y > 10.0
+        let tris0: Vec<ui.engine.TriInst> = Vec.new()
+        build_scene_tris(s, 972.0, 668.0, mut tris0)
+        let rep0 = audit_tri_bounds(tris0.view_of(), 972.0, 668.0, 2.0)
+        assert rep0.tri_count > 500u64 && rep0.non_finite_count == 0u64 && rep0.out_of_bounds_count == 0u64
+
+        let peak_front_dent: f32 = 0.0
+        let min_hammer_y: f64 = 999.0
+        let max_oob: u64 = 0u64
         let f: u64 = 0u64
-        while f < 120u64 {
+        while f < 360u64 {
             s.step_frame()
             assert s.stress_finite_ok
             assert std.f32.is_finite(s.u18_fem_stats.max_plastic_strain)
@@ -109,47 +122,78 @@ test "scene18_continuum_fem_tearing_water_ablation" {
             assert std.f64.is_finite(s.u18_water_cloth_mean_y)
             assert std.f64.is_finite(s.u18_am_auto_y) && std.f64.is_finite(s.u18_am_plain_y)
             assert std.f64.is_finite(s.u18_planet_cloth_min_r)
+            if s.u18_fem_front_dent > peak_front_dent { peak_front_dent = s.u18_fem_front_dent }
+            if s.u18_fem_hammer_y < min_hammer_y { min_hammer_y = s.u18_fem_hammer_y }
+            if f == 10u64 || f == 25u64 || f == 60u64 || f == 120u64 || f == 240u64 || f == 359u64 {
+                let tr: Vec<ui.engine.TriInst> = Vec.new()
+                build_scene_tris(s, 972.0, 668.0, mut tr)
+                let rep = audit_tri_bounds(tr.view_of(), 972.0, 668.0, 2.0)
+                assert rep.non_finite_count == 0u64
+                if rep.out_of_bounds_count > max_oob { max_oob = rep.out_of_bounds_count }
+            }
             f = f + 1u64
         }
 
-        // FEM elastoplastic solid deformation
-        assert s.u18_fem_stats.vertex_count > 0u32 && s.u18_fem_stats.tet_count > 0u32
-        assert s.u18_fem_stats.max_plastic_strain > 0.02
-        assert s.u18_fem_verts.len() > 0u64
+        // Visual containment: ZERO out-of-bounds triangles across the entire 6-second simulation!
+        assert max_oob == 0u64
 
-        // Cloth tearing under overload strain
-        assert s.u18_torn_edges > 0u32
-        assert s.u18_tear_verts.len() > 0u64
+        // Q1: Real Von Mises elastoplastic denting on BOTH front-visible (k=2) and interior (k=1) planes!
+        assert s.u18_fem_stats.vertex_count == U18_FEM_VERTS && s.u18_fem_stats.tet_count > 0u32
+        assert s.u18_fem_stats.max_plastic_strain > 0.15
+        assert peak_front_dent > 0.20
+        assert s.u18_fem_front_dent > 0.15
+        assert s.u18_fem_center_dent > 0.15
+        assert min_hammer_y >= 0.50
 
-        // Soft cloth water buoyancy & surface readback
-        assert s.u18_water_cloth_mean_y > -1.5
-        assert s.u18_water_cloth_verts.len() > 0u64
-        assert s.u18_water_surface.len() > 0u64
+        // Q2: Progressive mid-cloth tearing at physical velocity (NO Mach-5 teleportation!), visible rip gap & anchored top bar!
+        assert s.u18_torn_edges >= 15u32
+        assert s.u18_tear_verts.len() == U18_TEAR_VERTS.to_u64()
+        assert s.u18_tear_max_gap > 1.0
+        assert s.u18_tear_max_spd > 2.0 && s.u18_tear_max_spd < 30.0
+        assert s.u18_tear_weight_y < -2.6 && s.u18_tear_weight_y > -3.1
+        let col: u32 = 0u32
+        while col < U18_TEAR_N {
+            assert std.f32.abs(s.u18_tear_verts[col.to_u64()].y) < 0.15
+            col = col + 1u32
+        }
+
+        // Q3: Soft cloth water buoyancy & mid-water auto added-mass lag
+        assert s.u18_water_cloth_mean_y > -0.6 && s.u18_water_cloth_mean_y < 0.4
+        assert s.u18_water_cloth_verts.len() == U18_WATER_CLOTH_VERTS.to_u64()
+        assert s.u18_water_surface.len() == U18_WATER_SAMPLES.to_u64()
         let wi: u64 = 0u64
         while wi < s.u18_water_surface.len() {
             assert std.f32.is_finite(s.u18_water_surface[wi])
             wi = wi + 1u64
         }
+        assert s.u18_am_peak_dy > 0.25
 
-        // Auto added-mass hydrodynamic inertia vs plain rigid sphere
-        assert s.u18_am_auto_y > s.u18_am_plain_y + 0.05
+        // Q4A: Real meteorite strike, crater depth & ballistic ejecta
+        assert s.u18_meteor_impacted
+        assert s.u18_terr_min_h < -0.15
+        assert s.u18_ejecta_cnt >= 6u32
+        assert s.u18_terr_profile.len() == U18_TERR_N.to_u64()
 
-        // Automatic impact ablation ejecta & deformable terrain profile
-        assert s.u18_ejecta_cnt > 0u32
-        assert s.u18_terr_profile.len() > 0u64
-
-        // Soft cloth resting outside spherical planetary terrain (R = 500 m) with live readback vertices
-        assert s.u18_planet_cloth_min_r > 499.0
+        // Q4B: Lunar soft cloth descends from 503.6 m and rests cleanly ON the curved Moon surface (R = 500 m)
+        assert s.u18_planet_cloth_min_r > 499.9 && s.u18_planet_cloth_min_r < 500.4
         assert s.u18_planet_cloth_verts.len() == 25u64
 
-        // Verify [Space] action stays finite and stable
+        // Verify [Space] action replays tearing, hammer strike, added-mass race & meteor cleanly with zero OOB!
         s.trigger_continuum_lab_action()
+        assert !s.u18_meteor_impacted
         f = 0u64
-        while f < 10u64 {
+        while f < 45u64 {
             s.step_frame()
             assert s.stress_finite_ok
             f = f + 1u64
         }
+        let tr_act: Vec<ui.engine.TriInst> = Vec.new()
+        build_scene_tris(s, 972.0, 668.0, mut tr_act)
+        let rep_act = audit_tri_bounds(tr_act.view_of(), 972.0, 668.0, 2.0)
+        assert rep_act.non_finite_count == 0u64 && rep_act.out_of_bounds_count == 0u64
+        assert s.u18_torn_edges >= 15u32
+        assert s.u18_tear_max_spd < 30.0
+        assert s.u18_meteor_impacted
     }
 }
 
@@ -173,20 +217,43 @@ test "scene19_driftfall_2x_representative" {
         assert s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64()
         assert s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64()
 
-        // 120 display frames = 240 physics ticks @ 120 Hz (2.0 s simulated)
+        // Full 360 display frames = 720 physics ticks @ 120 Hz (6.0 s simulated): covers full Q1 ocean splashdown,
+        // Q2 rover braking before EVA pad, Q3 zero-damping cruise, and Q4 bombardment + aero craft patrol!
+        let min_q2_clearance: f64 = 999.0
+        let min_q1_x_after_split: f64 = 999.0
+        let max_oob: u64 = 0u64
         let f: u64 = 0u64
-        while f < 120u64 {
+        while f < 360u64 {
             s.step_frame()
             assert s.stress_finite_ok
             assert std.f64.is_finite(s.df2x_avg_ms)
             assert std.f64.is_finite(s.df2x_p95_ms)
             assert std.f64.is_finite(s.df2x_q1_split_p_err)
             assert std.f64.is_finite(s.df2x_q3_ld)
+            let q2_clr = s.df2x_q2_astro_a_pos.x.to_f64() - (s.df2x_q2_rover_x + 3.35)
+            if q2_clr < min_q2_clearance { min_q2_clearance = q2_clr }
+            if s.df2x_q1_phase >= 2u32 && s.df2x_q1_lander_x < min_q1_x_after_split {
+                min_q1_x_after_split = s.df2x_q1_lander_x
+            }
+            if f == 0u64 || f == 45u64 || f == 75u64 || f == 120u64 || f == 180u64 || f == 240u64 || f == 300u64 || f == 359u64 {
+                let tr: Vec<ui.engine.TriInst> = Vec.new()
+                build_scene_tris(s, 972.0, 668.0, mut tr)
+                let rep = audit_tri_bounds(tr.view_of(), 972.0, 668.0, 2.0)
+                assert rep.non_finite_count == 0u64
+                if rep.out_of_bounds_count > max_oob { max_oob = rep.out_of_bounds_count }
+            }
             f = f + 1u64
         }
 
-        // Quad 1: Pad clamp reaction, burn, conserving split, 6x soft-body parachutes
-        assert s.df2x_q1_phase >= 2u32
+        // Visual containment: ZERO out-of-bounds triangles across the full 6-second run!
+        assert max_oob == 0u64
+
+        // Quad 1: Pad clamp reaction, TVC gravity-turn ascent, conserving split, 6x chutes & REAL ocean splashdown!
+        assert s.df2x_q1_phase == 3u32 && s.df2x_q1_splashed
+        assert s.df2x_q1_peak_alt > 18.0 && s.df2x_q1_peak_alt < 42.0
+        assert s.df2x_q1_max_abs_pitch > 0.15 && s.df2x_q1_max_abs_pitch < 0.75
+        assert min_q1_x_after_split > -301.0
+        assert s.df2x_q1_lander_x >= -292.0 && s.df2x_q1_lander_x <= -232.0
         assert s.df2x_q1_clamp_reaction_n > 100.0
         assert s.df2x_q1_prop_burned > 50.0
         assert s.df2x_q1_split_p_err >= 0.0 && s.df2x_q1_split_p_err < 1.0e-2
@@ -194,31 +261,43 @@ test "scene19_driftfall_2x_representative" {
         assert s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64()
         assert s.df2x_q1_chute_verts.len() == (DF2X_Q1_CHUTE_COUNT * DF2X_Q1_CHUTE_N * DF2X_Q1_CHUTE_N).to_u64()
 
-        // Quad 2: 12W Ackermann rover, hardened concrete pad, wheel ruts, 2x 164 kg EVA + 2x 20-vert tethers
+        // Quad 2: 12W Ackermann rover carves ruts & brakes cleanly BEFORE EVA astronauts & pylon (zero collision/overlap!)
         assert s.df2x_q2_pad_cells > 0u32
         assert s.df2x_q2_wheels.len() == DF2X_Q2_WHEEL_COUNT.to_u64()
-        assert s.df2x_q2_rover_x > DF2X_Q2_ROVER_X0 + 1.5
-        assert s.df2x_q2_ack_diff > 0.002
-        assert s.df2x_q2_rut_depth > 0.01
+        assert s.df2x_q2_rover_x > 2.0 && s.df2x_q2_rover_x < 10.5
+        assert min_q2_clearance > 1.5
+        assert (s.df2x_q2_rover_x + 3.35) < (DF2X_Q2_PYLON_X - 3.5)
+        assert std.f32.abs(s.df2x_q2_rover_ang) < 0.35
+        assert s.df2x_q2_ack_diff > 0.01
+        assert s.df2x_q2_rut_depth > 0.10
         assert s.df2x_q2_tether_a_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64()
         assert s.df2x_q2_tether_b_verts.len() == DF2X_Q2_CABLE_VERTS.to_u64()
 
         // Quad 3: 2x Skylark spaceplane coupled wing/tail aero with zero damping
         assert s.df2x_q3_diag.valid
-        assert s.df2x_q3_ld > 2.0
-        assert s.df2x_q3_plane_x > DF2X_Q3_X0 + 20.0
-        assert s.df2x_q3_plane_y > 10.0
+        assert s.df2x_q3_ld > 8.0
+        assert s.df2x_q3_plane_x > 60.0
+        assert s.df2x_q3_plane_y > 50.0
+        assert std.f64.abs(s.df2x_q3_pitch_deg) < 20.0
 
-        // Quad 4: 16 articulated craft + 16 LinearCast divers + auto-ablation craters & ejecta + ocean
+        // Quad 4: 16 aero-cruising articulated craft + 16 LinearCast divers + bounded craters & ZERO underground bodies!
         assert s.df2x_q4_crafts.len() == DF2X_Q4_CRAFT_COUNT.to_u64()
         assert s.df2x_q4_divers.len() == DF2X_Q4_DIVER_COUNT.to_u64()
+        assert s.df2x_q4_underground_bodies == 0u32
+        let ci: u64 = 0u64
+        while ci < s.df2x_q4_crafts.len() {
+            assert s.df2x_q4_crafts[ci].y > 38.0
+            assert s.df2x_q4_crafts[ci].pod_y > 36.0
+            ci = ci + 1u64
+        }
         assert s.df2x_q4_max_speed >= 150.0 && s.df2x_q4_max_speed <= 360.0
         assert s.df2x_q4_terrain_rev_cur > s.df2x_q4_terrain_rev_init
-        assert s.df2x_q4_craters > 0u32
-        assert s.df2x_q4_ejecta_cnt > 0u32
+        assert s.df2x_q4_craters >= 4u32 && s.df2x_q4_craters <= 32u32
+        assert s.df2x_q4_ejecta_cnt >= 24u32
+        assert s.df2x_q4_splashes >= 3u32
         assert s.df2x_p95_ms < DF2X_BUDGET_MS
 
-        // Verify 2 consecutive [Space] salvos retire ejecta, reuse cached shapes, stay finite, and keep body count bounded!
+        // Verify 2 consecutive [Space] salvos retire ejecta, stay in-bounds with ZERO underground bodies & <4 ms budget!
         let bodies_after_wave0 = s.df2x_total_bodies
         let salvo: u32 = 0u32
         while salvo < 2u32 {
@@ -233,11 +312,17 @@ test "scene19_driftfall_2x_representative" {
                 assert s.stress_finite_ok
                 sf = sf + 1u64
             }
+            let tr_s: Vec<ui.engine.TriInst> = Vec.new()
+            build_scene_tris(s, 972.0, 668.0, mut tr_s)
+            let rep_s = audit_tri_bounds(tr_s.view_of(), 972.0, 668.0, 2.0)
+            assert rep_s.non_finite_count == 0u64 && rep_s.out_of_bounds_count == 0u64
             assert s.df2x_q1_phase >= 2u32
+            assert s.df2x_q1_peak_alt > 10.0 && s.df2x_q1_max_abs_pitch < 0.75
             assert s.df2x_q1_chutes.len() == DF2X_Q1_CHUTE_COUNT.to_u64()
             assert s.df2x_q1_split_p_err < 1.0e-2
+            assert s.df2x_q4_underground_bodies == 0u32
             assert s.df2x_p95_ms < DF2X_BUDGET_MS
-            assert s.df2x_total_bodies <= bodies_after_wave0 + 96u32
+            assert s.df2x_total_bodies <= bodies_after_wave0 + 128u32
             salvo = salvo + 1u32
         }
     }

@@ -274,11 +274,17 @@ void warm_start_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e
 		e.point.warm_start(a, b);
 	}
 	if (e.rotation.is_active()) e.rotation.warm_start(a, b);
-	const bool pm = e.desc.motor.is_active(), am = pm || (e.desc.kind == ConstraintKind::SixDof && e.desc.secondary_motor.is_active());
+	const bool sixdof = (e.desc.kind == ConstraintKind::SixDof);
+	const bool pm = e.desc.motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x07u) != 0u);
+	const bool am = e.desc.motor.is_active() || (sixdof && (e.desc.secondary_motor.is_active() || (e.desc.dof_motor_mask & 0x38u) != 0u));
+	const bool sm = e.desc.secondary_motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x38u) != 0u);
 	if (e.motor_linear.is_active()) { if (pm) warm_start_motor_axis(e.motor_linear, a, b, e.substep_motor_work); else e.motor_linear.warm_start(a, b); }
+	for (uint32_t i = 0u; i < 2u; ++i) {
+		if (e.motor_linear_extra[i].is_active()) { if (pm) warm_start_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work); else e.motor_linear_extra[i].warm_start(a, b); }
+	}
 	if (e.motor_angular.is_active()) { if (am) warm_start_motor_angle(e.motor_angular, a, b, e.substep_motor_work); else e.motor_angular.warm_start(a, b); }
-	if (e.secondary_motor_angular.is_active()) { if (e.desc.secondary_motor.is_active()) warm_start_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work); else e.secondary_motor_angular.warm_start(a, b); }
-	if (e.secondary_motor_angular_z.is_active()) { if (e.desc.secondary_motor.is_active()) warm_start_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work); else e.secondary_motor_angular_z.warm_start(a, b); }
+	if (e.secondary_motor_angular.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work); else e.secondary_motor_angular.warm_start(a, b); }
+	if (e.secondary_motor_angular_z.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work); else e.secondary_motor_angular_z.warm_start(a, b); }
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		if (e.linear[i].is_active()) e.linear[i].warm_start(a, b);
 		if (e.angular[i].is_active()) e.angular[i].warm_start(a, b);
@@ -311,11 +317,18 @@ void solve_velocity_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntr
 	}
 	if (e.rotation.is_active()) e.rotation.solve_velocity(a, b);
 	// Solve motors BEFORE hard limits so limits always have final authority and cannot be overshot.
-	const bool primary_motor = e.desc.motor.is_active();
-	const bool angular_motor = primary_motor || (e.desc.kind == ConstraintKind::SixDof && e.desc.secondary_motor.is_active());
+	const bool sixdof = (e.desc.kind == ConstraintKind::SixDof);
+	const bool primary_motor = e.desc.motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x07u) != 0u);
+	const bool angular_motor = e.desc.motor.is_active() || (sixdof && (e.desc.secondary_motor.is_active() || (e.desc.dof_motor_mask & 0x38u) != 0u));
 	if (e.motor_linear.is_active()) {
 		if (primary_motor) solve_motor_axis(e.motor_linear, a, b, e.substep_motor_work);
 		else e.motor_linear.solve_velocity(a, b);
+	}
+	for (uint32_t i = 0u; i < 2u; ++i) {
+		if (e.motor_linear_extra[i].is_active()) {
+			if (primary_motor) solve_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work);
+			else e.motor_linear_extra[i].solve_velocity(a, b);
+		}
 	}
 	if (e.motor_angular.is_active()) {
 		if (angular_motor) solve_motor_angle(e.motor_angular, a, b, e.substep_motor_work);
@@ -664,7 +677,8 @@ bool RotationConstraintPart::solve_position(LocalSolverBody &a, LocalSolverBody 
 void ConstraintEntry::reset_impulses() noexcept {
 	point.deactivate(); rotation.deactivate();
 	for (uint32_t i = 0u; i < 3u; ++i) { linear[i].deactivate(); angular[i].deactivate(); }
-	motor_linear.deactivate(); motor_angular.deactivate();
+	motor_linear.deactivate(); motor_linear_extra[0].deactivate(); motor_linear_extra[1].deactivate();
+	motor_angular.deactivate();
 	secondary_motor_angular.deactivate(); secondary_motor_angular_z.deactivate();
 	dual.deactivate();
 	reaction.linear_impulse_vec = SimdVec3::zero(); reaction.angular_impulse_vec = SimdVec3::zero();

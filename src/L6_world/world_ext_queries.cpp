@@ -298,12 +298,12 @@ Result<TerrainHandle> core_create_spherical_terrain(
 		return th.error();
 	}
 	core.broadphase.optimize();
-	return th.value();
+	return tag_spherical_terrain(th.value());
 }
 
 Result<double> core_sample_spherical_terrain_altitude(
 	const WorldCore &core, TerrainHandle terrain, const WorldPos &world_pos) noexcept {
-	const SphericalTerrainEntry *entry = core.spherical_terrains.find(terrain);
+	const SphericalTerrainEntry *entry = core.spherical_terrains.find(untag_spherical_terrain(terrain));
 	if (entry == nullptr) return ErrorCode::InvalidHandle;
 	const matter::SpacePos wp = to_space_pos(world_pos);
 	if (!wp.is_finite()) return ErrorCode::InvalidArgument;
@@ -317,7 +317,7 @@ Result<double> core_sample_spherical_terrain_altitude(
 
 Result<CraterReport> core_apply_spherical_terrain_crater(
 	WorldCore &core, TerrainHandle terrain, const WorldPos &world_point, float kinetic_energy_j, float footprint_radius) noexcept {
-	SphericalTerrainEntry *entry = core.spherical_terrains.find(terrain);
+	SphericalTerrainEntry *entry = core.spherical_terrains.find(untag_spherical_terrain(terrain));
 	if (entry == nullptr) return ErrorCode::InvalidHandle;
 	const matter::SpacePos wp = to_space_pos(world_point);
 	if (!wp.is_finite() || !std::isfinite(kinetic_energy_j) || kinetic_energy_j < 0.0f ||

@@ -1,0 +1,382 @@
+// Boil Physics Engine — Layer 6 Checkpoint v4 Extended Domain Serializer
+// SPDX-License-Identifier: MIT
+
+#include "L6_world/world_checkpoint_ext.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+namespace boil::world {
+namespace {
+
+inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
+inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
+inline constexpr uint64_t kExtHeaderBytes = 6u * sizeof(uint32_t);
+inline constexpr uint64_t kFemHeaderBytes = kHandleBytes + kSpacePosBytes + 2u * sizeof(uint32_t);
+inline constexpr uint64_t kFemVertexBytes = 7u * sizeof(float);
+inline constexpr uint64_t kFemTetBytes = 14u * sizeof(float);
+inline constexpr uint64_t kHairHeaderBytes = kHandleBytes + kSpacePosBytes + sizeof(uint32_t);
+inline constexpr uint64_t kHairVertexBytes = 6u * sizeof(float);
+inline constexpr uint64_t kThermalBodyBytes = kHandleBytes + sizeof(double);
+inline constexpr uint64_t kVehicleHeaderBytes = kHandleBytes + sizeof(float) + sizeof(uint32_t);
+inline constexpr uint64_t kWheelStateBytes =
+	sizeof(uint8_t) + kHandleBytes + sizeof(uint32_t) + kSpacePosBytes + 3u * sizeof(float) + 11u * sizeof(float);
+inline constexpr uint64_t kCharacterStateBytes =
+	kHandleBytes + kSpacePosBytes + 3u * sizeof(double) + sizeof(uint8_t) + kHandleBytes + sizeof(uint32_t) +
+	kSpacePosBytes + 3u * sizeof(float) + 3u * sizeof(double) + sizeof(uint32_t) + sizeof(float) +
+	3u * sizeof(float) + sizeof(uint8_t) + 4u * (3u * sizeof(double)) + 4u * sizeof(double);
+inline constexpr uint64_t kConstraintExtBytes = sizeof(uint8_t) + 6u * (sizeof(uint8_t) + 5u * sizeof(float)) + 2u * sizeof(float);
+
+[[nodiscard]] bool checked_add(uint64_t a, uint64_t b, uint64_t &out) noexcept {
+	if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+	out = a + b; return true;
+}
+[[nodiscard]] bool checked_mul(uint64_t a, uint64_t b, uint64_t &out) noexcept {
+	if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+	out = a * b; return true;
+}
+[[nodiscard]] bool fin_f(float v) noexcept { return std::isfinite(v); }
+[[nodiscard]] bool fin_d(double v) noexcept { return std::isfinite(v); }
+[[nodiscard]] bool fin_v3(const math::SimdVec3 &v) noexcept { return fin_f(v.x()) && fin_f(v.y()) && fin_f(v.z()); }
+[[nodiscard]] bool fin_d3(const math::SimdDVec3 &v) noexcept { return fin_d(v.x()) && fin_d(v.y()) && fin_d(v.z()); }
+[[nodiscard]] bool fin_pos(const matter::SpacePos &p) noexcept { return fin_d(p.lx) && fin_d(p.ly) && fin_d(p.lz); }
+[[nodiscard]] bool valid_dq(const math::DQuat &q) noexcept {
+	return fin_d(q.x()) && fin_d(q.y()) && fin_d(q.z()) && fin_d(q.w()) && q.length_sq() > 0.0;
+}
+
+struct ExtWriter {
+	uint8_t *dst = nullptr; std::size_t cap = 0u, pos = 0u; bool ok = true;
+	void put(const void *s, std::size_t n) noexcept {
+		if (!ok || n > cap - pos) { ok = false; return; }
+		if (n > 0u) std::memcpy(dst + pos, s, n);
+		pos += n;
+	}
+	void u8(uint8_t v) noexcept { put(&v, 1u); }
+	void u32(uint32_t v) noexcept { put(&v, 4u); }
+	void i64(int64_t v) noexcept { put(&v, 8u); }
+	void f32(float v) noexcept { put(&v, 4u); }
+	void f64(double v) noexcept { put(&v, 8u); }
+	void v3(const math::SimdVec3 &v) noexcept { f32(v.x()); f32(v.y()); f32(v.z()); }
+	void d3(const math::SimdDVec3 &v) noexcept { f64(v.x()); f64(v.y()); f64(v.z()); }
+	void dq(const math::DQuat &q) noexcept { f64(q.x()); f64(q.y()); f64(q.z()); f64(q.w()); }
+	void pos_w(const matter::SpacePos &p) noexcept { i64(p.cx); i64(p.cy); i64(p.cz); f64(p.lx); f64(p.ly); f64(p.lz); }
+	template <typename H> void h(H v) noexcept { u32(v.index); u32(v.generation); }
+};
+
+struct ExtReader {
+	const uint8_t *src = nullptr; std::size_t size = 0u, pos = 0u;
+	[[nodiscard]] bool get(void *d, std::size_t n) noexcept {
+		if (n > size - pos) return false;
+		if (n > 0u) std::memcpy(d, src + pos, n);
+		pos += n; return true;
+	}
+	[[nodiscard]] bool u8(uint8_t &v) noexcept { return get(&v, 1u); }
+	[[nodiscard]] bool u32(uint32_t &v) noexcept { return get(&v, 4u); }
+	[[nodiscard]] bool i64(int64_t &v) noexcept { return get(&v, 8u); }
+	[[nodiscard]] bool f32(float &v) noexcept { return get(&v, 4u); }
+	[[nodiscard]] bool f64(double &v) noexcept { return get(&v, 8u); }
+	[[nodiscard]] bool v3(math::SimdVec3 &v) noexcept { float x, y, z; if (!f32(x) || !f32(y) || !f32(z)) return false; v = math::SimdVec3(x, y, z); return true; }
+	[[nodiscard]] bool d3(math::SimdDVec3 &v) noexcept { double x, y, z; if (!f64(x) || !f64(y) || !f64(z)) return false; v = math::SimdDVec3(x, y, z); return true; }
+	[[nodiscard]] bool dq(math::DQuat &q) noexcept { double x, y, z, w; if (!f64(x) || !f64(y) || !f64(z) || !f64(w)) return false; q = math::DQuat(x, y, z, w); return true; }
+	[[nodiscard]] bool pos_r(matter::SpacePos &p) noexcept { return i64(p.cx) && i64(p.cy) && i64(p.cz) && f64(p.lx) && f64(p.ly) && f64(p.lz); }
+	template <typename H> [[nodiscard]] bool h(H &out) noexcept { uint32_t i = 0u, g = 0u; if (!u32(i) || !u32(g)) return false; out = H::make(i, g); return true; }
+};
+
+[[nodiscard]] bool has_unsupported_gpu_voxel_state(const WorldCore &core) noexcept {
+	for (const TerrainEntry &te : core.terrains.dense_span()) {
+		if (te.sdf_payload == kInvalidIndex) continue;
+		const geom::SdfVolume *sdf = core.shapes.sdf(te.sdf_payload);
+		if (sdf != nullptr && (sdf->mixed_brick_count() > 0u || sdf->uniform_brick_count() > 0u)) return true;
+	}
+	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+		if (ws.last_stats().used_3d_gpu) return true;
+	}
+	return false;
+}
+
+template <bool Apply>
+[[nodiscard]] ErrorCode process_ext(WorldCore &core, ExtReader &r) noexcept {
+	uint32_t ejecta = 0u, fem_n = 0u, hair_n = 0u, therm_n = 0u, veh_n = 0u, char_n = 0u;
+	if (!r.u32(ejecta) || !r.u32(fem_n) || !r.u32(hair_n) || !r.u32(therm_n) || !r.u32(veh_n) || !r.u32(char_n)) {
+		return ErrorCode::InvalidArgument;
+	}
+	if constexpr (!Apply) {
+		if (fem_n != core.fem_solids.size() || hair_n != core.hairs.size() ||
+		    therm_n != core.thermal_rad.body_count() || veh_n != core.vehicles.size() ||
+		    char_n != core.characters.count()) {
+			return ErrorCode::InvalidState;
+		}
+	} else {
+		core.auto_ejecta_count = ejecta;
+	}
+
+	auto fem_span = core.fem_solids.dense_span();
+	for (std::size_t i = 0u; i < fem_span.size(); ++i) {
+		soft::FemSolidSim &fem = fem_span[i];
+		FemSolidHandle fh{}; matter::SpacePos orig{}; uint32_t vc = 0u, tc = 0u;
+		if (!r.h(fh) || !r.pos_r(orig) || !r.u32(vc) || !r.u32(tc)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (fh != core.fem_solids.handle_at(i) || vc != fem.vertex_count() || tc != fem.tet_count()) return ErrorCode::InvalidState;
+			if (!fin_pos(orig)) return ErrorCode::InvalidArgument;
+			for (uint32_t v = 0u; v < vc; ++v) {
+				float f[7]{}; for (float &x : f) if (!r.f32(x) || !fin_f(x)) return ErrorCode::InvalidArgument;
+				if (f[6] < 0.0f) return ErrorCode::InvalidArgument;
+			}
+			for (uint32_t t = 0u; t < tc; ++t) {
+				float f[14]{}; for (float &x : f) if (!r.f32(x) || !fin_f(x)) return ErrorCode::InvalidArgument;
+				if (f[0] < 0.0f) return ErrorCode::InvalidArgument;
+			}
+		} else {
+			fem.set_origin(orig);
+			auto px = fem.pos_x_mut(), py = fem.pos_y_mut(), pz = fem.pos_z_mut();
+			auto vx = fem.vel_x_mut(), vy = fem.vel_y_mut(), vz = fem.vel_z_mut(), im = fem.inv_masses_mut();
+			for (uint32_t v = 0u; v < vc; ++v) {
+				if (!r.f32(px[v]) || !r.f32(py[v]) || !r.f32(pz[v]) ||
+				    !r.f32(vx[v]) || !r.f32(vy[v]) || !r.f32(vz[v]) || !r.f32(im[v])) return ErrorCode::InvalidArgument;
+			}
+			auto tets = fem.tets_mut();
+			for (uint32_t t = 0u; t < tc; ++t) {
+				if (!r.f32(tets[t].plastic_strain)) return ErrorCode::InvalidArgument;
+				for (float &m : tets[t].dm_inv) if (!r.f32(m)) return ErrorCode::InvalidArgument;
+				for (float &q : tets[t].rot_q) if (!r.f32(q)) return ErrorCode::InvalidArgument;
+			}
+			fem.mark_surface_dirty();
+		}
+	}
+
+	auto hair_span = core.hairs.dense_span();
+	for (std::size_t i = 0u; i < hair_span.size(); ++i) {
+		soft::HairSim &hs = hair_span[i];
+		HairHandle hh{}; matter::SpacePos orig{}; uint32_t vc = 0u;
+		if (!r.h(hh) || !r.pos_r(orig) || !r.u32(vc)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (hh != core.hairs.handle_at(i) || vc != hs.vertex_count()) return ErrorCode::InvalidState;
+			if (!fin_pos(orig)) return ErrorCode::InvalidArgument;
+			for (uint32_t v = 0u; v < vc; ++v) {
+				float f[6]{}; for (float &x : f) if (!r.f32(x) || !fin_f(x)) return ErrorCode::InvalidArgument;
+			}
+		} else {
+			hs.set_origin(orig);
+			for (uint32_t v = 0u; v < vc; ++v) {
+				float px = 0.0f, py = 0.0f, pz = 0.0f, vx = 0.0f, vy = 0.0f, vz = 0.0f;
+				if (!r.f32(px) || !r.f32(py) || !r.f32(pz) || !r.f32(vx) || !r.f32(vy) || !r.f32(vz)) return ErrorCode::InvalidArgument;
+				hs.restore_vertex_state(v, math::SimdVec3(px, py, pz), math::SimdVec3(vx, vy, vz));
+			}
+		}
+	}
+
+	auto therm_span = core.thermal_rad.bodies_mut();
+	for (std::size_t i = 0u; i < therm_span.size(); ++i) {
+		BodyHandle bh{}; double temp_k = 0.0;
+		if (!r.h(bh) || !r.f64(temp_k)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (bh != therm_span[i].body) return ErrorCode::InvalidState;
+			if (!fin_d(temp_k) || temp_k < 0.0) return ErrorCode::InvalidArgument;
+		} else {
+			therm_span[i].temperature_k = temp_k;
+		}
+	}
+
+	auto veh_span = core.vehicles.dense_span();
+	for (std::size_t i = 0u; i < veh_span.size(); ++i) {
+		actors::VehicleController &vc = veh_span[i];
+		VehicleHandle vh{}; float lean = 0.0f; uint32_t wn = 0u;
+		if (!r.h(vh) || !r.f32(lean) || !r.u32(wn)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (vh != core.vehicles.handle_at(i) || wn != vc.wheel_count()) return ErrorCode::InvalidState;
+			if (!fin_f(lean)) return ErrorCode::InvalidArgument;
+		} else {
+			vc.set_lean_angle_rad(lean);
+		}
+		auto ws = vc.wheel_states_mut();
+		for (uint32_t wi = 0u; wi < wn; ++wi) {
+			uint8_t gr = 0u; BodyHandle gb{}; uint32_t gs = 0u; matter::SpacePos cp{}; math::SimdVec3 cn{};
+			float vals[11]{};
+			if (!r.u8(gr) || !r.h(gb) || !r.u32(gs) || !r.pos_r(cp) || !r.v3(cn)) return ErrorCode::InvalidArgument;
+			for (float &x : vals) if (!r.f32(x)) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) {
+				if (gr > 1u || !fin_pos(cp) || !fin_v3(cn)) return ErrorCode::InvalidArgument;
+				for (float x : vals) if (!fin_f(x)) return ErrorCode::InvalidArgument;
+			} else {
+				actors::WheelState &w = ws[wi];
+				w.grounded = (gr != 0u); w.ground_body = gb; w.ground_slot = gs;
+				w.contact_point = cp; w.contact_normal = cn;
+				w.suspension_len = vals[0]; w.prev_suspension_len = vals[1]; w.suspension_force = vals[2];
+				w.steer_angle_rad = vals[3]; w.omega = vals[4]; w.spin_angle_rad = vals[5];
+				w.long_slip = vals[6]; w.lat_slip_rad = vals[7]; w.force_long = vals[8];
+				w.force_lat = vals[9]; w.aligning_torque = vals[10];
+			}
+		}
+	}
+
+	auto char_span = core.characters.characters();
+	for (std::size_t i = 0u; i < char_span.size(); ++i) {
+		actors::CharacterVirtual &ch = char_span[i];
+		CharacterHandle ch_h{}; matter::SpacePos pos{}, gp{}; math::SimdDVec3 vel{}, gv{}, pf{}, pi{}, prl{}, pra{};
+		math::DQuat lrr{}; math::SimdVec3 gn{}, ri{}; BodyHandle sb{};
+		uint8_t gs = 0u, flags = 0u; uint32_t ss = 0u, gm = 0u; float his = 0.0f;
+		if (!r.h(ch_h) || !r.pos_r(pos) || !r.d3(vel) || !r.u8(gs) || !r.h(sb) || !r.u32(ss) ||
+		    !r.pos_r(gp) || !r.v3(gn) || !r.d3(gv) || !r.u32(gm) || !r.f32(his) || !r.v3(ri) ||
+		    !r.u8(flags) || !r.d3(pf) || !r.d3(pi) || !r.d3(prl) || !r.d3(pra) || !r.dq(lrr)) {
+			return ErrorCode::InvalidArgument;
+		}
+		if constexpr (!Apply) {
+			if (ch_h != core.characters.handle_at(i)) return ErrorCode::InvalidState;
+			if (gs > static_cast<uint8_t>(actors::GroundState::InAir) || (flags & ~0x0Fu) != 0u ||
+			    !fin_pos(pos) || !fin_d3(vel) || !fin_pos(gp) || !fin_v3(gn) || !fin_d3(gv) ||
+			    !fin_f(his) || !fin_v3(ri) || !fin_d3(pf) || !fin_d3(pi) || !fin_d3(prl) || !fin_d3(pra) || !valid_dq(lrr)) {
+				return ErrorCode::InvalidArgument;
+			}
+		} else {
+			ch.position = pos; ch.velocity = vel; ch.ground_state = static_cast<actors::GroundState>(gs);
+			ch.support_body = sb; ch.support_slot = ss; ch.ground_point = gp; ch.ground_normal = gn;
+			ch.ground_velocity = gv; ch.ground_material = gm; ch.hardest_impact_speed = his; ch.reaction_impulse = ri;
+			ch.walked_stairs_last_step = (flags & 1u) != 0u; ch.up_override = (flags & 2u) != 0u;
+			ch.zero_g = (flags & 4u) != 0u; ch.has_prev_ref_vel = (flags & 8u) != 0u;
+			ch.pending_force = pf; ch.pending_impulse = pi; ch.prev_ref_lin_vel = prl; ch.prev_ref_ang_vel = pra;
+			ch.last_ref_rot = lrr;
+		}
+	}
+	for (rigid::ConstraintEntry &e : core.constraints.dense_span()) {
+		uint8_t dmm = 0u;
+		rigid::MotorSettings dm[6]{};
+		float ml1 = 0.0f, ml2 = 0.0f;
+		if (!r.u8(dmm)) return ErrorCode::InvalidArgument;
+		for (uint32_t di = 0u; di < 6u; ++di) {
+			uint8_t m = 0u;
+			if (!r.u8(m) || !r.f32(dm[di].target_velocity) || !r.f32(dm[di].target_position) ||
+			    !r.f32(dm[di].kp) || !r.f32(dm[di].kd) || !r.f32(dm[di].max_force_torque)) return ErrorCode::InvalidArgument;
+			dm[di].mode = static_cast<rigid::MotorMode>(m);
+		}
+		if (!r.f32(ml1) || !r.f32(ml2)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if ((dmm & ~0x3Fu) != 0u || !fin_f(ml1) || !fin_f(ml2)) return ErrorCode::InvalidArgument;
+			for (const rigid::MotorSettings &ms : dm) {
+				if (static_cast<uint8_t>(ms.mode) > static_cast<uint8_t>(rigid::MotorMode::Position) ||
+				    !fin_f(ms.target_velocity) || !fin_f(ms.target_position) || !fin_f(ms.kp) || !fin_f(ms.kd) ||
+				    !fin_f(ms.max_force_torque) || ms.kp < 0.0f || ms.kd < 0.0f || ms.max_force_torque < 0.0f) {
+					return ErrorCode::InvalidArgument;
+				}
+			}
+		} else {
+			e.desc.dof_motor_mask = dmm;
+			for (uint32_t di = 0u; di < 6u; ++di) e.desc.dof_motors[di] = dm[di];
+			e.motor_linear_extra[0].total_lambda = ml1;
+			e.motor_linear_extra[1].total_lambda = ml2;
+		}
+	}
+	return ErrorCode::Ok;
+}
+
+} // namespace
+
+Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
+	if (has_unsupported_gpu_voxel_state(core)) return ErrorCode::UnsupportedOperation;
+	uint64_t total = kExtHeaderBytes, prod = 0u;
+	for (const soft::FemSolidSim &fem : core.fem_solids.dense_span()) {
+		if (!checked_add(total, kFemHeaderBytes, total) ||
+		    !checked_mul(fem.vertex_count(), kFemVertexBytes, prod) || !checked_add(total, prod, total) ||
+		    !checked_mul(fem.tet_count(), kFemTetBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	}
+	for (const soft::HairSim &hs : core.hairs.dense_span()) {
+		if (!checked_add(total, kHairHeaderBytes, total) ||
+		    !checked_mul(hs.vertex_count(), kHairVertexBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	}
+	if (!checked_mul(core.thermal_rad.body_count(), kThermalBodyBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	for (const actors::VehicleController &vc : core.vehicles.dense_span()) {
+		if (!checked_add(total, kVehicleHeaderBytes, total) ||
+		    !checked_mul(vc.wheel_count(), kWheelStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	}
+	if (!checked_mul(core.characters.count(), kCharacterStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	if (!checked_mul(core.constraints.size(), kConstraintExtBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
+	return total;
+}
+
+bool write_checkpoint_ext(const WorldCore &core, uint8_t *dst, std::size_t cap, std::size_t &io_pos) noexcept {
+	ExtWriter w{dst, cap, io_pos, true};
+	w.u32(core.auto_ejecta_count);
+	w.u32(static_cast<uint32_t>(core.fem_solids.size()));
+	w.u32(static_cast<uint32_t>(core.hairs.size()));
+	w.u32(static_cast<uint32_t>(core.thermal_rad.body_count()));
+	w.u32(static_cast<uint32_t>(core.vehicles.size()));
+	w.u32(core.characters.count());
+
+	const auto fem_span = core.fem_solids.dense_span();
+	for (std::size_t i = 0u; i < fem_span.size(); ++i) {
+		const soft::FemSolidSim &fem = fem_span[i];
+		const uint32_t vc = fem.vertex_count(), tc = fem.tet_count();
+		w.h(core.fem_solids.handle_at(i)); w.pos_w(fem.origin()); w.u32(vc); w.u32(tc);
+		const auto px = fem.pos_x(), py = fem.pos_y(), pz = fem.pos_z();
+		const auto vx = fem.vel_x(), vy = fem.vel_y(), vz = fem.vel_z(), im = fem.inv_masses();
+		for (uint32_t v = 0u; v < vc; ++v) { w.f32(px[v]); w.f32(py[v]); w.f32(pz[v]); w.f32(vx[v]); w.f32(vy[v]); w.f32(vz[v]); w.f32(im[v]); }
+		for (const soft::FemTet &t : fem.tets()) {
+			w.f32(t.plastic_strain);
+			for (float m : t.dm_inv) w.f32(m);
+			for (float q : t.rot_q) w.f32(q);
+		}
+	}
+	const auto hair_span = core.hairs.dense_span();
+	for (std::size_t i = 0u; i < hair_span.size(); ++i) {
+		const soft::HairSim &hs = hair_span[i];
+		const uint32_t vc = hs.vertex_count();
+		w.h(core.hairs.handle_at(i)); w.pos_w(hs.origin()); w.u32(vc);
+		for (uint32_t v = 0u; v < vc; ++v) { w.v3(hs.vertex_pos(v)); w.v3(hs.vertex_vel(v)); }
+	}
+	for (const fields::ThermalBodyDesc &tb : core.thermal_rad.bodies()) {
+		w.h(tb.body); w.f64(tb.temperature_k);
+	}
+	const auto veh_span = core.vehicles.dense_span();
+	for (std::size_t i = 0u; i < veh_span.size(); ++i) {
+		const actors::VehicleController &vc = veh_span[i];
+		w.h(core.vehicles.handle_at(i)); w.f32(vc.current_lean_angle_rad()); w.u32(vc.wheel_count());
+		for (const actors::WheelState &ws : vc.wheel_states()) {
+			w.u8(ws.grounded ? 1u : 0u); w.h(ws.ground_body); w.u32(ws.ground_slot);
+			w.pos_w(ws.contact_point); w.v3(ws.contact_normal);
+			w.f32(ws.suspension_len); w.f32(ws.prev_suspension_len); w.f32(ws.suspension_force);
+			w.f32(ws.steer_angle_rad); w.f32(ws.omega); w.f32(ws.spin_angle_rad);
+			w.f32(ws.long_slip); w.f32(ws.lat_slip_rad); w.f32(ws.force_long);
+			w.f32(ws.force_lat); w.f32(ws.aligning_torque);
+		}
+	}
+	const auto char_span = core.characters.characters();
+	for (std::size_t i = 0u; i < char_span.size(); ++i) {
+		const actors::CharacterVirtual &ch = char_span[i];
+		const uint8_t flags = (ch.walked_stairs_last_step ? 1u : 0u) | (ch.up_override ? 2u : 0u) |
+			(ch.zero_g ? 4u : 0u) | (ch.has_prev_ref_vel ? 8u : 0u);
+		w.h(core.characters.handle_at(i)); w.pos_w(ch.position); w.d3(ch.velocity);
+		w.u8(static_cast<uint8_t>(ch.ground_state)); w.h(ch.support_body); w.u32(ch.support_slot);
+		w.pos_w(ch.ground_point); w.v3(ch.ground_normal); w.d3(ch.ground_velocity);
+		w.u32(ch.ground_material); w.f32(ch.hardest_impact_speed); w.v3(ch.reaction_impulse);
+		w.u8(flags); w.d3(ch.pending_force); w.d3(ch.pending_impulse);
+		w.d3(ch.prev_ref_lin_vel); w.d3(ch.prev_ref_ang_vel); w.dq(ch.last_ref_rot);
+	}
+	for (const rigid::ConstraintEntry &e : core.constraints.dense_span()) {
+		w.u8(e.desc.dof_motor_mask);
+		for (uint32_t di = 0u; di < 6u; ++di) {
+			const rigid::MotorSettings &ms = e.desc.dof_motors[di];
+			w.u8(static_cast<uint8_t>(ms.mode)); w.f32(ms.target_velocity); w.f32(ms.target_position);
+			w.f32(ms.kp); w.f32(ms.kd); w.f32(ms.max_force_torque);
+		}
+		w.f32(e.motor_linear_extra[0].total_lambda); w.f32(e.motor_linear_extra[1].total_lambda);
+	}
+	io_pos = w.pos;
+	return w.ok;
+}
+
+ErrorCode validate_checkpoint_ext(const WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos) noexcept {
+	if (has_unsupported_gpu_voxel_state(core)) return ErrorCode::UnsupportedOperation;
+	ExtReader r{src, size, io_pos};
+	const ErrorCode err = process_ext<false>(const_cast<WorldCore &>(core), r);
+	io_pos = r.pos;
+	return err;
+}
+
+ErrorCode apply_checkpoint_ext(WorldCore &core, const uint8_t *src, std::size_t size, std::size_t &io_pos) noexcept {
+	ExtReader r{src, size, io_pos};
+	const ErrorCode err = process_ext<true>(core, r);
+	io_pos = r.pos;
+	return err;
+}
+
+} // namespace boil::world

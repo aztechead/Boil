@@ -113,6 +113,7 @@ struct ConstraintEntry {
 	AxisConstraintPart linear[3]{};
 	AngleConstraintPart angular[3]{};
 	AxisConstraintPart motor_linear{};
+	AxisConstraintPart motor_linear_extra[2]{};
 	AngleConstraintPart motor_angular{}, secondary_motor_angular{}, secondary_motor_angular_z{};
 	DualAxisConstraintPart dual{};
 	float cached_length = 0.0f;
@@ -148,6 +149,7 @@ public:
 	bool set_enabled(ConstraintHandle h, bool enabled) noexcept;
 	[[nodiscard]] bool is_enabled(ConstraintHandle h) const noexcept;
 	bool set_motor(ConstraintHandle h, MotorMode mode, float target, float max_effort) noexcept;
+	bool set_dof_motor(ConstraintHandle h, uint32_t dof_index, MotorMode mode, float target, float max_effort, float kp = 200.0f, float kd = 25.0f) noexcept;
 	bool set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept;
 	bool rebind(ConstraintHandle h, uint32_t new_a, math::SimdVec3 new_local_pos_a, uint32_t new_b, math::SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept;
 	[[nodiscard]] bool has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept;

@@ -1,6 +1,6 @@
-# Boil Physics Showcase — Blood `0.0.28`
+# Boil Physics Showcase — Blood `0.0.30`
 
-A lightweight standalone native macOS showcase application written in Blood `0.0.28` that links directly against Boil's stable C11 ABI (`include/boil/boil_c.h` + `libboil.a`).
+A lightweight standalone native macOS showcase application written in Blood `0.0.30` that links directly against Boil's stable C11 ABI (`include/boil/boil_c.h` + `libboil.a`).
 
 ## Showcase Scenes
 

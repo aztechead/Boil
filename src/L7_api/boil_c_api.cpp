@@ -3,8 +3,12 @@
 
 #include "boil_c_internal.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 using namespace boil::c_api;
 
@@ -12,6 +16,9 @@ namespace {
 
 constexpr size_t kMaxMeshVerts = 1u << 22u;
 constexpr size_t kMaxMeshIndices = 1u << 24u;
+
+std::mutex g_live_c_worlds_mutex;
+std::vector<BoilWorld *> g_live_c_worlds;
 
 template <typename EnumT, typename FieldT>
 [[nodiscard]] bool read_c_enum(const FieldT *src, uint32_t max_valid, EnumT &out) noexcept {
@@ -123,12 +130,23 @@ BoilStatus boil_world_create(const BoilWorldDesc *desc, BoilWorld **out_world) {
 		boil::World::destroy(res.value());
 		return BOIL_ERR_OUT_OF_MEMORY;
 	}
+	{
+		std::lock_guard<std::mutex> lock(g_live_c_worlds_mutex);
+		g_live_c_worlds.push_back(wrapper);
+	}
 	*out_world = wrapper;
 	return BOIL_OK;
 }
 
 void boil_world_destroy(BoilWorld *world) {
 	if (!world) return;
+	{
+		std::lock_guard<std::mutex> lock(g_live_c_worlds_mutex);
+		auto it = std::find(g_live_c_worlds.begin(), g_live_c_worlds.end(), world);
+		if (it == g_live_c_worlds.end()) return;
+		*it = g_live_c_worlds.back();
+		g_live_c_worlds.pop_back();
+	}
 	if (world->world) boil::World::destroy(world->world);
 	delete world;
 }
@@ -406,6 +424,13 @@ BoilStatus boil_query_ray(
 		out_hit->sub_shape_id = boil::kEmptySubShapeId;
 	}
 	if (!world || !world->world || !out_hit) return BOIL_ERR_INVALID_ARGUMENT;
+	const double dir_l2 = direction.x * direction.x + direction.y * direction.y + direction.z * direction.z;
+	if (!std::isfinite(origin.local_x) || !std::isfinite(origin.local_y) || !std::isfinite(origin.local_z) ||
+	    !std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z) ||
+	    !std::isfinite(dir_l2) || dir_l2 <= 1.0e-24 ||
+	    !std::isfinite(max_distance) || max_distance < 0.0) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
 	const boil::RayHitReport r = world->world->ray_cast(from_c_pos(origin), from_c_vec3d(direction), max_distance);
 	out_hit->hit = r.hit;
 	out_hit->distance = r.distance;

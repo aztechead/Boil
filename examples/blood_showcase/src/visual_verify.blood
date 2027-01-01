@@ -1,0 +1,325 @@
+namespace blood_showcase
+
+// Headless visual verification & pixel-accurate TriInst rasterizer.
+// Lets automated tests and CLI verification inspect the EXACT ui.engine.TriInst triangles
+// produced by build_scene_tris(s, 972.0, 668.0, ...) — catching off-screen escapes,
+// scale mismatches, frozen meshes, and visual overlaps before a human ever sees them.
+
+@derive(Copy)
+pub struct TriBoundsReport {
+    pub tri_count: u64 = 0u64
+    pub non_finite_count: u64 = 0u64
+    pub out_of_bounds_count: u64 = 0u64
+    pub min_x: f32 = 1.0e9
+    pub max_x: f32 = -1.0e9
+    pub min_y: f32 = 1.0e9
+    pub max_y: f32 = -1.0e9
+}
+
+pub fn audit_tri_bounds(tris: [ui.engine.TriInst], w: f32, h: f32, margin: f32) -> TriBoundsReport {
+    let rep = TriBoundsReport { tri_count: tris.len }
+    let i: u64 = 0u64
+    while i < tris.len {
+        let t = tris[i]
+        let pa = std.simd.f32x2.to_array(t.a)
+        let pb = std.simd.f32x2.to_array(t.b)
+        let pc = std.simd.f32x2.to_array(t.c)
+        let xs = [pa[0u64], pb[0u64], pc[0u64]]
+        let ys = [pa[1u64], pb[1u64], pc[1u64]]
+        let tri_bad = false
+        let tri_oob = false
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let x = xs[k]
+            let y = ys[k]
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+                tri_bad = true
+            } else {
+                if x < rep.min_x { rep.min_x = x }
+                if x > rep.max_x { rep.max_x = x }
+                if y < rep.min_y { rep.min_y = y }
+                if y > rep.max_y { rep.max_y = y }
+                if x < -margin || x > w + margin || y < -margin || y > h + margin {
+                    tri_oob = true
+                }
+            }
+            k = k + 1u64
+        }
+        if tri_bad { rep.non_finite_count = rep.non_finite_count + 1u64 }
+        if tri_oob { rep.out_of_bounds_count = rep.out_of_bounds_count + 1u64 }
+        i = i + 1u64
+    }
+    rep
+}
+
+fn vv_lin_to_srgb_u8(c: f32) -> u8 {
+    let cl = if c <= 0.0 { 0.0 } else if c >= 1.0 { 1.0 } else { c }
+    let s = if cl <= 0.0031308 {
+        cl * 12.92
+    } else {
+        1.055 * std.f32.pow(cl, 1.0 / 2.4) - 0.055
+    }
+    let v = s * 255.0 + 0.5
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+}
+
+fn vv_edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+pub fn rasterize_tris_to_ppm(tris: [ui.engine.TriInst], w: u32, h: u32, path: str) -> bool needs { std.sys.Fs } {
+    let npix = (w * h).to_u64()
+    let fb_r: Vec<f32> = Vec.new()
+    let fb_g: Vec<f32> = Vec.new()
+    let fb_b: Vec<f32> = Vec.new()
+    let pi: u64 = 0u64
+    while pi < npix {
+        fb_r.push(0.0025)
+        fb_g.push(0.0040)
+        fb_b.push(0.0085)
+        pi = pi + 1u64
+    }
+
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let ti: u64 = 0u64
+    while ti < tris.len {
+        let t = tris[ti]
+        let pa = std.simd.f32x2.to_array(t.a)
+        let pb = std.simd.f32x2.to_array(t.b)
+        let pc = std.simd.f32x2.to_array(t.c)
+        let ax = pa[0u64]; let ay = pa[1u64]
+        let bx = pb[0u64]; let by = pb[1u64]
+        let cx = pc[0u64]; let cy = pc[1u64]
+        let area = vv_edge(ax, ay, bx, by, cx, cy)
+        if std.f32.is_finite(area) && std.f32.abs(area) > 1.0e-5 {
+            let ca = std.simd.f32x4.to_array(std.simd.f16x4.to_f32(t.ink_a))
+            let cb = std.simd.f32x4.to_array(std.simd.f16x4.to_f32(t.ink_b))
+            let cc = std.simd.f32x4.to_array(std.simd.f16x4.to_f32(t.ink_c))
+            let min_xf = std.f32.max(0.0, std.f32.min(ax, std.f32.min(bx, cx)))
+            let max_xf = std.f32.min(wf - 1.0, std.f32.max(ax, std.f32.max(bx, cx)))
+            let min_yf = std.f32.max(0.0, std.f32.min(ay, std.f32.min(by, cy)))
+            let max_yf = std.f32.min(hf - 1.0, std.f32.max(ay, std.f32.max(by, cy)))
+            let x0 = min_xf.to_i32()
+            let x1 = (max_xf + 0.999).to_i32()
+            let y0 = min_yf.to_i32()
+            let y1 = (max_yf + 0.999).to_i32()
+            let ix0 = if x0 < 0i32 { 0i32 } else { x0 }
+            let ix1 = if x1 >= wi { wi - 1i32 } else { x1 }
+            let iy0 = if y0 < 0i32 { 0i32 } else { y0 }
+            let iy1 = if y1 >= hi { hi - 1i32 } else { y1 }
+            let inv_area = 1.0 / area
+            let pos_area = area > 0.0
+            let py = iy0
+            while py <= iy1 {
+                let pfy = py.to_f32() + 0.5
+                let row_off = py.to_u64() * w.to_u64()
+                let px = ix0
+                while px <= ix1 {
+                    let pfx = px.to_f32() + 0.5
+                    let w0 = vv_edge(bx, by, cx, cy, pfx, pfy)
+                    let w1 = vv_edge(cx, cy, ax, ay, pfx, pfy)
+                    let w2 = vv_edge(ax, ay, bx, by, pfx, pfy)
+                    let inside = if pos_area {
+                        w0 >= -1.0e-4 && w1 >= -1.0e-4 && w2 >= -1.0e-4
+                    } else {
+                        w0 <= 1.0e-4 && w1 <= 1.0e-4 && w2 <= 1.0e-4
+                    }
+                    if inside {
+                        let b0 = w0 * inv_area
+                        let b1 = w1 * inv_area
+                        let b2 = w2 * inv_area
+                        let sr = b0 * ca[0u64] + b1 * cb[0u64] + b2 * cc[0u64]
+                        let sg = b0 * ca[1u64] + b1 * cb[1u64] + b2 * cc[1u64]
+                        let sb = b0 * ca[2u64] + b1 * cb[2u64] + b2 * cc[2u64]
+                        let sa = b0 * ca[3u64] + b1 * cb[3u64] + b2 * cc[3u64]
+                        let one_m = if sa >= 1.0 { 0.0 } else if sa <= 0.0 { 1.0 } else { 1.0 - sa }
+                        let idx = row_off + px.to_u64()
+                        fb_r[idx] = sr + fb_r[idx] * one_m
+                        fb_g[idx] = sg + fb_g[idx] * one_m
+                        fb_b[idx] = sb + fb_b[idx] * one_m
+                    }
+                    px = px + 1i32
+                }
+                py = py + 1i32
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    let hdr = std.bytes.of_str("P6\n${w} ${h}\n255\n")
+    let out: Vec<u8> = Vec.new()
+    let hi_b: u64 = 0u64
+    while hi_b < hdr.len() {
+        out.push(hdr[hi_b])
+        hi_b = hi_b + 1u64
+    }
+    pi = 0u64
+    while pi < npix {
+        out.push(vv_lin_to_srgb_u8(fb_r[pi]))
+        out.push(vv_lin_to_srgb_u8(fb_g[pi]))
+        out.push(vv_lin_to_srgb_u8(fb_b[pi]))
+        pi = pi + 1u64
+    }
+    try {
+        std.sys.Fs.write_atomic(path, out.view_of())?
+        true
+    } catch { _ => false }
+}
+
+fn vv_pad2(v: u32) -> str {
+    if v < 10u32 { "0${v}" } else { "${v}" }
+}
+
+fn vv_pad4(v: u64) -> str {
+    let s = "${v}"
+    while s.len() < 4u64 { s = "0${s}" }
+    s
+}
+
+fn vv_parse_scene_num(s: str) -> u32 {
+    if s == "1" || s == "01" { 1u32 }
+    else if s == "2" || s == "02" { 2u32 }
+    else if s == "3" || s == "03" { 3u32 }
+    else if s == "4" || s == "04" { 4u32 }
+    else if s == "5" || s == "05" { 5u32 }
+    else if s == "6" || s == "06" { 6u32 }
+    else if s == "7" || s == "07" { 7u32 }
+    else if s == "8" || s == "08" { 8u32 }
+    else if s == "9" || s == "09" { 9u32 }
+    else if s == "10" { 10u32 }
+    else if s == "11" { 11u32 }
+    else if s == "12" { 12u32 }
+    else if s == "13" { 13u32 }
+    else if s == "14" { 14u32 }
+    else if s == "15" { 15u32 }
+    else if s == "16" { 16u32 }
+    else if s == "17" { 17u32 }
+    else if s == "18" || s == "continuum" { 18u32 }
+    else if s == "19" || s == "driftfall" || s == "driftfall2x" { 19u32 }
+    else { 0u32 }
+}
+
+fn vv_default_action_frame(scene_num: u32) -> i64 {
+    match scene_num {
+        1u32 => 30i64,
+        2u32 => 60i64,
+        3u32 => 90i64,
+        4u32 => 180i64,
+        5u32 => 120i64,
+        6u32 => 90i64,
+        7u32 => 60i64,
+        8u32 => 220i64,
+        9u32 => 150i64,
+        10u32 => 90i64,
+        11u32 => 150i64,
+        12u32 => 180i64,
+        13u32 => 260i64,
+        14u32 => 220i64,
+        15u32 => 200i64,
+        16u32 => 200i64,
+        17u32 => 220i64,
+        18u32 => 280i64,
+        19u32 => 360i64,
+        _ => -1i64,
+    }
+}
+
+fn vv_should_capture_six(f: u64, scene_num: u32) -> bool {
+    if scene_num == 1u32 {
+        f == 10u64 || f == 40u64 || f == 60u64 || f == 90u64 || f == 150u64 || f == 240u64
+    } else if scene_num == 19u32 {
+        f == 0u64 || f == 45u64 || f == 120u64 || f == 210u64 || f == 300u64 || f == 360u64
+    } else if scene_num == 18u32 {
+        f == 0u64 || f == 25u64 || f == 75u64 || f == 180u64 || f == 295u64 || f == 350u64
+    } else {
+        f == 0u64 || f == 45u64 || f == 110u64 || f == 175u64 || f == 240u64 || f == 300u64
+    }
+}
+
+fn vv_render_one_scene(
+    scene_num: u32,
+    out_dir: str,
+    action_override: i64,
+    six_mode: bool,
+    metallib_path: str,
+    metallib_found: bool,
+) -> bool needs { BoilC, std.sys.Stdio, std.sys.Fs } {
+    let kind = scene_at(scene_num - 1u32)
+    let s = create_state_with_metallib(kind, metallib_path, metallib_found)
+    defer s.destroy()
+    let cw: f32 = 972.0
+    let ch: f32 = if kind == .SpaceOrbit { 640.0 } else { 668.0 }
+    let ch_u: u32 = if kind == .SpaceOrbit { 640u32 } else { 668u32 }
+    let total_frames: u64 = if scene_num >= 18u32 { 360u64 } else { 300u64 }
+    let af: i64 = if action_override >= 0i64 { action_override } else if six_mode { vv_default_action_frame(scene_num) } else { -1i64 }
+    let max_oob: u64 = 0u64
+    let max_nonfin: u64 = 0u64
+    let min_x_all: f32 = 1.0e9
+    let max_x_all: f32 = -1.0e9
+    let min_y_all: f32 = 1.0e9
+    let max_y_all: f32 = -1.0e9
+    let min_tris: u64 = 1000000u64
+    let max_tris: u64 = 0u64
+    let tag = vv_pad2(scene_num)
+
+    let f: u64 = 0u64
+    while f <= total_frames {
+        if af > 0i64 && f == af.to_u64() && f < total_frames {
+            s.trigger_action()
+        }
+        let capture = if six_mode {
+            vv_should_capture_six(f, scene_num)
+        } else {
+            f == 0u64 || f == 10u64 || f == 25u64 || f == 45u64 || f == 75u64 || f == 120u64 ||
+            f == 180u64 || f == 240u64 || f == 300u64 || f == 360u64 ||
+            (af > 0i64 && (f == af.to_u64() + 10u64 || f == af.to_u64() + 30u64 || f == af.to_u64() + 90u64))
+        }
+        if capture {
+            let tris: Vec<ui.engine.TriInst> = Vec.new()
+            build_scene_tris(s, cw, ch, mut tris)
+            let rep = audit_tri_bounds(tris.view_of(), cw, ch, 2.0)
+            if rep.out_of_bounds_count > max_oob { max_oob = rep.out_of_bounds_count }
+            if rep.non_finite_count > max_nonfin { max_nonfin = rep.non_finite_count }
+            if rep.min_x < min_x_all { min_x_all = rep.min_x }
+            if rep.max_x > max_x_all { max_x_all = rep.max_x }
+            if rep.min_y < min_y_all { min_y_all = rep.min_y }
+            if rep.max_y > max_y_all { max_y_all = rep.max_y }
+            if rep.tri_count < min_tris { min_tris = rep.tri_count }
+            if rep.tri_count > max_tris { max_tris = rep.tri_count }
+            let path = "${out_dir}/s${tag}_f${vv_pad4(f)}.ppm"
+            let _ = rasterize_tris_to_ppm(tris.view_of(), 972u32, ch_u, path)
+            if !six_mode {
+                print_str("s${tag} f=${f} | tris=${rep.tri_count} oob=${rep.out_of_bounds_count} nonfin=${rep.non_finite_count} x=[${fmt_fixed(rep.min_x.to_f64(), 1)},${fmt_fixed(rep.max_x.to_f64(), 1)}] y=[${fmt_fixed(rep.min_y.to_f64(), 1)},${fmt_fixed(rep.max_y.to_f64(), 1)}]\n")
+            }
+        }
+        if f < total_frames {
+            s.step_frame()
+        }
+        f = f + 1u64
+    }
+    print_str("Scene ${tag} (${SceneKind.short_label(kind)}) | tris=[${min_tris}..${max_tris}] oob=${max_oob} nonfin=${max_nonfin} fin=${s.stress_finite_ok} x=[${fmt_fixed(min_x_all.to_f64(), 1)},${fmt_fixed(max_x_all.to_f64(), 1)}] y=[${fmt_fixed(min_y_all.to_f64(), 1)},${fmt_fixed(max_y_all.to_f64(), 1)}]\n")
+    max_nonfin == 0u64 && s.stress_finite_ok
+}
+
+pub fn run_render_frames_cli(scene_id: str, out_dir: str, action_frame: i64, metallib_path: str, metallib_found: bool) -> u8 needs { BoilC, std.sys.Stdio, std.sys.Fs } {
+    if scene_id == "all" {
+        let all_ok = true
+        let sn: u32 = 1u32
+        while sn <= SCENE_COUNT {
+            let ok = vv_render_one_scene(sn, out_dir, -1i64, true, metallib_path, metallib_found)
+            if !ok { all_ok = false }
+            sn = sn + 1u32
+        }
+        return if all_ok { 0u8 } else { 1u8 }
+    }
+    let sn = vv_parse_scene_num(scene_id)
+    if sn == 0u32 {
+        print_str("Unknown --render-frames scene '${scene_id}' (use 1..19 or all)\n")
+        return 2u8
+    }
+    let ok = vv_render_one_scene(sn, out_dir, action_frame, false, metallib_path, metallib_found)
+    if ok { 0u8 } else { 1u8 }
+}

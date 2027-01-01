@@ -835,6 +835,21 @@ fn draw_u17_trail(mut out: Vec<ui.engine.TriInst>, pts: [OrbitPt], cx: f32, cy: 
     }
 }
 
+fn draw_u17_trail_clipped(
+    mut out: Vec<ui.engine.TriInst>,
+    pts: [OrbitPt],
+    cx: f32, cy: f32, sc: f32, w: f32, col: ui.Color,
+    min_x: f32, min_y: f32, max_x: f32, max_y: f32,
+) {
+    let i: u64 = 0u64
+    while i + 1u64 < pts.len {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        tri_line_clipped(mut out, cx + a.x * sc, cy - a.y * sc, cx + b.x * sc, cy - b.y * sc, w, col, min_x, min_y, max_x, max_y)
+        i = i + 1u64
+    }
+}
+
 fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
     let ok = s.u17_rel_collided && s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0 && s.u17_rel_e_err < 1.0e-3
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
@@ -843,6 +858,10 @@ fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
     let cx = (x0 + x1) * 0.5 - 24.0
     let cy = (y0 + 18.0 + y1 - 24.0) * 0.5 + 8.0
     let sc = std.f32.min((x1 - x0) / 22.0, (y1 - y0 - 52.0) / 14.0)
+    let clip_x0 = x0 + 6.0
+    let clip_y0 = y0 + 21.0
+    let clip_x1 = x1 - 6.0
+    let clip_y1 = y1 - 24.0
 
     // Axes & 90 deg Newtonian scattering reference rays from contact midpoint (-0.3536, +0.3536)
     tri_line(mut out, x0 + 14.0, cy, x1 - 14.0, cy, 0.9, ui.Color.srgb(42u8, 62u8, 92u8, 0.55))
@@ -857,9 +876,9 @@ fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
     u17_dash_line(mut out, col_sx, col_sy, col_sx + d45, col_sy + d45, 1.4, newt_c, 8i64)
     tri_ring(mut out, col_sx, col_sy, 1.8 * sc, 0.9, ui.Color.srgb(148u8, 168u8, 202u8, 0.35), 24i64)
 
-    // Live relativistic trajectories (cyan = projectile a, coral = target b)
-    draw_u17_trail(mut out, s.u17_rel_trail_a.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(84u8, 232u8, 255u8, 0.95))
-    draw_u17_trail(mut out, s.u17_rel_trail_b.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(255u8, 134u8, 86u8, 0.95))
+    // Live relativistic trajectories clipped cleanly inside Q1 (cyan = projectile a, coral = target b)
+    draw_u17_trail_clipped(mut out, s.u17_rel_trail_a.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(84u8, 232u8, 255u8, 0.95), clip_x0, clip_y0, clip_x1, clip_y1)
+    draw_u17_trail_clipped(mut out, s.u17_rel_trail_b.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(255u8, 134u8, 86u8, 0.95), clip_x0, clip_y0, clip_x1, clip_y1)
 
     // Impact flash marker & live sphere endpoints (clamped into panel view if past horizon)
     if s.u17_rel_collided {
@@ -875,7 +894,7 @@ fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
             if dl > 0.01 {
                 let ux = dx / dl
                 let uy = dy / dl
-                tri_line(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(84u8, 232u8, 255u8, 0.45))
+                tri_line_clipped(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(84u8, 232u8, 255u8, 0.45), clip_x0, clip_y0, clip_x1, clip_y1)
             }
         }
         let n_b = s.u17_rel_trail_b.len()
@@ -888,7 +907,7 @@ fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
             if dl > 0.01 {
                 let ux = dx / dl
                 let uy = dy / dl
-                tri_line(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(255u8, 134u8, 86u8, 0.45))
+                tri_line_clipped(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(255u8, 134u8, 86u8, 0.45), clip_x0, clip_y0, clip_x1, clip_y1)
             }
         }
     }

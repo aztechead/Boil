@@ -134,7 +134,6 @@ public:
 	[[nodiscard]] LocalBounds domain_bounds() const noexcept { return m_domain_bounds; }
 
 	[[nodiscard]] LocalBounds active_bounds() const noexcept {
-		if (m_active_bounds_dirty) const_cast<SdfVolume *>(this)->recompute_active_bounds();
 		return m_active_bounds;
 	}
 

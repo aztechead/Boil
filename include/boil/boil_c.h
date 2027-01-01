@@ -562,7 +562,6 @@ typedef struct BoilCharacterStateEx {
 } BoilCharacterStateEx;
 
 /* World Determinism, Checkpoints & Contact Drain */
-uint64_t boil_world_state_hash(const BoilWorld *world);
 BoilStatus boil_world_export_checkpoint(
 	const BoilWorld *world, uint8_t *out_bytes, uint32_t max_bytes, uint32_t *out_size);
 BoilStatus boil_world_import_checkpoint(BoilWorld *world, const uint8_t *in_bytes, uint32_t byte_count);
@@ -611,6 +610,9 @@ BoilStatus boil_joint_get_reaction_ex(const BoilWorld *world, BoilHandle joint, 
 BoilStatus boil_joint_set_enabled(BoilWorld *world, BoilHandle joint, bool enabled);
 bool boil_joint_is_enabled(const BoilWorld *world, BoilHandle joint);
 BoilStatus boil_joint_set_motor(BoilWorld *world, BoilHandle joint, uint8_t mode, float target, float max_effort);
+BoilStatus boil_joint_set_dof_motor(
+	BoilWorld *world, BoilHandle joint, uint32_t dof_index, uint8_t mode,
+	float target, float max_effort, float kp, float kd);
 BoilStatus boil_joint_set_limits(BoilWorld *world, BoilHandle joint, bool has_limits, float min_limit, float max_limit);
 BoilStatus boil_joint_rebind(
 	BoilWorld *world, BoilHandle joint, BoilHandle new_a, BoilVec3f new_local_pos_a,
@@ -753,6 +755,7 @@ BOIL_C_API BoilStatus boil_fem_apply_impulse_sphere(BoilWorld *world, BoilHandle
 BOIL_C_API BoilStatus boil_fem_get_vertices(const BoilWorld *world, BoilHandle fem, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count);
 BOIL_C_API BoilStatus boil_fem_get_stats(const BoilWorld *world, BoilHandle fem, BoilFemSolidStats *out_stats);
 BOIL_C_API bool boil_fem_destroy(BoilWorld *world, BoilHandle fem);
+BOIL_C_API BoilStatus boil_terrain_set_crater_threshold(BoilWorld *world, BoilHandle terrain, float energy_threshold_j);
 BOIL_C_API BoilStatus boil_terrain_set_auto_ablation(BoilWorld *world, BoilHandle terrain, bool enabled, float threshold_j, float efficiency);
 BOIL_C_API uint32_t boil_world_get_auto_ejecta_count(const BoilWorld *world);
 BOIL_C_API BoilStatus boil_em_set_body(BoilWorld *world, const BoilEmBodyDesc *desc);

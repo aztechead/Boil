@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L5_domains/fields/em_solver.hpp"
+#include "L3_matter/relativity.hpp"
 
 #include "L1_substrate/math_mat_quat.hpp"
 
@@ -199,10 +200,12 @@ void EmSolver::sample_field(
 	}
 }
 
-void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
+void EmSolver::step_and_apply(
+	matter::BodyStore &bodies, double dt, bool enable_relativity, double speed_of_light) noexcept {
 	if (m_bodies.empty() || dt <= 0.0 || !std::isfinite(dt)) {
 		return;
 	}
+	const bool rel_on = enable_relativity && std::isfinite(speed_of_light) && speed_of_light > 0.0;
 
 	const auto positions = bodies.positions();
 	const auto rotations = bodies.rotations();
@@ -211,20 +214,26 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 	auto torques = bodies.torques();
 	const auto inv_masses = bodies.inv_masses();
 	const auto motion_types = bodies.motion_types();
-	const auto active_flags = bodies.active_flags();
 	const auto dof_masks = bodies.dof_masks();
 
 	const uint8_t dynamic_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
 	const double eps_sq = m_softening_m * m_softening_m;
 
-	// Pass 1: Boris pusher (exact |v| preservation in pure B), dipole torque, and eddy-current braking.
+	// Project B onto the axis orthogonal to the free linear DOF plane so v x B stays strictly inside free DOFs.
+	auto project_b_for_dof = [](const math::SimdDVec3 &b, uint8_t dof) noexcept -> math::SimdDVec3 {
+		const uint8_t lin = dof & matter::kDofTranslationMask;
+		if (lin == matter::kDofTranslationMask) return b;
+		if (lin == (matter::kDofTx | matter::kDofTy)) return math::SimdDVec3(0.0, 0.0, b.z());
+		if (lin == (matter::kDofTy | matter::kDofTz)) return math::SimdDVec3(b.x(), 0.0, 0.0);
+		if (lin == (matter::kDofTx | matter::kDofTz)) return math::SimdDVec3(0.0, b.y(), 0.0);
+		return math::SimdDVec3::zero();
+	};
+
+	// Pass 1: Boris pusher (Newtonian or relativistic, exact |v| preservation in pure B), dipole torque, and eddy braking.
 	for (std::size_t i = 0u; i < m_bodies.size(); ++i) {
 		const EmBodyDesc &desc = m_bodies[i];
 		const uint32_t slot = bodies.slot_of(desc.body);
-		if (slot == kInvalidIndex) {
-			continue;
-		}
-		if (motion_types[slot] != dynamic_tag || active_flags[slot] == 0u) {
+		if (slot == kInvalidIndex || motion_types[slot] != dynamic_tag) {
 			continue;
 		}
 
@@ -241,26 +250,38 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 
 		const uint8_t dof = dof_masks[slot];
 		const double inv_m = static_cast<double>(inv_masses[slot]);
+		bool changed = false;
 
 		if (inv_m > 0.0 && (has_charge || has_eddy)) {
-			math::SimdDVec3 v = lin_vels[slot];
+			const math::SimdDVec3 v0 = mask_linear_dof(lin_vels[slot], dof);
+			math::SimdDVec3 v = v0;
 
-			// 1. Exact energy-conserving Boris pusher for Lorentz q(E + v x B).
+			// 1. Exact energy-conserving Boris pusher for Lorentz q(E + v x B) (relativistic when enabled).
 			if (has_charge) {
 				const double q_half_dt_inv_m = 0.5 * desc.charge_c * dt * inv_m;
 				const math::SimdDVec3 e_half = mask_linear_dof(e_field * q_half_dt_inv_m, dof);
-				const math::SimdDVec3 t = b_field * q_half_dt_inv_m;
-				const double t_sq = t.length_sq();
-				const math::SimdDVec3 s = t * (2.0 / (1.0 + t_sq));
-
-				const math::SimdDVec3 v_minus = v + e_half;
-				const math::SimdDVec3 v_prime = v_minus + math::SimdDVec3::cross(v_minus, t);
-				const math::SimdDVec3 v_plus = v_minus + math::SimdDVec3::cross(v_prime, s);
-				v = mask_linear_dof(v_plus + e_half, dof);
+				const math::SimdDVec3 b_eff = project_b_for_dof(b_field, dof);
+				if (rel_on) {
+					const math::SimdDVec3 u0 = matter::relativity::velocity_to_proper_momentum(v, 1.0, speed_of_light);
+					const math::SimdDVec3 u_minus = u0 + e_half;
+					const double gamma_m = std::sqrt(1.0 + u_minus.length_sq() / (speed_of_light * speed_of_light));
+					const math::SimdDVec3 t = b_eff * (q_half_dt_inv_m / gamma_m);
+					const math::SimdDVec3 s = t * (2.0 / (1.0 + t.length_sq()));
+					const math::SimdDVec3 u_prime = u_minus + math::SimdDVec3::cross(u_minus, t);
+					const math::SimdDVec3 u_plus = u_minus + math::SimdDVec3::cross(u_prime, s);
+					v = mask_linear_dof(matter::relativity::proper_momentum_to_velocity(u_plus + e_half, 1.0, speed_of_light), dof);
+				} else {
+					const math::SimdDVec3 t = b_eff * q_half_dt_inv_m;
+					const math::SimdDVec3 s = t * (2.0 / (1.0 + t.length_sq()));
+					const math::SimdDVec3 v_minus = v + e_half;
+					const math::SimdDVec3 v_prime = v_minus + math::SimdDVec3::cross(v_minus, t);
+					const math::SimdDVec3 v_plus = v_minus + math::SimdDVec3::cross(v_prime, s);
+					v = mask_linear_dof(v_plus + e_half, dof);
+				}
 			}
 
 			// 2. Strictly dissipative passive eddy-current braking perpendicular to B.
-			if (has_eddy) {
+			if (has_eddy && v.length_sq() > 0.0) {
 				const double b_sq = b_field.length_sq();
 				if (b_sq > 0.0) {
 					const math::SimdDVec3 b_hat = b_field / std::sqrt(b_sq);
@@ -271,8 +292,9 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 				}
 			}
 
-			if (v.is_finite()) {
+			if (v.is_finite() && (v - v0).length_sq() > 1.0e-24) {
 				lin_vels[slot] = v;
+				changed = true;
 			}
 		}
 
@@ -280,13 +302,17 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 		if (has_dipole && (dof & matter::kDofRotationMask) != 0u) {
 			const math::SimdDVec3 m_world = world_dipole(rotations[slot], desc.magnetic_dipole_local);
 			const math::SimdDVec3 tau = mask_angular_dof(math::SimdDVec3::cross(m_world, b_field), dof);
-			if (tau.is_finite()) {
+			if (tau.is_finite() && tau.length_sq() > 1.0e-24) {
 				torques[slot] += tau;
+				changed = true;
 			}
+		}
+		if (changed) {
+			(void)bodies.activate(desc.body);
 		}
 	}
 
-	// Pass 2: Equal-and-opposite dipole-dipole pair forces (exact Newton's 3rd Law).
+	// Pass 2: Equal-and-opposite dipole-dipole pair forces (exact Newton's 3rd Law, wakes sleeping recipients).
 	for (std::size_t i = 0u; i < m_bodies.size(); ++i) {
 		const EmBodyDesc &a = m_bodies[i];
 		if (a.magnetic_dipole_local.length_sq() <= 0.0f) {
@@ -296,9 +322,7 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 		if (slot_a == kInvalidIndex) {
 			continue;
 		}
-		const bool dyn_a = (motion_types[slot_a] == dynamic_tag) &&
-		                   (active_flags[slot_a] != 0u) &&
-		                   (inv_masses[slot_a] > 0.0f);
+		const bool dyn_a = (motion_types[slot_a] == dynamic_tag) && (inv_masses[slot_a] > 0.0f);
 		const math::SimdDVec3 m_a = world_dipole(rotations[slot_a], a.magnetic_dipole_local);
 		const matter::SpacePos pos_a = positions[slot_a];
 
@@ -311,9 +335,7 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 			if (slot_b == kInvalidIndex) {
 				continue;
 			}
-			const bool dyn_b = (motion_types[slot_b] == dynamic_tag) &&
-			                   (active_flags[slot_b] != 0u) &&
-			                   (inv_masses[slot_b] > 0.0f);
+			const bool dyn_b = (motion_types[slot_b] == dynamic_tag) && (inv_masses[slot_b] > 0.0f);
 			if (!dyn_a && !dyn_b) {
 				continue;
 			}
@@ -321,15 +343,17 @@ void EmSolver::step_and_apply(matter::BodyStore &bodies, double dt) noexcept {
 			const math::SimdDVec3 m_b = world_dipole(rotations[slot_b], b.magnetic_dipole_local);
 			const math::SimdDVec3 r_ab = pos_a - positions[slot_b];
 			const math::SimdDVec3 f_on_a = compute_dipole_pair_force(m_a, m_b, r_ab, eps_sq);
-			if (!f_on_a.is_finite()) {
+			if (!f_on_a.is_finite() || f_on_a.length_sq() <= 1.0e-24) {
 				continue;
 			}
 
 			if (dyn_a) {
 				forces[slot_a] += mask_linear_dof(f_on_a, dof_masks[slot_a]);
+				(void)bodies.activate(a.body);
 			}
 			if (dyn_b) {
 				forces[slot_b] -= mask_linear_dof(f_on_a, dof_masks[slot_b]);
+				(void)bodies.activate(b.body);
 			}
 		}
 	}

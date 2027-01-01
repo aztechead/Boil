@@ -112,8 +112,7 @@ void estimate_impl(
 		return;
 	}
 	case geom::ShapeKind::Box: {
-		const double cr = std::max(0.0, double(d.box.convex_radius));
-		const double hx = (d.box.half_extents.x() + cr) * sx, hy = (d.box.half_extents.y() + cr) * sy, hz = (d.box.half_extents.z() + cr) * sz;
+		const double hx = d.box.half_extents.x() * sx, hy = d.box.half_extents.y() * sy, hz = d.box.half_extents.z() * sz;
 		lamb_ellipsoid(hx, hy, hz, 8.0 * hx * hy * hz, rho_f, out_m, out_i); return;
 	}
 	case geom::ShapeKind::Capsule: {

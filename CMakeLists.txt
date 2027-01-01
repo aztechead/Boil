@@ -173,6 +173,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/world_ext_queries.cpp
 	src/L6_world/world_universal_ops.cpp
 	src/L6_world/world_checkpoint.cpp
+	src/L6_world/world_checkpoint_ext.cpp
 	src/L6_world/actor_world_ops.cpp
 	src/L6_world/frame_integration_stage.cpp
 	src/L6_world/domain_stage.cpp
@@ -290,6 +291,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_driftfall_parity_proofs.cpp
 		tests/test_driftfall_2x_representative.cpp
 		tests/test_universal_physics_proofs.cpp
+		tests/test_unified_audit_waves.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

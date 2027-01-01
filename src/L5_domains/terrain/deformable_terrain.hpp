@@ -102,7 +102,8 @@ public:
 	/// terrain untouched (`deformed == false`, 0 dirty tiles, revision unchanged).
 	[[nodiscard]] CraterResult apply_impact(
 		const matter::ImpactEvent &event,
-		core::AlignedBuffer<matter::DirtyTerrainRegion> *out_dirty_regions = nullptr) noexcept;
+		core::AlignedBuffer<matter::DirtyTerrainRegion> *out_dirty_regions = nullptr,
+		bool bypass_threshold = false) noexcept;
 
 	/// Processes a batch of impact events sequentially in input order (deterministic).
 	/// Returns the number of impacts that deformed the terrain.

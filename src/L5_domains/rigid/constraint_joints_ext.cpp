@@ -158,7 +158,10 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 	const SimdVec3 u = (b.pos + r2) - (a.pos + r1), r1u = r1 + u;
 	SimdVec3 basis[3];
 	detail::build_basis(a.rot.rotate(e.desc.local_axis_a), a.rot.rotate(e.desc.local_normal_a), basis[0], basis[1], basis[2]);
-	e.motor_linear.deactivate(); e.motor_angular.deactivate();
+	e.motor_linear.deactivate(); e.motor_linear_extra[0].deactivate(); e.motor_linear_extra[1].deactivate();
+	e.motor_angular.deactivate(); e.secondary_motor_angular.deactivate(); e.secondary_motor_angular_z.deactivate();
+	const bool has_explicit_lin = (e.desc.dof_motor_mask & 0x07u) != 0u;
+	const bool has_explicit_ang = (e.desc.dof_motor_mask & 0x38u) != 0u;
 	bool lin_motor = false, ang_motor = false;
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		const uint8_t bit = static_cast<uint8_t>(1u << i);
@@ -168,9 +171,17 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 		if (locked) { e.linear[i].calculate_constraint_properties(a, r1u, b, r2, basis[i]); e.linear[i].min_lambda = -kInfLambda; e.linear[i].max_lambda = kInfLambda; }
 		else if (limited) detail::setup_limit_axis(e.linear[i], a, r1u, b, r2, basis[i], pos, e.desc.dof_min[i], e.desc.dof_max[i]);
 		else e.linear[i].deactivate();
-		if (!locked && !lin_motor && e.desc.motor.is_active()) {
-			e.motor_linear.calculate_motor_properties(a, r1u, b, r2, basis[i], dt, pos - e.desc.motor.target_position, e.desc.motor);
-			lin_motor = true;
+		if (!locked) {
+			AxisConstraintPart &mp = (i == 0u) ? e.motor_linear : e.motor_linear_extra[i - 1u];
+			if ((e.desc.dof_motor_mask & bit) != 0u) {
+				if (e.desc.dof_motors[i].is_active()) {
+					mp.calculate_motor_properties(a, r1u, b, r2, basis[i], dt, pos - e.desc.dof_motors[i].target_position, e.desc.dof_motors[i]);
+					lin_motor = true;
+				}
+			} else if (!has_explicit_lin && !lin_motor && e.desc.motor.is_active()) {
+				mp.calculate_motor_properties(a, r1u, b, r2, basis[i], dt, pos - e.desc.motor.target_position, e.desc.motor);
+				lin_motor = true;
+			}
 		}
 	}
 	float angles[3] = {0.0f, 0.0f, 0.0f};
@@ -182,13 +193,21 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 		if (locked) { e.angular[i].calculate_constraint_properties(a, b, basis[i]); e.angular[i].min_lambda = -kInfLambda; e.angular[i].max_lambda = kInfLambda; }
 		else if (limited) detail::setup_limit_angle(e.angular[i], a, b, basis[i], angles[i], e.desc.dof_min[i + 3u], e.desc.dof_max[i + 3u]);
 		else e.angular[i].deactivate();
-		if (!locked && !ang_motor) {
-			if (e.desc.secondary_motor.is_active()) {
-				e.motor_angular.calculate_motor_properties(a, b, basis[i], dt, detail::wrap_angle(angles[i] - e.desc.secondary_motor.target_position), e.desc.secondary_motor);
-				ang_motor = true;
-			} else if (!lin_motor && e.desc.motor.is_active()) {
-				e.motor_angular.calculate_motor_properties(a, b, basis[i], dt, detail::wrap_angle(angles[i] - e.desc.motor.target_position), e.desc.motor);
-				ang_motor = true;
+		if (!locked) {
+			AngleConstraintPart &ap = (i == 0u) ? e.motor_angular : ((i == 1u) ? e.secondary_motor_angular : e.secondary_motor_angular_z);
+			if ((e.desc.dof_motor_mask & bit) != 0u) {
+				if (e.desc.dof_motors[i + 3u].is_active()) {
+					ap.calculate_motor_properties(a, b, basis[i], dt, detail::wrap_angle(angles[i] - e.desc.dof_motors[i + 3u].target_position), e.desc.dof_motors[i + 3u]);
+					ang_motor = true;
+				}
+			} else if (!has_explicit_ang && !ang_motor) {
+				if (e.desc.secondary_motor.is_active()) {
+					ap.calculate_motor_properties(a, b, basis[i], dt, detail::wrap_angle(angles[i] - e.desc.secondary_motor.target_position), e.desc.secondary_motor);
+					ang_motor = true;
+				} else if (!lin_motor && !has_explicit_lin && e.desc.motor.is_active()) {
+					ap.calculate_motor_properties(a, b, basis[i], dt, detail::wrap_angle(angles[i] - e.desc.motor.target_position), e.desc.motor);
+					ang_motor = true;
+				}
 			}
 		}
 	}
@@ -441,6 +460,9 @@ void update_reaction(ConstraintEntry &e) noexcept {
 		if (e.angular[i].is_active()) ang += e.angular[i].axis * e.angular[i].total_lambda;
 	}
 	if (e.motor_linear.is_active()) lin += e.motor_linear.axis * e.motor_linear.total_lambda;
+	for (uint32_t i = 0u; i < 2u; ++i) {
+		if (e.motor_linear_extra[i].is_active()) lin += e.motor_linear_extra[i].axis * e.motor_linear_extra[i].total_lambda;
+	}
 	if (e.motor_angular.is_active()) ang += e.motor_angular.axis * e.motor_angular.total_lambda;
 	if (e.secondary_motor_angular.is_active()) ang += e.secondary_motor_angular.axis * e.secondary_motor_angular.total_lambda;
 	if (e.secondary_motor_angular_z.is_active()) ang += e.secondary_motor_angular_z.axis * e.secondary_motor_angular_z.total_lambda;
@@ -589,9 +611,48 @@ bool ConstraintBank::set_motor(ConstraintHandle h, MotorMode mode, float target,
 	if (mode == MotorMode::Off) {
 		e->motor_linear.deactivate();
 		e->motor_angular.deactivate();
+		if (e->desc.kind == ConstraintKind::SixDof) {
+			if ((e->desc.dof_motor_mask & 0x07u) == 0u) { e->motor_linear_extra[0].deactivate(); e->motor_linear_extra[1].deactivate(); }
+			if ((e->desc.dof_motor_mask & 0x38u) == 0u && !e->desc.secondary_motor.is_active()) { e->secondary_motor_angular.deactivate(); e->secondary_motor_angular_z.deactivate(); }
+		}
 	} else if (prev_mode != mode || (target * prev_target) < 0.0f || (target == 0.0f && prev_target != 0.0f)) {
 		e->motor_linear.total_lambda = 0.0f;
 		e->motor_angular.total_lambda = 0.0f;
+		if (e->desc.kind == ConstraintKind::SixDof && (e->desc.dof_motor_mask & 0x07u) == 0u) {
+			e->motor_linear_extra[0].total_lambda = 0.0f; e->motor_linear_extra[1].total_lambda = 0.0f;
+		}
+	}
+	return true;
+}
+
+bool ConstraintBank::set_dof_motor(
+	ConstraintHandle h, uint32_t dof_index, MotorMode mode, float target, float max_effort, float kp, float kd) noexcept {
+	if (dof_index >= 6u || static_cast<uint8_t>(mode) > static_cast<uint8_t>(MotorMode::Position)) return false;
+	if (!std::isfinite(target) || !std::isfinite(max_effort) || !std::isfinite(kp) || !std::isfinite(kd) ||
+	    max_effort < 0.0f || kp < 0.0f || kd < 0.0f) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr || e->reaction.broken || e->desc.kind != ConstraintKind::SixDof) return false;
+	MotorSettings &ms = e->desc.dof_motors[dof_index];
+	const MotorMode prev_mode = ms.mode;
+	const float prev_target = (prev_mode == MotorMode::Position) ? ms.target_position : ms.target_velocity;
+	ms.mode = mode;
+	ms.target_velocity = (mode == MotorMode::Velocity) ? target : 0.0f;
+	ms.target_position = (mode == MotorMode::Position) ? target : 0.0f;
+	ms.kp = kp;
+	ms.kd = kd;
+	ms.max_force_torque = max_effort;
+	const uint8_t bit = static_cast<uint8_t>(1u << dof_index);
+	if (mode == MotorMode::Off) e->desc.dof_motor_mask &= static_cast<uint8_t>(~bit);
+	else e->desc.dof_motor_mask |= bit;
+	const bool reset_l = (mode == MotorMode::Off) || (prev_mode != mode) || (target * prev_target < 0.0f) || (target == 0.0f && prev_target != 0.0f);
+	if (dof_index < 3u) {
+		AxisConstraintPart &mp = (dof_index == 0u) ? e->motor_linear : e->motor_linear_extra[dof_index - 1u];
+		if (mode == MotorMode::Off) mp.deactivate();
+		else if (reset_l) mp.total_lambda = 0.0f;
+	} else {
+		AngleConstraintPart &ap = (dof_index == 3u) ? e->motor_angular : ((dof_index == 4u) ? e->secondary_motor_angular : e->secondary_motor_angular_z);
+		if (mode == MotorMode::Off) ap.deactivate();
+		else if (reset_l) ap.total_lambda = 0.0f;
 	}
 	return true;
 }
@@ -604,11 +665,23 @@ bool ConstraintBank::set_limits(ConstraintHandle h, bool has_limits, float min_l
 	e->desc.enable_limits = has_limits;
 	e->desc.min_limit = min_limit;
 	e->desc.max_limit = max_limit;
-	if (e->desc.kind == ConstraintKind::SixDof && has_limits && e->desc.dof_limited_mask == 0u) {
-		e->desc.dof_limited_mask = static_cast<uint8_t>((~e->desc.dof_locked_mask) & 0x3Fu);
-		for (int i = 0; i < 6; ++i) {
-			e->desc.dof_min[i] = min_limit;
-			e->desc.dof_max[i] = max_limit;
+	if (e->desc.kind == ConstraintKind::SixDof) {
+		if (has_limits) {
+			if (e->desc.dof_limited_mask == 0u) {
+				e->desc.dof_limited_mask = static_cast<uint8_t>((~e->desc.dof_locked_mask) & 0x3Fu);
+			}
+			for (int i = 0; i < 6; ++i) {
+				if ((e->desc.dof_limited_mask & static_cast<uint8_t>(1u << i)) != 0u) {
+					e->desc.dof_min[i] = min_limit;
+					e->desc.dof_max[i] = max_limit;
+				}
+			}
+		} else {
+			e->desc.dof_limited_mask = 0u;
+		}
+		for (int i = 0; i < 3; ++i) {
+			if ((e->desc.dof_locked_mask & static_cast<uint8_t>(1u << i)) == 0u) e->linear[i].total_lambda = 0.0f;
+			if ((e->desc.dof_locked_mask & static_cast<uint8_t>(1u << (i + 3))) == 0u) e->angular[i].total_lambda = 0.0f;
 		}
 	}
 	return true;

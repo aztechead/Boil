@@ -390,6 +390,17 @@ size_t HeightFieldGrid::finish_dirty_commit(std::span<const TileCoord> dirty_til
 	return dirty_tiles.size();
 }
 
+void HeightFieldGrid::finish_height_restore(uint64_t restored_revision) noexcept {
+	if (!is_initialized()) return;
+	for (uint32_t ty = 0u; ty < m_tiles_y; ++ty) {
+		for (uint32_t tx = 0u; tx < m_tiles_x; ++tx) {
+			if (m_tiles[tile_index(tx, ty)].dirty) refit_tile(tx, ty);
+		}
+	}
+	recompute_global_bounds();
+	m_revision.store(restored_revision, std::memory_order_release);
+}
+
 HeightSample HeightFieldGrid::sample_height(float world_x, float world_z) const noexcept {
 	HeightSample result{};
 	if (!is_initialized() || !std::isfinite(world_x) || !std::isfinite(world_z)) return result;

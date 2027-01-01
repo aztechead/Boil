@@ -72,7 +72,7 @@ struct BuoyancyBodyParams {
 	math::SimdVec3 cob_offset_local = math::SimdVec3::zero();
 	math::SimdVec3 added_mass_diag = math::SimdVec3::zero();
 	math::SimdVec3 added_inertia_diag = math::SimdVec3::zero();
-	bool use_auto_added_mass = false;
+	uint8_t auto_added_mass_mode = 0u; ///< 0=inherit water desc, 1=explicitly off, 2=explicitly on
 };
 
 /// Per-step execution telemetry for adaptive-budget and GPU profiling validation.
@@ -163,6 +163,19 @@ public:
 	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.
 	[[nodiscard]] Result<void> set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept;
 	[[nodiscard]] const BuoyancyBodyParams *body_buoyancy_params(BodyHandle body) const noexcept { return find_buoyancy_params(body); }
+	void remove_body(BodyHandle body) noexcept {
+		for (std::size_t i = 0u; i < m_buoyancy_params.size(); ++i) {
+			if (m_buoyancy_params[i].body == body) {
+				const std::size_t last = m_buoyancy_params.size() - 1u;
+				if (i != last) m_buoyancy_params[i] = m_buoyancy_params[last];
+				m_buoyancy_params.pop_back();
+				break;
+			}
+		}
+		for (HydroSurface &hs : m_hydro_surfaces.span()) {
+			if (hs.body == body) { hs.body = BodyHandle::invalid(); hs.spec.area = 0.0f; }
+		}
+	}
 	void set_auto_added_mass(bool enabled) noexcept { m_desc.auto_added_mass = enabled; }
 
 	/// Read-only water surface, depth, velocity, and pressure query at world_p.

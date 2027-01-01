@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L3_matter/relativity.hpp"
 #include "L6_world/contact_event_lazy.hpp"
 
 #include <algorithm>
@@ -267,6 +268,10 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	matter::BodyCreateDesc out{};
 	out.position = to_space_pos(desc.position); out.rotation = to_dquat(desc.rotation);
 	out.linear_velocity = to_dvec3(desc.linear_velocity); out.angular_velocity = to_dvec3(desc.angular_velocity);
+	if (core.enable_relativity && out.linear_velocity.is_finite()) {
+		const double lim = core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq);
+		if (const double v2 = out.linear_velocity.length_sq(); v2 >= lim * lim) out.linear_velocity *= (lim / std::sqrt(v2));
+	}
 	out.shape = desc.shape; out.frame = desc.frame; out.material = desc.material;
 	out.layer = desc.layer; out.mask = desc.collision_mask;
 	out.motion_type = static_cast<matter::MotionType>(static_cast<uint8_t>(desc.motion_type));
@@ -642,6 +647,7 @@ Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc>
 void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept {
 	if (!body.is_valid()) return;
 	core.em.remove_body(body); core.thermal_rad.remove_body(body); core.air.remove_body_air_params(body);
+	for (fluid::WaterSolver &ws : core.waters.dense_span()) ws.remove_body(body);
 	if (!core.gravity.has_owned_sources()) return;
 	for (uint32_t i = 0u, sc = core.gravity.source_count(); i < sc; ++i) {
 		const Result<matter::GravitySource> sr = core.gravity.source(i);
@@ -654,11 +660,11 @@ void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept {
 bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 	const uint32_t dead_slot = core.bodies.slot_of(handle);
 	if (dead_slot == kInvalidIndex) return false;
-	for (const TerrainEntry &te : core.terrains.dense_span()) {
-		if (te.body == handle || te.sdf_body == handle) return false;
-	}
-	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
-		if (se.body == handle) return false;
+	for (const TerrainEntry &te : core.terrains.dense_span()) { if (te.body == handle || te.sdf_body == handle) return false; }
+	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) { if (se.body == handle) return false; }
+	for (const actors::VehicleController &vc : core.vehicles.dense_span()) { if (vc.chassis() == handle) return false; }
+	for (const RagdollEntry &re : core.ragdolls.dense_span()) {
+		for (const BodyHandle bh : re.rig.bone_bodies()) { if (bh == handle) return false; }
 	}
 	flush_deferred_contact_events(core);
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, dead_slot);
@@ -687,6 +693,7 @@ bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept {
 			}
 		}
 		(void)core.manifold_cache.remap_slot(last_slot, dead_slot);
+		core.broadphase.remove_body(dead_slot);
 		sync_single_body_bounds(core, dead_slot);
 	}
 	core.broadphase.remove_body(last_slot);
@@ -718,7 +725,11 @@ Result<void> core_set_body_velocity(WorldCore &core, BodyHandle body, Vec3d line
 	const uint8_t mt = core.bodies.motion_types()[slot];
 	if (mt == static_cast<uint8_t>(matter::MotionType::Static)) return ErrorCode::InvalidState;
 	const uint8_t dof = core.bodies.dof_masks()[slot];
-	const math::SimdDVec3 lv((dof & matter::kDofTx) ? linear.x : 0.0, (dof & matter::kDofTy) ? linear.y : 0.0, (dof & matter::kDofTz) ? linear.z : 0.0);
+	math::SimdDVec3 lv((dof & matter::kDofTx) ? linear.x : 0.0, (dof & matter::kDofTy) ? linear.y : 0.0, (dof & matter::kDofTz) ? linear.z : 0.0);
+	if (core.enable_relativity) {
+		const double lim = core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq);
+		if (const double v2 = lv.length_sq(); v2 >= lim * lim) lv *= (lim / std::sqrt(v2));
+	}
 	const math::SimdDVec3 av((dof & matter::kDofRx) ? angular.x : 0.0, (dof & matter::kDofRy) ? angular.y : 0.0, (dof & matter::kDofRz) ? angular.z : 0.0);
 	core.bodies.linear_velocities()[slot] = lv;
 	core.bodies.angular_velocities()[slot] = av;

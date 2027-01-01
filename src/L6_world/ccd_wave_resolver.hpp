@@ -107,6 +107,29 @@ struct CcdWaveContext {
 	       k == geom::ShapeKind::TaperedCylinder || k == geom::ShapeKind::Triangle;
 }
 
+[[nodiscard]] BOIL_FORCE_INLINE bool ccd_pair_can_collide(const WorldCore &core, uint32_t slot_a, uint32_t slot_b) noexcept {
+	const auto sensors = core.bodies.is_sensor_flags();
+	if ((slot_a < sensors.size() && sensors[slot_a] != 0u) || (slot_b < sensors.size() && sensors[slot_b] != 0u)) {
+		return false;
+	}
+	const auto groups = core.bodies.collision_groups();
+	if (slot_a < groups.size() && slot_b < groups.size() && groups[slot_a] != 0u && groups[slot_a] == groups[slot_b]) {
+		return false;
+	}
+	if (!core.constraints.empty() && core.constraints.has_non_colliding_joint(slot_a, slot_b)) {
+		return false;
+	}
+	return true;
+}
+
+void compute_ccd_point_response(
+	const WorldCore &core, uint32_t slot_a, bool upd_a, uint32_t slot_b, bool upd_b,
+	const matter::SpacePos &contact_point, const math::SimdDVec3 &n_ab, double e,
+	const math::SimdDVec3 &va, const math::SimdDVec3 &vb,
+	const math::SimdDVec3 &wa, const math::SimdDVec3 &wb,
+	math::SimdDVec3 &out_va, math::SimdDVec3 &out_vb,
+	math::SimdDVec3 &out_wa, math::SimdDVec3 &out_wb) noexcept;
+
 void ccd_commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_flags) noexcept;
 
 [[nodiscard]] spatial::CcdHit ccd_sweep_pair_high_prec(

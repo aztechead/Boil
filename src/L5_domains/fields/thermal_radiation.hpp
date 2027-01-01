@@ -81,6 +81,8 @@ public:
 		return m_bodies.empty() && m_stars.empty() && m_occluders.empty() && m_links.empty();
 	}
 	[[nodiscard]] std::size_t body_count() const noexcept { return m_bodies.size(); }
+	[[nodiscard]] std::span<const ThermalBodyDesc> bodies() const noexcept { return m_bodies.span(); }
+	[[nodiscard]] std::span<ThermalBodyDesc> bodies_mut() noexcept { return m_bodies.span(); }
 	[[nodiscard]] std::size_t star_count() const noexcept { return m_stars.size(); }
 	[[nodiscard]] std::size_t occluder_count() const noexcept { return m_occluders.size(); }
 	[[nodiscard]] std::size_t link_count() const noexcept { return m_links.size(); }

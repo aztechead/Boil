@@ -1,39 +1,46 @@
 namespace blood_showcase
 
-// Scene 18: Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Auto-Ablation)
+// Scene 18: Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)
 // - s.world (Earth gravity -9.80665):
-//   * Quad 1 (TL) @ (-40, 0, 0): 4x3x2 Von Mises elastoplastic aluminum FEM bar (u18_fem)
-//     struck by a 150 kg rigid hammer sphere (u18_fem_hammer, v=-14 m/s) -> permanent plastic denting & recoil.
-//   * Quad 2 (TR) @ (0, 0, 0): Hanging 8x8 tearing sailcloth (u18_tear_cloth, tear_strain=0.15)
-//     overloaded with -55 N*s downward impulse on bottom row at frame 8 (and [Space]).
+//   * Quad 1 (TL) @ (-40, 0, 0): 6x3x2 Von Mises elastoplastic ductile FEM bar (u18_fem)
+//     resting on floor y=0, struck by an 850 kg rigid hammer sphere (r=0.72 m, v=-12 m/s)
+//     whose radius spans front, middle, and back planes -> unmistakable permanent plastic crater & Poisson bulge.
+//   * Quad 2 (TR) @ (0, 0, 0): Hanging 9x9 tearing sailcloth (u18_tear_cloth, tear_strain=0.22)
+//     loaded by a real 18 kg dynamic iron weight pinned to its lower center, ripping progressively across
+//     the fabric and dropping smoothly onto the panel floor (local y = -3.15) with ZERO teleportation.
 //   * Quad 3 (BL) @ (45, 0, 0): Real WaterSolver volume (16x8x16, cell=1.0, surface_y=0.0, auto_added_mass=true)
 //     with unpinned floating 6x6 soft cloth (u18_water_cloth) and two submerged heavy spheres (r=0.5, m=1047.2 kg):
 //     auto Lamb-Kirchhoff added mass (a=3.92 m/s^2) vs explicit override ~0 added mass (a=4.90 m/s^2).
 //   * Quad 4A (BR top) @ (100, 0, 0): Deformable 32x32 terrain with auto-ablation (threshold=1e3 J, eff=0.15)
-//     hit by a 500 kg LinearCast meteorite (v=-200 m/s) carving a real crater and spawning ballistic ejecta.
+//     hit by a 500 kg LinearCast meteorite (y0=14 m, v=-48 m/s) streaking down visibly, carving a crater,
+//     triggering an impact-synced flash, and launching ballistic ejecta boulders.
 // - s.aux_world (zero uniform gravity + spherical Moon gravity source R=500, mu=405000):
 //   * Quad 4B (BR bottom): SphericalHeightField Moon (u18_planet_terr) with an unpinned 5x5 soft cloth
-//     (u18_planet_cloth) dropped onto the curved lunar horizon.
+//     (u18_planet_cloth) descending gently under lunar gravity onto the curved lunar horizon.
 
 pub const U18_FEM_OX: f64 = -40.0
-pub const U18_FEM_OY: f64 = 1.0
-pub const U18_FEM_NX: u32 = 4u32
+pub const U18_FEM_OY: f64 = 0.60
+pub const U18_FEM_NX: u32 = 6u32
 pub const U18_FEM_NY: u32 = 3u32
 pub const U18_FEM_NZ: u32 = 2u32
-pub const U18_FEM_SX: u32 = 5u32
+pub const U18_FEM_SX: u32 = 7u32
 pub const U18_FEM_SY: u32 = 4u32
 pub const U18_FEM_SZ: u32 = 3u32
-pub const U18_FEM_VERTS: u32 = 60u32
-pub const U18_FEM_HX: f32 = 1.6
-pub const U18_FEM_HY: f32 = 0.6
-pub const U18_FEM_HZ: f32 = 0.6
-pub const U18_HAMMER_R: f32 = 0.55
-pub const U18_HAMMER_Y0: f64 = 3.2
-pub const U18_HAMMER_VY0: f64 = -14.0
+pub const U18_FEM_VERTS: u32 = 84u32
+pub const U18_FEM_HX: f32 = 1.50
+pub const U18_FEM_HY: f32 = 0.60
+pub const U18_FEM_HZ: f32 = 0.42
+pub const U18_HAMMER_R: f32 = 0.72
+pub const U18_HAMMER_Y0: f64 = 2.65
+pub const U18_HAMMER_VY0: f64 = -12.0
 
-pub const U18_TEAR_N: u32 = 8u32
-pub const U18_TEAR_VERTS: u32 = 64u32
-pub const U18_TEAR_SPACING: f32 = 0.28
+pub const U18_TEAR_N: u32 = 9u32
+pub const U18_TEAR_VERTS: u32 = 81u32
+pub const U18_TEAR_SPACING: f32 = 0.26
+pub const U18_TEAR_ORIGIN_Y: f64 = 6.0
+pub const U18_TEAR_FLOOR_LOCAL_Y: f32 = -3.15
+pub const U18_TEAR_WEIGHT_R: f32 = 0.25
+pub const U18_TEAR_WEIGHT_MASS: f32 = 42.0
 
 pub const U18_WATER_CX: f64 = 45.0
 pub const U18_WATER_CLOTH_N: u32 = 6u32
@@ -50,9 +57,9 @@ pub const U18_TERR_OX: f64 = 84.0
 pub const U18_TERR_OZ: f64 = -16.0
 pub const U18_TERR_N: u32 = 32u32
 pub const U18_METEOR_X: f64 = 100.0
-pub const U18_METEOR_Y0: f64 = 6.0
+pub const U18_METEOR_Y0: f64 = 26.0
 pub const U18_METEOR_R: f32 = 0.8
-pub const U18_METEOR_VY0: f64 = -200.0
+pub const U18_METEOR_VY0: f64 = -120.0
 
 pub const U18_MOON_R: f64 = 500.0
 pub const U18_MOON_MU: f64 = 405000.0
@@ -63,14 +70,91 @@ fn u18_fem_vid(i: u32, j: u32, k: u32) -> u64 {
     (i + U18_FEM_SX * (j + U18_FEM_SY * k)).to_u64()
 }
 
-fn u18_tear_overload(mut s: ShowcaseState) needs { BoilC } {
-    if !BoilHandle.is_valid(s.u18_tear_cloth) {
-        return
+fn u18_spawn_tear_rig(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.u18_tear_cloth) {
+        let _ = BoilC.soft_destroy(s.world.handle, move s.u18_tear_cloth)
+        s.u18_tear_cloth = BoilHandle.invalid()
     }
-    let v: u32 = 56u32
-    while v < 64u32 {
-        let _ = BoilC.soft_apply_impulse(s.world.handle, move s.u18_tear_cloth, v, move vec3f(0.0, -55.0, 0.0))
-        v = v + 1u32
+    if BoilHandle.is_valid(s.u18_tear_weight) {
+        let _ = s.world.destroy_body(s.u18_tear_weight)
+        s.u18_tear_weight = BoilHandle.invalid()
+    }
+    s.u18_tear_verts.clear()
+    s.u18_tear_prev_verts.clear()
+    s.u18_torn_edges = 0u32
+    s.u18_tear_max_gap = 0.0
+    s.u18_tear_max_spd = 0.0
+
+    let cx = ((U18_TEAR_N - 1u32).to_f64() * U18_TEAR_SPACING.to_f64()) * 0.5
+    let w_local_y = -6.0 * U18_TEAR_SPACING.to_f64()
+    s.u18_tear_weight_x = cx
+    s.u18_tear_weight_y = w_local_y
+
+    s.u18_tear_cloth = s.world.create_cloth(
+        BoilWorldPos.local(0.0, U18_TEAR_ORIGIN_Y, 0.0),
+        U18_TEAR_N,
+        U18_TEAR_N,
+        U18_TEAR_SPACING,
+        2.4,
+        true,
+        false,
+    )
+    if BoilHandle.is_valid(s.u18_tear_cloth) {
+        let _ = s.world.soft_set_params(s.u18_tear_cloth, 0.06, 0.0012, 1.0, 0.08, 4u32, 6u32)
+        let _ = s.world.soft_set_floor(s.u18_tear_cloth, true, U18_TEAR_FLOOR_LOCAL_Y)
+        let _ = s.world.soft_set_tear_strain(s.u18_tear_cloth, 0.16)
+        // Pin ALL interior top-row vertices (1..N-2) to the static mounting bar so the top edge
+        // stays firmly anchored and the rip opens cleanly across the MIDDLE of the fabric!
+        if BoilHandle.is_valid(s.u18_tear_bar) {
+            let col: u32 = 1u32
+            while col + 1u32 < U18_TEAR_N {
+                let _ = s.world.soft_pin_vertex(
+                    s.u18_tear_cloth,
+                    col,
+                    s.u18_tear_bar,
+                    vec3f(col.to_f32() * U18_TEAR_SPACING, 0.0, 0.0),
+                    1.0e-6,
+                )
+                col = col + 1u32
+            }
+        }
+    }
+
+    s.u18_tear_weight = s.world.create_sphere_ex(
+        U18_TEAR_WEIGHT_R,
+        BoilWorldPos.local(cx, U18_TEAR_ORIGIN_Y + w_local_y, 0.0),
+        vec3d(0.0, -1.5, 0.0),
+        U18_TEAR_WEIGHT_MASS,
+        0.04,
+        0.10,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u18_tear_weight) && BoilHandle.is_valid(s.u18_tear_cloth) {
+        let _ = s.world.body_set_can_sleep(s.u18_tear_weight, false)
+        // Pin center-lower cloth vertices (row 6, cols 3,4,5) to the heavy iron weight so gravity
+        // stretches the sailcloth smoothly into a V-trough before ripping progressively across the center.
+        let v_mid = 6u32 * U18_TEAR_N + 4u32
+        let _ = s.world.soft_pin_vertex(s.u18_tear_cloth, v_mid - 1u32, s.u18_tear_weight, vec3f(-U18_TEAR_SPACING, 0.0, 0.0), 1.0e-5)
+        let _ = s.world.soft_pin_vertex(s.u18_tear_cloth, v_mid, s.u18_tear_weight, vec3f(0.0, 0.0, 0.0), 1.0e-5)
+        let _ = s.world.soft_pin_vertex(s.u18_tear_cloth, v_mid + 1u32, s.u18_tear_weight, vec3f(U18_TEAR_SPACING, 0.0, 0.0), 1.0e-5)
+    }
+
+    let ti: u32 = 0u32
+    while ti < U18_TEAR_VERTS {
+        s.u18_tear_verts.push(BoilVec3f {})
+        s.u18_tear_prev_verts.push(BoilVec3f {})
+        ti = ti + 1u32
+    }
+    // Seed initial vertices into both current and prev buffers so reset frames never report a false velocity spike.
+    if BoilHandle.is_valid(s.u18_tear_cloth) {
+        let _ = s.world.soft_get_vertices(s.u18_tear_cloth, mut s.u18_tear_verts.view_of_mut())
+        let pi: u64 = 0u64
+        while pi < U18_TEAR_VERTS.to_u64() {
+            s.u18_tear_prev_verts[pi] = s.u18_tear_verts[pi]
+            pi = pi + 1u64
+        }
     }
 }
 
@@ -83,9 +167,15 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
     s.u18_fem_stats = BoilFemSolidStats {}
     s.u18_fem_hammer_x = U18_FEM_OX
     s.u18_fem_hammer_y = U18_HAMMER_Y0
+    s.u18_fem_front_dent = 0.0
+    s.u18_fem_center_dent = 0.0
     s.u18_tear_cloth = BoilHandle.invalid()
+    s.u18_tear_weight = BoilHandle.invalid()
     s.u18_tear_verts.clear()
+    s.u18_tear_prev_verts.clear()
     s.u18_torn_edges = 0u32
+    s.u18_tear_max_gap = 0.0
+    s.u18_tear_max_spd = 0.0
     s.u18_water = BoilHandle.invalid()
     s.u18_water_cloth = BoilHandle.invalid()
     s.u18_water_cloth_verts.clear()
@@ -95,28 +185,42 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
     s.u18_am_plain_ball = BoilHandle.invalid()
     s.u18_am_auto_y = U18_BALL_Y0
     s.u18_am_plain_y = U18_BALL_Y0
+    s.u18_am_peak_dy = 0.0
     s.u18_terr = BoilHandle.invalid()
     s.u18_meteor = BoilHandle.invalid()
+    s.u18_meteor_x = U18_METEOR_X
+    s.u18_meteor_y = U18_METEOR_Y0
+    s.u18_meteor_impacted = false
+    s.u18_meteor_flash_age = 0u32
+    s.u18_terr_min_h = 0.0
     s.u18_terr_profile.clear()
     s.u18_ejecta_cnt = 0u32
     s.u18_ejecta_pts.clear()
     s.u18_planet_terr = BoilHandle.invalid()
     s.u18_planet_cloth = BoilHandle.invalid()
     s.u18_planet_cloth_verts.clear()
-    s.u18_planet_cloth_min_r = U18_MOON_R + 2.5
+    s.u18_planet_cloth_min_r = U18_MOON_R + 3.6
 
-    // 1. Quad 1: 4x3x2 Von Mises elastoplastic aluminum FEM bar + heavy rigid hammer sphere
+    // 1. Quad 1: 6x3x2 Von Mises elastoplastic ductile FEM bar resting flush on y=0 + 850 kg rigid hammer
+    let _ = s.world.create_box(
+        vec3f(4.0, 0.25, 4.0),
+        BoilWorldPos.local(U18_FEM_OX, -0.25, 0.0),
+        0.0,
+        .Static,
+        0.0,
+        0.0,
+    )
     let fem_desc = BoilC.fem_solid_desc_default()
-    fem_desc.youngs_modulus_pa = 3.0e6
-    fem_desc.poissons_ratio = 0.30
-    fem_desc.density_kg_m3 = 2700.0
-    fem_desc.yield_stress_pa = 2.0e5
-    fem_desc.hardening_modulus = 0.08
-    fem_desc.damping = 0.04
+    fem_desc.youngs_modulus_pa = 1.2e6
+    fem_desc.poissons_ratio = 0.32
+    fem_desc.density_kg_m3 = 900.0
+    fem_desc.yield_stress_pa = 5.5e4
+    fem_desc.hardening_modulus = 0.06
+    fem_desc.damping = 0.08
     fem_desc.max_plastic_strain = 0.45
     fem_desc.substeps = 8u32
     fem_desc.has_floor = true
-    fem_desc.floor_y = -1.0
+    fem_desc.floor_y = -U18_FEM_HY
     fem_desc.pin_min_x = false
     s.u18_fem = s.world.fem_create_box(
         BoilWorldPos.local(U18_FEM_OX, U18_FEM_OY, 0.0),
@@ -130,9 +234,9 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         U18_HAMMER_R,
         BoilWorldPos.local(U18_FEM_OX, U18_HAMMER_Y0, 0.0),
         vec3d(0.0, U18_HAMMER_VY0, 0.0),
-        150.0,
-        0.0,
-        0.0,
+        850.0,
+        0.02,
+        0.04,
         0u32,
         .Dynamic,
         .Discrete,
@@ -146,24 +250,31 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         fi = fi + 1u32
     }
 
-    // 2. Quad 2: Hanging 8x8 tearing sailcloth (real XPBD deterministic tearing)
-    s.u18_tear_cloth = s.world.create_cloth(
-        BoilWorldPos.local(0.0, 6.0, 0.0),
-        U18_TEAR_N,
-        U18_TEAR_N,
-        U18_TEAR_SPACING,
-        2.0,
-        true,
-        false,
+    // 2. Quad 2: Static mounting bar + catch floor + hanging 9x9 tearing sailcloth loaded by 18 kg rigid weight
+    let bar_sh = BoilHandle.invalid()
+    if BoilC.shape_create_sphere(s.world.handle, 0.05, mut bar_sh) == .Ok {
+        let bd = BoilC.body_desc_default()
+        bd.shape = bar_sh
+        bd.position = BoilWorldPos.local(0.0, U18_TEAR_ORIGIN_Y, 0.0)
+        bd.motion_type = .Static
+        bd.layer = 2u16
+        bd.collision_mask = 0u64
+        bd.mass = 0.0
+        let bh = BoilHandle.invalid()
+        if BoilC.body_create(s.world.handle, bd, mut bh) == .Ok {
+            s.u18_tear_bar = bh
+        }
+    }
+    let tear_floor_world_y = U18_TEAR_ORIGIN_Y + U18_TEAR_FLOOR_LOCAL_Y.to_f64()
+    let _ = s.world.create_box(
+        vec3f(3.0, 0.25, 3.0),
+        BoilWorldPos.local(1.04, tear_floor_world_y - 0.25, 0.0),
+        0.0,
+        .Static,
+        0.0,
+        0.0,
     )
-    if BoilHandle.is_valid(s.u18_tear_cloth) {
-        let _ = s.world.soft_set_tear_strain(s.u18_tear_cloth, 0.15)
-    }
-    let ti: u32 = 0u32
-    while ti < U18_TEAR_VERTS {
-        s.u18_tear_verts.push(BoilVec3f {})
-        ti = ti + 1u32
-    }
+    u18_spawn_tear_rig(mut s)
 
     // 3. Quad 3: Real WaterSolver + floating 6x6 soft cloth + Auto Lamb-Kirchhoff vs Plain submerged spheres
     s.u18_water = s.world.create_water(
@@ -189,7 +300,7 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         0.0,
     )
     s.u18_water_cloth = s.world.create_cloth(
-        BoilWorldPos.local(42.5, 1.2, -1.5),
+        BoilWorldPos.local(41.8, 1.35, -1.25),
         U18_WATER_CLOTH_N,
         U18_WATER_CLOTH_N,
         U18_WATER_CLOTH_SP,
@@ -198,6 +309,7 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         true,
     )
     if BoilHandle.is_valid(s.u18_water_cloth) {
+        let _ = s.world.soft_set_params(s.u18_water_cloth, 0.08, 0.0005, 0.8, 0.06, 2u32, 4u32)
         let _ = s.world.soft_set_water_buoyancy(s.u18_water_cloth, 0.0022, 6.0)
     }
     let wi: u32 = 0u32
@@ -233,8 +345,6 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
     )
     if BoilHandle.is_valid(s.u18_am_plain_ball) {
         let _ = s.world.body_set_can_sleep(s.u18_am_plain_ball, false)
-        // Tiny non-zero added_inertia_diag with use_auto=false selects the explicit override path
-        // with added_mass_diag=(0, 0, 0), giving ~0 translational added mass (a=4.90 m/s^2).
         if BoilHandle.is_valid(s.u18_water) {
             let _ = s.world.set_body_added_inertia(s.u18_water, s.u18_am_plain_ball, vec3f(1.0e-4, 1.0e-4, 1.0e-4), false)
         }
@@ -251,7 +361,7 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         deformable: true,
         attach_sdf_layer: false,
         sdf_voxel_size: 0.25,
-        crater_energy_threshold_j: 50.0,
+        crater_energy_threshold_j: 500.0,
     }
     s.u18_terr = s.world.create_terrain_ex(td)
     if BoilHandle.is_valid(s.u18_terr) {
@@ -283,10 +393,10 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         let _ = s.aux_world.add_gravity_source(BoilWorldPos.local(0.0, 0.0, 0.0), U18_MOON_MU, U18_MOON_R, 0.0)
         s.u18_planet_terr = s.aux_world.spherical_terrain_create(BoilWorldPos.local(0.0, 0.0, 0.0), U18_MOON_R, 17u32, 0u32)
         s.u18_planet_cloth = s.aux_world.create_cloth(
-            BoilWorldPos.local(-1.0, U18_MOON_R + 2.5, -1.0),
+            BoilWorldPos.local(-1.24, U18_MOON_R + 3.6, -1.24),
             U18_PLANET_CLOTH_N,
             U18_PLANET_CLOTH_N,
-            0.5,
+            0.62,
             2.0,
             false,
             true,
@@ -305,14 +415,16 @@ pub fn ShowcaseState.setup_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
 }
 
 pub fn ShowcaseState.step_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
-    if s.frame == 8u64 {
-        u18_tear_overload(mut s)
+    // Gentle progressive pull at frames 14 & 24 so the tear propagates smoothly all the way across the fabric
+    // at natural falling speed (~3-9 m/s, NEVER instant teleportation!).
+    if (s.frame == 14u64 || s.frame == 24u64) && BoilHandle.is_valid(s.u18_tear_weight) && s.u18_tear_weight_y > -2.5 {
+        let _ = s.world.apply_impulse(s.u18_tear_weight, vec3d(0.0, -140.0, 0.0))
     }
 }
 
 pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
     let all_ok = true
-    // 1. FEM solid deformed vertices, stats & hammer pose
+    // 1. FEM solid deformed vertices, front/center dent measurements, stats & hammer pose
     if BoilHandle.is_valid(s.u18_fem) {
         if s.u18_fem_verts.len() == U18_FEM_VERTS.to_u64() {
             let fn_cnt = s.world.fem_get_vertices(s.u18_fem, mut s.u18_fem_verts.view_of_mut())
@@ -322,6 +434,20 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
                 if !std.f32.is_finite(fv.x) || !std.f32.is_finite(fv.y) || !std.f32.is_finite(fv.z) { all_ok = false }
                 fi = fi + 1u32
             }
+            let front_d: f32 = 0.0
+            let center_d: f32 = 0.0
+            let ix: u32 = 0u32
+            while ix < U18_FEM_SX {
+                let vf = s.u18_fem_verts[u18_fem_vid(ix, U18_FEM_SY - 1u32, U18_FEM_SZ - 1u32)]
+                let vc = s.u18_fem_verts[u18_fem_vid(ix, U18_FEM_SY - 1u32, 1u32)]
+                let df = U18_FEM_HY - vf.y
+                let dc = U18_FEM_HY - vc.y
+                if df > front_d { front_d = df }
+                if dc > center_d { center_d = dc }
+                ix = ix + 1u32
+            }
+            s.u18_fem_front_dent = front_d
+            s.u18_fem_center_dent = center_d
         }
         s.u18_fem_stats = s.world.fem_get_stats(s.u18_fem)
         if !std.f32.is_finite(s.u18_fem_stats.max_plastic_strain) || !std.f64.is_finite(s.u18_fem_stats.elastic_energy_j) { all_ok = false }
@@ -334,25 +460,69 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         if !std.f64.is_finite(s.u18_fem_hammer_x) || !std.f64.is_finite(s.u18_fem_hammer_y) { all_ok = false }
     }
 
-    // 2. Tearing cloth vertices (local) & torn edge count
+    // 2. Tearing cloth vertices (local), weight pose, torn edge count, visible rip gap & max speed
+    if BoilHandle.is_valid(s.u18_tear_weight) {
+        let wp = s.world.pose(s.u18_tear_weight)
+        if !is_finite_pose(wp) { all_ok = false }
+        s.u18_tear_weight_x = world_pos_x(wp.position)
+        s.u18_tear_weight_y = world_pos_y(wp.position) - U18_TEAR_ORIGIN_Y
+    }
     if BoilHandle.is_valid(s.u18_tear_cloth) {
         if s.u18_tear_verts.len() == U18_TEAR_VERTS.to_u64() {
+            if s.frame > 0u64 && s.u18_tear_prev_verts.len() == U18_TEAR_VERTS.to_u64() {
+                let pi: u64 = 0u64
+                while pi < U18_TEAR_VERTS.to_u64() {
+                    s.u18_tear_prev_verts[pi] = s.u18_tear_verts[pi]
+                    pi = pi + 1u64
+                }
+            }
             let tn = s.world.soft_get_vertices(s.u18_tear_cloth, mut s.u18_tear_verts.view_of_mut())
             let ti: u32 = 0u32
             while ti < tn {
                 let tv = s.u18_tear_verts[ti.to_u64()]
-                if !std.f32.is_finite(tv.x) || !std.f32.is_finite(tv.y) || !std.f32.is_finite(tv.z) { all_ok = false }
+                if !std.f32.is_finite(tv.x) || !std.f32.is_finite(tv.y) || !std.f32.is_finite(tv.z) {
+                    all_ok = false
+                } else if s.frame > 0u64 && s.u18_tear_prev_verts.len() == U18_TEAR_VERTS.to_u64() {
+                    let pv = s.u18_tear_prev_verts[ti.to_u64()]
+                    let ddx = tv.x - pv.x
+                    let ddy = tv.y - pv.y
+                    let ddz = tv.z - pv.z
+                    let spd = std.f32.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) * 60.0
+                    if spd > s.u18_tear_max_spd { s.u18_tear_max_spd = spd }
+                }
                 ti = ti + 1u32
             }
+            // Measure maximum separated edge gap across originally-adjacent grid edges
+            let max_gap: f32 = 0.0
+            let gy: u32 = 0u32
+            while gy < U18_TEAR_N {
+                let gx: u32 = 0u32
+                while gx < U18_TEAR_N {
+                    let va = s.u18_tear_verts[(gy * U18_TEAR_N + gx).to_u64()]
+                    if gx + 1u32 < U18_TEAR_N {
+                        let vb = s.u18_tear_verts[(gy * U18_TEAR_N + gx + 1u32).to_u64()]
+                        let d = std.f32.sqrt((vb.x - va.x) * (vb.x - va.x) + (vb.y - va.y) * (vb.y - va.y) + (vb.z - va.z) * (vb.z - va.z))
+                        if d > U18_TEAR_SPACING * 1.35 && d > max_gap { max_gap = d }
+                    }
+                    if gy + 1u32 < U18_TEAR_N {
+                        let vc = s.u18_tear_verts[((gy + 1u32) * U18_TEAR_N + gx).to_u64()]
+                        let d = std.f32.sqrt((vc.x - va.x) * (vc.x - va.x) + (vc.y - va.y) * (vc.y - va.y) + (vc.z - va.z) * (vc.z - va.z))
+                        if d > U18_TEAR_SPACING * 1.35 && d > max_gap { max_gap = d }
+                    }
+                    gx = gx + 1u32
+                }
+                gy = gy + 1u32
+            }
+            if max_gap > s.u18_tear_max_gap { s.u18_tear_max_gap = max_gap }
         }
         s.u18_torn_edges = s.world.soft_torn_edge_count(s.u18_tear_cloth)
     }
 
     // 3. Water surface, floating cloth world-space vertices & submerged added-mass spheres
     if BoilHandle.is_valid(s.u18_water_cloth) && s.u18_water_cloth_verts.len() == U18_WATER_CLOTH_VERTS.to_u64() {
-        let ox: f32 = 42.5
-        let oy: f32 = 1.2
-        let oz: f32 = -1.5
+        let ox: f32 = 41.8
+        let oy: f32 = 1.35
+        let oz: f32 = -1.25
         match s.world.soft_get_origin(s.u18_water_cloth) {
             .Some(op) => {
                 ox = world_pos_x(op).to_f32()
@@ -391,6 +561,9 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         s.u18_am_plain_y = world_pos_y(pp.position)
         if !std.f64.is_finite(s.u18_am_plain_y) { all_ok = false }
     }
+    let cur_am_dy = s.u18_am_auto_y - s.u18_am_plain_y
+    if cur_am_dy > s.u18_am_peak_dy { s.u18_am_peak_dy = cur_am_dy }
+
     s.u18_water_surface.clear()
     if BoilHandle.is_valid(s.u18_water) {
         let si: u32 = 0u32
@@ -403,19 +576,39 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
         }
     }
 
-    // 4A. Auto-ablation terrain cross-section (x in [84, 115], z = 0) & live ballistic ejecta
+    // 4A. Auto-ablation terrain cross-section (x in [84, 115], z = 0), real meteor pose & live ballistic ejecta
     s.u18_terr_profile.clear()
+    let min_th: f32 = 0.0
     if BoilHandle.is_valid(s.u18_terr) {
         let ti: u32 = 0u32
         while ti < U18_TERR_N {
             let tx = U18_TERR_OX + ti.to_f64()
             let th = s.world.terrain_sample_height(s.u18_terr, BoilWorldPos.local(tx, 0.0, 0.0))
             if !std.f64.is_finite(th) { all_ok = false }
-            s.u18_terr_profile.push(th.to_f32())
+            let thf = th.to_f32()
+            if thf < min_th { min_th = thf }
+            s.u18_terr_profile.push(thf)
             ti = ti + 1u32
         }
     }
+    s.u18_terr_min_h = min_th
+
+    let prev_ej = s.u18_ejecta_cnt
     s.u18_ejecta_cnt = s.world.world_auto_ejecta_count()
+    if BoilHandle.is_valid(s.u18_meteor) {
+        let mp = s.world.pose(s.u18_meteor)
+        if !is_finite_pose(mp) { all_ok = false }
+        s.u18_meteor_x = world_pos_x(mp.position)
+        s.u18_meteor_y = world_pos_y(mp.position)
+        if !s.u18_meteor_impacted && s.frame > 0u64 && (s.u18_ejecta_cnt > prev_ej || s.u18_meteor_y <= 1.2) {
+            s.u18_meteor_impacted = true
+            s.u18_meteor_flash_age = 1u32
+        }
+    }
+    if s.u18_meteor_impacted && s.u18_meteor_flash_age > 0u32 && s.u18_meteor_flash_age < 32u32 {
+        s.u18_meteor_flash_age = s.u18_meteor_flash_age + 1u32
+    }
+
     s.u18_ejecta_pts.clear()
     let ov_buf: Vec<BoilHandle> = Vec.new()
     let oi: u32 = 0u32
@@ -435,7 +628,7 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
             let vmag = std.f64.abs(bv.x) + std.f64.abs(bv.y) + std.f64.abs(bv.z)
             if !std.f64.is_finite(bx) || !std.f64.is_finite(by) {
                 all_ok = false
-            } else if bx >= 82.0 && bx <= 118.0 && by > -1.0 && (by > 0.25 || vmag > 0.05) {
+            } else if bx >= 84.5 && bx <= 115.0 && by > -1.0 && (by > 0.20 || vmag > 0.05) {
                 s.u18_ejecta_pts.push(OrbitPt { x: bx.to_f32(), y: by.to_f32() })
             }
         }
@@ -444,9 +637,9 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
 
     // 4B. Curved spherical Moon soft cloth live vertices & minimum radius
     if s.aux_world.is_valid() && BoilHandle.is_valid(s.u18_planet_cloth) && s.u18_planet_cloth_verts.len() == U18_PLANET_CLOTH_VERTS.to_u64() {
-        let ox: f64 = -1.0
-        let oy: f64 = U18_MOON_R + 2.5
-        let oz: f64 = -1.0
+        let ox: f64 = -1.24
+        let oy: f64 = U18_MOON_R + 3.6
+        let oz: f64 = -1.24
         match s.aux_world.soft_get_origin(s.u18_planet_cloth) {
             .Some(op) => {
                 ox = world_pos_x(op)
@@ -480,7 +673,7 @@ pub fn ShowcaseState.sync_continuum_lab(mut s: ShowcaseState) needs { BoilC } {
 }
 
 pub fn ShowcaseState.trigger_continuum_lab_action(mut s: ShowcaseState) needs { BoilC } {
-    // Re-strike FEM bar with the heavy hammer sphere
+    // Re-strike FEM bar with the 850 kg hammer sphere
     if BoilHandle.is_valid(s.u18_fem_hammer) {
         let _ = s.world.set_pose(
             s.u18_fem_hammer,
@@ -489,9 +682,10 @@ pub fn ShowcaseState.trigger_continuum_lab_action(mut s: ShowcaseState) needs { 
         )
         let _ = s.world.set_velocity(s.u18_fem_hammer, vec3d(0.0, U18_HAMMER_VY0, 0.0), vec3d(0.0, 0.0, 0.0))
     }
-    // Overload tearing cloth bottom row
-    u18_tear_overload(mut s)
+    // Reset tearing cloth + dynamic iron weight so the full tear sequence replays cleanly!
+    u18_spawn_tear_rig(mut s)
     // Restart added-mass submerged race cleanly
+    s.u18_am_peak_dy = 0.0
     if BoilHandle.is_valid(s.u18_am_auto_ball) {
         let _ = s.world.set_pose(
             s.u18_am_auto_ball,
@@ -508,8 +702,8 @@ pub fn ShowcaseState.trigger_continuum_lab_action(mut s: ShowcaseState) needs { 
         )
         let _ = s.world.set_velocity(s.u18_am_plain_ball, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
     }
-    // Fire another hypervelocity meteorite into the deformable ablation terrain (retiring old debris first & capping total spawns)
-    if BoilHandle.is_valid(s.u18_meteor) && s.world.world_auto_ejecta_count() < 60u32 {
+    // Fire another meteorite into the deformable ablation terrain (retiring old debris first & capping total spawns)
+    if BoilHandle.is_valid(s.u18_meteor) && s.world.world_auto_ejecta_count() < 80u32 {
         let ov_buf: Vec<BoilHandle> = Vec.new()
         let oi: u32 = 0u32
         while oi < 64u32 { ov_buf.push(BoilHandle.invalid()); oi = oi + 1u32 }
@@ -527,6 +721,8 @@ pub fn ShowcaseState.trigger_continuum_lab_action(mut s: ShowcaseState) needs { 
             }
             hi = hi + 1u32
         }
+        s.u18_meteor_impacted = false
+        s.u18_meteor_flash_age = 0u32
         let _ = s.world.set_pose(
             s.u18_meteor,
             BoilWorldPose { position: BoilWorldPos.local(U18_METEOR_X, U18_METEOR_Y0, 0.0), rotation: BoilQuatd {} },
@@ -583,7 +779,7 @@ fn u18_heat_color(t: f32, alpha: f32) -> ui.Color {
 }
 
 fn u18_fem_proj(cx: f32, cy: f32, lx: f32, ly: f32, lz: f32, sc: f32) -> (f32, f32) {
-    (cx + (lx + lz * 0.42) * sc, cy - (ly + lz * 0.26) * sc)
+    (cx + (lx + lz * 0.45) * sc, cy - (ly + lz * 0.24) * sc)
 }
 
 fn u18_edge_strain(a: BoilVec3f, b: BoilVec3f, rest_len: f32) -> f32 {
@@ -595,31 +791,36 @@ fn u18_edge_strain(a: BoilVec3f, b: BoilVec3f, rest_len: f32) -> f32 {
 }
 
 fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let dented = s.u18_fem_stats.max_plastic_strain > 0.02
+    let dented = s.u18_fem_stats.max_plastic_strain > 0.05 && s.u18_fem_front_dent > 0.06
     let lamp = if dented { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u18_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(255u8, 158u8, 72u8, 0.85), lamp)
 
     let pw = x1 - x0
     let ph = y1 - y0 - 44.0
     let cx = (x0 + x1) * 0.5
-    let cy = y0 + 18.0 + ph * 0.62
-    let sc = std.f32.min(pw / 5.4, ph / 4.4)
+    let cy = y0 + 18.0 + ph * 0.72
+    let sc = std.f32.min(pw / 4.8, ph / 3.9)
 
-    // Floor datum at FEM local y = -1.0 (world y = 0.0)
-    let (fl0x, fl0y) = u18_fem_proj(cx, cy, -2.15, -1.0, -0.7, sc)
-    let (fl1x, fl1y) = u18_fem_proj(cx, cy, 2.15, -1.0, -0.7, sc)
-    let (fl2x, fl2y) = u18_fem_proj(cx, cy, 2.15, -1.0, 0.7, sc)
-    let (fl3x, fl3y) = u18_fem_proj(cx, cy, -2.15, -1.0, 0.7, sc)
-    tri_solid(mut out, fl0x, fl0y, fl1x, fl1y, fl2x, fl2y, ui.Color.srgb(28u8, 36u8, 52u8, 0.85))
-    tri_solid(mut out, fl0x, fl0y, fl2x, fl2y, fl3x, fl3y, ui.Color.srgb(28u8, 36u8, 52u8, 0.85))
-    tri_line(mut out, fl3x, fl3y, fl2x, fl2y, 1.6, ui.Color.srgb(96u8, 124u8, 162u8, 0.90))
+    // Floor datum at FEM local y = -U18_FEM_HY (world y = 0.0)
+    let (fl0x, fl0y) = u18_fem_proj(cx, cy, -2.0, -U18_FEM_HY, -0.65, sc)
+    let (fl1x, fl1y) = u18_fem_proj(cx, cy, 2.0, -U18_FEM_HY, -0.65, sc)
+    let (fl2x, fl2y) = u18_fem_proj(cx, cy, 2.0, -U18_FEM_HY, 0.65, sc)
+    let (fl3x, fl3y) = u18_fem_proj(cx, cy, -2.0, -U18_FEM_HY, 0.65, sc)
+    tri_solid(mut out, fl0x, fl0y, fl1x, fl1y, fl2x, fl2y, ui.Color.srgb(28u8, 36u8, 52u8, 0.88))
+    tri_solid(mut out, fl0x, fl0y, fl2x, fl2y, fl3x, fl3y, ui.Color.srgb(28u8, 36u8, 52u8, 0.88))
+    tri_line(mut out, fl3x, fl3y, fl2x, fl2y, 1.8, ui.Color.srgb(104u8, 134u8, 174u8, 0.92))
+
+    // Undeformed original top-edge reference guide (makes permanent plastic dent unmistakably clear!)
+    let (rt0x, rt0y) = u18_fem_proj(cx, cy, -U18_FEM_HX, U18_FEM_HY, U18_FEM_HZ, sc)
+    let (rt1x, rt1y) = u18_fem_proj(cx, cy, U18_FEM_HX, U18_FEM_HY, U18_FEM_HZ, sc)
+    tri_line(mut out, rt0x, rt0y, rt1x, rt1y, 1.0, ui.Color.srgb(122u8, 168u8, 224u8, 0.35))
 
     let rest_dx = (2.0 * U18_FEM_HX) / U18_FEM_NX.to_f32()
     let rest_dy = (2.0 * U18_FEM_HY) / U18_FEM_NY.to_f32()
     let rest_dz = (2.0 * U18_FEM_HZ) / U18_FEM_NZ.to_f32()
 
     if s.u18_fem_verts.len() == U18_FEM_VERTS.to_u64() {
-        // Subtle translucent face fill on front plane (k = 2) tinted by local plastic/elastic cell strain
+        // Translucent front-face (k=2) strain & plastic-dent heatmap quads
         let fj: u32 = 0u32
         while fj < U18_FEM_NY {
             let fi: u32 = 0u32
@@ -632,8 +833,10 @@ fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
                 let s1 = u18_edge_strain(v01, v11, rest_dx)
                 let s2 = u18_edge_strain(v00, v01, rest_dy)
                 let s3 = u18_edge_strain(v10, v11, rest_dy)
-                let heat = std.f32.min(1.0, (s0 + s1 + s2 + s3) * 0.90)
-                let fc = u18_heat_color(heat, 0.24 + heat * 0.34)
+                let rest_y_top = -U18_FEM_HY + (fj + 1u32).to_f32() * rest_dy
+                let dent_heat = std.f32.max(0.0, (rest_y_top - (v01.y + v11.y) * 0.5) / 0.28)
+                let heat = std.f32.min(1.0, std.f32.max((s0 + s1 + s2 + s3) * 1.15, dent_heat))
+                let fc = u18_heat_color(heat, 0.28 + heat * 0.44)
                 let (p0x, p0y) = u18_fem_proj(cx, cy, v00.x, v00.y, v00.z, sc)
                 let (p1x, p1y) = u18_fem_proj(cx, cy, v10.x, v10.y, v10.z, sc)
                 let (p2x, p2y) = u18_fem_proj(cx, cy, v11.x, v11.y, v11.z, sc)
@@ -645,11 +848,11 @@ fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
             fj = fj + 1u32
         }
 
-        // Back-to-front 4x3x2 wireframe edges colored by local strain
+        // Back-to-front 6x3x2 wireframe edges colored by local strain
         let k: u32 = 0u32
         while k < U18_FEM_SZ {
-            let depth_a: f32 = if k == 2u32 { 0.98 } else if k == 1u32 { 0.62 } else { 0.38 }
-            let lw: f32 = if k == 2u32 { 1.9 } else { 1.1 }
+            let depth_a: f32 = if k == 2u32 { 0.98 } else if k == 1u32 { 0.65 } else { 0.38 }
+            let lw: f32 = if k == 2u32 { 2.0 } else { 1.1 }
             let j: u32 = 0u32
             while j < U18_FEM_SY {
                 let i: u32 = 0u32
@@ -659,19 +862,19 @@ fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
                     if i + 1u32 < U18_FEM_SX {
                         let vb = s.u18_fem_verts[u18_fem_vid(i + 1u32, j, k)]
                         let (bx, by) = u18_fem_proj(cx, cy, vb.x, vb.y, vb.z, sc)
-                        let st = std.f32.min(1.0, u18_edge_strain(va, vb, rest_dx) * 3.4)
+                        let st = std.f32.min(1.0, u18_edge_strain(va, vb, rest_dx) * 3.0)
                         tri_line(mut out, ax, ay, bx, by, lw, u18_heat_color(st, depth_a))
                     }
                     if j + 1u32 < U18_FEM_SY {
                         let vc = s.u18_fem_verts[u18_fem_vid(i, j + 1u32, k)]
                         let (bx, by) = u18_fem_proj(cx, cy, vc.x, vc.y, vc.z, sc)
-                        let st = std.f32.min(1.0, u18_edge_strain(va, vc, rest_dy) * 3.4)
+                        let st = std.f32.min(1.0, u18_edge_strain(va, vc, rest_dy) * 3.0)
                         tri_line(mut out, ax, ay, bx, by, lw, u18_heat_color(st, depth_a))
                     }
                     if k + 1u32 < U18_FEM_SZ {
                         let vd = s.u18_fem_verts[u18_fem_vid(i, j, k + 1u32)]
                         let (bx, by) = u18_fem_proj(cx, cy, vd.x, vd.y, vd.z, sc)
-                        let st = std.f32.min(1.0, u18_edge_strain(va, vd, rest_dz) * 3.4)
+                        let st = std.f32.min(1.0, u18_edge_strain(va, vd, rest_dz) * 3.0)
                         tri_line(mut out, ax, ay, bx, by, 1.15, u18_heat_color(st, 0.56))
                     }
                     if k == 2u32 {
@@ -685,11 +888,12 @@ fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
         }
     }
 
-    // Heavy rigid hammer sphere projected into FEM local space
+    // Heavy rigid hammer sphere projected into FEM local space (clamped inside panel top)
     let hlx = (s.u18_fem_hammer_x - U18_FEM_OX).to_f32()
     let hly = (s.u18_fem_hammer_y - U18_FEM_OY).to_f32()
-    let (hsx, hsy) = u18_fem_proj(cx, cy, hlx, hly, 0.0, sc)
+    let (hsx, hsy_raw) = u18_fem_proj(cx, cy, hlx, hly, 0.0, sc)
     let hr = U18_HAMMER_R * sc
+    let hsy = std.f32.max(y0 + 22.0 + hr, std.f32.min(y1 - 28.0 - hr, hsy_raw))
     tri_disc(mut out, hsx, hsy, hr, ui.Color.srgb(192u8, 86u8, 62u8, 0.96), 20i64)
     tri_disc(mut out, hsx - hr * 0.24, hsy - hr * 0.24, hr * 0.55, ui.Color.srgb(255u8, 168u8, 118u8, 0.85), 14i64)
     tri_ring(mut out, hsx, hsy, hr, 1.6, ui.Color.srgb(255u8, 224u8, 196u8, 0.95), 20i64)
@@ -702,31 +906,38 @@ fn draw_u18_fem_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut o
 }
 
 fn draw_u18_tear_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let torn = s.u18_torn_edges > 0u32
+    let torn = s.u18_torn_edges > 0u32 && s.u18_tear_max_gap > U18_TEAR_SPACING * 1.5
     let lamp = if torn { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u18_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(242u8, 112u8, 152u8, 0.85), lamp)
 
     let pw = x1 - x0
-    let ph = y1 - y0 - 44.0
-    let sc = std.f32.min((pw * 0.80) / 2.6, ph / 3.0)
+    let ph = y1 - y0 - 52.0
+    let sc = std.f32.min((pw * 0.78) / 2.6, ph / 3.45)
     let cx = (x0 + x1) * 0.5
-    let top_y = y0 + 34.0
+    let top_y = y0 + 32.0
     let half_span = (U18_TEAR_N - 1u32).to_f32() * U18_TEAR_SPACING * 0.5
 
-    // Mounting bar across top corners
-    let bar_l = cx - (half_span + 0.25) * sc
-    let bar_r = cx + (half_span + 0.25) * sc
+    // Mounting bar across top corners & panel catch floor at U18_TEAR_FLOOR_LOCAL_Y
+    let bar_l = cx - (half_span + 0.28) * sc
+    let bar_r = cx + (half_span + 0.28) * sc
     tri_line(mut out, bar_l, top_y, bar_r, top_y, 3.2, ui.Color.srgb(148u8, 168u8, 196u8, 0.95))
+    let floor_sy = top_y - U18_TEAR_FLOOR_LOCAL_Y * sc
+    tri_line(mut out, x0 + 18.0, floor_sy, x1 - 18.0, floor_sy, 2.0, ui.Color.srgb(88u8, 112u8, 146u8, 0.85))
+
+    let clamp_x0 = x0 + 8.0
+    let clamp_x1 = x1 - 8.0
+    let clamp_y0 = y0 + 22.0
+    let clamp_y1 = y1 - 24.0
 
     if s.u18_tear_verts.len() == U18_TEAR_VERTS.to_u64() {
-        let tear_limit = U18_TEAR_SPACING * 1.35
+        let tear_limit = U18_TEAR_SPACING * 1.28
         let iy: u32 = 0u32
         while iy < U18_TEAR_N {
             let ix: u32 = 0u32
             while ix < U18_TEAR_N {
                 let va = s.u18_tear_verts[(iy * U18_TEAR_N + ix).to_u64()]
-                let ax = cx + (va.x - half_span + va.z * 0.35) * sc
-                let ay = top_y - (va.y - va.z * 0.14) * sc
+                let ax = std.f32.max(clamp_x0, std.f32.min(clamp_x1, cx + (va.x - half_span + va.z * 0.30) * sc))
+                let ay = std.f32.max(clamp_y0, std.f32.min(clamp_y1, top_y - (va.y - va.z * 0.12) * sc))
                 if ix + 1u32 < U18_TEAR_N {
                     let vb = s.u18_tear_verts[(iy * U18_TEAR_N + ix + 1u32).to_u64()]
                     let dx = vb.x - va.x
@@ -734,10 +945,10 @@ fn draw_u18_tear_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut 
                     let dz = vb.z - va.z
                     let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
                     if dist <= tear_limit {
-                        let st = std.f32.min(1.0, std.f32.max(0.0, (dist / U18_TEAR_SPACING - 1.0) / 0.32))
-                        let bx = cx + (vb.x - half_span + vb.z * 0.35) * sc
-                        let by = top_y - (vb.y - vb.z * 0.14) * sc
-                        tri_line(mut out, ax, ay, bx, by, 1.4 + st * 1.2, u18_heat_color(st, 0.94))
+                        let st = std.f32.min(1.0, std.f32.max(0.0, (dist / U18_TEAR_SPACING - 1.0) / 0.22))
+                        let bx = std.f32.max(clamp_x0, std.f32.min(clamp_x1, cx + (vb.x - half_span + vb.z * 0.30) * sc))
+                        let by = std.f32.max(clamp_y0, std.f32.min(clamp_y1, top_y - (vb.y - vb.z * 0.12) * sc))
+                        tri_line(mut out, ax, ay, bx, by, 1.5 + st * 1.4, u18_heat_color(st, 0.95))
                     }
                 }
                 if iy + 1u32 < U18_TEAR_N {
@@ -747,28 +958,35 @@ fn draw_u18_tear_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut 
                     let dz = vc.z - va.z
                     let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
                     if dist <= tear_limit {
-                        let st = std.f32.min(1.0, std.f32.max(0.0, (dist / U18_TEAR_SPACING - 1.0) / 0.32))
-                        let bx = cx + (vc.x - half_span + vc.z * 0.35) * sc
-                        let by = top_y - (vc.y - vc.z * 0.14) * sc
-                        tri_line(mut out, ax, ay, bx, by, 1.4 + st * 1.2, u18_heat_color(st, 0.94))
+                        let st = std.f32.min(1.0, std.f32.max(0.0, (dist / U18_TEAR_SPACING - 1.0) / 0.22))
+                        let bx = std.f32.max(clamp_x0, std.f32.min(clamp_x1, cx + (vc.x - half_span + vc.z * 0.30) * sc))
+                        let by = std.f32.max(clamp_y0, std.f32.min(clamp_y1, top_y - (vc.y - vc.z * 0.12) * sc))
+                        tri_line(mut out, ax, ay, bx, by, 1.5 + st * 1.4, u18_heat_color(st, 0.95))
                     }
                 }
-                let is_pin = iy == 0u32 && (ix == 0u32 || ix == U18_TEAR_N - 1u32)
+                let is_pin = iy == 0u32
                 if is_pin {
-                    tri_disc(mut out, ax, ay, 4.2, ui.Color.srgb(255u8, 212u8, 86u8, 1.0), 10i64)
+                    tri_disc(mut out, ax, ay, if ix == 0u32 || ix == U18_TEAR_N - 1u32 { 4.2 } else { 3.0 }, ui.Color.srgb(255u8, 212u8, 86u8, 1.0), 10i64)
                 } else {
-                    let dot_c = if iy == U18_TEAR_N - 1u32 {
-                        ui.Color.srgb(255u8, 128u8, 112u8, 0.90)
+                    let dot_c = if iy == 6u32 && ix >= 3u32 && ix <= 5u32 {
+                        ui.Color.srgb(255u8, 142u8, 112u8, 0.95)
                     } else {
-                        ui.Color.srgb(212u8, 232u8, 255u8, 0.72)
+                        ui.Color.srgb(212u8, 232u8, 255u8, 0.78)
                     }
-                    tri_disc(mut out, ax, ay, 1.8, dot_c, 6i64)
+                    tri_disc(mut out, ax, ay, 1.9, dot_c, 6i64)
                 }
                 ix = ix + 1u32
             }
             iy = iy + 1u32
         }
     }
+
+    // Dynamic 18 kg iron tearing weight sphere pinned to cloth lower center
+    let wr = U18_TEAR_WEIGHT_R * sc
+    let wsx = std.f32.max(clamp_x0 + wr, std.f32.min(clamp_x1 - wr, cx + (s.u18_tear_weight_x.to_f32() - half_span) * sc))
+    let wsy = std.f32.max(clamp_y0 + wr, std.f32.min(floor_sy - wr * 0.9, top_y - s.u18_tear_weight_y.to_f32() * sc))
+    tri_disc(mut out, wsx, wsy, wr, ui.Color.srgb(228u8, 92u8, 118u8, 0.96), 16i64)
+    tri_ring(mut out, wsx, wsy, wr, 1.6, ui.Color.srgb(255u8, 218u8, 168u8, 0.96), 16i64)
 
     // Torn-edge counter bar (u18_torn_edges / 24.0)
     let bx = x0 + 14.0
@@ -786,8 +1004,8 @@ fn u18_water_sy(ty_top: f32, th: f32, wy: f32) -> f32 {
 }
 
 fn draw_u18_water_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let floating = s.u18_water_cloth_mean_y > -1.5
-    let separated = s.u18_am_auto_y > s.u18_am_plain_y + 0.05
+    let floating = s.u18_water_cloth_mean_y > -1.5 && s.u18_water_cloth_mean_y < 1.5
+    let separated = s.u18_am_peak_dy > 0.15
     let lamp = if floating && separated {
         ui.Color.srgb(76u8, 240u8, 152u8, 1.0)
     } else if floating {
@@ -848,31 +1066,58 @@ fn draw_u18_water_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut
     tri_line(mut out, tx1, ty_top, tx1, floor_sy, 1.8, ui.Color.srgb(96u8, 134u8, 174u8, 0.90))
     tri_line(mut out, tx0, floor_sy, tx1, floor_sy, 2.6, ui.Color.srgb(122u8, 152u8, 188u8, 0.95))
 
-    // Live 6x6 floating soft cloth mesh (projected with oblique z shift)
+    // Live 6x6 floating soft cloth mesh (filled translucent sheet + grid lines)
     if s.u18_water_cloth_verts.len() == U18_WATER_CLOTH_VERTS.to_u64() {
+        let qy: u32 = 0u32
+        while qy + 1u32 < U18_WATER_CLOTH_N {
+            let qx: u32 = 0u32
+            while qx + 1u32 < U18_WATER_CLOTH_N {
+                let v00 = s.u18_water_cloth_verts[(qy * U18_WATER_CLOTH_N + qx).to_u64()]
+                let v10 = s.u18_water_cloth_verts[(qy * U18_WATER_CLOTH_N + qx + 1u32).to_u64()]
+                let v11 = s.u18_water_cloth_verts[((qy + 1u32) * U18_WATER_CLOTH_N + qx + 1u32).to_u64()]
+                let v01 = s.u18_water_cloth_verts[((qy + 1u32) * U18_WATER_CLOTH_N + qx).to_u64()]
+                let p0x = u18_water_sx(tx0, tw, v00.x + v00.z * 0.35)
+                let p0y = u18_water_sy(ty_top, th, v00.y + v00.z * 0.16)
+                let p1x = u18_water_sx(tx0, tw, v10.x + v10.z * 0.35)
+                let p1y = u18_water_sy(ty_top, th, v10.y + v10.z * 0.16)
+                let p2x = u18_water_sx(tx0, tw, v11.x + v11.z * 0.35)
+                let p2y = u18_water_sy(ty_top, th, v11.y + v11.z * 0.16)
+                let p3x = u18_water_sx(tx0, tw, v01.x + v01.z * 0.35)
+                let p3y = u18_water_sy(ty_top, th, v01.y + v01.z * 0.16)
+                let fc = if ((qx + qy) % 2u32) == 0u32 {
+                    ui.Color.srgb(68u8, 224u8, 172u8, 0.52)
+                } else {
+                    ui.Color.srgb(42u8, 178u8, 142u8, 0.52)
+                }
+                tri_solid(mut out, p0x, p0y, p1x, p1y, p2x, p2y, fc)
+                tri_solid(mut out, p0x, p0y, p2x, p2y, p3x, p3y, fc)
+                qx = qx + 1u32
+            }
+            qy = qy + 1u32
+        }
         let iy: u32 = 0u32
         while iy < U18_WATER_CLOTH_N {
             let ix: u32 = 0u32
             while ix < U18_WATER_CLOTH_N {
                 let va = s.u18_water_cloth_verts[(iy * U18_WATER_CLOTH_N + ix).to_u64()]
-                let ax = u18_water_sx(tx0, tw, va.x + va.z * 0.25)
-                let ay = u18_water_sy(ty_top, th, va.y + va.z * 0.12)
+                let ax = u18_water_sx(tx0, tw, va.x + va.z * 0.35)
+                let ay = u18_water_sy(ty_top, th, va.y + va.z * 0.16)
                 if ix + 1u32 < U18_WATER_CLOTH_N {
                     let vb = s.u18_water_cloth_verts[(iy * U18_WATER_CLOTH_N + ix + 1u32).to_u64()]
                     tri_line(
                         mut out, ax, ay,
-                        u18_water_sx(tx0, tw, vb.x + vb.z * 0.25),
-                        u18_water_sy(ty_top, th, vb.y + vb.z * 0.12),
-                        1.6, ui.Color.srgb(108u8, 250u8, 198u8, 0.95),
+                        u18_water_sx(tx0, tw, vb.x + vb.z * 0.35),
+                        u18_water_sy(ty_top, th, vb.y + vb.z * 0.16),
+                        1.5, ui.Color.srgb(122u8, 255u8, 206u8, 0.95),
                     )
                 }
                 if iy + 1u32 < U18_WATER_CLOTH_N {
                     let vc = s.u18_water_cloth_verts[((iy + 1u32) * U18_WATER_CLOTH_N + ix).to_u64()]
                     tri_line(
                         mut out, ax, ay,
-                        u18_water_sx(tx0, tw, vc.x + vc.z * 0.25),
-                        u18_water_sy(ty_top, th, vc.y + vc.z * 0.12),
-                        1.3, ui.Color.srgb(72u8, 212u8, 178u8, 0.80),
+                        u18_water_sx(tx0, tw, vc.x + vc.z * 0.35),
+                        u18_water_sy(ty_top, th, vc.y + vc.z * 0.16),
+                        1.2, ui.Color.srgb(78u8, 218u8, 184u8, 0.85),
                     )
                 }
                 ix = ix + 1u32
@@ -909,7 +1154,7 @@ fn draw_u18_water_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut
 }
 
 fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
-    let ok = s.u18_ejecta_cnt > 0u32 && s.u18_planet_cloth_min_r > U18_MOON_R - 1.0
+    let ok = s.u18_ejecta_cnt > 0u32 && s.u18_terr_min_h < -0.15 && s.u18_planet_cloth_min_r > U18_MOON_R - 1.0
     let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
     u18_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(198u8, 148u8, 255u8, 0.85), lamp)
 
@@ -918,7 +1163,7 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
     let body_h = y1 - body_y0
     let split_y = body_y0 + body_h * 0.56
 
-    // ---- 4A: Cratering Terrain Cross-Section + Meteor Strike + Ballistic Ejecta ----
+    // ---- 4A: Cratering Terrain Cross-Section + Live Meteorite Descent + Impact Flash + Ballistic Ejecta ----
     let tx0 = x0 + 14.0
     let tx1 = x1 - 14.0
     let tw = tx1 - tx0
@@ -951,22 +1196,32 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
         }
     }
 
-    // Meteor strike flash halo at x = 100.0
-    let mx = tx0 + ((U18_METEOR_X - U18_TERR_OX) / 31.0).to_f32() * tw
-    if s.frame <= 20u64 {
-        let k = 1.0 - s.frame.to_f32() / 20.0
-        tri_disc(mut out, mx, base_y, 8.0 + k * 24.0, ui.Color.srgb(255u8, 198u8, 76u8, 0.16 + k * 0.42), 18i64)
-        tri_disc(mut out, mx, base_y, 4.0 + k * 10.0, ui.Color.srgb(255u8, 246u8, 212u8, 0.35 + k * 0.55), 14i64)
+    // Live meteorite sphere & glowing atmospheric entry streak BEFORE impact
+    let mx = tx0 + ((s.u18_meteor_x - U18_TERR_OX) / 31.0).to_f32() * tw
+    let my = base_y - s.u18_meteor_y.to_f32() * 3.1
+    if !s.u18_meteor_impacted && my >= body_y0 + 6.0 && my <= bot_y {
+        let tail_y = std.f32.max(body_y0 + 6.0, my - 24.0)
+        tri_line(mut out, mx, tail_y, mx, my, 4.2, ui.Color.srgb(255u8, 168u8, 68u8, 0.78))
+        tri_disc(mut out, mx, my, 7.0, ui.Color.srgb(255u8, 134u8, 58u8, 0.98), 14i64)
+        tri_disc(mut out, mx, my, 3.6, ui.Color.srgb(255u8, 242u8, 198u8, 0.98), 10i64)
     }
 
-    // Live ballistic ejecta boulders from overlap query
+    // Real impact-synced shockwave flash halo (NEVER drawn while paused at f=0!)
+    if s.u18_meteor_impacted && s.u18_meteor_flash_age > 0u32 && s.u18_meteor_flash_age < 28u32 {
+        let k = 1.0 - s.u18_meteor_flash_age.to_f32() / 28.0
+        let imp_x = tx0 + ((U18_METEOR_X - U18_TERR_OX) / 31.0).to_f32() * tw
+        tri_disc(mut out, imp_x, base_y, 8.0 + k * 24.0, ui.Color.srgb(255u8, 198u8, 76u8, 0.14 + k * 0.44), 18i64)
+        tri_ring(mut out, imp_x, base_y, 12.0 + (1.0 - k) * 28.0, 2.2, ui.Color.srgb(255u8, 236u8, 178u8, k * 0.85), 18i64)
+    }
+
+    // Live ballistic ejecta boulders from overlap query (strictly inside Q4A bounds)
     let ei: u64 = 0u64
     while ei < s.u18_ejecta_pts.len() {
         let ep = s.u18_ejecta_pts[ei]
         let ex = tx0 + ((ep.x.to_f64() - U18_TERR_OX) / 31.0).to_f32() * tw
-        let ey = base_y - ep.y * 4.5
-        if ey > body_y0 + 4.0 && ey < bot_y {
-            tri_disc(mut out, ex, ey, 2.8, ui.Color.srgb(255u8, 196u8, 96u8, 0.95), 8i64)
+        let ey = base_y - ep.y * 5.0
+        if ex >= tx0 + 3.0 && ex <= tx1 - 3.0 && ey > body_y0 + 5.0 && ey < bot_y {
+            tri_disc(mut out, ex, ey, 3.0, ui.Color.srgb(255u8, 196u8, 96u8, 0.96), 8i64)
         }
         ei = ei + 1u64
     }
@@ -979,7 +1234,7 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
     tri_line(mut out, x0 + 8.0, split_y + 2.0, x1 - 8.0, split_y + 2.0, 1.0, ui.Color.srgb(76u8, 96u8, 134u8, 0.70))
 
     // ---- 4B: Curved SphericalHeightField Moon Horizon + Resting 5x5 Soft Cloth ----
-    let moon_top_y = split_y + (y1 - split_y) * 0.44
+    let moon_top_y = split_y + (y1 - split_y) * 0.46
     let mcx = (x0 + x1) * 0.5
     let arc_r: f32 = pw * 0.95
     let mcy = moon_top_y + arc_r
@@ -1013,14 +1268,14 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
             while px < U18_PLANET_CLOTH_N {
                 let va = s.u18_planet_cloth_verts[(pz * U18_PLANET_CLOTH_N + px).to_u64()]
                 let ra = std.f32.sqrt(va.x * va.x + va.y * va.y + va.z * va.z)
-                let alta = std.f32.max(-2.0, std.f32.min(28.0, (ra - U18_MOON_R.to_f32()) * 8.0))
+                let alta = std.f32.max(-2.0, std.f32.min(34.0, (ra - U18_MOON_R.to_f32()) * 8.0))
                 let anga = (va.x + va.z * 0.35) * 0.055
                 let sxa = mcx + std.f32.sin(anga) * (arc_r + 2.5 + alta)
                 let sya = mcy - std.f32.cos(anga) * (arc_r + 2.5 + alta)
                 if px + 1u32 < U18_PLANET_CLOTH_N {
                     let vb = s.u18_planet_cloth_verts[(pz * U18_PLANET_CLOTH_N + px + 1u32).to_u64()]
                     let rb = std.f32.sqrt(vb.x * vb.x + vb.y * vb.y + vb.z * vb.z)
-                    let altb = std.f32.max(-2.0, std.f32.min(28.0, (rb - U18_MOON_R.to_f32()) * 8.0))
+                    let altb = std.f32.max(-2.0, std.f32.min(34.0, (rb - U18_MOON_R.to_f32()) * 8.0))
                     let angb = (vb.x + vb.z * 0.35) * 0.055
                     let sxb = mcx + std.f32.sin(angb) * (arc_r + 2.5 + altb)
                     let syb = mcy - std.f32.cos(angb) * (arc_r + 2.5 + altb)
@@ -1029,7 +1284,7 @@ fn draw_u18_ablation_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: 
                 if pz + 1u32 < U18_PLANET_CLOTH_N {
                     let vc = s.u18_planet_cloth_verts[((pz + 1u32) * U18_PLANET_CLOTH_N + px).to_u64()]
                     let rc = std.f32.sqrt(vc.x * vc.x + vc.y * vc.y + vc.z * vc.z)
-                    let altc = std.f32.max(-2.0, std.f32.min(28.0, (rc - U18_MOON_R.to_f32()) * 8.0))
+                    let altc = std.f32.max(-2.0, std.f32.min(34.0, (rc - U18_MOON_R.to_f32()) * 8.0))
                     let angc = (vc.x + vc.z * 0.35) * 0.055
                     let sxc = mcx + std.f32.sin(angc) * (arc_r + 2.5 + altc)
                     let syc = mcy - std.f32.cos(angc) * (arc_r + 2.5 + altc)

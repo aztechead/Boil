@@ -604,6 +604,9 @@ Result<void> build_fast_dynamic_impl(
 		for (uint32_t i = 0u; i < top_count; ++i) {
 			out_refit_top_nodes[i] = top_count - 1u - i;
 		}
+	} else {
+		out_refit_subtrees.clear();
+		out_refit_top_nodes.clear();
 	}
 
 	out_root_bounds = compute_node_bounds(dst_nodes[0u]);
@@ -636,11 +639,11 @@ Result<void> refit_impl(
 		(item_bounds.size() >= kMinParallelRefitItems) &&
 		(nodes.size() >= kMinParallelRefitNodes);
 
-	if (use_parallel && io_refit_subtrees.empty()) {
+	if (use_parallel && (io_refit_subtrees.empty() || io_refit_top_nodes.empty())) {
 		capture_refit_frontier(nodes, io_refit_subtrees, io_refit_top_nodes);
 	}
 
-	if (!use_parallel || io_refit_subtrees.size() < 2u ||
+	if (!use_parallel || io_refit_subtrees.size() < 2u || io_refit_top_nodes.empty() ||
 	    io_refit_sah_scratch.try_resize(io_refit_subtrees.size()) != ErrorCode::Ok) {
 		out_sah_cost = refit_nodes_and_sah(nodes, item_indices, item_bounds);
 		out_root_bounds = compute_node_bounds(nodes[0u]);

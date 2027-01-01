@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/world_checkpoint_ext.hpp"
 #include "L6_world/contact_event_lazy.hpp"
 
 #include <cmath>
@@ -18,7 +19,7 @@ namespace {
 static_assert(sizeof(float) == 4u && sizeof(double) == 8u);
 
 inline constexpr uint8_t kMagic[4] = {'B', 'C', 'K', '1'};
-inline constexpr uint32_t kCheckpointVersion = 3u;
+inline constexpr uint32_t kCheckpointVersion = 4u;
 inline constexpr uint32_t kHeaderBytes = 64u;
 inline constexpr std::size_t kChecksumOffset = 12u;
 inline constexpr uint64_t kFnvOffsetBasis = 0xCBF2'9CE4'8422'2325ull;
@@ -204,7 +205,7 @@ struct ByteReader {
 		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
 	for (const TerrainEntry &te : terrain_span) {
-		const geom::HeightFieldGrid *hf = te.terrain.heightfield();
+		const geom::HeightFieldGrid *hf = core.shapes.heightfield(te.hf_payload);
 		if (hf == nullptr || !hf->is_initialized() || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
 		if (hf->sample_count() > kMaxU32) return ErrorCode::OutOfCapacity;
 		const uint64_t cell_count = static_cast<uint64_t>(hf->width() - 1u) * static_cast<uint64_t>(hf->height() - 1u);
@@ -244,6 +245,9 @@ struct ByteReader {
 		    !checked_mul_u64(me.value.point_count, kManifoldPointBytes, prod) ||
 		    !checked_add_u64(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
+	const Result<uint64_t> ext_res = compute_checkpoint_ext_bytes(core);
+	if (!ext_res.ok()) return ext_res.error();
+	if (!checked_add_u64(total, ext_res.value(), total)) return ErrorCode::OutOfCapacity;
 	if (total > kMaxU32 - kHeaderBytes) return ErrorCode::OutOfCapacity;
 	return total;
 }
@@ -329,7 +333,7 @@ void write_payload(
 	}
 	const auto terrain_span = core.terrains.dense_span();
 	for (std::size_t i = 0u; i < terrain_span.size(); ++i) {
-		const geom::HeightFieldGrid *hf = terrain_span[i].terrain.heightfield();
+		const geom::HeightFieldGrid *hf = core.shapes.heightfield(terrain_span[i].hf_payload);
 		const uint32_t sc = static_cast<uint32_t>(hf->sample_count());
 		w.put_h(core.terrains.handle_at(i)); w.put_u64(hf->revision()); w.put_u32(sc);
 		w.put_raw(hf->heights_data(), static_cast<std::size_t>(sc) * sizeof(float));
@@ -378,6 +382,7 @@ void write_payload(
 			w.put_u32(me.value.feature_ids[p]);
 		}
 	}
+	if (w.ok && !write_checkpoint_ext(core, w.dst, w.cap, w.pos)) w.ok = false;
 }
 
 template <bool Apply>
@@ -525,7 +530,7 @@ template <bool Apply>
 	auto terrain_span = core.terrains.dense_span();
 	for (std::size_t i = 0u; i < terrain_span.size(); ++i) {
 		TerrainEntry &te = terrain_span[i];
-		geom::HeightFieldGrid *hf = te.terrain.heightfield();
+		geom::HeightFieldGrid *hf = core.shapes.heightfield_mut(te.hf_payload);
 		TerrainHandle h{}; uint64_t rev = 0u; uint32_t sc = 0u;
 		if (!r.get_h(h) || !r.get_u64(rev) || !r.get_u32(sc)) return ErrorCode::InvalidArgument;
 		if (hf == nullptr || !hf->is_initialized() || hf->heights_data() == nullptr) return ErrorCode::InvalidState;
@@ -562,7 +567,8 @@ template <bool Apply>
 					hf->set_material(gx, gy, mat);
 				}
 			}
-			(void)hf->commit_dirty_tiles();
+			hf->finish_height_restore(rev);
+			rebind_terrain_entry(core, core.terrains.handle_at(i), te);
 			core.shapes.refresh_bounds(te.shape);
 		}
 	}
@@ -690,6 +696,10 @@ template <bool Apply>
 			}
 		}
 	}
+	const ErrorCode ext_err = Apply
+		? apply_checkpoint_ext(core, r.src, r.size, r.pos)
+		: validate_checkpoint_ext(core, r.src, r.size, r.pos);
+	if (ext_err != ErrorCode::Ok) return ext_err;
 	return (r.pos == r.size) ? ErrorCode::Ok : ErrorCode::InvalidArgument;
 }
 

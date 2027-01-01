@@ -854,7 +854,7 @@ TEST_CASE("Pillar2_FlagshipHybrid76PartRocketStagingReentryChutesAndSplashdown")
 			.angular_damping = 0.0f,
 			.can_sleep = false}).value();
 
-		for (int t = 0; t < 360; ++t) REQUIRE(w->step(kDt120).ok());
+		for (int t = 0; t < 480; ++t) REQUIRE(w->step(kDt120).ok());
 		const auto p = w->get_body_pose(cap).value();
 		const double y_end = to_abs(p.position).y;
 		const double roll_deg = std::abs(boil::units::rad_to_deg(pitch_z_rad(p.rotation)));

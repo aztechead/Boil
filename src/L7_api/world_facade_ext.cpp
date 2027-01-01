@@ -133,6 +133,12 @@ Result<void> World::set_joint_motor(
 	return world::core_set_joint_motor(*m_impl->core, joint, mode, target, max_effort);
 }
 
+Result<void> World::set_joint_dof_motor(
+	ConstraintHandle joint, uint32_t dof_index, JointMotorMode mode,
+	float target, float max_effort, float kp, float kd) noexcept {
+	return world::core_set_joint_dof_motor(*m_impl->core, joint, dof_index, mode, target, max_effort, kp, kd);
+}
+
 Result<void> World::set_joint_limits(
 	ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept {
 	return world::core_set_joint_limits(*m_impl->core, joint, has_limits, min_limit, max_limit);
@@ -424,6 +430,11 @@ Result<FemSolidStatsReport> World::fem_get_stats(FemSolidHandle fem) const noexc
 bool World::destroy_fem_solid(FemSolidHandle fem) noexcept {
 	if (m_impl == nullptr || m_impl->core == nullptr) return false;
 	return world::core_destroy_fem_solid(*m_impl->core, fem);
+}
+
+Result<void> World::set_terrain_crater_threshold(TerrainHandle terrain, float energy_threshold_j) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_terrain_crater_threshold(*m_impl->core, terrain, energy_threshold_j);
 }
 
 Result<void> World::set_terrain_auto_ablation(

@@ -485,6 +485,40 @@ struct Affine3 {
 		if (any) { out_sd = best_sd; out_n = best_n; }
 		return any;
 	}
+	case geom::ShapeKind::Plane: {
+		Affine3 inv{}; float min_s = 1.0f;
+		if (!to_world.invert(inv, min_s)) return false;
+		const math::SimdVec3 p_loc = inv.apply_point(p_world);
+		const math::SimdVec3 n_loc = rec->primitive.data.plane.normal.normalized_or(math::SimdVec3::unit_y());
+		const float sd_loc = math::SimdVec3::dot(n_loc, p_loc) + rec->primitive.data.plane.constant;
+		out_n = to_world.transform_normal_from_inv(inv, n_loc);
+		out_sd = math::SimdVec3::dot(p_world - to_world.apply_point(p_loc - n_loc * sd_loc), out_n);
+		return std::isfinite(out_sd);
+	}
+	case geom::ShapeKind::HeightField: {
+		const geom::HeightFieldGrid *hf = shapes.heightfield(rec->payload_index);
+		if (hf == nullptr || !hf->is_initialized()) return false;
+		Affine3 inv{}; float min_s = 1.0f;
+		if (!to_world.invert(inv, min_s)) return false;
+		const math::SimdVec3 p_loc = inv.apply_point(p_world);
+		const geom::HeightSample hs = hf->sample_height(p_loc.x(), p_loc.z());
+		if (!hs.valid) return false;
+		out_n = to_world.transform_normal_from_inv(inv, hs.normal);
+		out_sd = math::SimdVec3::dot(p_world - to_world.apply_point(math::SimdVec3(p_loc.x(), hs.height, p_loc.z())), out_n);
+		return std::isfinite(out_sd);
+	}
+	case geom::ShapeKind::SdfVolume: {
+		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
+		if (sdf == nullptr || !sdf->is_initialized()) return false;
+		Affine3 inv{}; float min_s = 1.0f;
+		if (!to_world.invert(inv, min_s)) return false;
+		const math::SimdVec3 p_loc = inv.apply_point(p_world);
+		const geom::SdfSample ss = sdf->sample_sdf(p_loc);
+		if (!ss.valid || !std::isfinite(ss.distance)) return false;
+		out_n = to_world.transform_normal_from_inv(inv, ss.normal);
+		out_sd = math::SimdVec3::dot(p_world - to_world.apply_point(p_loc - ss.normal * ss.distance), out_n);
+		return std::isfinite(out_sd);
+	}
 	case geom::ShapeKind::Scaled:
 		return eval_shape_sdf_world(shapes, rec->decorator.child, p_world,
 			to_world.compose(affine_from_trs(math::SimdVec3::zero(), math::SimdQuat::identity(), rec->decorator.scale)),
@@ -616,12 +650,13 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		valid_ptr = heap_valid.data();
 	}
 	const auto sh_col = bodies.shapes();
+	const auto sensor_col = bodies.is_sensor_flags();
 	for (const uint32_t slot : candidates) {
 		if (slot >= bodies.size()) continue;
+		if (slot < sensor_col.size() && sensor_col[slot] != 0u) continue;
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
-		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
-		    rec->kind == geom::ShapeKind::HeightField || rec->kind == geom::ShapeKind::TriangleMesh ||
-		    rec->kind == geom::ShapeKind::SdfVolume || !rec->local_bounds.is_valid()) continue;
+		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::TriangleMesh) continue;
+		if (rec->kind != geom::ShapeKind::Plane && rec->kind != geom::ShapeKind::SdfVolume && !rec->local_bounds.is_valid()) continue;
 		valid_ptr[valid_count++] = slot;
 	}
 	if (valid_count == 0u) return stats;
@@ -665,7 +700,8 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const math::SimdVec3 inv_i = is_dyn ? invi_col[slot] : math::SimdVec3::zero();
 		const uint8_t dof = dof_col[slot];
 
-		const float bound_r = rec->local_bounds.half_extents().length() + rec->local_bounds.center().length() + thickness + 0.05f;
+		const bool use_sphere_cull = (rec->kind != geom::ShapeKind::Plane && rec->kind != geom::ShapeKind::SdfVolume && rec->local_bounds.is_valid());
+		const float bound_r = use_sphere_cull ? (rec->local_bounds.half_extents().length() + rec->local_bounds.center().length() + thickness + 0.05f) : 0.0f;
 		const float r_sq_max = bound_r * bound_r;
 		math::SimdVec3 vb = bodies.linear_velocities()[slot].to_vec3f();
 		math::SimdVec3 wb_ang = bodies.angular_velocities()[slot].to_vec3f();
@@ -675,7 +711,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 			if (wv <= 0.0f) continue;
 			math::SimdVec3 p_v(px[i], py[i], pz[i]);
 			const math::SimdVec3 d_rel = p_v - rel_b;
-			if (d_rel.length_sq() > r_sq_max) continue;
+			if (use_sphere_cull && d_rel.length_sq() > r_sq_max) continue;
 			if (is_welded_to_body(pins, i, slot)) continue;
 
 			float sd = 0.0f;

@@ -480,8 +480,9 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 	// Pass 1: Excavate parabolic bowl on all cube faces whose bounding cone intersects the crater,
 	// and gather candidate rim vertices with exact solid-angle weights.
 	double best_dist = std::numeric_limits<double>::infinity();
-	uint32_t best_idx = 0u;
+	uint32_t best_idx = 0u, best_ix = 0u, best_iy = 0u;
 	double best_omega = 0.0;
+	math::SimdDVec3 best_dir = math::SimdDVec3::zero();
 	for (uint32_t face = 0u; face < kFaceCount; ++face) {
 		const math::SimdDVec3 face_center(kFaceCenters[face][0], kFaceCenters[face][1], kFaceCenters[face][2]);
 		if (angular_distance(face_center, impact_dir) > cone_limit) {
@@ -498,7 +499,10 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 				if (surf_dist < best_dist) {
 					best_dist = surf_dist;
 					best_idx = idx;
+					best_ix = ix;
+					best_iy = iy;
 					best_omega = d_omega;
+					best_dir = dir;
 				}
 				if (surf_dist > rim_outer_m) {
 					continue;
@@ -529,14 +533,39 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 	}
 
 	// Sub-cell bowl fallback when a crater falls strictly between vertices of a coarse/even grid.
+	// Lower ALL coincident cube-face seam copies so face borders stay watertight (P2-5).
 	if (modified == 0u && std::isfinite(best_dist) && best_dist <= cell_arc_m) {
-		const double h_orig = static_cast<double>(m_elevations[best_idx]);
-		const float h_new_f = static_cast<float>(h_orig - depth_m);
-		const double dh = h_orig - static_cast<double>(h_new_f);
-		if (dh > 0.0 && std::isfinite(h_new_f)) {
-			m_elevations[best_idx] = h_new_f;
-			excavated_vol += -shell_volume_delta(best_omega, base_r + h_orig, -dh);
-			++modified;
+		const bool on_seam = (best_ix == 0u || best_ix + 1u == res || best_iy == 0u || best_iy + 1u == res);
+		if (!on_seam) {
+			const double h_orig = static_cast<double>(m_elevations[best_idx]);
+			const float h_new_f = static_cast<float>(h_orig - depth_m);
+			const double dh = h_orig - static_cast<double>(h_new_f);
+			if (dh > 0.0 && std::isfinite(h_new_f)) {
+				m_elevations[best_idx] = h_new_f;
+				excavated_vol += -shell_volume_delta(best_omega, base_r + h_orig, -dh);
+				++modified;
+			}
+		} else {
+			for (uint32_t face = 0u; face < kFaceCount; ++face) {
+				for (uint32_t iy = 0u; iy < res; ++iy) {
+					const bool y_edge = (iy == 0u || iy + 1u == res);
+					const double v = static_cast<double>(iy) * inv_n;
+					for (uint32_t ix = 0u; ix < res; ++ix) {
+						if (!y_edge && ix != 0u && ix + 1u != res) continue;
+						const double u = static_cast<double>(ix) * inv_n;
+						if (angular_distance(face_uv_to_dir(face, u, v), best_dir) > 1.0e-9) continue;
+						const uint32_t idx = static_cast<uint32_t>(vertex_index(face, ix, iy));
+						const double h_orig = static_cast<double>(m_elevations[idx]);
+						const float h_new_f = static_cast<float>(h_orig - depth_m);
+						const double dh = h_orig - static_cast<double>(h_new_f);
+						if (dh > 0.0 && std::isfinite(h_new_f)) {
+							m_elevations[idx] = h_new_f;
+							excavated_vol += -shell_volume_delta(vertex_solid_angle(ix, iy, res), base_r + h_orig, -dh);
+							++modified;
+						}
+					}
+				}
+			}
 		}
 	}
 

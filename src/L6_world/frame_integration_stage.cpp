@@ -310,6 +310,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	auto submerged = core.scratch_submerged.span();
 
 	for (fluid::WaterSolver &ws : core.waters.dense_span()) {
+		(void)ws.wake_sleeping_in_waves(core.bodies, core.shapes, &core.gravity);
 		ws.couple_bodies(core.bodies, core.shapes, dt_f, core.scratch_wrenches, &core.gravity);
 		if (have_submerged) {
 			for (const matter::FluidWrench &w : core.scratch_wrenches.span()) {
@@ -320,7 +321,6 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			}
 		}
 		apply_fluid_wrenches(core.bodies, core.scratch_wrenches.span());
-		(void)ws.wake_sleeping_in_waves(core.bodies, core.shapes, &core.gravity);
 	}
 	if (core.has_atmosphere) {
 		const auto &surfaces = core.air.aero_surfaces();
@@ -423,7 +423,8 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		};
 		core::AlignedBuffer<fluid::WakeReactionImpulse, 16> *rx_ptr =
 			core.air.atmosphere().enable_two_way_wake_reaction ? &core.scratch_wake_reactions : nullptr;
-		if (core.air.compute_body_wrenches(core.bodies, core.shapes, core.scratch_wrenches, dt_f, &core.gravity, exp_span, clr_span, rx_ptr).ok()) {
+		const std::span<const float> sub_span = have_submerged ? std::span<const float>(submerged) : std::span<const float>{};
+		if (core.air.compute_body_wrenches(core.bodies, core.shapes, core.scratch_wrenches, dt_f, &core.gravity, exp_span, clr_span, rx_ptr, sub_span).ok()) {
 			if (have_submerged) {
 				for (matter::FluidWrench &w : core.scratch_wrenches.span()) {
 					if (w.body_slot < submerged.size() && !body_has_aero(w.body_slot)) {
@@ -532,14 +533,13 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 					const double dm = std::min(static_cast<double>(load.ablated_mass_kg), old_m - min_m);
 					const double new_m = old_m - dm;
 					if (dm > 0.0 && new_m >= min_m && new_m < old_m) {
-						const float ratio = static_cast<float>(new_m / old_m);
+						// Ablated vapor leaves at the body's own velocity/spin (zero rocket thrust, preserves v < c).
+						const float inv_ratio = static_cast<float>(old_m / new_m);
 						const math::SimdVec3 ii = inv_i_col[slot];
-						const math::SimdVec3 new_i(
-							(ii.x() > 0.0f) ? ((1.0f / ii.x()) * ratio) : 1.0f,
-							(ii.y() > 0.0f) ? ((1.0f / ii.y()) * ratio) : 1.0f,
-							(ii.z() > 0.0f) ? ((1.0f / ii.z()) * ratio) : 1.0f);
-						const BodyHandle bh = core.bodies.handle_at_slot(slot);
-						if (core.bodies.set_mass_properties_conserving_momentum(bh, static_cast<float>(new_m), new_i).ok()) {
+						const math::SimdVec3 new_ii(ii.x() * inv_ratio, ii.y() * inv_ratio, ii.z() * inv_ratio);
+						if (std::isfinite(inv_ratio) && new_ii.is_finite()) {
+							inv_m_col[slot] = static_cast<float>(1.0 / new_m);
+							inv_i_col[slot] = new_ii;
 							total_ablated[slot] += static_cast<float>(dm);
 						}
 					}
@@ -560,7 +560,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	}
 
 	// 4. Apply optional sparse EM/thermal fields, wake sleeping dynamics near moving kinematics/frames, and kick Verlet.
-	if (!core.em.is_empty()) core.em.step_and_apply(core.bodies, dt_sub);
+	if (!core.em.is_empty()) core.em.step_and_apply(core.bodies, dt_sub, core.enable_relativity, core.speed_of_light);
 	if (!core.thermal_rad.is_empty()) {
 		core.thermal_rad.sync_owned_occluders(core.bodies);
 		core.thermal_rad.step_and_apply(core.bodies, dt_sub);

@@ -513,7 +513,8 @@ void ContactSolver::write_back_impulses_and_impacts(
 	float impact_energy_threshold,
 	std::vector<matter::ImpactEvent> &out_impacts,
 	const matter::SpacePos &island_origin,
-	core::AlignedBuffer<SolvedContactRecord> *out_contacts) const noexcept
+	core::AlignedBuffer<SolvedContactRecord> *out_contacts,
+	std::span<const MaterialId> body_materials) const noexcept
 {
 	const uint32_t manifold_count = static_cast<uint32_t>(manifolds.size());
 	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
@@ -561,9 +562,10 @@ void ContactSolver::write_back_impulses_and_impacts(
 				const math::SimdVec3 vb_after = bb.vel + math::SimdVec3::cross(bb.omega, rb);
 				const math::SimdVec3 dv_after = vb_after - va_after;
 				const float vn_after = math::SimdVec3::dot(dv_after, normal);
-				const float vt_slip = std::hypot(
-					math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent1)),
-					math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent2)));
+				const float vt1_after = math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent1));
+				const float vt2_after = math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent2));
+				const float vt_pre_mag = std::hypot(cold.initial_vt1, cold.initial_vt2);
+				const float vt_post_mag = std::hypot(vt1_after, vt2_after);
 				const float u_before = -cold.initial_vn[i];
 				const math::SimdVec3 grav_a = (c.a_dynamic != 0u) ? ba.grav_delta_v : math::SimdVec3::zero();
 				const math::SimdVec3 grav_b = (c.b_dynamic != 0u) ? bb.grav_delta_v : math::SimdVec3::zero();
@@ -572,15 +574,17 @@ void ContactSolver::write_back_impulses_and_impacts(
 				const float normal_thr = std::max(cold.restitution_threshold, 0.35f);
 				const float e_normal = (u_before > normal_thr && u_impact > normal_thr)
 					? (0.5f * c.normal_impulse[i] * std::max(0.0f, u_before - vn_after)) : 0.0f;
-				const float e_skid = (vt_slip > 0.05f) ? (t_share_mag * vt_slip) : 0.0f;
+				const float e_skid = (vt_pre_mag > 0.05f || vt_post_mag > 0.05f)
+					? std::max(0.0f, -(t1_share * 0.5f * (cold.initial_vt1 + vt1_after) + t2_share * 0.5f * (cold.initial_vt2 + vt2_after)))
+					: 0.0f;
 				const math::SimdVec3 pt_rel = (m.points[i].local_a + m.points[i].local_b) * 0.5f + base_offset;
 				SolvedContactRecord rec{};
 				rec.slot_a = slot_a;
 				rec.slot_b = slot_b;
 				rec.sub_shape_a = m.sub_a;
 				rec.sub_shape_b = m.sub_b;
-				rec.material_a = kDefaultMaterialId;
-				rec.material_b = kDefaultMaterialId;
+				rec.material_a = (slot_a < body_materials.size()) ? body_materials[slot_a] : kDefaultMaterialId;
+				rec.material_b = (slot_b < body_materials.size()) ? body_materials[slot_b] : kDefaultMaterialId;
 				rec.world_point = island_origin.translated(math::SimdDVec3::from_vec3f(pt_rel));
 				rec.world_normal = normal;
 				rec.normal_impulse = c.normal_impulse[i];

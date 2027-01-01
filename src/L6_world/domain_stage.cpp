@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/domain_stage.hpp"
+#include "L3_matter/relativity.hpp"
 #include "L5_domains/soft/soft_collision.hpp"
 
 #include <algorithm>
@@ -435,11 +436,13 @@ void step_domains_and_actors(
 			}
 		}
 		if (!core.fem_solids.empty()) {
-			const auto positions = core.bodies.positions();
+			auto positions = core.bodies.positions();
+			const auto rotations = core.bodies.rotations();
 			auto lin_vels = core.bodies.linear_velocities();
 			const auto inv_masses = core.bodies.inv_masses();
 			const auto mtypes = core.bodies.motion_types();
 			const auto active_flags = core.bodies.active_flags();
+			const auto sensors = core.bodies.is_sensor_flags();
 			const auto dofs = core.bodies.dof_masks();
 			const auto shapes = core.bodies.shapes();
 			const auto materials = core.bodies.materials();
@@ -459,27 +462,59 @@ void step_domains_and_actors(
 					fem.origin().translated(math::SimdDVec3::from_vec3f(c_local)),
 					math::SimdDVec3::from_vec3f(he_local) + math::SimdDVec3::splat(0.5)};
 				core.broadphase.query_aabb(fem_world_b, dyn_filter, [&](uint32_t slot) noexcept {
-					if (slot >= body_count || mtypes[slot] != kDynamic || active_flags[slot] == 0u || inv_masses[slot] <= 0.0f) return;
+					if (slot >= body_count || mtypes[slot] != kDynamic || active_flags[slot] == 0u ||
+					    inv_masses[slot] <= 0.0f || sensors[slot] != 0u) return;
 					const geom::ShapeRecord *rec = core.shapes.find(shapes[slot]);
-					if (rec == nullptr || rec->kind != geom::ShapeKind::Sphere) return;
-					const float radius = rec->primitive.data.sphere.radius;
+					if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::Plane ||
+					    rec->kind == geom::ShapeKind::TriangleMesh || rec->kind == geom::ShapeKind::HeightField ||
+					    rec->kind == geom::ShapeKind::SdfVolume || rec->kind == geom::ShapeKind::SphericalTerrain ||
+					    !rec->local_bounds.is_valid()) return;
+					float radius = 0.0f;
+					if (rec->kind == geom::ShapeKind::Sphere) {
+						radius = rec->primitive.data.sphere.radius;
+					} else {
+						const math::SimdVec3 he = rec->local_bounds.half_extents();
+						const float min_he = std::min(he.x(), std::min(he.y(), he.z()));
+						radius = (rec->inner_radius > 0.0f) ? rec->inner_radius : min_he;
+					}
 					if (!(radius > 0.0f)) return;
-					const math::SimdVec3 center_local = (positions[slot] - fem.origin()).to_vec3f();
+					const math::SimdVec3 c_off = rotations[slot].rotate(math::SimdDVec3::from_vec3f(rec->local_bounds.center())).to_vec3f();
+					const math::SimdVec3 center_local = (positions[slot] - fem.origin()).to_vec3f() + c_off;
 					if (center_local.x() + radius < fb.min_pt.x() || center_local.x() - radius > fb.max_pt.x() ||
 					    center_local.y() + radius < fb.min_pt.y() || center_local.y() - radius > fb.max_pt.y() ||
 					    center_local.z() + radius < fb.min_pt.z() || center_local.z() - radius > fb.max_pt.z()) return;
 					const float raw_e = core.materials.get(materials[slot]).restitution;
 					const float restitution = std::isfinite(raw_e) ? std::clamp(raw_e, 0.0f, 1.0f) : 0.0f;
 					math::SimdVec3 imp_on_sphere = math::SimdVec3::zero();
+					math::SimdVec3 pos_corr_on_sphere = math::SimdVec3::zero();
 					const uint32_t hits = fem.collide_sphere(
-						center_local, radius, lin_vels[slot].to_vec3f(), restitution, imp_on_sphere, inv_masses[slot]);
+						center_local, radius, lin_vels[slot].to_vec3f(), restitution,
+						imp_on_sphere, inv_masses[slot], &pos_corr_on_sphere);
+					const uint8_t dof = dofs[slot];
+					if (hits > 0u && pos_corr_on_sphere.length_sq() > 0.0f && pos_corr_on_sphere.is_finite()) {
+						const math::SimdDVec3 dp(
+							(dof & matter::kDofTx) ? static_cast<double>(pos_corr_on_sphere.x()) : 0.0,
+							(dof & matter::kDofTy) ? static_cast<double>(pos_corr_on_sphere.y()) : 0.0,
+							(dof & matter::kDofTz) ? static_cast<double>(pos_corr_on_sphere.z()) : 0.0);
+						positions[slot].advance(dp);
+					}
 					if (hits > 0u && imp_on_sphere.length_sq() > 0.0f && imp_on_sphere.is_finite()) {
-						const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(imp_on_sphere) * static_cast<double>(inv_masses[slot]);
-						const uint8_t dof = dofs[slot];
-						lin_vels[slot] += math::SimdDVec3(
-							(dof & matter::kDofTx) ? dv.x() : 0.0,
-							(dof & matter::kDofTy) ? dv.y() : 0.0,
-							(dof & matter::kDofTz) ? dv.z() : 0.0);
+						const math::SimdDVec3 j_raw = math::SimdDVec3::from_vec3f(imp_on_sphere);
+						const math::SimdDVec3 j_masked(
+							(dof & matter::kDofTx) ? j_raw.x() : 0.0,
+							(dof & matter::kDofTy) ? j_raw.y() : 0.0,
+							(dof & matter::kDofTz) ? j_raw.z() : 0.0);
+						if (core.enable_relativity) {
+							const double m_kg = 1.0 / static_cast<double>(inv_masses[slot]);
+							const math::SimdDVec3 nv = matter::relativity::apply_relativistic_impulse(
+								lin_vels[slot], j_masked, m_kg, core.speed_of_light);
+							lin_vels[slot] = math::SimdDVec3(
+								(dof & matter::kDofTx) ? nv.x() : lin_vels[slot].x(),
+								(dof & matter::kDofTy) ? nv.y() : lin_vels[slot].y(),
+								(dof & matter::kDofTz) ? nv.z() : lin_vels[slot].z());
+						} else {
+							lin_vels[slot] += j_masked * static_cast<double>(inv_masses[slot]);
+						}
 					}
 				});
 			}

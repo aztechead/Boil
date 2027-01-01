@@ -78,6 +78,16 @@ struct TerrainGpuCache {
 	std::vector<uint32_t> gpu_dirty_indices;
 	std::vector<geom::TileCoord> dirty_list;
 
+	void release_live_buffers() noexcept {
+		if (runtime != nullptr) {
+			gpu::BufferHandle *bufs[] = {&sentinel_buf, &buf_a, &buf_b, &buf_craters, &buf_tile_dirty, &buf_sdf, &buf_sph};
+			for (gpu::BufferHandle *b : bufs) {
+				if (b->is_valid()) { runtime->destroy_buffer(*b); *b = {}; }
+			}
+		}
+		reset_stale();
+	}
+
 	void reset_stale() noexcept {
 		runtime = nullptr;
 		sentinel_token = 0u;
@@ -93,6 +103,14 @@ std::mutex g_cache_mutex;
 TerrainGpuCache g_caches[kMaxCachedRuntimes];
 uint64_t g_cache_tick = 0u;
 std::atomic<uint64_t> g_next_token{1u};
+std::once_flag g_destroy_hook_once;
+
+void on_metal_runtime_destroyed(gpu::MetalRuntime *rt) noexcept {
+	std::lock_guard<std::mutex> lock(g_cache_mutex);
+	for (TerrainGpuCache &c : g_caches) {
+		if (c.runtime == rt) { c.release_live_buffers(); }
+	}
+}
 
 [[nodiscard]] bool sentinel_matches(const TerrainGpuCache &c, gpu::MetalRuntime *metal) noexcept {
 	if (c.runtime != metal || !c.sentinel_buf.is_valid()) { return false; }
@@ -106,6 +124,9 @@ std::atomic<uint64_t> g_next_token{1u};
 }
 
 [[nodiscard]] TerrainGpuCache *acquire_cache(gpu::MetalRuntime *metal) noexcept {
+	std::call_once(g_destroy_hook_once, []() noexcept {
+		gpu::MetalRuntime::register_destroy_hook(&on_metal_runtime_destroyed);
+	});
 	++g_cache_tick;
 	for (TerrainGpuCache &c : g_caches) {
 		if (sentinel_matches(c, metal)) {
@@ -118,7 +139,11 @@ std::atomic<uint64_t> g_next_token{1u};
 		if (c.runtime == metal || c.runtime == nullptr) { slot = &c; break; }
 		if (slot == nullptr || c.last_use < slot->last_use) { slot = &c; }
 	}
-	slot->reset_stale();
+	if (slot->runtime != nullptr && slot->runtime != metal) {
+		slot->release_live_buffers();
+	} else {
+		slot->reset_stale();
+	}
 	const auto s_res = metal->create_shared_buffer(kSentinelBytes);
 	if (!s_res) { return nullptr; }
 	const uint64_t tok = g_next_token.fetch_add(1u, std::memory_order_relaxed);
@@ -503,9 +528,13 @@ Result<uint32_t> MetalTerrainAccelerator::apply_shockwave_batch(
 	    !ensure_buffer(metal, cache->buf_tile_dirty, dirty_bytes)) {
 		return ErrorCode::OutOfMemory;
 	}
+	const bool was_deferred = metal->is_deferred_batch_active();
+	if (was_deferred) {
+		if (const auto flush_res = metal->flush_deferred_batch(); !flush_res) { return flush_res.error(); }
+	}
 	if (!craters.empty()) {
 		const uint64_t crater_bytes = static_cast<uint64_t>(craters.size()) * sizeof(GpuCraterCmd);
-		if (!ensure_buffer(metal, cache->buf_craters, crater_bytes)) { return ErrorCode::OutOfMemory; }
+		if (!ensure_buffer(metal, cache->buf_craters, crater_bytes)) { if (was_deferred) metal->begin_deferred_batch(); return ErrorCode::OutOfMemory; }
 		std::memcpy(metal->buffer_contents(cache->buf_craters), craters.data(), static_cast<size_t>(crater_bytes));
 	}
 
@@ -559,6 +588,7 @@ Result<uint32_t> MetalTerrainAccelerator::apply_shockwave_batch(
 
 	const auto dispatch_res = metal->dispatch_batch_sync(
 		cache->dispatches.data(), static_cast<uint32_t>(cache->dispatches.size()), out_gpu_ms);
+	if (was_deferred) { metal->begin_deferred_batch(); }
 	if (!dispatch_res) { return dispatch_res.error(); }
 
 	const auto *final_heights = static_cast<const float *>(metal->buffer_contents(curr));
@@ -573,7 +603,10 @@ Result<void> MetalTerrainAccelerator::carve_sdf_spheres_gpu(
 {
 	if (out_gpu_ms != nullptr) { *out_gpu_ms = 0.0; }
 	if (dim_x == 0u || dim_y == 0u || dim_z == 0u) { return ErrorCode::InvalidArgument; }
-	const uint64_t voxel_count = static_cast<uint64_t>(dim_x) * dim_y * dim_z;
+	const uint64_t xy = static_cast<uint64_t>(dim_x) * static_cast<uint64_t>(dim_y);
+	constexpr uint64_t kMaxSdfVoxels = std::numeric_limits<uint64_t>::max() / sizeof(float);
+	if (static_cast<uint64_t>(dim_z) > kMaxSdfVoxels / xy) { return ErrorCode::OutOfCapacity; }
+	const uint64_t voxel_count = xy * static_cast<uint64_t>(dim_z);
 	if (dense_sdf_voxels.size() != static_cast<size_t>(voxel_count) ||
 	    !std::isfinite(voxel_size) || voxel_size <= 0.0f || !origin.is_finite()) {
 		return ErrorCode::InvalidArgument;
@@ -621,6 +654,10 @@ Result<void> MetalTerrainAccelerator::carve_sdf_spheres_gpu(
 	    !ensure_buffer(metal, cache->buf_sph, sphere_bytes)) {
 		return ErrorCode::OutOfMemory;
 	}
+	const bool was_deferred = metal->is_deferred_batch_active();
+	if (was_deferred) {
+		if (const auto flush_res = metal->flush_deferred_batch(); !flush_res) { return flush_res.error(); }
+	}
 	std::memcpy(metal->buffer_contents(cache->buf_sdf), dense_sdf_voxels.data(), static_cast<size_t>(voxel_bytes));
 	std::memcpy(metal->buffer_contents(cache->buf_sph), packed_spheres.data(), static_cast<size_t>(sphere_bytes));
 
@@ -632,6 +669,7 @@ Result<void> MetalTerrainAccelerator::carve_sdf_spheres_gpu(
 		bindings, 2u, &params, sizeof(params), 2u,
 	};
 	const auto dispatch_res = metal->dispatch_batch_sync(&desc, 1u, out_gpu_ms);
+	if (was_deferred) { metal->begin_deferred_batch(); }
 	if (dispatch_res) {
 		std::memcpy(dense_sdf_voxels.data(), metal->buffer_contents(cache->buf_sdf), static_cast<size_t>(voxel_bytes));
 	}

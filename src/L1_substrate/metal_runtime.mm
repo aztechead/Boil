@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <unistd.h>
 #include <vector>
@@ -72,6 +73,10 @@ template <typename Vec, typename Handle>
 	auto &s = slots[idx];
 	return (s.alive && s.generation == handle_gen(h.id)) ? &s : static_cast<SlotPtr>(nullptr);
 }
+
+std::mutex g_destroy_hook_mutex;
+MetalRuntime::DestroyHook g_destroy_hooks[4] = {};
+uint32_t g_destroy_hook_count = 0u;
 
 } // namespace
 
@@ -467,7 +472,17 @@ struct MetalRuntime::Impl {
 	}
 };
 
+void MetalRuntime::register_destroy_hook(DestroyHook hook) noexcept {
+	if (hook == nullptr) { return; }
+	std::lock_guard<std::mutex> lock(g_destroy_hook_mutex);
+	for (uint32_t i = 0u; i < g_destroy_hook_count; ++i) { if (g_destroy_hooks[i] == hook) return; }
+	if (g_destroy_hook_count < 4u) { g_destroy_hooks[g_destroy_hook_count++] = hook; }
+}
+
 MetalRuntime::~MetalRuntime() noexcept {
+	DestroyHook hooks[4] = {}; uint32_t n = 0u;
+	{ std::lock_guard<std::mutex> lock(g_destroy_hook_mutex); n = g_destroy_hook_count; for (uint32_t i = 0u; i < n; ++i) hooks[i] = g_destroy_hooks[i]; }
+	for (uint32_t i = 0u; i < n; ++i) { hooks[i](this); }
 	delete m_impl;
 	m_impl = nullptr;
 }

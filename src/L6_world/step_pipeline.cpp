@@ -3,6 +3,7 @@
 
 #include "L6_world/step_pipeline.hpp"
 
+#include "L3_matter/relativity.hpp"
 #include "L5_domains/rigid/relativistic_contact.hpp"
 #include "L6_world/ccd_stage.hpp"
 #include "L6_world/contact_event_lazy.hpp"
@@ -197,7 +198,11 @@ void solve_single_island(
 		if (core.terrains.empty()) {
 			work.solver.write_back_impulses_only(lm_span, work.compiled_contacts, inner_scheduler, cs_cfg.parallel_threshold, solve_tier);
 		} else {
-			work.solver.write_back_impulses_and_impacts(lb_span, lm_span, work.compiled_contacts, 10.0f, work.impacts, island.origin_pos, nullptr);
+			float imp_thr = 10.0f;
+			for (const TerrainEntry &te : core.terrains.dense_span()) {
+				if (te.deformable) imp_thr = std::min(imp_thr, std::max(0.0f, te.params.energy_threshold_j));
+			}
+			work.solver.write_back_impulses_and_impacts(lb_span, lm_span, work.compiled_contacts, imp_thr, work.impacts, island.origin_pos, nullptr, core.bodies.materials());
 		}
 	} else {
 		const double dt_mini = dt_sub / static_cast<double>(local_substeps);
@@ -222,8 +227,12 @@ void solve_single_island(
 			run_solver_iters(par_ok, fuse_ws);
 			const bool is_last = (s + 1u == local_substeps);
 			if (s == 0u) {
+				float imp_thr = 10.0f;
+				for (const TerrainEntry &te : core.terrains.dense_span()) {
+					if (te.deformable) imp_thr = std::min(imp_thr, std::max(0.0f, te.params.energy_threshold_j));
+				}
 				work.solver.write_back_impulses_and_impacts(
-					lb_span, lm_span, work.compiled_contacts, 10.0f, work.impacts, island.origin_pos, &work.solved_contacts);
+					lb_span, lm_span, work.compiled_contacts, imp_thr, work.impacts, island.origin_pos, &work.solved_contacts, core.bodies.materials());
 			}
 			const double c_lim_sub = core.enable_relativity ? (core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq)) : 0.0;
 			for (uint32_t b = 0u; b < real_body_count; ++b) {
@@ -475,18 +484,56 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 							if (db) body_vels[m.slot_b] = mask_linear_dof(rel.new_vel_b, dof_masks[m.slot_b]);
 							const BodyHandle ha = a_ok ? core.bodies.handle_at_slot(m.slot_a) : BodyHandle::invalid();
 							const BodyHandle hb = b_ok ? core.bodies.handle_at_slot(m.slot_b) : BodyHandle::invalid();
-							if (!core.thermal_rad.is_empty()) {
-								record_thermal_contact_pair(core, m.slot_a, m.slot_b, ha, hb, std::max(0.0, rel.energy_before_j - rel.energy_after_j), dt_sub);
+							if (da) (void)core.bodies.activate(ha);
+							if (db) (void)core.bodies.activate(hb);
+							uint32_t best_pt = 0u;
+							for (uint32_t p = 1u; p < m.point_count; ++p) if (m.points[p].penetration > m.points[best_pt].penetration) best_pt = p;
+							const spatial::ContactPoint &cp = m.points[best_pt];
+							const double pen = std::max(0.0, static_cast<double>(cp.penetration) - 0.005);
+							const double wa = da ? static_cast<double>(inv_masses[m.slot_a]) : 0.0;
+							const double wb = db ? static_cast<double>(inv_masses[m.slot_b]) : 0.0;
+							if (pen > 0.0 && (wa + wb) > 0.0) {
+								auto body_pos = core.bodies.positions();
+								const double inv_w = pen / (wa + wb);
+								if (da) body_pos[m.slot_a].advance(mask_linear_dof(n * (-wa * inv_w), dof_masks[m.slot_a]));
+								if (db) body_pos[m.slot_b].advance(mask_linear_dof(n * (wb * inv_w), dof_masks[m.slot_b]));
 							}
-							if (any_auto_ablation) {
-								if (const double vn = math::SimdDVec3::dot(va - vb, n); vn > 5.0) {
-									const spatial::ContactPoint &cp = m.points[0u];
-									matter::ContactEvent aev{};
-									aev.world_point = m.base_origin.translated(math::SimdDVec3::from_vec3f((cp.local_a + cp.local_b) * 0.5f));
-									aev.world_normal = m.normal; aev.body_a = ha; aev.body_b = hb;
-									aev.closing_speed = static_cast<float>(vn); aev.is_new = true;
-									(void)core.scratch_ablation_events.try_push_back(aev);
+							const matter::SpacePos wp = m.base_origin.translated(math::SimdDVec3::from_vec3f((cp.local_a + cp.local_b) * 0.5f));
+							const double vn = std::max(0.0, math::SimdDVec3::dot(va - vb, n));
+							const double e_diss = std::max(0.0, rel.energy_before_j - rel.energy_after_j);
+							if (core.contact_events.size() < kMaxContactEventsPerStep) {
+								matter::ContactEvent ev{};
+								ev.world_point = wp; ev.world_normal = m.normal; ev.body_a = ha; ev.body_b = hb;
+								ev.sub_shape_a = m.sub_a; ev.sub_shape_b = m.sub_b;
+								ev.material_a = a_ok ? body_mats[m.slot_a] : kDefaultMaterialId;
+								ev.material_b = b_ok ? body_mats[m.slot_b] : kDefaultMaterialId;
+								ev.normal_impulse = static_cast<float>(rel.impulse_on_b.length());
+								ev.dissipated_energy_j = static_cast<float>(std::min(e_diss, 1.0e35));
+								ev.penetration_depth = cp.penetration; ev.closing_speed = static_cast<float>(vn); ev.is_new = true;
+								(void)core.contact_events.try_push_back(ev);
+							}
+							if (!core.terrains.empty() && vn > 0.0) {
+								const bool b_imp = (!da && db);
+								const uint32_t imp_s = b_imp ? m.slot_b : m.slot_a, ter_s = b_imp ? m.slot_a : m.slot_b;
+								const double m_imp = (imp_s < bc && inv_masses[imp_s] > 0.0f) ? (1.0 / static_cast<double>(inv_masses[imp_s])) : 0.0;
+								const double ke_rel = (m_imp > 0.0) ? matter::relativity::relativistic_kinetic_energy(
+									matter::relativity::velocity_to_proper_momentum(b_imp ? vb : va, m_imp, core.speed_of_light), m_imp, core.speed_of_light) : 0.0;
+								if (ke_rel > 0.0 && ter_s < bc) {
+									const geom::ShapeRecord *ri = core.shapes.find(core.bodies.shapes()[imp_s]);
+									const float fr = (ri != nullptr && ri->inner_radius > 0.0f) ? ri->inner_radius : 0.25f;
+									(void)core.scratch_ccd_impacts.try_push_back(matter::ImpactEvent{
+										wp, b_imp ? m.normal : -m.normal, static_cast<float>(rel.impulse_on_b.length()),
+										static_cast<float>(std::min(ke_rel, 1.0e35)), fr, imp_s, ter_s, body_mats[ter_s]});
 								}
+							}
+							if (!core.thermal_rad.is_empty()) {
+								record_thermal_contact_pair(core, m.slot_a, m.slot_b, ha, hb, e_diss, dt_sub);
+							}
+							if (any_auto_ablation && vn > 5.0) {
+								matter::ContactEvent aev{};
+								aev.world_point = wp; aev.world_normal = m.normal; aev.body_a = ha; aev.body_b = hb;
+								aev.closing_speed = static_cast<float>(vn); aev.is_new = true;
+								(void)core.scratch_ablation_events.try_push_back(aev);
 							}
 							continue;
 						}

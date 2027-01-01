@@ -112,6 +112,9 @@ public:
 	/// Recomputes global bounds and bumps `revision()` atomically after external/parallel tile refits.
 	size_t finish_dirty_commit(std::span<const TileCoord> dirty_tiles) noexcept;
 
+	/// Refits all dirty tiles, recomputes global bounds, and restores exact checkpoint `revision`.
+	void finish_height_restore(uint64_t restored_revision) noexcept;
+
 	// ---- Queries ----
 
 	/// Bilinear world-Y height, exact bilinear unit surface normal, and validity (false on holes or OOB).

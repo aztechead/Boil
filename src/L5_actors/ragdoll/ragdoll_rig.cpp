@@ -309,10 +309,18 @@ void RagdollRig::drive_to_pose(
 
 		const SpacePos cur_pos = bodies.positions()[slot];
 		const DQuat cur_rot = bodies.rotations()[slot];
-		const SpacePos tgt_pos = target_positions[i];
-		const DQuat tgt_rot = target_rotations[i].normalized_or_identity();
+		SpacePos tgt_pos = target_positions[i];
+		const DQuat raw_tgt_rot = target_rotations[i];
+		if (!tgt_pos.is_finite() || !raw_tgt_rot.is_finite() || raw_tgt_rot.length_sq() <= 1.0e-24) {
+			continue;
+		}
+		tgt_pos.canonicalize();
+		const DQuat tgt_rot = raw_tgt_rot.normalized();
 		const SimdDVec3 dp = tgt_pos - cur_pos;
 		const SimdDVec3 rot_err = quat_error_rotvec(cur_rot, tgt_rot);
+		if (!dp.is_finite() || !rot_err.is_finite()) {
+			continue;
+		}
 
 		if (mode == RagdollDriveMode::HardKinematic) {
 			bodies.linear_velocities()[slot] = dp / dt;

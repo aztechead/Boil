@@ -78,6 +78,16 @@ struct SphericalTerrainEntry {
 	uint64_t revision = 0u;
 };
 
+inline constexpr uint32_t kSphericalTerrainGenBit = 0x8000'0000u;
+
+[[nodiscard]] inline TerrainHandle tag_spherical_terrain(TerrainHandle raw) noexcept {
+	return raw.is_valid() ? TerrainHandle{raw.index, raw.generation | kSphericalTerrainGenBit} : raw;
+}
+[[nodiscard]] inline TerrainHandle untag_spherical_terrain(TerrainHandle tagged) noexcept {
+	if (!tagged.is_valid() || (tagged.generation & kSphericalTerrainGenBit) == 0u) return TerrainHandle::invalid();
+	return TerrainHandle{tagged.index, tagged.generation & ~kSphericalTerrainGenBit};
+}
+
 struct JointMeta {
 	ConstraintHandle handle = ConstraintHandle::invalid();
 	BodyHandle body_a = BodyHandle::invalid();
@@ -428,6 +438,9 @@ bool core_destroy_body(WorldCore &core, BodyHandle handle) noexcept;
 	WorldCore &core, BodyHandle body, const WorldPose &pose, bool activate) noexcept;
 [[nodiscard]] Result<void> core_set_body_velocity(
 	WorldCore &core, BodyHandle body, Vec3d linear, Vec3d angular, bool activate) noexcept;
+Result<void> core_apply_impulse(WorldCore &core, BodyHandle body, Vec3d impulse) noexcept;
+Result<void> core_apply_impulse_at_offset(
+	WorldCore &core, BodyHandle body, Vec3d impulse, Vec3d local_offset) noexcept;
 
 [[nodiscard]] Result<ConstraintHandle> core_create_joint(WorldCore &core, const JointDesc &desc) noexcept;
 bool core_destroy_joint(WorldCore &core, ConstraintHandle joint) noexcept;
@@ -498,6 +511,9 @@ uint32_t core_drain_contact_events(WorldCore &core, std::span<ContactEventReport
 [[nodiscard]] bool core_is_joint_enabled(const WorldCore &core, ConstraintHandle joint) noexcept;
 [[nodiscard]] Result<void> core_set_joint_motor(
 	WorldCore &core, ConstraintHandle joint, JointMotorMode mode, float target, float max_effort) noexcept;
+[[nodiscard]] Result<void> core_set_joint_dof_motor(
+	WorldCore &core, ConstraintHandle joint, uint32_t dof_index, JointMotorMode mode,
+	float target, float max_effort, float kp, float kd) noexcept;
 [[nodiscard]] Result<void> core_set_joint_limits(
 	WorldCore &core, ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept;
 [[nodiscard]] Result<void> core_rebind_joint(
@@ -673,6 +689,8 @@ void integrate_rotation_with_rotor(
 	const WorldCore &core, FemSolidHandle fem, std::span<Vec3f> out_local_pos) noexcept;
 [[nodiscard]] Result<FemSolidStatsReport> core_fem_get_stats(const WorldCore &core, FemSolidHandle fem) noexcept;
 bool core_destroy_fem_solid(WorldCore &core, FemSolidHandle fem) noexcept;
+[[nodiscard]] Result<void> core_set_terrain_crater_threshold(
+	WorldCore &core, TerrainHandle terrain, float energy_threshold_j) noexcept;
 [[nodiscard]] Result<void> core_set_terrain_auto_ablation(
 	WorldCore &core, TerrainHandle terrain, bool enabled, float threshold_j, float efficiency) noexcept;
 [[nodiscard]] uint32_t core_terrain_auto_ejecta_count(const WorldCore &core) noexcept;

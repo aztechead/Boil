@@ -58,6 +58,13 @@ struct FemTet {
 	float rot_q[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w) polar rotation warm start
 };
 
+/// Outward-oriented exterior boundary triangle of a tetrahedral FEM solid.
+struct FemSurfaceTri {
+	uint32_t v0 = 0u;
+	uint32_t v1 = 0u;
+	uint32_t v2 = 0u;
+};
+
 /// Standalone continuum tetrahedral FEM solver using singularity-free Stable Neo-Hookean elasticity
 /// (Smith et al. 2018) with optional Von Mises J2 return-mapping plasticity and Big-World origin anchoring.
 class BOIL_EXPORT FemSolidSim {
@@ -104,20 +111,22 @@ public:
 		float radius,
 		math::SimdVec3 impulse) noexcept;
 
-	/// Performs two-way impulse coupling against a rigid sphere in local space.
+	/// Performs two-way impulse & optional positional separation coupling against a rigid sphere in local space.
 	uint32_t collide_sphere(
 		math::SimdVec3 local_center,
 		float radius,
 		math::SimdVec3 sphere_vel,
 		float restitution,
 		math::SimdVec3 &out_impulse_on_sphere,
-		float sphere_inv_mass = 0.0f) noexcept;
+		float sphere_inv_mass = 0.0f,
+		math::SimdVec3 *out_pos_corr_on_sphere = nullptr) noexcept;
 
 	/// Advances the FEM simulation by `dt` seconds using substepped symplectic integration.
 	[[nodiscard]] Result<void> step(float dt) noexcept;
 
 	[[nodiscard]] uint32_t vertex_count() const noexcept { return static_cast<uint32_t>(m_pos_x.size()); }
 	[[nodiscard]] uint32_t tet_count() const noexcept { return static_cast<uint32_t>(m_tets.size()); }
+	[[nodiscard]] uint32_t surface_tri_count() const noexcept { return static_cast<uint32_t>(m_surface_tris.size()); }
 
 	[[nodiscard]] std::span<const float> pos_x() const noexcept { return m_pos_x.span(); }
 	[[nodiscard]] std::span<const float> pos_y() const noexcept { return m_pos_y.span(); }
@@ -127,6 +136,15 @@ public:
 	[[nodiscard]] std::span<const float> vel_z() const noexcept { return m_vel_z.span(); }
 	[[nodiscard]] std::span<const float> inv_masses() const noexcept { return m_inv_mass.span(); }
 	[[nodiscard]] std::span<const FemTet> tets() const noexcept { return m_tets.span(); }
+	[[nodiscard]] std::span<float> pos_x_mut() noexcept { return m_pos_x.span(); }
+	[[nodiscard]] std::span<float> pos_y_mut() noexcept { return m_pos_y.span(); }
+	[[nodiscard]] std::span<float> pos_z_mut() noexcept { return m_pos_z.span(); }
+	[[nodiscard]] std::span<float> vel_x_mut() noexcept { return m_vel_x.span(); }
+	[[nodiscard]] std::span<float> vel_y_mut() noexcept { return m_vel_y.span(); }
+	[[nodiscard]] std::span<float> vel_z_mut() noexcept { return m_vel_z.span(); }
+	[[nodiscard]] std::span<float> inv_masses_mut() noexcept { return m_inv_mass.span(); }
+	[[nodiscard]] std::span<FemTet> tets_mut() noexcept { return m_tets.span(); }
+	void mark_surface_dirty() noexcept { m_surface_dirty = true; }
 
 	[[nodiscard]] math::SimdVec3 vertex_pos(uint32_t v) const noexcept {
 		return math::SimdVec3(m_pos_x[v], m_pos_y[v], m_pos_z[v]);
@@ -142,6 +160,7 @@ public:
 
 private:
 	void step_substep(float dt_sub) noexcept;
+	void rebuild_surface_tris() noexcept;
 	void compute_lame_params(float &out_mu, float &out_lambda_phys, float &out_lambda_snh) const noexcept;
 	[[nodiscard]] math::SimdVec3 vertex_pos_fast(uint32_t v) const noexcept {
 		return math::SimdVec3(m_pos_x[v], m_pos_y[v], m_pos_z[v]);
@@ -155,6 +174,8 @@ private:
 	core::AlignedBuffer<float, 64> m_inv_mass;
 	core::AlignedBuffer<float, 64> m_force_x, m_force_y, m_force_z;
 	core::AlignedBuffer<FemTet, 16> m_tets;
+	core::AlignedBuffer<FemSurfaceTri, 16> m_surface_tris;
+	bool m_surface_dirty = false;
 
 	FemSolidConfig m_config{};
 	FemMaterialDesc m_material{};

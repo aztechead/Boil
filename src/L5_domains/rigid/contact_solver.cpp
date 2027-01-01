@@ -189,6 +189,9 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	const math::SimdVec3 anchor_b = anchor_b_acc * inv_count;
 	const math::SimdVec3 friction_pt = mid_pt_acc * inv_count;
 	friction_pt.store3(cold.friction_point);
+	const math::SimdVec3 v_rel_f = point_velocity(bb, anchor_b) - point_velocity(ba, anchor_a);
+	cold.initial_vt1 = math::SimdVec3::dot(v_rel_f, t1);
+	cold.initial_vt2 = math::SimdVec3::dot(v_rel_f, t2);
 
 	float max_radius = 0.0f;
 	float sum_radius = 0.0f;

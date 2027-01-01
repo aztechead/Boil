@@ -139,6 +139,9 @@ public:
 	Result<void> set_joint_enabled(ConstraintHandle joint, bool enabled) noexcept;
 	[[nodiscard]] bool is_joint_enabled(ConstraintHandle joint) const noexcept;
 	Result<void> set_joint_motor(ConstraintHandle joint, JointMotorMode mode, float target, float max_effort) noexcept;
+	Result<void> set_joint_dof_motor(
+		ConstraintHandle joint, uint32_t dof_index, JointMotorMode mode,
+		float target, float max_effort, float kp = 200.0f, float kd = 25.0f) noexcept;
 	Result<void> set_joint_limits(ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept;
 	Result<void> rebind_joint(
 		ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
@@ -172,6 +175,7 @@ public:
 		TerrainHandle terrain, const WorldPos &world_pos) const noexcept;
 	[[nodiscard]] Result<CraterReport> apply_spherical_terrain_crater(
 		TerrainHandle terrain, const WorldPos &world_point, float kinetic_energy_j, float footprint_radius) noexcept;
+	Result<void> set_terrain_crater_threshold(TerrainHandle terrain, float energy_threshold_j) noexcept;
 	Result<void> set_terrain_auto_ablation(
 		TerrainHandle terrain, bool enabled, float threshold_j = 1.0e4f, float efficiency = 0.15f) noexcept;
 	[[nodiscard]] uint32_t terrain_auto_ejecta_count() const noexcept;

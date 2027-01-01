@@ -706,7 +706,14 @@ SubShapeId CompoundLayout::encode_child_sub_shape(
 		(void)builder.push(child_index, m_child_id_bits);
 		return builder.finish();
 	}
+	if (m_child_id_bits == 0u || m_child_id_bits >= 64u) {
+		return SubShapeId::empty();
+	}
 	const uint64_t mask = (1ull << m_child_id_bits) - 1ull;
+	const uint64_t top = leaf_sub_shape.bits >> (64u - m_child_id_bits);
+	if (top != 0ull && top != mask) {
+		return SubShapeId::empty();
+	}
 	return SubShapeId{(leaf_sub_shape.bits << m_child_id_bits) | (static_cast<uint64_t>(child_index) & mask)};
 }
 

@@ -61,8 +61,8 @@ struct alignas(16) CompiledContactCold {
 
 	float restitution = 0.0f;
 	float restitution_threshold = 1.0f;
-	float _pad0 = 0.0f;
-	float _pad1 = 0.0f;
+	float initial_vt1 = 0.0f;
+	float initial_vt2 = 0.0f;
 };
 static_assert(sizeof(CompiledContactCold) == 192u);
 
@@ -236,7 +236,8 @@ public:
 		float impact_energy_threshold,
 		std::vector<matter::ImpactEvent> &out_impacts,
 		const matter::SpacePos &island_origin = matter::SpacePos::origin(),
-		core::AlignedBuffer<SolvedContactRecord> *out_contacts = nullptr) const noexcept;
+		core::AlignedBuffer<SolvedContactRecord> *out_contacts = nullptr,
+		std::span<const MaterialId> body_materials = {}) const noexcept;
 
 	/// Read-only view of the cold per-manifold array populated by the most recent compile().
 	[[nodiscard]] std::span<const CompiledContactCold> cold_contacts() const noexcept {

@@ -126,6 +126,7 @@ private:
 	gpu::PipelineHandle m_pso_scan_blocks{};
 	gpu::PipelineHandle m_pso_scan_add{};
 	gpu::PipelineHandle m_pso_scatter{};
+	gpu::PipelineHandle m_pso_sort_buckets{};
 	gpu::PipelineHandle m_pso_count_contacts{};
 	gpu::PipelineHandle m_pso_jacobi{};
 	gpu::PipelineHandle m_pso_unsort{};
@@ -134,10 +135,11 @@ private:
 	std::vector<gpu::BufferBinding> m_binding_scratch;
 
 	// CPU fallback storage (allocated only when runtime == nullptr).
+	struct CpuCellCoord { int32_t x = 0, y = 0, z = 0; };
 	std::vector<BoilVec4f> m_cpu_pos[2];
 	std::vector<BoilVec4f> m_cpu_vel[2];
 	std::vector<uint32_t> m_cpu_cell;
-	std::vector<uint32_t> m_cpu_cell_key;
+	std::vector<CpuCellCoord> m_cpu_cell_coord;
 	std::vector<uint32_t> m_cpu_slot;
 	std::vector<uint32_t> m_cpu_count;
 	std::vector<uint32_t> m_cpu_start;

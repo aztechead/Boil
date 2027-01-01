@@ -479,11 +479,9 @@ void SpaceBroadphase::update_body(
 		if (handle_index == kInvalidIndex) {
 			h_idx = rec.handle_index;
 			h_gen = rec.handle_generation;
+			if (collision_group == 0u) { c_grp = rec.collision_group; }
 		} else if (handle_index == rec.handle_index) {
 			h_gen = rec.handle_generation;
-		}
-		if (collision_group == 0u) {
-			c_grp = rec.collision_group;
 		}
 	}
 	update_body_impl(slot, bounds, is_static, layer, mask, is_kinematic, h_idx, h_gen, c_grp, is_unbounded);

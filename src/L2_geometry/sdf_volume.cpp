@@ -354,7 +354,10 @@ Result<void> SdfVolume::set_brick_state(const BrickCoord &coord, OccupancyState 
 	if (sidx < 0) return ErrorCode::OutOfMemory;
 	const float fill = uniform_distance_for(background_state());
 	const uint32_t pool_idx = allocate_brick_data(fill);
-	if (pool_idx == kInvalidIndex) { if (inserted) erase_slot(sidx); return ErrorCode::OutOfMemory; }
+	if (pool_idx == kInvalidIndex) {
+		if (inserted) { erase_slot(sidx); if (m_active_bounds_dirty) recompute_active_bounds(); }
+		return ErrorCode::OutOfMemory;
+	}
 	HashSlot &slot = m_slots[static_cast<size_t>(sidx)];
 	if (!inserted) release_slot_payload(slot);
 	slot.pool_index = pool_idx;
@@ -615,7 +618,6 @@ RayHit SdfVolume::ray_cast(const Ray3f &ray) const noexcept {
 	if (dir_len <= 1.0e-12f) return hit;
 	const math::SimdVec3 dir = ray.direction / dir_len;
 	const float max_t = ray.max_t * dir_len, inv_dir_len = 1.0f / dir_len;
-	if (m_active_bounds_dirty) const_cast<SdfVolume *>(this)->recompute_active_bounds();
 
 	const math::SimdVec3 inv_dir(
 		(std::abs(dir.x()) > kDirEps) ? (1.0f / dir.x()) : 0.0f,

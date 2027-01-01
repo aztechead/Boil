@@ -329,6 +329,18 @@ BoilStatus boil_joint_set_motor(
 		from_c_handle<boil::ConstraintTag>(joint), mm, target, max_effort));
 }
 
+BoilStatus boil_joint_set_dof_motor(
+	BoilWorld *world, BoilHandle joint, uint32_t dof_index, uint8_t mode,
+	float target, float max_effort, float kp, float kd) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	boil::JointMotorMode mm = boil::JointMotorMode::Off;
+	if (!read_c_enum(&mode, static_cast<uint32_t>(boil::JointMotorMode::Position), mm)) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
+	return to_status(world->world->set_joint_dof_motor(
+		from_c_handle<boil::ConstraintTag>(joint), dof_index, mm, target, max_effort, kp, kd));
+}
+
 BoilStatus boil_joint_set_limits(
 	BoilWorld *world, BoilHandle joint, bool has_limits, float min_limit, float max_limit) {
 	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;

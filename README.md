@@ -66,7 +66,7 @@ python3 tools/check_architecture.py --strict-no-legacy
 ./.build/release/boil_bench --scene=all --metallib=.build/release/boil.metallib
 ./.build/release/boil_cruel_stress --scene=all --metallib=.build/release/boil.metallib
 
-# Launch the interactive Blood 0.0.28 native macOS showcase app (or --headless)
+# Launch the interactive Blood 0.0.30 native macOS showcase app (or --headless)
 ./examples/blood_showcase/run.sh
 ./examples/blood_showcase/run.sh --headless
 

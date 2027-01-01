@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L4_spatial/swept_ccd.hpp"
+#include "L3_matter/relativity.hpp"
 
 #include "L2_geometry/spherical_terrain.hpp"
 #include "L4_spatial/swept_ccd_analytic.hpp"
@@ -654,7 +655,8 @@ CcdHit SweptCcd::sweep_body_pair(
 
 bool SweptCcd::resolve_ccd_time_steal(
 	uint32_t slot, const CcdHit &hit, BodyStore &bodies, double dt, float linear_slop_fraction,
-	float restitution, const SimdDVec3 *swept_vel_override, const SimdDVec3 *other_swept_vel) noexcept {
+	float restitution, const SimdDVec3 *swept_vel_override, const SimdDVec3 *other_swept_vel,
+	bool enable_relativity, double speed_of_light) noexcept {
 	if (!hit.hit || slot >= bodies.size() || dt <= 0.0) return false;
 	const uint8_t mtype = bodies.motion_types()[slot];
 	const uint8_t kDyn = static_cast<uint8_t>(MotionType::Dynamic);
@@ -680,14 +682,26 @@ bool SweptCcd::resolve_ccd_time_steal(
 		safe_toi = std::max(0.0, safe_toi - std::min(std::max(1.5e-3, 1.0e-3 * slop_frac), 0.05 * travel) / travel);
 	} else if (hit.initial_overlap) safe_toi = 0.0;
 	if (safe_toi > 0.0) bodies.positions()[slot].advance(mask_dof(sweep_v * (dt * safe_toi), dof_a, 0u));
-	// LinearCast is translation-only; apply 2-body COM linear impulse to avoid spurious single-corner spin.
 	const double v_n = SimdDVec3::dot(vel_a - vel_b, n);
 	const double inv_eff = (a_dyn ? (static_cast<double>(bodies.inv_masses()[slot]) * mask_dof(n, dof_a, 0u).length_sq()) : 0.0)
 		+ (b_dyn ? (static_cast<double>(bodies.inv_masses()[other]) * mask_dof(n, dof_b, 0u).length_sq()) : 0.0);
 	if (v_n > 0.0 && inv_eff > 1.0e-12) {
 		const double j = (1.0 + std::clamp(static_cast<double>(restitution), 0.0, 1.0)) * v_n / inv_eff;
-		if (a_dyn) (void)bodies.apply_impulse(bodies.handle_at_slot(slot), n * (-j), true);
-		if (b_dyn) (void)bodies.apply_impulse(bodies.handle_at_slot(other), n * j, true);
+		if (enable_relativity && std::isfinite(speed_of_light) && speed_of_light > 0.0) {
+			if (a_dyn && bodies.inv_masses()[slot] > 0.0f) {
+				const double ma = 1.0 / static_cast<double>(bodies.inv_masses()[slot]);
+				bodies.linear_velocities()[slot] = mask_dof(matter::relativity::apply_relativistic_impulse(vel_a, n * (-j), ma, speed_of_light), dof_a, 0u);
+				(void)bodies.activate(bodies.handle_at_slot(slot));
+			}
+			if (b_dyn && bodies.inv_masses()[other] > 0.0f) {
+				const double mb = 1.0 / static_cast<double>(bodies.inv_masses()[other]);
+				bodies.linear_velocities()[other] = mask_dof(matter::relativity::apply_relativistic_impulse(vel_b, n * j, mb, speed_of_light), dof_b, 0u);
+				(void)bodies.activate(bodies.handle_at_slot(other));
+			}
+		} else {
+			if (a_dyn) (void)bodies.apply_impulse(bodies.handle_at_slot(slot), n * (-j), true);
+			if (b_dyn) (void)bodies.apply_impulse(bodies.handle_at_slot(other), n * j, true);
+		}
 	}
 	return true;
 }

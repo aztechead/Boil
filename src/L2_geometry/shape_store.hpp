@@ -54,90 +54,54 @@ public:
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_convex_hull(ConvexHull &&hull) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_hulls.size());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::ConvexHull;
-		rec.payload_index = idx;
 		rec.local_bounds = hull.bounds();
 		const math::SimdVec3 he = rec.local_bounds.half_extents();
 		rec.inner_radius = std::min(he.x(), std::min(he.y(), he.z())) * 0.5f;
-		const ErrorCode err = m_hulls.try_push_back(std::move(hull));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_hulls, m_free_hulls, rec, std::move(hull));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_triangle_mesh(TriangleMesh &&mesh) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_meshes.size());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::TriangleMesh;
-		rec.payload_index = idx;
 		rec.local_bounds = mesh.bounds();
 		rec.inner_radius = 0.0f;
-		const ErrorCode err = m_meshes.try_push_back(std::move(mesh));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_meshes, m_free_meshes, rec, std::move(mesh));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_compound(CompoundLayout &&compound) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_compounds.size());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::Compound;
-		rec.payload_index = idx;
 		rec.local_bounds = compound.bounds();
 		const math::SimdVec3 he = rec.local_bounds.half_extents();
 		rec.inner_radius = std::min(he.x(), std::min(he.y(), he.z())) * 0.25f;
-		const ErrorCode err = m_compounds.try_push_back(std::move(compound));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_compounds, m_free_compounds, rec, std::move(compound));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_heightfield(HeightFieldGrid &&hf) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_heightfields.size());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::HeightField;
-		rec.payload_index = idx;
 		rec.local_bounds = hf.bounds();
 		rec.inner_radius = 0.0f;
-		const ErrorCode err = m_heightfields.try_push_back(std::move(hf));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_heightfields, m_free_heightfields, rec, std::move(hf));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_sdf_volume(SdfVolume &&sdf) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_sdfs.size());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::SdfVolume;
-		rec.payload_index = idx;
 		rec.local_bounds = sdf.active_bounds();
 		rec.inner_radius = 0.0f;
-		const ErrorCode err = m_sdfs.try_push_back(std::move(sdf));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_sdfs, m_free_sdfs, rec, std::move(sdf));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_spherical_terrain(SphericalHeightField &&field) noexcept {
-		const uint32_t idx = static_cast<uint32_t>(m_spherical_terrains.size());
 		const float rmax = std::nextafter(static_cast<float>(std::min(field.max_radius_m(), 1.0e28)), std::numeric_limits<float>::infinity());
 		ShapeRecord rec{};
 		rec.kind = ShapeKind::SphericalTerrain;
-		rec.payload_index = idx;
 		rec.local_bounds = LocalBounds{math::SimdVec3::splat(-rmax), math::SimdVec3::splat(rmax)};
 		rec.inner_radius = 0.0f;
-		const ErrorCode err = m_spherical_terrains.try_push_back(std::move(field));
-		if (err != ErrorCode::Ok) {
-			return err;
-		}
-		return m_records.insert(rec);
+		return insert_payload_shape(m_spherical_terrains, m_free_spherical_terrains, rec, std::move(field));
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_decorator(ShapeKind kind, const DecoratorDesc &desc) noexcept {
@@ -231,37 +195,57 @@ public:
 	[[nodiscard]] uint32_t count() const noexcept { return m_records.size(); }
 
 private:
+	template <typename T>
+	[[nodiscard]] Result<ShapeHandle> insert_payload_shape(
+		core::AlignedBuffer<T, 16> &pool,
+		core::AlignedBuffer<uint32_t, 16> &free_list,
+		ShapeRecord rec,
+		T &&payload) noexcept {
+		uint32_t idx = kInvalidIndex;
+		const bool reused = !free_list.empty();
+		if (reused) {
+			idx = free_list.back();
+			free_list.pop_back();
+			pool[idx] = std::move(payload);
+		} else {
+			idx = static_cast<uint32_t>(pool.size());
+			if (const ErrorCode err = pool.try_push_back(std::move(payload)); err != ErrorCode::Ok) {
+				return err;
+			}
+		}
+		rec.payload_index = idx;
+		Result<ShapeHandle> res = m_records.insert(rec);
+		if (!res.ok()) {
+			if (reused) {
+				pool[idx] = T{};
+				(void)free_list.try_push_back(idx);
+			} else {
+				pool.pop_back();
+			}
+			return res.error();
+		}
+		return res;
+	}
+
 	void release_payload(ShapeKind kind, uint32_t payload_idx) noexcept {
 		switch (kind) {
 		case ShapeKind::ConvexHull:
-			if (payload_idx < m_hulls.size()) {
-				m_hulls[payload_idx] = ConvexHull{};
-			}
+			if (payload_idx < m_hulls.size()) { m_hulls[payload_idx] = ConvexHull{}; (void)m_free_hulls.try_push_back(payload_idx); }
 			break;
 		case ShapeKind::TriangleMesh:
-			if (payload_idx < m_meshes.size()) {
-				m_meshes[payload_idx] = TriangleMesh{};
-			}
+			if (payload_idx < m_meshes.size()) { m_meshes[payload_idx] = TriangleMesh{}; (void)m_free_meshes.try_push_back(payload_idx); }
 			break;
 		case ShapeKind::Compound:
-			if (payload_idx < m_compounds.size()) {
-				m_compounds[payload_idx] = CompoundLayout{};
-			}
+			if (payload_idx < m_compounds.size()) { m_compounds[payload_idx] = CompoundLayout{}; (void)m_free_compounds.try_push_back(payload_idx); }
 			break;
 		case ShapeKind::HeightField:
-			if (payload_idx < m_heightfields.size()) {
-				m_heightfields[payload_idx].release();
-			}
+			if (payload_idx < m_heightfields.size()) { m_heightfields[payload_idx].release(); (void)m_free_heightfields.try_push_back(payload_idx); }
 			break;
 		case ShapeKind::SdfVolume:
-			if (payload_idx < m_sdfs.size()) {
-				m_sdfs[payload_idx].release();
-			}
+			if (payload_idx < m_sdfs.size()) { m_sdfs[payload_idx].release(); (void)m_free_sdfs.try_push_back(payload_idx); }
 			break;
 		case ShapeKind::SphericalTerrain:
-			if (payload_idx < m_spherical_terrains.size()) {
-				m_spherical_terrains[payload_idx].release();
-			}
+			if (payload_idx < m_spherical_terrains.size()) { m_spherical_terrains[payload_idx].release(); (void)m_free_spherical_terrains.try_push_back(payload_idx); }
 			break;
 		default:
 			break;
@@ -301,6 +285,20 @@ private:
 		} else if (rec->kind == ShapeKind::SphericalTerrain && rec->payload_index < m_spherical_terrains.size()) {
 			const float rmax = std::nextafter(static_cast<float>(std::min(m_spherical_terrains[rec->payload_index].max_radius_m(), 1.0e28)), std::numeric_limits<float>::infinity());
 			rec->local_bounds = LocalBounds{math::SimdVec3::splat(-rmax), math::SimdVec3::splat(rmax)};
+		} else if (rec->kind == ShapeKind::Compound && rec->payload_index < m_compounds.size()) {
+			CompoundLayout &comp = m_compounds[rec->payload_index];
+			const uint32_t n = comp.child_count();
+			for (uint32_t i = 0u; i < n; ++i) {
+				const CompoundChild ch = comp.children()[i];
+				refresh_bounds_impl(ch.shape, depth + 1u);
+				if (const ShapeRecord *crec = m_records.find(ch.shape); crec != nullptr) {
+					(void)comp.update_child_transform(i, ch.pos, ch.rot, ch.scale, crec->local_bounds);
+				}
+			}
+			(void)comp.refit();
+			rec->local_bounds = comp.bounds();
+			const math::SimdVec3 he = rec->local_bounds.half_extents();
+			rec->inner_radius = std::min(he.x(), std::min(he.y(), he.z())) * 0.25f;
 		} else if (rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom) {
 			refresh_bounds_impl(rec->decorator.child, depth + 1u);
 			const ShapeRecord *child = m_records.find(rec->decorator.child);
@@ -323,6 +321,12 @@ private:
 	core::AlignedBuffer<HeightFieldGrid, 16> m_heightfields;
 	core::AlignedBuffer<SdfVolume, 16> m_sdfs;
 	core::AlignedBuffer<SphericalHeightField, 16> m_spherical_terrains;
+	core::AlignedBuffer<uint32_t, 16> m_free_hulls;
+	core::AlignedBuffer<uint32_t, 16> m_free_meshes;
+	core::AlignedBuffer<uint32_t, 16> m_free_compounds;
+	core::AlignedBuffer<uint32_t, 16> m_free_heightfields;
+	core::AlignedBuffer<uint32_t, 16> m_free_sdfs;
+	core::AlignedBuffer<uint32_t, 16> m_free_spherical_terrains;
 };
 
 } // namespace boil::geom
