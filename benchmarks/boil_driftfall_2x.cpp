@@ -899,7 +899,8 @@ PillarReport run_pillar5(const char *metallib) {
 	tracked.reserve(352u); divers.reserve(16u);
 	for (uint32_t c = 0u; c < 16u; ++c) {
 		const double cx = -95.0 + static_cast<double>(c % 4u) * 24.0;
-		const double cz = -60.0 + static_cast<double>(c / 4u) * 40.0;
+		// Keep craft rows outside central diver aim lane z in (-68, 68) on headland flanks.
+		const double cz = (c < 8u) ? (-104.0 + static_cast<double>(c / 4u) * 24.0) : (80.0 + static_cast<double>((c - 8u) / 4u) * 24.0);
 		const float cy = w->sample_terrain_height(coast, cx, cz).value() + 4.0f;
 		const BodyHandle core_b = w->create_body(BodyDesc{
 			.position = WorldPos::from_meters(cx, cy, cz), .shape = core_sh, .frame = frame,
