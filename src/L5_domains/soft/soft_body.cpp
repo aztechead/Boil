@@ -91,6 +91,7 @@ SoftBodySim &SoftBodySim::operator=(SoftBodySim &&other) noexcept {
 void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 	m_pos_x = std::move(o.m_pos_x); m_pos_y = std::move(o.m_pos_y); m_pos_z = std::move(o.m_pos_z);
 	m_prev_x = std::move(o.m_prev_x); m_prev_y = std::move(o.m_prev_y); m_prev_z = std::move(o.m_prev_z);
+	m_step_start_x = std::move(o.m_step_start_x); m_step_start_y = std::move(o.m_step_start_y); m_step_start_z = std::move(o.m_step_start_z);
 	m_vel_x = std::move(o.m_vel_x); m_vel_y = std::move(o.m_vel_y); m_vel_z = std::move(o.m_vel_z);
 	m_inv_mass = std::move(o.m_inv_mass);
 	m_force_x = std::move(o.m_force_x); m_force_y = std::move(o.m_force_y); m_force_z = std::move(o.m_force_z);
@@ -111,7 +112,7 @@ void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 
 void SoftBodySim::clear() noexcept {
 	m_pos_x.clear(); m_pos_y.clear(); m_pos_z.clear();
-	m_prev_x.clear(); m_prev_y.clear(); m_prev_z.clear();
+	m_prev_x.clear(); m_prev_y.clear(); m_prev_z.clear(); m_step_start_x.clear(); m_step_start_y.clear(); m_step_start_z.clear();
 	m_vel_x.clear(); m_vel_y.clear(); m_vel_z.clear();
 	m_inv_mass.clear(); m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
 	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
@@ -144,7 +145,7 @@ void SoftBodySim::recenter_origin_if_far(float threshold) noexcept {
 	if (m_config.has_floor) m_config.floor_y -= oy;
 	if (m_config.has_water_surface) m_config.water_surface_y_local -= oy;
 	if (!m_spheres.empty()) { const math::SimdVec3 shift(ox, oy, oz); for (SphereCollider &s : m_spheres.span()) s.center -= shift; m_gpu.dirty_spheres = true; }
-	for (uint32_t i = 0u; i < nv; ++i) { m_pos_x[i] -= ox; m_pos_y[i] -= oy; m_pos_z[i] -= oz; m_prev_x[i] -= ox; m_prev_y[i] -= oy; m_prev_z[i] -= oz; }
+	for (uint32_t i = 0u; i < nv; ++i) { m_pos_x[i] -= ox; m_pos_y[i] -= oy; m_pos_z[i] -= oz; m_prev_x[i] -= ox; m_prev_y[i] -= oy; m_prev_z[i] -= oz; m_step_start_x[i] -= ox; m_step_start_y[i] -= oy; m_step_start_z[i] -= oz; }
 	m_gpu.dirty_verts = true;
 }
 
@@ -153,6 +154,7 @@ Result<void> SoftBodySim::reserve_vertices(std::size_t n) noexcept {
 		m_pos_x.try_reserve(n) == ErrorCode::Ok && m_pos_y.try_reserve(n) == ErrorCode::Ok &&
 		m_pos_z.try_reserve(n) == ErrorCode::Ok && m_prev_x.try_reserve(n) == ErrorCode::Ok &&
 		m_prev_y.try_reserve(n) == ErrorCode::Ok && m_prev_z.try_reserve(n) == ErrorCode::Ok &&
+		m_step_start_x.try_reserve(n) == ErrorCode::Ok && m_step_start_y.try_reserve(n) == ErrorCode::Ok && m_step_start_z.try_reserve(n) == ErrorCode::Ok &&
 		m_vel_x.try_reserve(n) == ErrorCode::Ok && m_vel_y.try_reserve(n) == ErrorCode::Ok &&
 		m_vel_z.try_reserve(n) == ErrorCode::Ok && m_inv_mass.try_reserve(n) == ErrorCode::Ok;
 	return ok ? Result<void>::success() : ErrorCode::OutOfMemory;
@@ -167,6 +169,7 @@ Result<uint32_t> SoftBodySim::add_vertex(math::SimdVec3 p, float mass, math::Sim
 		m_pos_x.try_push_back(p.x()) == ErrorCode::Ok && m_pos_y.try_push_back(p.y()) == ErrorCode::Ok &&
 		m_pos_z.try_push_back(p.z()) == ErrorCode::Ok && m_prev_x.try_push_back(p.x()) == ErrorCode::Ok &&
 		m_prev_y.try_push_back(p.y()) == ErrorCode::Ok && m_prev_z.try_push_back(p.z()) == ErrorCode::Ok &&
+		m_step_start_x.try_push_back(p.x()) == ErrorCode::Ok && m_step_start_y.try_push_back(p.y()) == ErrorCode::Ok && m_step_start_z.try_push_back(p.z()) == ErrorCode::Ok &&
 		m_vel_x.try_push_back(v.x()) == ErrorCode::Ok && m_vel_y.try_push_back(v.y()) == ErrorCode::Ok &&
 		m_vel_z.try_push_back(v.z()) == ErrorCode::Ok && m_inv_mass.try_push_back(w) == ErrorCode::Ok;
 	if (!ok) return ErrorCode::OutOfMemory;
@@ -324,7 +327,7 @@ bool SoftBodySim::apply_impulse(uint32_t v, math::SimdVec3 impulse) noexcept {
 
 void SoftBodySim::set_vertex_position(uint32_t v, math::SimdVec3 p) noexcept {
 	if (v >= vertex_count() || !p.is_finite()) return;
-	sync_from_gpu(); m_pos_x[v] = m_prev_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = p.z(); m_gpu.dirty_verts = true;
+	sync_from_gpu(); m_pos_x[v] = m_prev_x[v] = m_step_start_x[v] = p.x(); m_pos_y[v] = m_prev_y[v] = m_step_start_y[v] = p.y(); m_pos_z[v] = m_prev_z[v] = m_step_start_z[v] = p.z(); m_gpu.dirty_verts = true;
 }
 void SoftBodySim::set_vertex_velocity(uint32_t v, math::SimdVec3 vel) noexcept {
 	if (v >= vertex_count() || !vel.is_finite()) return;
@@ -572,6 +575,8 @@ Result<void> SoftBodySim::step_cpu_impl(
 	std::span<const uint32_t> pin_share_counts,
 	std::span<PinBodyImpulse> out_impulses, uint32_t *out_impulse_count) noexcept {
 	const uint32_t nv = vertex_count(), substeps = std::max(1u, m_config.substeps), iters = std::max(1u, m_config.iterations);
+	if (m_step_start_x.size() != nv && (m_step_start_x.try_resize(nv) != ErrorCode::Ok || m_step_start_y.try_resize(nv) != ErrorCode::Ok || m_step_start_z.try_resize(nv) != ErrorCode::Ok)) return ErrorCode::OutOfMemory;
+	if (nv > 0u) { const std::size_t nb = static_cast<std::size_t>(nv) * sizeof(float); std::memcpy(m_step_start_x.data(), m_pos_x.data(), nb); std::memcpy(m_step_start_y.data(), m_pos_y.data(), nb); std::memcpy(m_step_start_z.data(), m_pos_z.data(), nb); }
 	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub, inv_dt_sq = inv_dt * inv_dt;
 	const float damping = std::exp(-std::max(0.0f, m_config.linear_damping) * dt_sub);
 	const bool has_faces = !m_tris.empty() && (m_config.pressure_pa != 0.0f || m_config.air_density > 0.0f || m_config.adiabatic_gas);

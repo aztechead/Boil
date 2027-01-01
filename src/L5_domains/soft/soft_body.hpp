@@ -153,6 +153,7 @@ public:
 	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
 	void enforce_floor_cpu() noexcept;
 	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
+	[[nodiscard]] std::span<const EdgeConstraint> edges() const noexcept { return m_edges_raw.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
 	[[nodiscard]] Result<void> build_bend_colors() noexcept;
@@ -229,6 +230,12 @@ public:
 	[[nodiscard]] std::span<const float> pos_x() const noexcept { sync_from_gpu(); return m_pos_x.span(); }
 	[[nodiscard]] std::span<const float> pos_y() const noexcept { sync_from_gpu(); return m_pos_y.span(); }
 	[[nodiscard]] std::span<const float> pos_z() const noexcept { sync_from_gpu(); return m_pos_z.span(); }
+	[[nodiscard]] std::span<const float> prev_x() const noexcept { sync_from_gpu(); return m_prev_x.span(); }
+	[[nodiscard]] std::span<const float> prev_y() const noexcept { sync_from_gpu(); return m_prev_y.span(); }
+	[[nodiscard]] std::span<const float> prev_z() const noexcept { sync_from_gpu(); return m_prev_z.span(); }
+	[[nodiscard]] std::span<const float> step_start_x() const noexcept { sync_from_gpu(); return m_step_start_x.span(); }
+	[[nodiscard]] std::span<const float> step_start_y() const noexcept { sync_from_gpu(); return m_step_start_y.span(); }
+	[[nodiscard]] std::span<const float> step_start_z() const noexcept { sync_from_gpu(); return m_step_start_z.span(); }
 	[[nodiscard]] std::span<const float> vel_x() const noexcept { sync_from_gpu(); return m_vel_x.span(); }
 	[[nodiscard]] std::span<const float> vel_y() const noexcept { sync_from_gpu(); return m_vel_y.span(); }
 	[[nodiscard]] std::span<const float> vel_z() const noexcept { sync_from_gpu(); return m_vel_z.span(); }
@@ -277,7 +284,8 @@ private:
 	[[nodiscard]] ErrorCode accumulate_face_forces_cpu(float dt_sub) noexcept;
 
 	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
-	core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
+	mutable core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
+	mutable core::AlignedBuffer<float, 64> m_step_start_x, m_step_start_y, m_step_start_z;
 	mutable core::AlignedBuffer<float, 64> m_vel_x, m_vel_y, m_vel_z;
 	core::AlignedBuffer<float, 64> m_inv_mass;
 	core::AlignedBuffer<float, 64> m_force_x, m_force_y, m_force_z;

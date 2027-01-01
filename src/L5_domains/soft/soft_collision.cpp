@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L5_domains/soft/soft_collision.hpp"
+#include "L5_domains/soft/soft_triangle_mesh.hpp"
 
 #include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/math_simd.hpp"
@@ -655,7 +656,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		if (slot >= bodies.size()) continue;
 		if (slot < sensor_col.size() && sensor_col[slot] != 0u) continue;
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
-		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty || rec->kind == geom::ShapeKind::TriangleMesh) continue;
+		if (rec == nullptr || rec->kind == geom::ShapeKind::Empty) continue;
 		if (rec->kind != geom::ShapeKind::Plane && rec->kind != geom::ShapeKind::SdfVolume && !rec->local_bounds.is_valid()) continue;
 		valid_ptr[valid_count++] = slot;
 	}
@@ -679,6 +680,17 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		const geom::ShapeRecord *rec = shapes.find(sh_col[slot]);
 		const BodyHandle bh = bodies.handle_at_slot(slot);
 		if (soft.is_ignored_body(bh)) continue;
+		if (shape_contains_triangle_mesh(shapes, sh_col[slot])) {
+			SoftTriangleMeshConfig tm_cfg{};
+			tm_cfg.contact_thickness = thickness;
+			tm_cfg.stiffness = stiffness;
+			tm_cfg.friction = friction;
+			const SoftTriangleMeshStats tm_stats = resolve_soft_vs_triangle_mesh_shape(
+				soft, bodies, shapes, slot, sh_col[slot], MeshChildAffine::identity(), tm_cfg, dt);
+			stats.contact_pairs += tm_stats.contact_pairs;
+			stats.max_penetration = std::max(stats.max_penetration, tm_stats.max_penetration);
+			if (rec->kind == geom::ShapeKind::TriangleMesh) continue;
+		}
 		if (rec->kind == geom::ShapeKind::SphericalTerrain) {
 			const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
 			if (st != nullptr) {

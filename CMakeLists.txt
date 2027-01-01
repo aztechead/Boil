@@ -144,6 +144,8 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/soft/soft_body_ext.cpp
 	src/L5_domains/soft/soft_body_gpu.cpp
 	src/L5_domains/soft/soft_collision.cpp
+	src/L5_domains/soft/soft_triangle_mesh.cpp
+	src/L5_domains/soft/soft_triangle_mesh_ccd.cpp
 	src/L5_domains/soft/fem_solid.cpp
 	src/L5_domains/soft/hair_sim.cpp
 	src/L5_domains/terrain/crater_batch.cpp
@@ -300,6 +302,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_unified_audit_waves.cpp
 		tests/test_tail_latency_burst.cpp
 		tests/test_checkpoint_sdf_water.cpp
+		tests/test_soft_triangle_mesh.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
