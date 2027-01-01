@@ -1,0 +1,1192 @@
+namespace blood_showcase
+
+// Isolated 2x Driftfall High-Triangle Mega-Craft & Mega-Terrain Blood Test Suite
+//
+// Proves Boil can simulate, query, checkpoint, split, and verify strict first-principles
+// invariants directly inside `blood test` at 2x Driftfall's maximum verified geometry & craft scale:
+// - Test A: 2,556,800-tri Moraine+Flint canyon/crater TriangleMesh (1,601 x 800 = 1,280,800 verts)
+//   + 352,800-tri static wreck TriangleMesh obstacles (2 distinct 176,400-tri meshes; 2,909,600 tris total)
+//   + 225,000 kg Mega-Craft with 370-child Compound (186 ConvexHulls + 92 Boxes + 56 Cylinders + 36 Spheres)
+//   + 32 articulated attachments (8 leg joints + 8 wing/door/fin hinges + 10 breakable fixed pods + 6 cloth chutes)
+//   + dynamic compound child toggle, LinearCast CCD, checkpoint deterministic replay, conserving stage split.
+// - Test B: 2,505,252-tri Mega-Wayfarer spacecraft hull TriangleMesh (doubling craft.wayfarer.json's 1,238,202 tris)
+//   as a moving Kinematic hull hit by high-speed LinearCast sphere/convex-hull/compound impactors,
+//   an articulated docking rig, and multi-axis ray/capsule/closest-point queries.
+
+pub const DFMEGA_DT: f64 = 1.0 / 120.0
+pub const DFMEGA_TWO_PI: f32 = 6.2831853
+pub const DFMEGA_PI: f32 = 3.14159265
+
+// Test A terrain grid: 1,601 x 800 vertices = 1,280,800 verts, 1,600 x 799 x 2 = 2,556,800 tris
+pub const DFMEGA_TERR_NX: u32 = 1601u32
+pub const DFMEGA_TERR_NZ: u32 = 800u32
+pub const DFMEGA_TERR_DX: f32 = 0.5
+pub const DFMEGA_TERR_DZ: f32 = 0.5
+pub const DFMEGA_TERR_X0: f32 = -400.0
+pub const DFMEGA_TERR_Z0: f32 = -200.0
+pub const DFMEGA_TERR_MIN_TRIS: u32 = 2555204u32
+
+// Test A static wreck meshes: 2 x (210 x 420 x 2 = 176,400 tris) = 352,800 tris
+pub const DFMEGA_WRECK_RINGS: u32 = 210u32
+pub const DFMEGA_WRECK_SEGS: u32 = 420u32
+pub const DFMEGA_WRECK_MIN_TRIS: u32 = 350000u32
+
+// Test A mega-craft target counts (2x Driftfall max 185 colliders, 16 articulated, 3 chutes)
+pub const DFMEGA_CRAFT_MASS_KG: f32 = 225000.0
+pub const DFMEGA_CHILD_HULLS: u32 = 186u32
+pub const DFMEGA_CHILD_BOXES: u32 = 92u32
+pub const DFMEGA_CHILD_CYLS: u32 = 56u32
+pub const DFMEGA_CHILD_SPHERES: u32 = 36u32
+pub const DFMEGA_CHILD_TOTAL: u32 = 370u32
+pub const DFMEGA_CHUTE_COUNT: u32 = 6u32
+pub const DFMEGA_CHUTE_N: u32 = 5u32
+
+// Test B Mega-Wayfarer hull grid: 2,000 x 626 closed fuselage + 2 caps = 2,505,252 tris
+pub const DFMEGA_HULL_RINGS: u32 = 2000u32
+pub const DFMEGA_HULL_SEGS: u32 = 626u32
+pub const DFMEGA_HULL_MIN_TRIS: u32 = 2500000u32
+pub const DFMEGA_HULL_HALF_LEN: f32 = 30.0
+
+fn dfmega_abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn dfmega_clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn dfmega_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = dfmega_clamp01((x - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn dfmega_tri_ridge(u: f32) -> f32 {
+    let fl = u.to_i32().to_f32()
+    let frac = if u < fl { u - (fl - 1.0) } else { u - fl }
+    let tri = 1.0 - 2.0 * dfmega_abs_f32(frac - 0.5)
+    tri * tri * (3.0 - 2.0 * tri)
+}
+
+fn dfmega_crater(x: f32, z: f32, cx: f32, cz: f32, r_inv_sq: f32, bowl_depth: f32, rim_height: f32) -> f32 {
+    let dx = x - cx
+    let dz = z - cz
+    let q = (dx * dx + dz * dz) * r_inv_sq
+    if q >= 1.96 { return 0.0 }
+    if q <= 1.0 {
+        let inner = 1.0 - q
+        let bowl = -bowl_depth * inner * inner
+        let rim = rim_height * q * q * q
+        return bowl + rim
+    }
+    let t = (1.96 - q) / 0.96
+    rim_height * t * t * (3.0 - 2.0 * t)
+}
+
+// Fast analytical Moraine canyon/ridges/cliffs + Flint impact basin/nested craters (zero trig calls).
+fn dfmega_terrain_height(x: f32, z: f32) -> f32 {
+    let xu = x * 0.008
+    let cz = 18.0 * xu / (1.0 + xu * xu * 0.45)
+    let dzc = dfmega_abs_f32(z - cz)
+
+    let cliff = dfmega_smoothstep(26.0, 68.0, dzc)
+    let high_mesa = dfmega_smoothstep(68.0, 145.0, dzc)
+    let base_y = cliff * 38.0 + high_mesa * 24.0
+
+    let r_a = dfmega_tri_ridge(x * 0.011 + 12.0 + z * 0.004)
+    let r_b = dfmega_tri_ridge(z * 0.013 + 9.0 - x * 0.005)
+    let r_c = dfmega_tri_ridge(x * 0.027 + z * 0.023 + 31.0)
+    let ridge_amp = 1.8 + cliff * 18.0
+    let ridges = (r_a * 0.55 + r_b * 0.30 + r_c * 0.15 - 0.5) * ridge_amp
+
+    let c0 = dfmega_crater(x, z, 0.0, 0.0, 1.0 / (52.0 * 52.0), 6.2, 4.4)
+    let c1 = dfmega_crater(x, z, 18.0, 12.0, 1.0 / (14.0 * 14.0), 2.8, 1.2)
+    let c2 = dfmega_crater(x, z, -22.0, -14.0, 1.0 / (18.0 * 18.0), 3.4, 1.6)
+    let c3 = dfmega_crater(x, z, 6.0, -24.0, 1.0 / (10.0 * 10.0), 2.0, 0.9)
+
+    base_y + ridges + c0 + c1 + c2 + c3
+}
+
+fn dfmega_vec3d_finite(v: BoilVec3d) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+fn dfmega_build_terrain_mesh(w: World, mat_id: u32) -> (BoilHandle, u32, u32) needs { BoilC } {
+    let nx = DFMEGA_TERR_NX
+    let nz = DFMEGA_TERR_NZ
+    let vert_count_u64 = nx.to_u64() * nz.to_u64()
+    let quad_x = nx - 1u32
+    let quad_z = nz - 1u32
+    let tri_count_u64 = quad_x.to_u64() * quad_z.to_u64() * 2u64
+    let idx_count_u64 = tri_count_u64 * 3u64
+    assert vert_count_u64 == 1280800u64
+    assert tri_count_u64 == 2556800u64
+    assert idx_count_u64 == 7670400u64
+
+    let verts: Vec<BoilVec3f> = Vec.new()
+    let iz: u32 = 0u32
+    while iz < nz {
+        let wz = DFMEGA_TERR_Z0 + iz.to_f32() * DFMEGA_TERR_DZ
+        let ix: u32 = 0u32
+        while ix < nx {
+            let wx = DFMEGA_TERR_X0 + ix.to_f32() * DFMEGA_TERR_DX
+            let wy = dfmega_terrain_height(wx, wz)
+            verts.push(vec3f(wx, wy, wz))
+            ix = ix + 1u32
+        }
+        iz = iz + 1u32
+    }
+    assert verts.len() == vert_count_u64
+
+    // Upward (+Y) CCW winding: (i00, i01, i10) and (i10, i01, i11).
+    let indices: Vec<u32> = Vec.new()
+    iz = 0u32
+    while iz < quad_z {
+        let row0 = iz * nx
+        let row1 = row0 + nx
+        let ix: u32 = 0u32
+        while ix < quad_x {
+            let i00 = row0 + ix
+            let i10 = i00 + 1u32
+            let i01 = row1 + ix
+            let i11 = i01 + 1u32
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+            ix = ix + 1u32
+        }
+        iz = iz + 1u32
+    }
+    assert indices.len() == idx_count_u64
+
+    let sh = BoilHandle.invalid()
+    let st = BoilC.shape_create_mesh(
+        w.handle,
+        verts.view_of(),
+        std.ffi.CSize.from_u64(verts.len()),
+        indices.view_of(),
+        std.ffi.CSize.from_u64(indices.len()),
+        mat_id,
+        mut sh,
+    )
+    assert st == .Ok && BoilHandle.is_valid(sh)
+    (sh, verts.len().to_u32(), (indices.len() / 3u64).to_u32())
+}
+
+// Closed watertight deformed ring-bulkhead wreck mesh with periodic wrapping & outward winding.
+// Precomputes trig tables so 176,400-tri generation runs only (rings + segs) trig calls.
+fn dfmega_build_wreck_mesh(
+    w: World,
+    major_r: f32,
+    tube_r: f32,
+    dent_amp: f32,
+    rib_freq: f32,
+    phase: f32,
+    mat_id: u32,
+) -> (BoilHandle, u32, u32) needs { BoilC } {
+    let rings = DFMEGA_WRECK_RINGS
+    let segs = DFMEGA_WRECK_SEGS
+
+    let cos_u: Vec<f32> = Vec.new()
+    let sin_u: Vec<f32> = Vec.new()
+    let iu: u32 = 0u32
+    while iu < rings {
+        let u = (iu.to_f32() / rings.to_f32()) * DFMEGA_TWO_PI
+        cos_u.push(std.f32.cos(u))
+        sin_u.push(std.f32.sin(u))
+        iu = iu + 1u32
+    }
+
+    let cos_v: Vec<f32> = Vec.new()
+    let sin_v: Vec<f32> = Vec.new()
+    let rib_v: Vec<f32> = Vec.new()
+    let iv: u32 = 0u32
+    while iv < segs {
+        let v = (iv.to_f32() / segs.to_f32()) * DFMEGA_TWO_PI
+        cos_v.push(std.f32.cos(v))
+        sin_v.push(std.f32.sin(v))
+        rib_v.push(std.f32.sin(v * rib_freq + phase))
+        iv = iv + 1u32
+    }
+
+    let verts: Vec<BoilVec3f> = Vec.new()
+    iu = 0u32
+    while iu < rings {
+        let cu = cos_u[iu.to_u64()]
+        let su = sin_u[iu.to_u64()]
+        let u_mod = cu * cu - 0.5
+        iv = 0u32
+        while iv < segs {
+            let cv = cos_v[iv.to_u64()]
+            let sv = sin_v[iv.to_u64()]
+            let dent = 1.0 + dent_amp * rib_v[iv.to_u64()] * (0.65 + 0.35 * u_mod)
+            let rr = tube_r * dent
+            let ring_rad = major_r + rr * cu
+            verts.push(vec3f(ring_rad * cv, rr * su, ring_rad * sv))
+            iv = iv + 1u32
+        }
+        iu = iu + 1u32
+    }
+
+    let indices: Vec<u32> = Vec.new()
+    iu = 0u32
+    while iu < rings {
+        let iu_next = if iu + 1u32 == rings { 0u32 } else { iu + 1u32 }
+        let row0 = iu * segs
+        let row1 = iu_next * segs
+        iv = 0u32
+        while iv < segs {
+            let iv_next = if iv + 1u32 == segs { 0u32 } else { iv + 1u32 }
+            let i00 = row0 + iv
+            let i10 = row1 + iv
+            let i01 = row0 + iv_next
+            let i11 = row1 + iv_next
+            // Outward normal: dP/du x dP/dv = (+R_outward).
+            indices.push(i00)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i11)
+            indices.push(i01)
+            iv = iv + 1u32
+        }
+        iu = iu + 1u32
+    }
+
+    let tri_count = (indices.len() / 3u64).to_u32()
+    assert tri_count == rings * segs * 2u32
+
+    let sh = BoilHandle.invalid()
+    let st = BoilC.shape_create_mesh(
+        w.handle,
+        verts.view_of(),
+        std.ffi.CSize.from_u64(verts.len()),
+        indices.view_of(),
+        std.ffi.CSize.from_u64(indices.len()),
+        mat_id,
+        mut sh,
+    )
+    assert st == .Ok && BoilHandle.is_valid(sh)
+    (sh, verts.len().to_u32(), tri_count)
+}
+
+fn dfmega_make_hull_template(w: World, sx: f32, sy: f32, sz: f32, chamfer: f32) -> BoilHandle needs { BoilC } {
+    let pts: Vec<BoilVec3f> = Vec.new()
+    let cx = sx * chamfer
+    let cz = sz * chamfer
+    // 12-vertex chamfered octagonal prism convex hull.
+    pts.push(vec3f(-sx, -sy, -cz))
+    pts.push(vec3f(-sx, -sy, cz))
+    pts.push(vec3f(sx, -sy, -cz))
+    pts.push(vec3f(sx, -sy, cz))
+    pts.push(vec3f(-cx, -sy, -sz))
+    pts.push(vec3f(cx, -sy, -sz))
+    pts.push(vec3f(-cx, -sy, sz))
+    pts.push(vec3f(cx, -sy, sz))
+    pts.push(vec3f(-sx * 0.85, sy, -cz * 0.85))
+    pts.push(vec3f(-sx * 0.85, sy, cz * 0.85))
+    pts.push(vec3f(sx * 0.85, sy, -cz * 0.85))
+    pts.push(vec3f(sx * 0.85, sy, cz * 0.85))
+
+    let sh = BoilHandle.invalid()
+    let st = BoilC.shape_create_convex_hull(
+        w.handle,
+        pts.view_of(),
+        std.ffi.CSize.from_u64(pts.len()),
+        0.02,
+        mut sh,
+    )
+    assert st == .Ok && BoilHandle.is_valid(sh)
+    sh
+}
+
+// Builds the 370-child Mega-Wayfarer/Pathfinder-II compound shape:
+// 186 ConvexHulls + 92 Boxes + 56 Cylinders + 36 Spheres = 370 children.
+fn dfmega_build_370_child_craft_shape(w: World) -> (BoilHandle, u32, u32, u32, u32) needs { BoilC } {
+    let h_templates: Vec<BoilHandle> = Vec.new()
+    h_templates.push(dfmega_make_hull_template(w, 0.55, 0.35, 0.50, 0.62))
+    h_templates.push(dfmega_make_hull_template(w, 0.65, 0.28, 0.42, 0.55))
+    h_templates.push(dfmega_make_hull_template(w, 0.45, 0.42, 0.45, 0.70))
+    h_templates.push(dfmega_make_hull_template(w, 0.72, 0.25, 0.38, 0.58))
+    h_templates.push(dfmega_make_hull_template(w, 0.48, 0.36, 0.60, 0.64))
+    h_templates.push(dfmega_make_hull_template(w, 0.50, 0.24, 0.50, 0.68))
+
+    let sh_box_a = BoilHandle.invalid()
+    let sh_box_b = BoilHandle.invalid()
+    assert BoilC.shape_create_box(w.handle, vec3f(0.48, 0.28, 0.40), 0.02, mut sh_box_a) == .Ok
+    assert BoilC.shape_create_box(w.handle, vec3f(0.32, 0.36, 0.32), 0.02, mut sh_box_b) == .Ok
+
+    let sh_cyl_a = BoilHandle.invalid()
+    let sh_cyl_b = BoilHandle.invalid()
+    assert BoilC.shape_create_cylinder(w.handle, 0.45, 0.32, 0.02, mut sh_cyl_a) == .Ok
+    assert BoilC.shape_create_cylinder(w.handle, 0.60, 0.24, 0.02, mut sh_cyl_b) == .Ok
+
+    let sh_sph_a = BoilHandle.invalid()
+    let sh_sph_b = BoilHandle.invalid()
+    assert BoilC.shape_create_sphere(w.handle, 0.34, mut sh_sph_a) == .Ok
+    assert BoilC.shape_create_sphere(w.handle, 0.26, mut sh_sph_b) == .Ok
+
+    let children: Vec<BoilCompoundChildDesc> = Vec.new()
+    let hull_cnt: u32 = 0u32
+    let box_cnt: u32 = 0u32
+    let cyl_cnt: u32 = 0u32
+    let sph_cnt: u32 = 0u32
+
+    // 186 ConvexHull fuselage ribs, heat-shield tiles, nose fairing panels, and aero chines.
+    // Arranged in 3 vertical decks x 62 cells (~9.0 m x 3.6 m x 7.0 m), bottom near y_local = -1.9 m.
+    let i: u32 = 0u32
+    while i < DFMEGA_CHILD_HULLS {
+        let deck = i / 62u32
+        let slot = i % 62u32
+        let row = slot / 10u32
+        let col = slot % 10u32
+        let lx = (col.to_f32() - 4.5) * 0.92
+        let ly = (deck.to_f32() - 1.0) * 1.15 - 0.35
+        let lz = (row.to_f32() - 3.0) * 0.95
+        let tmpl = h_templates[(i % 6u32).to_u64()]
+        children.push(BoilCompoundChildDesc { shape: tmpl, local_pos: vec3f(lx, ly, lz) })
+        hull_cnt = hull_cnt + 1u32
+        i = i + 1u32
+    }
+
+    // 92 Box structural frames, avionics bays, truss bulkheads, and ventral skid beams.
+    i = 0u32
+    while i < DFMEGA_CHILD_BOXES {
+        let layer = i / 46u32
+        let slot = i % 46u32
+        let col = slot % 12u32
+        let row = slot / 12u32
+        let lx = (col.to_f32() - 5.5) * 0.78
+        let ly = if layer == 0u32 { -1.55 } else { 1.25 }
+        let lz = (row.to_f32() - 1.5) * 1.45
+        let bsh = if (i & 1u32) == 0u32 { sh_box_a } else { sh_box_b }
+        children.push(BoilCompoundChildDesc { shape: bsh, local_pos: vec3f(lx, ly, lz) })
+        box_cnt = box_cnt + 1u32
+        i = i + 1u32
+    }
+
+    // 56 Cylinder propellant tanks, engine nozzles, COPVs, and RCS thruster barrels.
+    i = 0u32
+    while i < DFMEGA_CHILD_CYLS {
+        let side = i / 28u32
+        let slot = i % 28u32
+        let col = slot % 7u32
+        let row = slot / 7u32
+        let lx = (col.to_f32() - 3.0) * 1.22
+        let ly = if side == 0u32 { -0.85 } else { 0.85 }
+        let lz = (row.to_f32() - 1.5) * 1.70
+        let csh = if (i & 1u32) == 0u32 { sh_cyl_a } else { sh_cyl_b }
+        children.push(BoilCompoundChildDesc { shape: csh, local_pos: vec3f(lx, ly, lz) })
+        cyl_cnt = cyl_cnt + 1u32
+        i = i + 1u32
+    }
+
+    // 36 Sphere cryogenic tank domes, sensor blisters, and bumper cushions.
+    i = 0u32
+    while i < DFMEGA_CHILD_SPHERES {
+        let ring = i / 18u32
+        let slot = i % 18u32
+        let ang = (slot.to_f32() / 18.0) * DFMEGA_TWO_PI
+        let rad = if ring == 0u32 { 3.9 } else { 4.4 }
+        let lx = rad * std.f32.cos(ang)
+        let ly = if ring == 0u32 { -1.20 } else { 1.65 }
+        let lz = rad * 0.72 * std.f32.sin(ang)
+        let ssh = if (i & 1u32) == 0u32 { sh_sph_a } else { sh_sph_b }
+        children.push(BoilCompoundChildDesc { shape: ssh, local_pos: vec3f(lx, ly, lz) })
+        sph_cnt = sph_cnt + 1u32
+        i = i + 1u32
+    }
+
+    assert hull_cnt == DFMEGA_CHILD_HULLS
+    assert box_cnt == DFMEGA_CHILD_BOXES
+    assert cyl_cnt == DFMEGA_CHILD_CYLS
+    assert sph_cnt == DFMEGA_CHILD_SPHERES
+    assert children.len() == DFMEGA_CHILD_TOTAL.to_u64()
+
+    let comp = w.shape_create_compound(children.view_of())
+    assert BoilHandle.is_valid(comp)
+    (comp, hull_cnt, box_cnt, cyl_cnt, sph_cnt)
+}
+
+// Builds the 2,505,252-tri Mega-Wayfarer spacecraft hull mesh (closed fuselage along X, length 60 m).
+fn dfmega_build_wayfarer_hull_mesh(w: World, mat_id: u32) -> (BoilHandle, u32, u32) needs { BoilC } {
+    let rings = DFMEGA_HULL_RINGS
+    let segs = DFMEGA_HULL_SEGS
+    let num_rings = rings + 1u32
+
+    let cos_v: Vec<f32> = Vec.new()
+    let sin_v: Vec<f32> = Vec.new()
+    let lobe_v: Vec<f32> = Vec.new()
+    let iv: u32 = 0u32
+    while iv < segs {
+        let th = (iv.to_f32() / segs.to_f32()) * DFMEGA_TWO_PI
+        cos_v.push(std.f32.cos(th))
+        sin_v.push(std.f32.sin(th))
+        // 8 dorsal/ventral structural chines & radiator strakes.
+        let rib = std.f32.cos(th * 8.0)
+        lobe_v.push(0.28 * rib)
+        iv = iv + 1u32
+    }
+
+    let verts: Vec<BoilVec3f> = Vec.new()
+    let iu: u32 = 0u32
+    while iu < num_rings {
+        let t = iu.to_f32() / rings.to_f32()
+        let x = -DFMEGA_HULL_HALF_LEN + t * (DFMEGA_HULL_HALF_LEN * 2.0)
+        // Tapered Wayfarer fuselage profile: aft engine skirt -> main hull -> tapered nose cone.
+        let nose_t = if t > 0.72 { (t - 0.72) / 0.28 } else { 0.0 }
+        let aft_t = if t < 0.14 { (0.14 - t) / 0.14 } else { 0.0 }
+        let base_r = 5.4 - 4.6 * nose_t * nose_t + 1.15 * aft_t * (1.0 - aft_t)
+        let ring_rib = 0.22 * (dfmega_tri_ridge(t * 24.0 + 1.0) - 0.5)
+        let rib_scale = 1.0 - 0.85 * nose_t
+        iv = 0u32
+        while iv < segs {
+            let r = base_r + (lobe_v[iv.to_u64()] + ring_rib) * rib_scale
+            verts.push(vec3f(x, r * cos_v[iv.to_u64()], r * sin_v[iv.to_u64()]))
+            iv = iv + 1u32
+        }
+        iu = iu + 1u32
+    }
+
+    let aft_center = verts.len().to_u32()
+    verts.push(vec3f(-DFMEGA_HULL_HALF_LEN, 0.0, 0.0))
+    let nose_center = verts.len().to_u32()
+    verts.push(vec3f(DFMEGA_HULL_HALF_LEN, 0.0, 0.0))
+
+    let expected_verts = num_rings.to_u64() * segs.to_u64() + 2u64
+    let expected_tris = rings.to_u64() * segs.to_u64() * 2u64 + segs.to_u64() * 2u64
+    assert verts.len() == expected_verts
+    assert expected_tris == 2505252u64
+
+    let indices: Vec<u32> = Vec.new()
+    iu = 0u32
+    while iu < rings {
+        let row0 = iu * segs
+        let row1 = row0 + segs
+        iv = 0u32
+        while iv < segs {
+            let iv_next = if iv + 1u32 == segs { 0u32 } else { iv + 1u32 }
+            let i00 = row0 + iv
+            let i01 = row0 + iv_next
+            let i10 = row1 + iv
+            let i11 = row1 + iv_next
+            // Outward winding around +X axis: dP/dv x dP/du points radially outward.
+            indices.push(i00)
+            indices.push(i01)
+            indices.push(i10)
+            indices.push(i01)
+            indices.push(i11)
+            indices.push(i10)
+            iv = iv + 1u32
+        }
+        iu = iu + 1u32
+    }
+
+    // Aft cap (-X outward normal) and nose cap (+X outward normal).
+    let nose_row = rings * segs
+    iv = 0u32
+    while iv < segs {
+        let iv_next = if iv + 1u32 == segs { 0u32 } else { iv + 1u32 }
+        indices.push(aft_center)
+        indices.push(iv_next)
+        indices.push(iv)
+        indices.push(nose_center)
+        indices.push(nose_row + iv)
+        indices.push(nose_row + iv_next)
+        iv = iv + 1u32
+    }
+
+    let tri_count = (indices.len() / 3u64).to_u32()
+    assert tri_count == 2505252u32
+
+    let sh = BoilHandle.invalid()
+    let st = BoilC.shape_create_mesh(
+        w.handle,
+        verts.view_of(),
+        std.ffi.CSize.from_u64(verts.len()),
+        indices.view_of(),
+        std.ffi.CSize.from_u64(indices.len()),
+        mat_id,
+        mut sh,
+    )
+    assert st == .Ok && BoilHandle.is_valid(sh)
+    (sh, verts.len().to_u32(), tri_count)
+}
+
+test "test_driftfall_2x_mega_craft_on_mega_terrain_mesh" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 256u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let mat_rock = w.register_material(BoilMaterialDesc {
+            friction_static: 0.72, friction_kinetic: 0.58, restitution: 0.12,
+        })
+        let mat_hull = w.register_material(BoilMaterialDesc {
+            friction_static: 0.48, friction_kinetic: 0.36, restitution: 0.18,
+        })
+
+        // Hydrostatic atmosphere for the 6 soft parachutes and craft aero surfaces.
+        assert w.set_atmosphere_ex(BoilAtmosphereDesc {
+            spherical: false, sea_level_y: -10.0, sea_level_density: 1.225,
+            scale_height: 8500.0, vacuum_cutoff_altitude: 120000.0,
+            ambient_wind: vec3f(2.5, 0.0, -0.8),
+        }) == .Ok
+
+        // 1. Static 2,556,800-tri Moraine+Flint canyon/crater TriangleMesh terrain.
+        let (terr_sh, terr_verts, terr_tris) = dfmega_build_terrain_mesh(w, mat_rock)
+        assert terr_verts == 1280800u32
+        assert terr_tris >= DFMEGA_TERR_MIN_TRIS
+        let terr_body = w.create_body_from_shape(
+            terr_sh, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            0.0, .Static, .Discrete, 0.0, 0.0, mat_rock,
+        )
+        assert BoilHandle.is_valid(terr_body)
+
+        // 2. Two distinct high-triangle static wreck TriangleMesh obstacles (352,800 tris total).
+        let w1_x = 18.0
+        let w1_z = 0.0
+        let w1_y = dfmega_terrain_height(w1_x.to_f32(), w1_z.to_f32()).to_f64() + 1.4
+        let (wreck1_sh, _, wreck1_tris) = dfmega_build_wreck_mesh(w, 3.8, 1.6, 0.16, 12.0, 0.4, mat_hull)
+        let wreck1_body = w.create_body_from_shape(
+            wreck1_sh, BoilWorldPos.local(w1_x, w1_y, w1_z), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            0.0, .Static, .Discrete, 0.0, 0.0, mat_hull,
+        )
+        assert BoilHandle.is_valid(wreck1_body)
+
+        let w2_x = -16.0
+        let w2_z = 8.0
+        let w2_y = dfmega_terrain_height(w2_x.to_f32(), w2_z.to_f32()).to_f64() + 1.4
+        let (wreck2_sh, _, wreck2_tris) = dfmega_build_wreck_mesh(w, 4.0, 1.7, 0.20, 10.0, 1.9, mat_hull)
+        let wreck2_body = w.create_body_from_shape(
+            wreck2_sh, BoilWorldPos.local(w2_x, w2_y, w2_z), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            0.0, .Static, .Discrete, 0.0, 0.0, mat_hull,
+        )
+        assert BoilHandle.is_valid(wreck2_body)
+
+        let total_wreck_tris = wreck1_tris + wreck2_tris
+        assert total_wreck_tris >= DFMEGA_WRECK_MIN_TRIS
+        assert (terr_tris + total_wreck_tris) >= 2905204u32
+
+        w.optimize_broadphase()
+
+        // 3. Pre-flight rays & capsule casts proving exact hits on canyon floor, walls, crater, & wrecks.
+        let h0_f = dfmega_terrain_height(0.0, 0.0)
+        let h0 = h0_f.to_f64()
+        let r_floor = w.ray_cast(BoilWorldPos.local(0.0, 120.0, 0.0), vec3d(0.0, -1.0, 0.0), 200.0)
+        assert r_floor.hit && r_floor.body == terr_body
+        assert std.f64.abs(world_pos_y(r_floor.point) - h0) < 0.5
+
+        let h_c1 = dfmega_terrain_height(18.0, 12.0).to_f64()
+        let r_crater = w.ray_cast(BoilWorldPos.local(18.0, 120.0, 12.0), vec3d(0.0, -1.0, 0.0), 200.0)
+        assert r_crater.hit && r_crater.body == terr_body
+        assert std.f64.abs(world_pos_y(r_crater.point) - h_c1) < 0.5
+
+        let r_wall_n = w.ray_cast(BoilWorldPos.local(0.0, 25.0, 0.0), vec3d(0.0, 0.0, 1.0), 160.0)
+        assert r_wall_n.hit && r_wall_n.body == terr_body && world_pos_z(r_wall_n.point) > 30.0
+        let r_wall_s = w.ray_cast(BoilWorldPos.local(0.0, 25.0, 0.0), vec3d(0.0, 0.0, -1.0), 160.0)
+        assert r_wall_s.hit && r_wall_s.body == terr_body && world_pos_z(r_wall_s.point) < -30.0
+
+        let r_wreck1 = w.ray_cast(BoilWorldPos.local(w1_x, w1_y + 12.0, w1_z + 3.8), vec3d(0.0, -1.0, 0.0), 20.0)
+        assert r_wreck1.hit && r_wreck1.body == wreck1_body
+        let r_wreck2 = w.ray_cast(BoilWorldPos.local(w2_x, w2_y + 12.0, w2_z + 4.0), vec3d(0.0, -1.0, 0.0), 20.0)
+        assert r_wreck2.hit && r_wreck2.body == wreck2_body
+
+        let cap_floor = w.query_shape_cast_capsule(
+            BoilWorldPos.local(0.0, 80.0, 0.0), BoilQuatd {}, 0.8, 0.5,
+            vec3d(0.0, -100.0, 0.0), BoilHandle.invalid(),
+        )
+        assert cap_floor.hit && cap_floor.body == terr_body
+        assert world_pos_y(cap_floor.point) >= h0 - 0.5
+
+        let cap_wreck1 = w.query_shape_cast_capsule(
+            BoilWorldPos.local(w1_x, w1_y + 14.0, w1_z + 3.8), BoilQuatd {}, 0.5, 0.4,
+            vec3d(0.0, -16.0, 0.0), BoilHandle.invalid(),
+        )
+        assert cap_wreck1.hit && cap_wreck1.body == wreck1_body
+
+        // 4. Dynamic 225,000 kg Mega-Craft with 370-child Compound & LinearCast CCD.
+        let (craft_sh, n_hulls, n_boxes, n_cyls, n_sphs) = dfmega_build_370_child_craft_shape(w)
+        assert n_hulls == 186u32 && n_boxes == 92u32 && n_cyls == 56u32 && n_sphs == 36u32
+        assert (n_hulls + n_boxes + n_cyls + n_sphs) == DFMEGA_CHILD_TOTAL
+
+        let craft_x0 = 0.0
+        let craft_y0 = h0 + 11.5
+        let craft_z0 = 0.0
+        let craft_vx0 = 10.0
+        let craft_vy0 = -22.0
+        let craft_vz0 = 0.0
+        let craft = w.create_body_from_shape(
+            craft_sh,
+            BoilWorldPos.local(craft_x0, craft_y0, craft_z0),
+            BoilQuatd {},
+            vec3d(craft_vx0, craft_vy0, craft_vz0),
+            DFMEGA_CRAFT_MASS_KG,
+            .Dynamic,
+            .LinearCast,
+            0.01,
+            0.03,
+            mat_hull,
+        )
+        assert BoilHandle.is_valid(craft)
+
+        // 5. 32 articulated attachments:
+        //    8 landing legs (4 HINGE + 4 SLIDER)
+        //    + 8 hinged solar wings / cargo doors / aero fins
+        //    + 10 cargo / engine / pod modules on breakable FIXED joints
+        //    + 6 soft_create_cloth parachutes.
+        let tracked_bodies: Vec<BoilHandle> = Vec.new()
+        let leg_bodies: Vec<BoilHandle> = Vec.new()
+        let joint_handles: Vec<BoilHandle> = Vec.new()
+
+        let sh_leg = BoilHandle.invalid()
+        let sh_wing = BoilHandle.invalid()
+        let sh_pod = BoilHandle.invalid()
+        assert BoilC.shape_create_capsule(w.handle, 0.70, 0.25, mut sh_leg) == .Ok
+        assert BoilC.shape_create_box(w.handle, vec3f(1.2, 0.12, 0.65), 0.02, mut sh_wing) == .Ok
+        assert BoilC.shape_create_box(w.handle, vec3f(0.55, 0.55, 0.55), 0.02, mut sh_pod) == .Ok
+
+        let leg_joints: u32 = 0u32
+        let li: u32 = 0u32
+        while li < 8u32 {
+            let ang = (li.to_f32() / 8.0) * DFMEGA_TWO_PI
+            let lx = craft_x0 + 4.8 * std.f32.cos(ang).to_f64()
+            let lz = craft_z0 + 3.8 * std.f32.sin(ang).to_f64()
+            let ly = craft_y0 - 2.35
+            let lb = w.create_body_from_shape(
+                sh_leg, BoilWorldPos.local(lx, ly, lz), BoilQuatd {},
+                vec3d(craft_vx0, craft_vy0, craft_vz0), 1200.0,
+                .Dynamic, .LinearCast, 0.04, 0.08, mat_hull,
+            )
+            assert BoilHandle.is_valid(lb)
+            tracked_bodies.push(lb)
+            leg_bodies.push(lb)
+
+            let jd = BoilC.joint_desc_default()
+            jd.body_a = craft
+            jd.body_b = lb
+            jd.world_anchor = BoilWorldPos.local(lx, craft_y0 - 1.65, lz)
+            jd.has_world_anchor = true
+            jd.has_limits = true
+            if li < 4u32 {
+                jd.kind = JOINT_HINGE
+                jd.local_axis_a = vec3f(0.0, 0.0, 1.0)
+                jd.local_axis_b = vec3f(0.0, 0.0, 1.0)
+                jd.min_limit = -0.55
+                jd.max_limit = 0.55
+            } else {
+                jd.kind = JOINT_SLIDER
+                jd.local_axis_a = vec3f(0.0, 1.0, 0.0)
+                jd.local_axis_b = vec3f(0.0, 1.0, 0.0)
+                jd.min_limit = -0.35
+                jd.max_limit = 0.45
+            }
+            let jh = w.create_joint(jd)
+            assert BoilHandle.is_valid(jh)
+            joint_handles.push(jh)
+            leg_joints = leg_joints + 1u32
+            li = li + 1u32
+        }
+
+        let wing_joints: u32 = 0u32
+        let aero_count: u32 = 0u32
+        let wi: u32 = 0u32
+        while wi < 8u32 {
+            let side = if (wi & 1u32) == 0u32 { -1.0 } else { 1.0 }
+            let bank = (wi / 2u32).to_f64() - 1.5
+            let wx = craft_x0 + bank * 2.1
+            let wz = craft_z0 + side * 4.6
+            let wy = craft_y0 + 0.9
+            let wb = w.create_body_from_shape(
+                sh_wing, BoilWorldPos.local(wx, wy, wz), BoilQuatd {},
+                vec3d(craft_vx0, craft_vy0, craft_vz0), 800.0,
+                .Dynamic, .Discrete, 0.03, 0.08, mat_hull,
+            )
+            assert BoilHandle.is_valid(wb)
+            tracked_bodies.push(wb)
+
+            let jd = BoilC.joint_desc_default()
+            jd.kind = JOINT_HINGE
+            jd.body_a = craft
+            jd.body_b = wb
+            jd.world_anchor = BoilWorldPos.local(wx, wy, craft_z0 + side * 3.85)
+            jd.has_world_anchor = true
+            jd.local_axis_a = vec3f(1.0, 0.0, 0.0)
+            jd.local_axis_b = vec3f(1.0, 0.0, 0.0)
+            jd.has_limits = true
+            jd.min_limit = -0.75
+            jd.max_limit = 0.75
+            let jh = w.create_joint(jd)
+            assert BoilHandle.is_valid(jh)
+            joint_handles.push(jh)
+            assert w.add_aero_surface(
+                wb, vec3f(0.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0),
+                4.2, 5.2, 0.28, 0.03, 5.0,
+            ) == .Ok
+            aero_count = aero_count + 1u32
+            wing_joints = wing_joints + 1u32
+            wi = wi + 1u32
+        }
+
+        let fixed_joints: u32 = 0u32
+        let pi: u32 = 0u32
+        while pi < 10u32 {
+            let row = pi / 5u32
+            let col = pi % 5u32
+            let px = craft_x0 + (col.to_f64() - 2.0) * 1.9
+            let pz = craft_z0 + (if row == 0u32 { -2.2 } else { 2.2 })
+            let py = craft_y0 + 2.45
+            let pb = w.create_body_from_shape(
+                sh_pod, BoilWorldPos.local(px, py, pz), BoilQuatd {},
+                vec3d(craft_vx0, craft_vy0, craft_vz0), 1500.0,
+                .Dynamic, .Discrete, 0.03, 0.06, mat_hull,
+            )
+            assert BoilHandle.is_valid(pb)
+            tracked_bodies.push(pb)
+
+            let jd = BoilC.joint_desc_default()
+            jd.kind = JOINT_FIXED
+            jd.body_a = craft
+            jd.body_b = pb
+            jd.world_anchor = BoilWorldPos.local(px, craft_y0 + 1.9, pz)
+            jd.has_world_anchor = true
+            jd.break_force = 5.0e7
+            jd.break_torque = 5.0e7
+            let jh = w.create_joint(jd)
+            assert BoilHandle.is_valid(jh)
+            joint_handles.push(jh)
+            fixed_joints = fixed_joints + 1u32
+            pi = pi + 1u32
+        }
+
+        let chutes: Vec<BoilHandle> = Vec.new()
+        let chute_n = DFMEGA_CHUTE_N
+        let chute_vcount = chute_n * chute_n
+        let chute_corners = [0u32, chute_n - 1u32, (chute_n - 1u32) * chute_n, chute_vcount - 1u32]
+        let ci: u32 = 0u32
+        while ci < DFMEGA_CHUTE_COUNT {
+            let ang = (ci.to_f32() / DFMEGA_CHUTE_COUNT.to_f32()) * DFMEGA_TWO_PI
+            let ox = craft_x0 + 5.2 * std.f32.cos(ang).to_f64() - 1.6
+            let oz = craft_z0 + 5.2 * std.f32.sin(ang).to_f64() - 1.6
+            let oy = craft_y0 + 8.2
+            let sb = w.create_cloth(BoilWorldPos.local(ox, oy, oz), chute_n, chute_n, 0.8, 18.0, false, true)
+            assert BoilHandle.is_valid(sb)
+            assert w.soft_set_floor(sb, true, h0_f - 2.0) == .Ok
+            assert w.soft_set_params(sb, 0.25, 0.002, 2.8, 0.08, 2u32, 4u32) == .Ok
+            assert w.soft_set_velocity(sb, vec3f(craft_vx0.to_f32(), craft_vy0.to_f32(), craft_vz0.to_f32())) == .Ok
+            let anchor_l = vec3f(2.2 * std.f32.cos(ang), 1.9, 2.2 * std.f32.sin(ang))
+            let corner_i: u64 = 0u64
+            while corner_i < 4u64 {
+                assert w.soft_tether_vertex(sb, chute_corners[corner_i], craft, anchor_l, 8.2, 1.0e-5, true) == .Ok
+                corner_i = corner_i + 1u64
+            }
+            chutes.push(sb)
+            ci = ci + 1u32
+        }
+
+        assert leg_joints == 8u32
+        assert wing_joints == 8u32
+        assert fixed_joints == 10u32
+        assert joint_handles.len() == 26u64
+        assert chutes.len() == DFMEGA_CHUTE_COUNT.to_u64()
+        assert (joint_handles.len() + chutes.len()) == 32u64
+        assert aero_count == 8u32
+
+        w.optimize_broadphase()
+
+        // 6. Step @ 120 Hz through atmospheric descent -> crater touchdown -> rough-terrain skid.
+        let ev = make_zero_events(256u64)
+        let cloth_verts: Vec<BoilVec3f> = Vec.new()
+        let cv_i: u32 = 0u32
+        while cv_i < chute_vcount { cloth_verts.push(BoilVec3f {}); cv_i = cv_i + 1u32 }
+
+        let total_contacts: u32 = 0u32
+        let total_normal_imp: f32 = 0.0
+        let total_dissipated_e: f32 = 0.0
+        let hash_pre_impact: u64 = 0u64
+        let hash_post_impact: u64 = 0u64
+        let ckpt_pre: Vec<u8> = Vec.new()
+        let toggled_children = false
+
+        let tick: u64 = 0u64
+        while tick < 108u64 {
+            // Capture deterministic checkpoint right before impact to verify bit-identical replay parity.
+            if tick == 24u64 {
+                hash_pre_impact = w.state_hash()
+                assert hash_pre_impact != 0u64
+                ckpt_pre = export_world_bytes(w)
+                assert ckpt_pre.len() > 64u64
+            }
+
+            assert w.step(DFMEGA_DT, 1u32) == .Ok
+
+            let n_ev = w.drain_contacts(mut ev.view_of_mut())
+            let ei: u32 = 0u32
+            while ei < n_ev {
+                let c = ev[ei.to_u64()]
+                total_contacts = total_contacts + 1u32
+                if std.f32.is_finite(c.normal_impulse) && c.normal_impulse > 0.0 {
+                    total_normal_imp = total_normal_imp + c.normal_impulse
+                }
+                if std.f32.is_finite(c.dissipated_energy_j) && c.dissipated_energy_j > 0.0 {
+                    total_dissipated_e = total_dissipated_e + c.dissipated_energy_j
+                }
+                ei = ei + 1u32
+            }
+
+            if tick == 67u64 {
+                hash_post_impact = w.state_hash()
+                assert hash_post_impact != 0u64
+                assert hash_post_impact != hash_pre_impact
+
+                // Rewind to pre-impact checkpoint and replay 44 ticks across the 2.91M-tri impact!
+                assert w.import_checkpoint(ckpt_pre.view_of()) == .Ok
+                assert w.state_hash() == hash_pre_impact
+                let rt: u64 = 24u64
+                while rt <= 67u64 {
+                    assert w.step(DFMEGA_DT, 1u32) == .Ok
+                    let _ = w.drain_contacts(mut ev.view_of_mut())
+                    rt = rt + 1u64
+                }
+                assert w.state_hash() == hash_post_impact
+            }
+
+            // Dynamic compound child toggle on 4 outer fairing/bumper children post-touchdown.
+            if tick == 76u64 {
+                assert w.shape_set_compound_child_enabled(craft_sh, 0u32, false) == .Ok
+                assert w.shape_set_compound_child_enabled(craft_sh, 61u32, false) == .Ok
+                assert w.shape_set_compound_child_enabled(craft_sh, 185u32, false) == .Ok
+                assert w.shape_set_compound_child_enabled(craft_sh, 369u32, false) == .Ok
+                toggled_children = true
+            }
+
+            // Zero NaNs/Infs & zero terrain fall-through on mega-craft.
+            let cp = w.pose(craft)
+            assert is_finite_pose(cp)
+            assert dfmega_vec3d_finite(w.velocity(craft))
+            assert dfmega_vec3d_finite(w.angular_velocity(craft))
+            let cx = world_pos_x(cp.position)
+            let cy = world_pos_y(cp.position)
+            let cz = world_pos_z(cp.position)
+            let ch = dfmega_terrain_height(cx.to_f32(), cz.to_f32()).to_f64()
+            assert cy >= ch - 0.1
+
+            // Zero NaNs/Infs on all 26 articulated bodies & zero tunneling on all 8 landing legs.
+            let bi: u64 = 0u64
+            while bi < tracked_bodies.len() {
+                let bp = w.pose(tracked_bodies[bi])
+                assert is_finite_pose(bp)
+                assert dfmega_vec3d_finite(w.velocity(tracked_bodies[bi]))
+                bi = bi + 1u64
+            }
+            let lbi: u64 = 0u64
+            while lbi < leg_bodies.len() {
+                let lp = w.pose(leg_bodies[lbi]).position
+                let lh = dfmega_terrain_height(world_pos_x(lp).to_f32(), world_pos_z(lp).to_f32()).to_f64()
+                assert world_pos_y(lp) >= lh - 0.5
+                lbi = lbi + 1u64
+            }
+
+            // Zero NaNs/Infs across all 6 cloth parachute meshes (150 vertices total).
+            let sci: u64 = 0u64
+            while sci < chutes.len() {
+                let nv = w.soft_get_vertices(chutes[sci], mut cloth_verts.view_of_mut())
+                assert nv == chute_vcount
+                let vi: u32 = 0u32
+                while vi < nv {
+                    let vt = cloth_verts[vi.to_u64()]
+                    assert std.f32.is_finite(vt.x) && std.f32.is_finite(vt.y) && std.f32.is_finite(vt.z)
+                    vi = vi + 1u32
+                }
+                sci = sci + 1u64
+            }
+
+            tick = tick + 1u64
+        }
+
+        assert toggled_children
+        assert total_contacts > 0u32
+        assert total_normal_imp > 0.0
+        assert total_dissipated_e > 0.0
+
+        // 7. Conserving stage separation (body_split_conserving) preserving linear momentum.
+        let v_pre = w.velocity(craft)
+        let m_tot = DFMEGA_CRAFT_MASS_KG.to_f64()
+        let px_before = m_tot * v_pre.x
+        let py_before = m_tot * v_pre.y
+        let pz_before = m_tot * v_pre.z
+        let p_mag = std.f64.sqrt(px_before * px_before + py_before * py_before + pz_before * pz_before)
+        let p_scale = if p_mag > 1.0 { p_mag } else { 1.0 }
+
+        let sh_stage_a = BoilHandle.invalid()
+        let sh_stage_b = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(2.6, 1.1, 2.2), 0.04, mut sh_stage_a) == .Ok
+        assert BoilC.shape_create_box(w.handle, vec3f(1.8, 0.9, 1.8), 0.04, mut sh_stage_b) == .Ok
+
+        let (st_sp, stage_a, stage_b) = w.body_split_conserving(
+            craft, 0.6, vec3d(0.0, -0.8, 0.0), vec3d(0.0, 45000.0, 0.0), sh_stage_a, sh_stage_b,
+        )
+        assert st_sp == .Ok && BoilHandle.is_valid(stage_a) && BoilHandle.is_valid(stage_b)
+
+        let va = w.velocity(stage_a)
+        let vb = w.velocity(stage_b)
+        let ma = m_tot * 0.6
+        let mb = m_tot * 0.4
+        let dpx = (ma * va.x + mb * vb.x) - px_before
+        let dpy = (ma * va.y + mb * vb.y) - py_before
+        let dpz = (ma * va.z + mb * vb.z) - pz_before
+        let p_err = std.f64.sqrt(dpx * dpx + dpy * dpy + dpz * dpz) / p_scale
+        assert p_err < 1.0e-2
+
+        // Step 12 post-separation ticks and verify finite state & non-tunneling.
+        let post: u64 = 0u64
+        while post < 12u64 {
+            assert w.step(DFMEGA_DT, 1u32) == .Ok
+            let pa = w.pose(stage_a)
+            let pb = w.pose(stage_b)
+            assert is_finite_pose(pa) && is_finite_pose(pb)
+            assert world_pos_y(pa.position) >= dfmega_terrain_height(world_pos_x(pa.position).to_f32(), world_pos_z(pa.position).to_f32()).to_f64() - 0.5
+            assert world_pos_y(pb.position) >= dfmega_terrain_height(world_pos_x(pb.position).to_f32(), world_pos_z(pb.position).to_f32()).to_f64() - 0.5
+            post = post + 1u64
+        }
+
+        let tel = w.telemetry()
+        assert std.f64.is_finite(tel.step_time_us) && tel.step_time_us > 0.0
+        assert w.state_hash() != 0u64
+    }
+}
+
+test "test_driftfall_2x_wayfarer_high_tri_hull_mesh_interaction" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, 0.0, 0.0), false, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let mat_hull = w.register_material(BoilMaterialDesc {
+            friction_static: 0.45, friction_kinetic: 0.35, restitution: 0.65,
+        })
+
+        // 1. 2,505,252-tri Mega-Wayfarer closed spacecraft hull (> 2x craft.wayfarer.json's 1,238,202 tris).
+        let (hull_sh, hull_verts, hull_tris) = dfmega_build_wayfarer_hull_mesh(w, mat_hull)
+        assert hull_verts == 1252628u32
+        assert hull_tris >= DFMEGA_HULL_MIN_TRIS
+
+        let hull_body = w.create_body_from_shape(
+            hull_sh, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            0.0, .Kinematic, .Discrete, 0.0, 0.0, mat_hull,
+        )
+        assert BoilHandle.is_valid(hull_body)
+        w.optimize_broadphase()
+
+        // 2. Multi-axis ray, capsule-cast, and closest-point queries against the 2.505M-tri hull.
+        let r_top = w.ray_cast(BoilWorldPos.local(0.0, 20.0, 0.0), vec3d(0.0, -1.0, 0.0), 40.0)
+        assert r_top.hit && r_top.body == hull_body
+        assert world_pos_y(r_top.point) > 4.5 && r_top.normal.y > 0.5
+
+        let r_bot = w.ray_cast(BoilWorldPos.local(0.0, -20.0, 0.0), vec3d(0.0, 1.0, 0.0), 40.0)
+        assert r_bot.hit && r_bot.body == hull_body
+        assert world_pos_y(r_bot.point) < -4.5 && r_bot.normal.y < -0.5
+
+        let r_side_p = w.ray_cast(BoilWorldPos.local(0.0, 0.0, 20.0), vec3d(0.0, 0.0, -1.0), 40.0)
+        assert r_side_p.hit && r_side_p.body == hull_body
+        assert world_pos_z(r_side_p.point) > 4.5 && r_side_p.normal.z > 0.5
+
+        let r_side_n = w.ray_cast(BoilWorldPos.local(0.0, 0.0, -20.0), vec3d(0.0, 0.0, 1.0), 40.0)
+        assert r_side_n.hit && r_side_n.body == hull_body
+        assert world_pos_z(r_side_n.point) < -4.5 && r_side_n.normal.z < -0.5
+
+        let r_nose = w.ray_cast(BoilWorldPos.local(45.0, 0.0, 0.0), vec3d(-1.0, 0.0, 0.0), 30.0)
+        assert r_nose.hit && r_nose.body == hull_body
+        assert std.f64.abs(world_pos_x(r_nose.point) - DFMEGA_HULL_HALF_LEN.to_f64()) < 0.25 && r_nose.normal.x > 0.8
+
+        let r_aft = w.ray_cast(BoilWorldPos.local(-45.0, 0.0, 0.0), vec3d(1.0, 0.0, 0.0), 30.0)
+        assert r_aft.hit && r_aft.body == hull_body
+        assert std.f64.abs(world_pos_x(r_aft.point) + DFMEGA_HULL_HALF_LEN.to_f64()) < 0.25 && r_aft.normal.x < -0.8
+
+        let cap_hull = w.query_shape_cast_capsule(
+            BoilWorldPos.local(2.0, 18.0, 0.0), BoilQuatd {}, 0.6, 0.4,
+            vec3d(0.0, -30.0, 0.0), BoilHandle.invalid(),
+        )
+        assert cap_hull.hit && cap_hull.body == hull_body && world_pos_y(cap_hull.point) > 4.5
+
+        let (cp_hull, cp_found) = w.query_closest_point(BoilWorldPos.local(0.0, 10.0, 0.0), 12.0, BoilHandle.invalid())
+        assert cp_found && cp_hull.body == hull_body && world_pos_y(cp_hull.point) > 4.5
+
+        // Give the 2.505M-tri hull a gentle kinematic drift during impact & docking!
+        let hull_vz = 0.4
+        assert w.set_velocity(hull_body, vec3d(0.0, 0.0, hull_vz), vec3d(0.0, 0.0, 0.0)) == .Ok
+
+        // 3. High-speed LinearCast impactors (sphere + convex hull + 6-child compound pod).
+        let imp_sph = w.create_sphere_ex(
+            0.55, BoilWorldPos.local(-8.0, 16.0, 0.0), vec3d(0.0, -180.0, 0.0),
+            80.0, 0.0, 0.0, mat_hull, .Dynamic, .LinearCast,
+        )
+        let sh_imp_hull = dfmega_make_hull_template(w, 0.5, 0.45, 0.5, 0.62)
+        let imp_hull = w.create_body_from_shape(
+            sh_imp_hull, BoilWorldPos.local(0.0, -16.0, 0.0), BoilQuatd {}, vec3d(0.0, 150.0, 0.0),
+            120.0, .Dynamic, .LinearCast, 0.0, 0.0, mat_hull,
+        )
+        let pod_sh_b = BoilHandle.invalid()
+        let pod_sh_s = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(0.45, 0.35, 0.45), 0.02, mut pod_sh_b) == .Ok
+        assert BoilC.shape_create_sphere(w.handle, 0.30, mut pod_sh_s) == .Ok
+        let pod_kids: Vec<BoilCompoundChildDesc> = Vec.new()
+        pod_kids.push(BoilCompoundChildDesc { shape: pod_sh_b, local_pos: vec3f(0.0, 0.0, 0.0) })
+        pod_kids.push(BoilCompoundChildDesc { shape: pod_sh_b, local_pos: vec3f(0.6, 0.0, 0.0) })
+        pod_kids.push(BoilCompoundChildDesc { shape: pod_sh_b, local_pos: vec3f(-0.6, 0.0, 0.0) })
+        pod_kids.push(BoilCompoundChildDesc { shape: pod_sh_s, local_pos: vec3f(0.0, 0.45, 0.0) })
+        pod_kids.push(BoilCompoundChildDesc { shape: pod_sh_s, local_pos: vec3f(0.0, -0.45, 0.0) })
+        pod_kids.push(BoilCompoundChildDesc { shape: sh_imp_hull, local_pos: vec3f(0.0, 0.0, 0.55) })
+        let sh_imp_comp = w.shape_create_compound(pod_kids.view_of())
+        let imp_comp = w.create_body_from_shape(
+            sh_imp_comp, BoilWorldPos.local(8.0, 0.0, 18.0), BoilQuatd {}, vec3d(0.0, 0.0, -130.0),
+            200.0, .Dynamic, .LinearCast, 0.0, 0.0, mat_hull,
+        )
+        assert BoilHandle.is_valid(imp_sph) && BoilHandle.is_valid(imp_hull) && BoilHandle.is_valid(imp_comp)
+
+        // 4. Articulated EVA/rover docking rig (chassis + 2 hinged arms + 1 slider docking probe).
+        let dock_y0 = 10.5
+        let dock_vy0 = -8.0
+        let rig_chassis = w.create_box_rot(
+            vec3f(0.9, 0.6, 0.9), BoilWorldPos.local(15.0, dock_y0, 0.0), BoilQuatd {},
+            650.0, .Dynamic, 0.02, 0.05, mat_hull,
+        )
+        assert w.set_velocity(rig_chassis, vec3d(0.0, dock_vy0, 0.0), vec3d(0.0, 0.0, 0.0)) == .Ok
+        let sh_arm = BoilHandle.invalid()
+        let sh_probe = BoilHandle.invalid()
+        assert BoilC.shape_create_capsule(w.handle, 0.45, 0.14, mut sh_arm) == .Ok
+        assert BoilC.shape_create_cylinder(w.handle, 0.55, 0.18, 0.02, mut sh_probe) == .Ok
+
+        let arm_l = w.create_body_from_shape(
+            sh_arm, BoilWorldPos.local(14.1, dock_y0 - 0.6, 0.0), BoilQuatd {},
+            vec3d(0.0, dock_vy0, 0.0), 40.0, .Dynamic, .LinearCast, 0.03, 0.08, mat_hull,
+        )
+        let arm_r = w.create_body_from_shape(
+            sh_arm, BoilWorldPos.local(15.9, dock_y0 - 0.6, 0.0), BoilQuatd {},
+            vec3d(0.0, dock_vy0, 0.0), 40.0, .Dynamic, .LinearCast, 0.03, 0.08, mat_hull,
+        )
+        let probe = w.create_body_from_shape(
+            sh_probe, BoilWorldPos.local(15.0, dock_y0 - 1.15, 0.0), BoilQuatd {},
+            vec3d(0.0, dock_vy0, 0.0), 55.0, .Dynamic, .LinearCast, 0.02, 0.05, mat_hull,
+        )
+        assert BoilHandle.is_valid(rig_chassis) && BoilHandle.is_valid(arm_l) && BoilHandle.is_valid(arm_r) && BoilHandle.is_valid(probe)
+
+        let jd_l = BoilC.joint_desc_default()
+        jd_l.kind = JOINT_HINGE
+        jd_l.body_a = rig_chassis
+        jd_l.body_b = arm_l
+        jd_l.world_anchor = BoilWorldPos.local(14.1, dock_y0 - 0.2, 0.0)
+        jd_l.has_world_anchor = true
+        jd_l.local_axis_a = vec3f(0.0, 0.0, 1.0)
+        jd_l.local_axis_b = vec3f(0.0, 0.0, 1.0)
+        jd_l.has_limits = true
+        jd_l.min_limit = -0.6
+        jd_l.max_limit = 0.6
+        let j_l = w.create_joint(jd_l)
+
+        let jd_r = BoilC.joint_desc_default()
+        jd_r.kind = JOINT_HINGE
+        jd_r.body_a = rig_chassis
+        jd_r.body_b = arm_r
+        jd_r.world_anchor = BoilWorldPos.local(15.9, dock_y0 - 0.2, 0.0)
+        jd_r.has_world_anchor = true
+        jd_r.local_axis_a = vec3f(0.0, 0.0, 1.0)
+        jd_r.local_axis_b = vec3f(0.0, 0.0, 1.0)
+        jd_r.has_limits = true
+        jd_r.min_limit = -0.6
+        jd_r.max_limit = 0.6
+        let j_r = w.create_joint(jd_r)
+
+        let jd_p = BoilC.joint_desc_default()
+        jd_p.kind = JOINT_SLIDER
+        jd_p.body_a = rig_chassis
+        jd_p.body_b = probe
+        jd_p.world_anchor = BoilWorldPos.local(15.0, dock_y0 - 0.8, 0.0)
+        jd_p.has_world_anchor = true
+        jd_p.local_axis_a = vec3f(0.0, 1.0, 0.0)
+        jd_p.local_axis_b = vec3f(0.0, 1.0, 0.0)
+        jd_p.has_limits = true
+        jd_p.min_limit = -0.35
+        jd_p.max_limit = 0.35
+        let j_p = w.create_joint(jd_p)
+        assert BoilHandle.is_valid(j_l) && BoilHandle.is_valid(j_r) && BoilHandle.is_valid(j_p)
+
+        let ev = make_zero_events(128u64)
+        let sph_imp: f32 = 0.0
+        let hull_imp: f32 = 0.0
+        let comp_imp: f32 = 0.0
+        let rig_imp: f32 = 0.0
+        let max_step_us = 0.0
+
+        let tick: u64 = 0u64
+        while tick < 120u64 {
+            assert w.step(DFMEGA_DT, 1u32) == .Ok
+            let tel = w.telemetry()
+            assert std.f64.is_finite(tel.step_time_us) && tel.step_time_us >= 0.0
+            if tel.step_time_us > max_step_us { max_step_us = tel.step_time_us }
+
+            let n_ev = w.drain_contacts(mut ev.view_of_mut())
+            let ei: u32 = 0u32
+            while ei < n_ev {
+                let c = ev[ei.to_u64()]
+                if c.body_a == imp_sph || c.body_b == imp_sph { sph_imp = sph_imp + c.normal_impulse }
+                if c.body_a == imp_hull || c.body_b == imp_hull { hull_imp = hull_imp + c.normal_impulse }
+                if c.body_a == imp_comp || c.body_b == imp_comp { comp_imp = comp_imp + c.normal_impulse }
+                if c.body_a == rig_chassis || c.body_b == rig_chassis || c.body_a == probe || c.body_b == probe || c.body_a == arm_l || c.body_b == arm_l || c.body_a == arm_r || c.body_b == arm_r {
+                    rig_imp = rig_imp + c.normal_impulse
+                }
+                ei = ei + 1u32
+            }
+
+            let hp = w.pose(hull_body).position
+            let hz = world_pos_z(hp)
+            let p_sph = w.pose(imp_sph)
+            let p_hul = w.pose(imp_hull)
+            let p_cmp = w.pose(imp_comp)
+            let p_rig = w.pose(rig_chassis)
+            let p_prb = w.pose(probe)
+            let p_al = w.pose(arm_l)
+            let p_ar = w.pose(arm_r)
+            assert is_finite_pose(p_sph) && is_finite_pose(p_hul) && is_finite_pose(p_cmp)
+            assert is_finite_pose(p_rig) && is_finite_pose(p_prb) && is_finite_pose(p_al) && is_finite_pose(p_ar)
+            assert dfmega_vec3d_finite(w.velocity(imp_sph))
+            assert dfmega_vec3d_finite(w.velocity(imp_hull))
+            assert dfmega_vec3d_finite(w.velocity(imp_comp))
+            assert dfmega_vec3d_finite(w.velocity(rig_chassis))
+
+            // Zero tunneling: every impactor & docking rig stays strictly on its own side of the 2.505M-tri hull!
+            assert world_pos_y(p_sph.position) > 3.5
+            assert world_pos_y(p_hul.position) < -3.5
+            assert (world_pos_z(p_cmp.position) - hz) > 3.5
+            assert world_pos_y(p_rig.position) > 4.0
+            assert world_pos_y(p_prb.position) > 3.5
+
+            tick = tick + 1u64
+        }
+
+        // All 3 high-speed LinearCast impactors rebounded cleanly off the 2.505M-tri hull!
+        // Note: pure swept-CCD rebounds without discrete overlap are resolved in ccd_stage
+        // (recorded in scratch_ccd_impacts rather than world_drain_contacts), so assert exact
+        // kinematic rebound impulse Δp = m * (v_after - v_before) AND discrete contact impulse on the docking rig.
+        let v_sph = w.velocity(imp_sph)
+        let v_hul = w.velocity(imp_hull)
+        let v_cmp = w.velocity(imp_comp)
+        let v_rig = w.velocity(rig_chassis)
+        let sph_dp = 80.0 * (v_sph.y - (-180.0))
+        let hull_dp = 120.0 * (150.0 - v_hul.y)
+        let comp_dp = 200.0 * (v_cmp.z - (-130.0))
+        let rig_dp = 650.0 * (v_rig.y - dock_vy0)
+        assert sph_dp > 15000.0 && v_sph.y > 60.0
+        assert hull_dp > 18000.0 && v_hul.y < -50.0
+        assert comp_dp > 26000.0 && v_cmp.z > 40.0
+        assert rig_dp > 4000.0 && v_rig.y > 0.0
+        assert (sph_imp + hull_imp + comp_imp + rig_imp) > 0.0
+        assert !w.is_joint_broken(j_l) && !w.is_joint_broken(j_r) && !w.is_joint_broken(j_p)
+        assert max_step_us > 0.0
+        assert w.state_hash() != 0u64
+    }
+}
