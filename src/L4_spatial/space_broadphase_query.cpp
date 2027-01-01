@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 #include "L4_spatial/space_broadphase.hpp"
+#include "L4_spatial/space_broadphase_merge.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace boil::spatial {
@@ -67,6 +70,8 @@ using bp_detail::to_padded_local_bounds;
 			const double rmin = rel_c - he;
 			const double rmax = rel_c + he;
 			if (d == 0.0) return 0.0 >= rmin && 0.0 <= rmax;
+			if (rmin > 0.0 && d <= 0.0) return false;
+			if (rmax < 0.0 && d >= 0.0) return false;
 			double t0 = rmin / d, t1 = rmax / d;
 			if (t0 > t1) std::swap(t0, t1);
 			tmin = std::max(tmin, t0);
@@ -375,6 +380,31 @@ void SpaceBroadphase::TreeLayer::query_swept_aabb_cb(
 		}
 	}
 	if (sectors.empty()) return;
+	// Flat static-obstacle fast path: bypass BVH4 traversal for small arenas (e.g. 6 walls, 22 walls+pillars).
+	if (is_static && overflow.empty() && sectors.size() <= 8u) {
+		uint32_t total_static = 0u;
+		for (const Sector &sec : sectors) total_static += static_cast<uint32_t>(sec.entries.size());
+		if (total_static <= 32u) {
+			const bool has_ignore = f.ignore_body.is_valid();
+			for (const Sector &sec : sectors) {
+				if ((sec.layer_bits_or & f.layer_mask) == 0ull) continue;
+				const ItemMeta *metas = sec.metas.data();
+				const ItemEntry *entries = sec.entries.data();
+				for (uint32_t i = 0u, n = static_cast<uint32_t>(sec.metas.size()); i < n; ++i) {
+					const ItemMeta &m = metas[i];
+					if ((f.layer_mask & layer_bit(m.layer)) == 0ull) continue;
+					const ItemEntry &e = entries[i];
+					if (has_ignore && e.handle_index == f.ignore_body.index &&
+					    (f.ignore_body.generation == 0u || e.handle_generation == f.ignore_body.generation)) continue;
+					double ht0 = 0.0, ht1 = 0.0;
+					if (intersect_swept_bounds_f64(start, disp, io_max_t, e.bounds, ht0, ht1, false)) {
+						on_slot(user, m.slot, io_max_t);
+					}
+				}
+			}
+			return;
+		}
+	}
 	const double disp_max = max_abs3(disp);
 	const bool he_ok = max_abs3(start.half_extents) <= kMaxLocalQueryRange;
 	const bool tlas_valid = !tlas_needs_rebuild && !tlas_needs_refit;
@@ -514,7 +544,7 @@ void SpaceBroadphase::find_overlapping_pairs(
 	const matter::BodyStore &bodies, core::AlignedBuffer<BroadPhasePair> &out_pairs,
 	substrate::JobScheduler *scheduler, substrate::JobTier tier) noexcept {
 	out_pairs.clear();
-	flush_dirty();
+	flush_dirty(scheduler, tier);
 	const auto active_slots = bodies.active_slots();
 	if (active_slots.empty()) return;
 	const uint32_t active_count = static_cast<uint32_t>(active_slots.size());
@@ -524,13 +554,24 @@ void SpaceBroadphase::find_overlapping_pairs(
 	};
 	if (scheduler != nullptr && active_count >= kParallelActiveThreshold &&
 	    (m_pair_chunks.size() >= chunk_count || m_pair_chunks.try_resize(chunk_count) == ErrorCode::Ok)) {
+		// Single-sector dense high-velocity uniform-grid fast path (never triggers on coherent stacks or multi-sector TLAS).
+		if (active_count >= 512u && m_dynamic != nullptr && m_dynamic->sectors.size() == 1u &&
+		    m_dynamic->overflow.empty() && m_dynamic->last_high_breakout) {
+			if (find_pairs_single_sector_grid(bodies, out_pairs, scheduler, tier)) {
+				return;
+			}
+		}
+		const uint32_t body_slot_count = static_cast<uint32_t>(bodies.size());
+		const uint32_t max_slot = (body_slot_count > 0u) ? (body_slot_count - 1u) : 0u;
+		// Fused dynamic-width 8-bit LSB radix (32 KB write tails in 64 KB L1D) skips per-chunk sorts up to 1M slots.
+		const bool use_radix = (static_cast<uint32_t>(std::bit_width(max_slot)) <= 20u);
 		for (uint32_t c = 0u; c < chunk_count; ++c) m_pair_chunks[c].clear();
 		scheduler->parallel_for(chunk_count, 1u, [&](uint32_t begin, uint32_t end) {
 			for (uint32_t c = begin; c < end; ++c) {
 				auto &chunk = m_pair_chunks[c];
 				const uint32_t lo = c * kParallelGrainSize, hi = std::min(lo + kParallelGrainSize, active_count);
 				for (uint32_t i = lo; i < hi; ++i) collect_pairs_for_slot(active_slots[i], bodies, chunk);
-				if (chunk.size() > 1u) std::sort(chunk.begin(), chunk.end(), pair_cmp);
+				if (!use_radix && chunk.size() > 1u) std::sort(chunk.begin(), chunk.end(), pair_cmp);
 			}
 		}, tier);
 		std::size_t total = 0u;
@@ -549,40 +590,19 @@ void SpaceBroadphase::find_overlapping_pairs(
 		BroadPhasePair *dst = out_pairs.data();
 		if (non_empty == 1u) {
 			std::copy_n(m_pair_chunks[single_chunk].data(), total, dst);
+			if (use_radix && total > 1u) std::sort(dst, dst + total, pair_cmp);
 			return;
 		}
-		constexpr uint32_t kMaxHeapMerge = 256u;
-		if (total > 512u && non_empty <= kMaxHeapMerge) {
-			struct MergeCursor {
-				uint64_t key;
-				uint32_t chunk;
-				uint32_t idx;
-				uint32_t size;
-			};
-			MergeCursor heap[kMaxHeapMerge];
-			uint32_t hn = 0u;
-			for (uint32_t c = 0u; c < chunk_count; ++c) {
-				const auto &chunk = m_pair_chunks[c];
-				if (!chunk.empty()) {
-					heap[hn++] = MergeCursor{pair_sort_key(chunk[0u]), c, 0u, static_cast<uint32_t>(chunk.size())};
-				}
+		if (use_radix && total > 512u) {
+			if (bp_detail::radix_sort_pairs_from_chunks(
+			        m_pair_chunks.span().subspan(0u, chunk_count), total, max_slot,
+			        m_radix_scratch_a, m_radix_scratch_b, dst)) {
+				return;
 			}
-			auto heap_cmp = [](const MergeCursor &a, const MergeCursor &b) noexcept { return a.key > b.key; };
-			std::make_heap(heap, heap + hn, heap_cmp);
-			std::size_t w = 0u;
-			while (hn > 0u) {
-				std::pop_heap(heap, heap + hn, heap_cmp);
-				MergeCursor cur = heap[hn - 1u];
-				const BroadPhasePair *src = m_pair_chunks[cur.chunk].data();
-				dst[w++] = src[cur.idx++];
-				if (cur.idx < cur.size) {
-					cur.key = pair_sort_key(src[cur.idx]);
-					heap[hn - 1u] = cur;
-					std::push_heap(heap, heap + hn, heap_cmp);
-				} else {
-					--hn;
-				}
-			}
+		}
+		constexpr uint32_t kMaxLoserMerge = 256u;
+		if (!use_radix && total > 512u && non_empty <= kMaxLoserMerge) {
+			bp_detail::loser_tree_merge_pairs(m_pair_chunks.span().subspan(0u, chunk_count), non_empty, dst);
 			return;
 		}
 		std::size_t offset = 0u;

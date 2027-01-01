@@ -42,11 +42,6 @@ void integrate_rotation_conserving_angular_momentum(
 	uint8_t dof_mask,
 	double dt_sub) noexcept;
 
-/// Full-FP64 fast path for contact-free, constraint-free islands: preserves DQuat/omega
-/// precision, conserves angular momentum (Dzhanibekov), and switches gravity to exact
-/// Kick-Drift-Kick Velocity-Verlet when point-mass gravity sources are present.
-void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_sub) noexcept;
-
 /// Applies the second half-step gravity kick 0.5 * g(x_1) * dt_sub to free-flying dynamic
 /// bodies after position commit / CCD when point-mass gravity sources are active.
 void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept;

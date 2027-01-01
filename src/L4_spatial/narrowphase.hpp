@@ -19,6 +19,8 @@
 
 namespace boil::spatial {
 
+class ManifoldCache;
+
 struct NarrowphaseConfig {
 	float contact_slop = 1.0e-3f;          // Speculative / touching distance tolerance (m)
 	uint32_t parallel_grain_size = 32u;    // Candidate broadphase pairs per worker chunk
@@ -30,8 +32,14 @@ struct NarrowphaseConfig {
 struct NarrowphaseScratch {
 	struct alignas(BOIL_CACHE_LINE_SIZE) ChunkOutput {
 		core::AlignedBuffer<ContactManifold> manifolds;
+		uint32_t min_slot_a = kInvalidIndex;
+		uint32_t min_slot_b = kInvalidIndex;
+		uint32_t max_slot_a = 0u;
+		uint32_t max_slot_b = 0u;
+		bool needs_global_sort = false;
 	};
 	core::AlignedBuffer<ChunkOutput, BOIL_CACHE_LINE_SIZE> chunks;
+	core::AlignedBuffer<std::size_t> chunk_offsets;
 };
 
 /// Non-virtual parallel narrowphase anchored at each pair's `pos_a` (SpacePos) before
@@ -43,12 +51,14 @@ public:
 
 	/// Collides a single broadphase pair `(slot_a, slot_b)` using exact `SpacePos` subtraction
 	/// (`rel_pos = pos_b - pos_a`, `base_origin = pos_a`) and appends resulting manifolds.
+	/// Set `skip_bp_bounds_recheck = true` when pairs already passed exact broadphase overlap checks.
 	void collide_pair(
 		const BroadPhasePair &pair,
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		const matter::MaterialTable &materials,
-		core::AlignedBuffer<ContactManifold> &out_manifolds) const noexcept;
+		core::AlignedBuffer<ContactManifold> &out_manifolds,
+		bool skip_bp_bounds_recheck = false) const noexcept;
 
 	/// Executes narrowphase over all candidate pairs, optionally fanning out across `scheduler`
 	/// into cache-line-isolated per-chunk buffers. Clears `out_manifolds`, merges results, and
@@ -62,7 +72,8 @@ public:
 		core::AlignedBuffer<ContactManifold> &out_manifolds,
 		substrate::JobScheduler *scheduler = nullptr) const noexcept;
 
-	/// Reusable-scratch overload avoiding per-step chunk buffer allocations.
+	/// Reusable-scratch overload supporting fused lock-free warm-start cache reads, parallel
+	/// prefix-sum compaction, and skipping redundant single-leaf broadphase AABB re-checks.
 	void collide_pairs(
 		std::span<const BroadPhasePair> pairs,
 		const matter::BodyStore &bodies,
@@ -71,7 +82,9 @@ public:
 		core::AlignedBuffer<ContactManifold> &out_manifolds,
 		substrate::JobScheduler *scheduler,
 		NarrowphaseScratch &scratch,
-		substrate::JobTier tier = substrate::JobTier::Performance) const noexcept;
+		substrate::JobTier tier = substrate::JobTier::Performance,
+		const ManifoldCache *warm_cache = nullptr,
+		bool skip_bp_bounds_recheck = false) const noexcept;
 
 	[[nodiscard]] const NarrowphaseConfig &config() const noexcept { return m_config; }
 	void set_config(const NarrowphaseConfig &config) noexcept { m_config = config; }

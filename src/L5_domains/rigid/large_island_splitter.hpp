@@ -20,7 +20,7 @@ namespace boil::rigid {
 /// Static/kinematic bodies are excluded from conflict checking (read-only during solve).
 class LargeIslandSplitter {
 public:
-	static constexpr uint32_t kMaxColorBatches = 16u;
+	static constexpr uint32_t kMaxColorBatches = 31u;
 	static constexpr uint8_t kSerialBatchColor = static_cast<uint8_t>(kMaxColorBatches);
 
 	struct EdgeRef {
@@ -61,7 +61,7 @@ public:
 		return std::span<const BatchRange>(m_batches.data(), m_active_color_count);
 	}
 
-	/// Serial fallback tail batch containing edges whose endpoints exhausted all 16 colors.
+	/// Serial fallback tail batch containing edges whose endpoints exhausted all 31 colors.
 	[[nodiscard]] BatchRange serial_batch() const noexcept { return m_serial_batch; }
 
 	/// Reordered indices into the original `edges` span, grouped contiguously by batch.
@@ -104,9 +104,15 @@ private:
 	BatchRange m_serial_batch{};
 	uint32_t m_active_color_count = 0u;
 
-	std::vector<uint16_t> m_body_color_mask;
+	std::vector<uint32_t> m_body_color_mask;
 	std::vector<uint8_t> m_edge_colors;
 	std::vector<uint32_t> m_reordered_indices;
+	std::vector<uint32_t> m_static_dyn_edges;
+	std::vector<uint32_t> m_adj_counts;
+	std::vector<uint32_t> m_adj_offsets;
+	std::vector<uint32_t> m_adj_cursor;
+	std::vector<uint32_t> m_adj_edges;
+	std::vector<uint32_t> m_tail_edges;
 	mutable std::vector<uint32_t> m_verify_stamp;
 };
 

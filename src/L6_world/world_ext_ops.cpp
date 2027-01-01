@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/contact_event_lazy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -370,6 +371,7 @@ Result<SplitBodyReport> core_split_body_conserving(
 		return ErrorCode::InvalidHandle;
 	}
 	const spatial::SpaceBounds old_bounds = compute_body_space_bounds(core, parent_slot);
+	flush_deferred_contact_events(core);
 	const Result<matter::SplitBodyResult> res = core.bodies.split_body_conserving_momentum(
 		parent, mass_fraction_a, to_dvec3(local_offset_a), to_dvec3(separation_impulse_world), shape_a, shape_b);
 	if (!res.ok()) return res.error();
@@ -398,6 +400,7 @@ Result<void> core_weld_bodies_conserving(
 	const uint32_t old_last = static_cast<uint32_t>(core.bodies.size() - 1u);
 	const spatial::SpaceBounds old_bounds_a = compute_body_space_bounds(core, old_sa);
 	const spatial::SpaceBounds old_bounds_b = compute_body_space_bounds(core, old_sb);
+	flush_deferred_contact_events(core);
 	const Result<matter::WeldBodyResult> res = core.bodies.weld_bodies_conserving_momentum(body_a, body_b, welded_shape);
 	if (!res.ok()) return res.error();
 
@@ -420,6 +423,7 @@ Result<void> core_weld_bodies_conserving(
 
 uint32_t core_destroy_bodies_batch(
 	WorldCore &core, std::span<const BodyHandle> bodies, bool quiet_no_wake) noexcept {
+	if (!bodies.empty()) flush_deferred_contact_events(core);
 	uint32_t removed = 0u;
 	core::AlignedBuffer<spatial::SpaceBounds> wake_boxes;
 	for (const BodyHandle handle : bodies) {
@@ -449,8 +453,10 @@ uint32_t core_destroy_bodies_batch(
 }
 
 uint32_t core_drain_contact_events(WorldCore &core, std::span<ContactEventReport> out_events) noexcept {
+	if (out_events.empty()) return 0u;
+	flush_deferred_contact_events(core);
 	const std::size_t total = core.contact_events.size();
-	if (total == 0u || out_events.empty()) return 0u;
+	if (total == 0u) return 0u;
 	const std::size_t count = std::min(total, out_events.size());
 	for (std::size_t i = 0u; i < count; ++i) {
 		const matter::ContactEvent &ev = core.contact_events[i];

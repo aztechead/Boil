@@ -30,7 +30,12 @@ struct IslandBuildConfig {
 	bool wake_sleeping_neighbors = true;   // automatically wake sleeping dynamic bodies joined by contact/constraint
 };
 
-/// Active-only, deterministic connected-component island builder using path-compressed DSU.
+struct IslandContactKey {
+	uint32_t slot_a = kInvalidIndex;
+	uint32_t slot_b = kInvalidIndex;
+};
+
+/// Active-only, deterministic connected-component island builder using path-halving DSU.
 /// Runs in O(N_awake + M_contacts + K_constraints) via generation-stamped lookup tables with
 /// zero per-step heap allocations once warmed up. Static and kinematic bodies NEVER bridge
 /// separate dynamic islands.
@@ -49,6 +54,14 @@ public:
 		std::span<const matter::ConstraintEdge> constraints,
 		const IslandBuildConfig &config = {}) noexcept;
 
+	/// Fast overload reading a compact 8B/contact `IslandContactKey` array (all entries assumed
+	/// to have `point_count > 0`) instead of striding across 400B `ContactManifold` records.
+	[[nodiscard]] ErrorCode build_from_keys(
+		matter::BodyStore &bodies,
+		std::span<const IslandContactKey> contact_keys,
+		std::span<const matter::ConstraintEdge> constraints,
+		const IslandBuildConfig &config = {}) noexcept;
+
 	/// Evaluates relative linear + angular speeds for every awake island and deactivates islands
 	/// that remain below sleep thresholds for `config.time_before_sleep`. Returns islands slept.
 	/// When `frames` is non-null, bodies attached to a moving reference frame are evaluated relative
@@ -61,6 +74,7 @@ public:
 
 	[[nodiscard]] std::span<const matter::IslandSlice> islands() const noexcept { return m_islands.span(); }
 	[[nodiscard]] std::span<const uint32_t> body_slots() const noexcept { return m_body_slots.span(); }
+	[[nodiscard]] std::span<const uint32_t> free_slots() const noexcept { return m_free_slots.span(); }
 	[[nodiscard]] std::span<const uint32_t> contact_indices() const noexcept { return m_contact_indices.span(); }
 	[[nodiscard]] std::span<const uint32_t> constraint_indices() const noexcept { return m_constraint_indices.span(); }
 	[[nodiscard]] std::span<const uint32_t> woken_slots() const noexcept { return m_woken_slots.span(); }
@@ -95,8 +109,15 @@ private:
 	void advance_non_dyn_stamp() noexcept;
 
 	[[nodiscard]] uint32_t find_root(uint32_t node) const noexcept;
-	[[nodiscard]] uint32_t unite_nodes(uint32_t a, uint32_t b) noexcept;
+	[[nodiscard]] uint32_t unite_nodes(uint32_t a, uint32_t b, bool wake = false) noexcept;
 	[[nodiscard]] Result<uint32_t> get_or_create_node(uint32_t slot, bool awake) noexcept;
+
+	template <bool UseKeys, typename ContactSpan>
+	[[nodiscard]] ErrorCode build_impl(
+		matter::BodyStore &bodies,
+		ContactSpan contacts,
+		std::span<const matter::ConstraintEdge> constraints,
+		const IslandBuildConfig &config) noexcept;
 
 	// Generation-stamped O(1) body_slot -> DSU node table (avoids O(N_total) clear per step)
 	core::AlignedBuffer<uint32_t, 64u> m_slot_stamp;
@@ -105,9 +126,8 @@ private:
 	uint32_t m_stamp = 0u;
 	uint32_t m_non_dyn_cur_stamp = 0u;
 
-	// Disjoint-set union arrays (sized to touched dynamic nodes only)
+	// Disjoint-set union arrays (sized to contact/constraint-touched dynamic nodes only)
 	mutable core::AlignedBuffer<uint32_t, 64u> m_dsu_parent;
-	core::AlignedBuffer<uint8_t, 16u> m_dsu_rank;
 	core::AlignedBuffer<uint32_t, 64u> m_dsu_slot;
 	core::AlignedBuffer<uint8_t, 16u> m_dsu_awake;
 	core::AlignedBuffer<uint32_t, 64u> m_root_to_raw;
@@ -118,17 +138,18 @@ private:
 	core::AlignedBuffer<uint32_t, 16u> m_pending_contact_raw;
 	core::AlignedBuffer<uint32_t, 16u> m_pending_constraint_raw;
 	core::AlignedBuffer<RawIsland, 16u> m_raw_islands;
+	core::AlignedBuffer<uint32_t, 16u> m_raw_to_out;
 	core::AlignedBuffer<uint32_t, 16u> m_raw_dyn_slots;
-	core::AlignedBuffer<uint32_t, 16u> m_raw_contact_edges;
 	core::AlignedBuffer<uint32_t, 16u> m_raw_constraint_edges;
 	core::AlignedBuffer<uint32_t, 16u> m_raw_cursors;
 	core::AlignedBuffer<uint32_t, 16u> m_island_order;
 	core::AlignedBuffer<uint32_t, 16u> m_island_non_dyn_scratch;
 
-	// Output buffers (dynamic slots are placed first inside each IslandSlice)
+	// Output buffers (dynamic slots are placed first inside each IslandSlice; untouched free bodies go flat into m_free_slots)
 	core::AlignedBuffer<matter::IslandSlice, 16u> m_islands;
 	core::AlignedBuffer<IslandMeta, 16u> m_island_meta;
 	core::AlignedBuffer<uint32_t, 64u> m_body_slots;
+	core::AlignedBuffer<uint32_t, 64u> m_free_slots;
 	core::AlignedBuffer<uint32_t, 64u> m_contact_indices;
 	core::AlignedBuffer<uint32_t, 64u> m_constraint_indices;
 	core::AlignedBuffer<uint32_t, 64u> m_woken_slots;

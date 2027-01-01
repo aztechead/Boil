@@ -416,4 +416,268 @@ TEST_SUITE("L4_ManifoldCache") {
 		});
 		CHECK(round3_failures.load() == 0u);
 	}
+
+	TEST_CASE("SwissTableWrapAroundCollisionsGrowthAndCompaction") {
+		using namespace boil::spatial::swiss;
+
+		// 1. Direct NEON SwissTable probe across wrap-around slots (0..15 and cap-15..cap-1) and forced collisions.
+		SwissFlatArena arena{};
+		CHECK(allocate(arena, kMinTableCapacity) == ErrorCode::Ok);
+		const uint32_t cap = arena.capacity;
+		const uint32_t mask = arena.mask;
+
+		// Place keys starting at slot cap-3 so 16-byte NEON loads wrap past the end into the mirror tail.
+		ManifoldKey wrap_keys[20]{};
+		uint64_t wrap_hashes[20]{};
+		for (uint32_t i = 0u; i < 20u; ++i) {
+			wrap_keys[i] = ManifoldKey{i, i + 100u, SubShapeId{1u}, SubShapeId{2u}};
+			wrap_hashes[i] = ((0x12ull) << 57u) | static_cast<uint64_t>(cap - 3u); // forced identical H1 & H2!
+			CachedManifold val{};
+			val.point_count = 1u;
+			val.normal_impulse[0u] = static_cast<float>(i + 1u);
+			bool exists = false;
+			const uint32_t dst = find_or_insert_slot(arena, wrap_keys[i], wrap_hashes[i], exists);
+			CHECK(!exists);
+			CHECK(dst != boil::kInvalidIndex);
+			set_ctrl_mirrored(arena.ctrl, mask, dst, h2_from_hash(wrap_hashes[i]));
+			arena.keys[dst] = wrap_keys[i];
+			arena.values[dst] = val;
+			++arena.count;
+		}
+		for (uint32_t i = 0u; i < 20u; ++i) {
+			const uint32_t found = find_slot(arena, wrap_keys[i], wrap_hashes[i]);
+			CHECK(found != boil::kInvalidIndex);
+			if (found != boil::kInvalidIndex) {
+				CHECK(arena.values[found].normal_impulse[0u] == doctest::Approx(static_cast<float>(i + 1u)));
+			}
+		}
+		// Delete first 16 colliding entries so lookup MUST probe across tombstones and wrap boundary.
+		for (uint32_t i = 0u; i < 16u; ++i) {
+			const uint32_t found = find_slot(arena, wrap_keys[i], wrap_hashes[i]);
+			CHECK(found != boil::kInvalidIndex);
+			set_ctrl_mirrored(arena.ctrl, mask, found, kCtrlDeleted);
+			--arena.count;
+			++arena.tombstones;
+		}
+		for (uint32_t i = 16u; i < 20u; ++i) {
+			const uint32_t found = find_slot(arena, wrap_keys[i], wrap_hashes[i]);
+			CHECK(found != boil::kInvalidIndex);
+		}
+		// Missing key sharing exact H1 & H2 must still miss cleanly.
+		const ManifoldKey missing{999u, 1000u, SubShapeId{1u}, SubShapeId{2u}};
+		CHECK(find_slot(arena, missing, wrap_hashes[0]) == boil::kInvalidIndex);
+		release(arena);
+
+		// 2. Unreserved ManifoldCache dynamic growth + repeated churn triggering zero-allocation compaction.
+		ManifoldCache cache(0u);
+		AlignedBuffer<ManifoldKey> removed;
+		constexpr uint32_t kGrowCount = 2000u;
+		for (uint32_t i = 0u; i < kGrowCount; ++i) {
+			CHECK(cache.store_impulses_fast(make_four_point_manifold(i * 2u, i * 2u + 1u, SubShapeId{1u}, SubShapeId{2u}, 5.0f)) == true);
+		}
+		cache.finalize_and_swap(&removed);
+		CHECK(removed.empty());
+		CHECK(cache.read_count() == kGrowCount);
+		const uint32_t steady_cap = cache.arena_capacity(cache.read_buffer_index());
+		CHECK(steady_cap >= kGrowCount);
+
+		// Churn disjoint batches to accumulate tombstones past 75% and force same-capacity compaction.
+		for (uint32_t round = 0u; round < 12u; ++round) {
+			const uint32_t base = (round + 1u) * 500u;
+			for (uint32_t i = 0u; i < 500u; ++i) {
+				const uint32_t id = base + i;
+				CHECK(cache.store_impulses_fast(make_four_point_manifold(id * 2u, id * 2u + 1u, SubShapeId{1u}, SubShapeId{2u}, 7.0f + static_cast<float>(round))) == true);
+			}
+			cache.finalize_and_swap(&removed);
+			CHECK(cache.read_count() == 500u);
+			CHECK(cache.arena_capacity(cache.read_buffer_index()) == steady_cap);
+			// Verify every surviving entry is intact after compaction.
+			for (uint32_t i = 0u; i < 500u; ++i) {
+				const uint32_t id = base + i;
+				const CachedManifold *cm = cache.find_read(ManifoldKey{id * 2u, id * 2u + 1u, SubShapeId{1u}, SubShapeId{2u}});
+				CHECK(cm != nullptr);
+				if (cm != nullptr) {
+					CHECK(cm->normal_impulse[0u] == doctest::Approx(7.0f + static_cast<float>(round)));
+				}
+			}
+		}
+	}
+
+	TEST_CASE("DirectSlotLockFreeWritebackOriginShiftAndDeterminism") {
+		constexpr uint32_t kTotal = 4096u;
+		constexpr uint32_t kSurvive = 3072u;
+		constexpr uint32_t kNewCount = 256u;
+
+		auto run_scenario = [&](uint32_t workers,
+		                        std::vector<ManifoldKey> &out_removed,
+		                        std::vector<boil::spatial::SerializedManifoldEntry> &out_entries) {
+			ManifoldCache cache(kTotal + kNewCount);
+			JobSchedulerConfig cfg{};
+			cfg.perf_workers = workers;
+			JobScheduler scheduler(cfg);
+
+			// Seed frame 0.
+			std::vector<ContactManifold> batch(kTotal);
+			for (uint32_t i = 0u; i < kTotal; ++i) {
+				batch[i] = make_four_point_manifold(i * 2u, i * 2u + 1u, SubShapeId{1u}, SubShapeId{2u}, 10.0f + static_cast<float>(i % 53u));
+			}
+			scheduler.parallel_for(kTotal, 64u, [&](uint32_t begin, uint32_t end) {
+				for (uint32_t i = begin; i < end; ++i) {
+					CHECK(cache.store_impulses_fast(batch[i]));
+				}
+			});
+			AlignedBuffer<ManifoldKey> removed;
+			cache.finalize_and_swap(&removed);
+			CHECK(removed.empty());
+
+			// Frame 1: warm-start records cache_slot; writeback uses direct-slot fast overload with origin_shift
+			// alongside genuinely new entries and removed entries [kSurvive, kTotal).
+			const SimdVec3 shift(1.25f, -0.5f, 2.75f);
+			scheduler.parallel_for(kTotal, 64u, [&](uint32_t begin, uint32_t end) {
+				for (uint32_t i = begin; i < end; ++i) {
+					dirty_impulses(batch[i], -77.0f);
+					const ContactState st = cache.warm_start_manifold(batch[i]);
+					CHECK(st == ContactState::Persisted);
+					CHECK(batch[i].cache_slot != boil::kInvalidIndex);
+					if (i < kSurvive) {
+						// Undo shift on input anchors so shifted writeback restores canonical anchors exactly.
+						for (uint32_t p = 0u; p < batch[i].point_count; ++p) {
+							batch[i].points[p].local_a -= shift;
+							batch[i].points[p].local_b -= shift;
+							batch[i].points[p].normal_impulse += 3.0f;
+						}
+						CHECK(cache.store_impulses_fast(batch[i], shift));
+					}
+				}
+			});
+			scheduler.parallel_for(kNewCount, 32u, [&](uint32_t begin, uint32_t end) {
+				for (uint32_t i = begin; i < end; ++i) {
+					const uint32_t id = kTotal + i;
+					ContactManifold nm = make_four_point_manifold(id * 2u, id * 2u + 1u, SubShapeId{5u}, SubShapeId{6u}, 42.0f + static_cast<float>(i));
+					CHECK(cache.store_impulses_fast(nm, SimdVec3::zero()));
+				}
+			});
+
+			cache.finalize_and_swap(&removed);
+			CHECK(removed.size() == (kTotal - kSurvive));
+			CHECK(cache.read_count() == (kSurvive + kNewCount));
+
+			// Verify origin-shifted direct-slot writeback preserved exact anchors and impulses.
+			const ContactManifold ref = make_four_point_manifold(0u, 1u, SubShapeId{1u}, SubShapeId{2u}, 13.0f);
+			const CachedManifold *c0 = cache.find_read(ManifoldKey{0u, 1u, SubShapeId{1u}, SubShapeId{2u}});
+			CHECK(c0 != nullptr);
+			if (c0 != nullptr) {
+				CHECK(c0->normal_impulse[0u] == doctest::Approx(13.0f));
+				CHECK(c0->local_a[0u].is_close(ref.points[0u].local_a, 1.0e-5f));
+				CHECK(c0->local_b[0u].is_close(ref.points[0u].local_b, 1.0e-5f));
+				CHECK(c0->has_tangent1 == 1u);
+			}
+
+			out_removed.assign(removed.begin(), removed.end());
+			AlignedBuffer<boil::spatial::SerializedManifoldEntry> exported;
+			cache.export_read_entries(exported);
+			out_entries.assign(exported.begin(), exported.end());
+		};
+
+		std::vector<ManifoldKey> rem_1, rem_18;
+		std::vector<boil::spatial::SerializedManifoldEntry> ent_1, ent_18;
+		run_scenario(0u, rem_1, ent_1);
+		run_scenario(17u, rem_18, ent_18);
+
+		REQUIRE(rem_1.size() == rem_18.size());
+		for (std::size_t i = 0u; i < rem_1.size(); ++i) {
+			CHECK(rem_1[i] == rem_18[i]);
+		}
+		REQUIRE(ent_1.size() == ent_18.size());
+		for (std::size_t i = 0u; i < ent_1.size(); ++i) {
+			CHECK(ent_1[i].key == ent_18[i].key);
+			CHECK(ent_1[i].value.normal_impulse[0u] == ent_18[i].value.normal_impulse[0u]);
+			CHECK(ent_1[i].value.tangent1_impulse[0u] == ent_18[i].value.tangent1_impulse[0u]);
+			CHECK(ent_1[i].value.tangent2_impulse[0u] == ent_18[i].value.tangent2_impulse[0u]);
+			CHECK(ent_1[i].value.total_tangent_impulse.is_close(ent_18[i].value.total_tangent_impulse, 0.0f));
+		}
+	}
+
+	TEST_CASE("BranchlessONBAndTangentPersistenceParity") {
+		using boil::spatial::swiss::branchless_onb;
+		using boil::spatial::swiss::build_tangent_basis_solver;
+
+		// 1. Validate Pixar Duff et al. (2017) branchlessONB across all octants and degenerate z=-1 pole.
+		const SimdVec3 normals[] = {
+			{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f},
+			{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f},
+			SimdVec3(1.0f, 1.0f, 1.0f).normalized_or(SimdVec3::unit_y()),
+			SimdVec3(-1.0f, 1.0f, -1.0f).normalized_or(SimdVec3::unit_y()),
+			SimdVec3(1.0f, -2.0f, -0.0001f).normalized_or(SimdVec3::unit_y()),
+			SimdVec3(-0.3f, -0.4f, -0.8660254f).normalized_or(SimdVec3::unit_y()),
+		};
+		for (const SimdVec3 &n : normals) {
+			SimdVec3 b1{}, b2{};
+			branchless_onb(n, b1, b2);
+			CHECK(std::abs(b1.length() - 1.0f) < 1.0e-5f);
+			CHECK(std::abs(b2.length() - 1.0f) < 1.0e-5f);
+			CHECK(std::abs(SimdVec3::dot(n, b1)) < 1.0e-5f);
+			CHECK(std::abs(SimdVec3::dot(n, b2)) < 1.0e-5f);
+			CHECK(std::abs(SimdVec3::dot(b1, b2)) < 1.0e-5f);
+			CHECK(SimdVec3::dot(SimdVec3::cross(b1, b2), n) > 0.99999f);
+		}
+
+		// 2. Verify tangent1 persistence across point-count drop (4 -> 2), tilted normal (45-deg flip),
+		// and imported entry with has_tangent1 == 0.
+		ManifoldCache cache(32u);
+		ContactManifold f0 = make_four_point_manifold(2u, 9u, SubShapeId{1u}, SubShapeId{2u}, 16.0f);
+		f0.normal = SimdVec3(0.4f, 0.41f, 0.82f).normalized_or(SimdVec3::unit_y());
+		SimdVec3 old_t1{}, old_t2{};
+		build_tangent_basis_solver(f0.normal, old_t1, old_t2);
+		SimdVec3 expected_world_f = SimdVec3::zero();
+		for (uint32_t p = 0u; p < 4u; ++p) {
+			expected_world_f += old_t1 * f0.points[p].tangent1_impulse + old_t2 * f0.points[p].tangent2_impulse;
+		}
+		CHECK(cache.store_impulses_fast(f0));
+		cache.finalize_and_swap();
+
+		const CachedManifold *saved = cache.find_read(ManifoldKey{2u, 9u, SubShapeId{1u}, SubShapeId{2u}});
+		REQUIRE(saved != nullptr);
+		CHECK(saved->has_tangent1 == 1u);
+		CHECK(saved->total_tangent_impulse.is_close(expected_world_f, 1.0e-4f));
+
+		// Drop 4 points -> 2 points with identical normal (reuses cached tangent1 without ONB rebuild).
+		ContactManifold f_drop = f0;
+		f_drop.point_count = 2u;
+		dirty_impulses(f_drop, -50.0f);
+		CHECK(cache.warm_start_manifold(f_drop) == ContactState::Persisted);
+		const SimdVec3 drop_world_f =
+			old_t1 * (f_drop.points[0u].tangent1_impulse + f_drop.points[1u].tangent1_impulse) +
+			old_t2 * (f_drop.points[0u].tangent2_impulse + f_drop.points[1u].tangent2_impulse);
+		CHECK(drop_world_f.is_close(expected_world_f, 1.0e-4f));
+
+		// Flip normal across perpendicular()'s |x| == |y| boundary: world friction vector must be conserved.
+		ContactManifold f_flip = f0;
+		f_flip.normal = SimdVec3(0.41f, 0.4f, 0.82f).normalized_or(SimdVec3::unit_y());
+		SimdVec3 flip_t1{}, flip_t2{};
+		build_tangent_basis_solver(f_flip.normal, flip_t1, flip_t2);
+		dirty_impulses(f_flip, -50.0f);
+		CHECK(cache.warm_start_manifold(f_flip) == ContactState::Persisted);
+		SimdVec3 flip_world_f = SimdVec3::zero();
+		for (uint32_t p = 0u; p < 4u; ++p) {
+			flip_world_f += flip_t1 * f_flip.points[p].tangent1_impulse + flip_t2 * f_flip.points[p].tangent2_impulse;
+		}
+		const SimdVec3 expected_proj = flip_t1 * SimdVec3::dot(expected_world_f, flip_t1) + flip_t2 * SimdVec3::dot(expected_world_f, flip_t2);
+		CHECK(flip_world_f.is_close(expected_proj, 1.0e-4f));
+
+		// Simulate checkpoint import where has_tangent1 == 0: warm-start must still succeed identically.
+		boil::spatial::SerializedManifoldEntry imp{};
+		imp.key = ManifoldKey{2u, 9u, SubShapeId{1u}, SubShapeId{2u}};
+		imp.value = *saved;
+		imp.value.tangent1 = SimdVec3::zero();
+		imp.value.has_tangent1 = 0u;
+		CHECK(cache.import_read_entries(std::span<const boil::spatial::SerializedManifoldEntry>(&imp, 1u)) == ErrorCode::Ok);
+		ContactManifold f_imp = f0;
+		dirty_impulses(f_imp, 99.0f);
+		CHECK(cache.warm_start_manifold(f_imp) == ContactState::Persisted);
+		for (uint32_t p = 0u; p < 4u; ++p) {
+			CHECK(f_imp.points[p].tangent1_impulse == doctest::Approx(f0.points[p].tangent1_impulse));
+			CHECK(f_imp.points[p].tangent2_impulse == doctest::Approx(f0.points[p].tangent2_impulse));
+		}
+	}
 }

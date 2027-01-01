@@ -224,7 +224,7 @@ struct AdaptiveBudget {
 /// Queries live macOS/iOS NSProcessInfo thermal state & Low Power Mode (pure C++ interface).
 class BOIL_EXPORT ThermalGovernor {
 public:
-	ThermalGovernor() noexcept = default;
+	ThermalGovernor() noexcept;
 
 	[[nodiscard]] ThermalLevel query_thermal_level() const noexcept;
 	[[nodiscard]] bool is_low_power_mode() const noexcept;

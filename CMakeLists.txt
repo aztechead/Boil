@@ -92,9 +92,11 @@ set(BOIL_L1_SOURCES
 )
 set(BOIL_L2_SOURCES
 	src/L2_geometry/primitives.cpp
+	src/L2_geometry/box_box_sat_neon.cpp
 	src/L2_geometry/gjk_epa.cpp
 	src/L2_geometry/bvh4.cpp
 	src/L2_geometry/bvh4_incremental.cpp
+	src/L2_geometry/bvh4_parallel.cpp
 	src/L2_geometry/convex_hull.cpp
 	src/L2_geometry/triangle_mesh.cpp
 	src/L2_geometry/heightfield_tile.cpp
@@ -111,17 +113,27 @@ set(BOIL_L3_SOURCES
 )
 set(BOIL_L4_SOURCES
 	src/L4_spatial/space_broadphase.cpp
+	src/L4_spatial/space_broadphase_grid.cpp
+	src/L4_spatial/space_broadphase_merge.cpp
 	src/L4_spatial/space_broadphase_query.cpp
 	src/L4_spatial/manifold_cache.cpp
+	src/L4_spatial/manifold_cache_swiss.cpp
 	src/L4_spatial/narrowphase.cpp
+	src/L4_spatial/narrowphase_batch.cpp
 	src/L4_spatial/narrowphase_mesh.cpp
 	src/L4_spatial/swept_ccd.cpp
+	src/L4_spatial/swept_ccd_analytic.cpp
+	src/L4_spatial/swept_ccd_analytic_obb.cpp
 	src/L4_spatial/query_engine.cpp
 )
 set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
+	src/L5_domains/rigid/contact_sort_color.cpp
 	src/L5_domains/rigid/contact_solver.cpp
+	src/L5_domains/rigid/contact_solver_simd.cpp
+	src/L5_domains/rigid/contact_solver_simd_pack.cpp
 	src/L5_domains/rigid/contact_solver_pos.cpp
+	src/L5_domains/rigid/contact_shock_prop.cpp
 	src/L5_domains/rigid/relativistic_contact.cpp
 	src/L5_domains/rigid/rigid_metal4.cpp
 	src/L5_domains/rigid/constraint_solver.cpp
@@ -154,6 +166,7 @@ set(BOIL_L5_ACTORS_SOURCES
 )
 set(BOIL_L6_SOURCES
 	src/L6_world/persistent_islands.cpp
+	src/L6_world/island_fast_paths.cpp
 	src/L6_world/relative_frame_projector.cpp
 	src/L6_world/world_impl.cpp
 	src/L6_world/world_ext_ops.cpp
@@ -164,6 +177,9 @@ set(BOIL_L6_SOURCES
 	src/L6_world/frame_integration_stage.cpp
 	src/L6_world/domain_stage.cpp
 	src/L6_world/ccd_stage.cpp
+	src/L6_world/ccd_grid.cpp
+	src/L6_world/ccd_wave_resolver.cpp
+	src/L6_world/contact_event_lazy.cpp
 	src/L6_world/step_pipeline.cpp
 )
 set(BOIL_L7_SOURCES

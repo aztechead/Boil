@@ -5,6 +5,7 @@
 
 #include <boil/platform.hpp>
 
+#include "L1_substrate/job_scheduler_hetero.hpp"
 #include "L1_substrate/thermal_governor.hpp"
 
 #include <cstddef>
@@ -182,7 +183,29 @@ public:
 		auto thunk = [](void *ctx, uint32_t begin, uint32_t end) {
 			(*static_cast<FnRef *>(ctx))(begin, end);
 		};
-		dispatch_parallel_for(count, grain_size, thunk, static_cast<void *>(std::addressof(fn)), tier);
+		dispatch_parallel_for(count, grain_size, thunk, static_cast<void *>(std::addressof(fn)), tier, false);
+	}
+
+	/// Invokes `fn(0u, 1u)` directly on the calling thread (guaranteed P-core barrier master)
+	/// while workers from `tier` claim unique slots in `[1u, team_size)`.
+	/// Falls back to `fn(0u, team_size)` inline when single-threaded, busy, or nested.
+	template <typename Fn>
+	void parallel_for_team(
+		uint32_t team_size,
+		Fn &&fn,
+		JobTier tier = JobTier::Performance) noexcept
+	{
+		if (team_size <= 1u) {
+			if (team_size == 1u) {
+				fn(0u, 1u);
+			}
+			return;
+		}
+		using FnRef = std::remove_reference_t<Fn>;
+		auto thunk = [](void *ctx, uint32_t begin, uint32_t end) {
+			(*static_cast<FnRef *>(ctx))(begin, end);
+		};
+		dispatch_parallel_for(team_size, 1u, thunk, static_cast<void *>(std::addressof(fn)), tier, true);
 	}
 
 	/// Enqueues an independent task onto the requested QoS tier.
@@ -197,8 +220,23 @@ public:
 	}
 
 	/// Dynamically enables or disables all-core burst mode (150 us spin window and,
-	/// on wide desktop Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
+	/// on discrete P+E Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
 	void set_all_core_burst(bool enabled) noexcept;
+
+	/// Returns true when all-core burst mode is currently active.
+	[[nodiscard]] bool all_core_burst_enabled() const noexcept;
+
+	/// Observed E-to-P per-item execution-time ratio rho = t_E / t_P (EMA, clamped [1.0, 4.0]).
+	[[nodiscard]] float hetero_ratio() const noexcept { return m_hetero.current_rho(); }
+
+	/// Dynamic break-even gate: returns true only when allow_all_core_fanout is active,
+	/// hardware has discrete perf tiers, and item_count clears the topology-scaled threshold.
+	[[nodiscard]] bool should_use_all_cores(
+		uint32_t item_count,
+		uint32_t min_work_per_p_core = 32u) const noexcept;
+
+	/// Returns true when executing on an Efficiency/Perf-tier worker thread.
+	[[nodiscard]] static bool is_current_thread_eff() noexcept;
 
 	/// Waits until all async tasks submitted to the specified tier complete (caller helps drain).
 	void wait_tier(JobTier tier) noexcept;
@@ -221,11 +259,13 @@ private:
 		uint32_t grain_size,
 		RangeFn fn,
 		void *ctx,
-		JobTier tier) noexcept;
+		JobTier tier,
+		bool reserve_slot_zero) noexcept;
 
 	bool enqueue_async(AsyncTask &&task, JobTier tier) noexcept;
 
 	HardwareTopology m_topology{};
+	HeteroSchedulingModel m_hetero{};
 	TierPool *m_perf_pool = nullptr;
 	TierPool *m_eff_pool = nullptr;
 };

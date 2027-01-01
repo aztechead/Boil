@@ -137,6 +137,19 @@ public:
 		return try_resize(new_size, value) == ErrorCode::Ok;
 	}
 
+	/// Resizes storage for trivially copyable types without default-constructing new elements.
+	/// Callers MUST overwrite all elements in [old_size, new_size) before reading them.
+	[[nodiscard]] ErrorCode try_resize_uninitialized(std::size_t new_size) noexcept {
+		static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+		if (new_size > m_capacity) {
+			if (const ErrorCode err = try_reserve(new_size); err != ErrorCode::Ok) {
+				return err;
+			}
+		}
+		m_size = new_size;
+		return ErrorCode::Ok;
+	}
+
 	[[nodiscard]] ErrorCode try_push_back(const T &value) noexcept {
 		return try_emplace_back(value);
 	}

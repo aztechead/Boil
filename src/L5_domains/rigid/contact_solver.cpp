@@ -325,10 +325,12 @@ void ContactSolver::compile(
 	const matter::SpacePos &island_origin,
 	const ContactSolverConfig &config,
 	substrate::JobScheduler *scheduler,
-	uint32_t parallel_threshold) const noexcept
+	uint32_t parallel_threshold,
+	LargeIslandSplitter *splitter) const noexcept
 {
 	m_cached_split_valid = false;
-	m_sp_active = false;
+	m_cached_in_color_order = false;
+	m_shock_prop.reset();
 	m_has_gravity = false;
 	m_up = math::SimdVec3::unit_y();
 	for (const matter::LocalSolverBody &b : bodies) {
@@ -345,77 +347,68 @@ void ContactSolver::compile(
 		return;
 	}
 
-	if (scheduler == nullptr || manifold_count < parallel_threshold || scheduler->perf_worker_count() == 0u) {
-		out_compiled.reserve(manifold_count);
-		m_cold_contacts.reserve(manifold_count);
-		for (uint32_t mi = 0u; mi < manifold_count; ++mi) {
-			CompiledContactConstraint c{};
-			CompiledContactCold cold{};
-			if (compile_single_manifold(mi, bodies, manifolds[mi], island_origin, config, c, cold)) {
-				c.cold_index = static_cast<uint32_t>(m_cold_contacts.size());
-				out_compiled.push_back(c);
-				m_cold_contacts.push_back(cold);
-			}
+	const bool use_color_first = (scheduler != nullptr && manifold_count >= parallel_threshold);
+	const bool use_parallel = (use_color_first && scheduler->perf_worker_count() > 0u);
+	LargeIslandSplitter &active_splitter = (splitter != nullptr) ? *splitter : m_internal_splitter;
+	const ColorFirstPlan plan = build_color_first_plan(
+		bodies, manifolds, m_has_gravity, m_up, use_color_first, active_splitter, m_sort_color);
+	const uint32_t valid_count = plan.valid_count;
+	if (valid_count == 0u) {
+		return;
+	}
+
+	out_compiled.resize(valid_count);
+	m_cold_contacts.resize(valid_count);
+	const uint32_t *const c2m = m_sort_color.color_to_manifold.data();
+
+	if (!use_parallel || valid_count < parallel_threshold) {
+		for (uint32_t k = 0u; k < valid_count; ++k) {
+			const uint32_t mi = c2m[k];
+			(void)compile_single_manifold(mi, bodies, manifolds[mi], island_origin, config,
+				out_compiled[k], m_cold_contacts[k]);
+			out_compiled[k].cold_index = k;
 		}
-		if (m_has_gravity && out_compiled.size() > 1u) {
-			sort_contacts_bottom_up(out_compiled);
+		if (plan.colored) {
+			m_cached_batches = plan.batches;
+			m_cached_active_count = plan.active_batch_count;
+			m_cached_max_batch = plan.max_batch_count;
+			m_cached_serial = plan.serial_batch;
+			m_cached_compiled_ptr = out_compiled.data();
+			m_cached_count = valid_count;
+			m_cached_split_valid = true;
+			m_cached_in_color_order = true;
 		}
 		return;
 	}
 
-	out_compiled.resize(manifold_count);
-	m_cold_contacts.resize(manifold_count);
-	m_valid_flags.resize(manifold_count);
-	std::atomic<bool> any_skipped{false};
-
 	scheduler->parallel_for(
-		manifold_count,
+		valid_count,
 		32u,
 		[&](uint32_t begin, uint32_t end) noexcept {
-			bool local_skipped = false;
-			for (uint32_t mi = begin; mi < end; ++mi) {
-				const bool ok = compile_single_manifold(
-					mi, bodies, manifolds[mi], island_origin, config,
-					out_compiled[mi], m_cold_contacts[mi]);
-				m_valid_flags[mi] = ok ? 1u : 0u;
-				if (ok) {
-					out_compiled[mi].cold_index = mi;
-				} else {
-					local_skipped = true;
-				}
-			}
-			if (local_skipped) {
-				any_skipped.store(true, std::memory_order_relaxed);
+			for (uint32_t k = begin; k < end; ++k) {
+				const uint32_t mi = c2m[k];
+				(void)compile_single_manifold(mi, bodies, manifolds[mi], island_origin, config,
+					out_compiled[k], m_cold_contacts[k]);
+				out_compiled[k].cold_index = k;
 			}
 		},
 		substrate::JobTier::Performance);
 
-	if (any_skipped.load(std::memory_order_relaxed)) {
-		uint32_t write = 0u;
-		for (uint32_t mi = 0u; mi < manifold_count; ++mi) {
-			if (m_valid_flags[mi] == 0u) {
-				continue;
-			}
-			if (write != mi) {
-				out_compiled[write] = out_compiled[mi];
-				m_cold_contacts[write] = m_cold_contacts[mi];
-			}
-			out_compiled[write].cold_index = write;
-			++write;
-		}
-		out_compiled.resize(write);
-		m_cold_contacts.resize(write);
-	}
-	if (m_has_gravity && out_compiled.size() > 1u) {
-		sort_contacts_bottom_up(out_compiled);
-	}
+	m_cached_batches = plan.batches;
+	m_cached_active_count = plan.active_batch_count;
+	m_cached_max_batch = plan.max_batch_count;
+	m_cached_serial = plan.serial_batch;
+	m_cached_compiled_ptr = out_compiled.data();
+	m_cached_count = valid_count;
+	m_cached_split_valid = true;
+	m_cached_in_color_order = true;
 }
 
 void ContactSolver::warm_start(
 	std::span<matter::LocalSolverBody> bodies,
 	std::span<const CompiledContactConstraint> compiled) const noexcept
 {
-	m_sp_active = false;
+	m_shock_prop.invalidate_active();
 	const uint32_t count = static_cast<uint32_t>(compiled.size());
 	for (uint32_t idx = 0u; idx < count; ++idx) {
 		if (idx + 2u < count) {
@@ -699,6 +692,7 @@ void ContactSolver::ensure_color_split(
 	m_cached_compiled_ptr = compiled.data();
 	m_cached_count = count;
 	m_cached_split_valid = true;
+	m_cached_in_color_order = false;
 }
 
 void ContactSolver::solve_velocity(
@@ -707,15 +701,20 @@ void ContactSolver::solve_velocity(
 	uint32_t iterations,
 	LargeIslandSplitter *splitter,
 	substrate::JobScheduler *scheduler,
-	uint32_t parallel_threshold) noexcept
+	uint32_t parallel_threshold,
+	substrate::JobTier tier,
+	bool fused_warm_start) noexcept
 {
 	const uint32_t count = static_cast<uint32_t>(compiled.size());
-	if (count == 0u || iterations == 0u) {
+	if (count == 0u || (iterations == 0u && !fused_warm_start)) {
 		return;
 	}
 
 	if (scheduler == nullptr || count < parallel_threshold) {
 		undo_shock_propagation(bodies);
+		if (fused_warm_start) {
+			warm_start(bodies, compiled);
+		}
 		for (uint32_t iter = 0u; iter < iterations; ++iter) {
 			for (uint32_t i = 0u; i < count; ++i) {
 				if (i + 2u < count) {
@@ -733,59 +732,58 @@ void ContactSolver::solve_velocity(
 	undo_shock_propagation(bodies);
 	ensure_color_split(bodies, compiled, splitter);
 
-	// Permute into contiguous color order ONCE so iterations stream linearly with zero order[] gather.
-	m_ordered_hot.resize(count);
-	const uint32_t *const order = m_cached_order.data();
-	for (uint32_t k = 0u; k < count; ++k) {
-		m_ordered_hot[k] = compiled[order[k]];
+	const bool in_place = m_cached_in_color_order && m_cached_compiled_ptr == compiled.data() &&
+		m_cached_count == count;
+	CompiledContactConstraint *hot_ptr = nullptr;
+	if (in_place) {
+		hot_ptr = compiled.data();
+	} else {
+		// Fallback for callers that did not use color-first compile(): permute into contiguous color order once.
+		m_ordered_hot.resize(count);
+		const uint32_t *const order = m_cached_order.data();
+		for (uint32_t k = 0u; k < count; ++k) {
+			m_ordered_hot[k] = compiled[order[k]];
+		}
+		hot_ptr = m_ordered_hot.data();
 	}
 
-	struct PhaseCtx {
-		std::span<matter::LocalSolverBody> bodies;
-		CompiledContactConstraint *hot;
-		LargeIslandSplitter::BatchRange serial;
-	} ctx{bodies, m_ordered_hot.data(), m_cached_serial};
+	if (iterations >= 2u || fused_warm_start) {
+		const std::span<const LargeIslandSplitter::BatchRange> active_batches(
+			m_cached_batches.data(), m_cached_active_count);
+		solve_velocity_simd(
+			bodies, std::span<CompiledContactConstraint>(hot_ptr, count), iterations,
+			active_batches, m_cached_serial, scheduler, tier, fused_warm_start, m_simd_plan);
+	} else {
+		// Single-iteration joint-interleaved path avoids repacking SIMD bundles per outer iteration.
+		struct PhaseCtx { std::span<matter::LocalSolverBody> b; CompiledContactConstraint *h; LargeIslandSplitter::BatchRange s; } ctx{bodies, hot_ptr, m_cached_serial};
+		auto bf = [](void *raw, const LargeIslandSplitter::BatchRange &br, uint32_t beg, uint32_t end) noexcept {
+			auto *const p = static_cast<PhaseCtx *>(raw);
+			CompiledContactConstraint *const base = p->h + br.start;
+			for (uint32_t k = beg; k < end; ++k) solve_constraint_velocity(p->b, base[k]);
+		};
+		auto sf = [](void *raw) noexcept {
+			auto *const p = static_cast<PhaseCtx *>(raw);
+			for (uint32_t k = 0u; k < p->s.count; ++k) solve_constraint_velocity(p->b, p->h[p->s.start + k]);
+		};
+		dispatch_color_phases(scheduler, iterations, bf, sf, &ctx, tier);
+	}
 
-	auto batch_fn = [](void *raw, const LargeIslandSplitter::BatchRange &batch, uint32_t begin, uint32_t end) noexcept {
-		auto *const p = static_cast<PhaseCtx *>(raw);
-		CompiledContactConstraint *const base = p->hot + batch.start;
-		for (uint32_t k = begin; k < end; ++k) {
-			if (k + 2u < end) {
-				const char *const pf = reinterpret_cast<const char *>(&base[k + 2u]);
-				__builtin_prefetch(pf, 0, 1);
-				__builtin_prefetch(pf + BOIL_CACHE_LINE_SIZE, 0, 1);
-			}
-			solve_constraint_velocity(p->bodies, base[k]);
+	if (!in_place) {
+		const uint32_t *const order = m_cached_order.data();
+		for (uint32_t k = 0u; k < count; ++k) {
+			CompiledContactConstraint &dst = compiled[order[k]];
+			const CompiledContactConstraint &src = m_ordered_hot[k];
+			dst.tangent1_impulse = src.tangent1_impulse;
+			dst.tangent2_impulse = src.tangent2_impulse;
+			dst.twist_impulse = src.twist_impulse;
+			dst.lambda_spin = src.lambda_spin;
+			dst.lambda_roll_1 = src.lambda_roll_1;
+			dst.lambda_roll_2 = src.lambda_roll_2;
+			vst1q_f32(dst.normal_impulse, vld1q_f32(src.normal_impulse));
 		}
-	};
-
-	auto serial_fn = [](void *raw) noexcept {
-		auto *const p = static_cast<PhaseCtx *>(raw);
-		CompiledContactConstraint *const base = p->hot + p->serial.start;
-		for (uint32_t k = 0u; k < p->serial.count; ++k) {
-			if (k + 2u < p->serial.count) {
-				__builtin_prefetch(&base[k + 2u], 0, 1);
-			}
-			solve_constraint_velocity(p->bodies, base[k]);
-		}
-	};
-
-	dispatch_color_phases(scheduler, iterations, batch_fn, serial_fn, &ctx);
-
-	// Scatter solved impulses back to compiled[] once after all iterations complete.
-	for (uint32_t k = 0u; k < count; ++k) {
-		CompiledContactConstraint &dst = compiled[order[k]];
-		const CompiledContactConstraint &src = m_ordered_hot[k];
-		dst.tangent1_impulse = src.tangent1_impulse;
-		dst.tangent2_impulse = src.tangent2_impulse;
-		dst.twist_impulse = src.twist_impulse;
-		dst.lambda_spin = src.lambda_spin;
-		dst.lambda_roll_1 = src.lambda_roll_1;
-		dst.lambda_roll_2 = src.lambda_roll_2;
-		vst1q_f32(dst.normal_impulse, vld1q_f32(src.normal_impulse));
 	}
 	if (m_has_gravity && iterations > 1u) {
-		apply_shock_propagation(bodies, compiled);
+		apply_shock_propagation(bodies, compiled, scheduler);
 	}
 }
 
