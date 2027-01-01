@@ -127,6 +127,9 @@ public:
 	[[nodiscard]] uint32_t vertex_count() const noexcept { return static_cast<uint32_t>(m_pos_x.size()); }
 	[[nodiscard]] uint32_t tet_count() const noexcept { return static_cast<uint32_t>(m_tets.size()); }
 	[[nodiscard]] uint32_t surface_tri_count() const noexcept { return static_cast<uint32_t>(m_surface_tris.size()); }
+	[[nodiscard]] uint64_t topology_revision() const noexcept { return m_topology_rev; }
+	void ensure_surface_tris() noexcept { if (m_surface_dirty) rebuild_surface_tris(); }
+	[[nodiscard]] std::span<const FemSurfaceTri> surface_tris() const noexcept { return m_surface_tris.span(); }
 
 	[[nodiscard]] std::span<const float> pos_x() const noexcept { return m_pos_x.span(); }
 	[[nodiscard]] std::span<const float> pos_y() const noexcept { return m_pos_y.span(); }
@@ -175,6 +178,7 @@ private:
 	core::AlignedBuffer<float, 64> m_force_x, m_force_y, m_force_z;
 	core::AlignedBuffer<FemTet, 16> m_tets;
 	core::AlignedBuffer<FemSurfaceTri, 16> m_surface_tris;
+	uint64_t m_topology_rev = 0u;
 	bool m_surface_dirty = false;
 
 	FemSolidConfig m_config{};

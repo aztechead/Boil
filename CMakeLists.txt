@@ -183,6 +183,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/actor_world_ops.cpp
 	src/L6_world/frame_integration_stage.cpp
 	src/L6_world/domain_stage.cpp
+	src/L6_world/fem_rigid_coupling.cpp
 	src/L6_world/ccd_stage.cpp
 	src/L6_world/ccd_grid.cpp
 	src/L6_world/ccd_wave_resolver.cpp
@@ -303,6 +304,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_tail_latency_burst.cpp
 		tests/test_checkpoint_sdf_water.cpp
 		tests/test_soft_triangle_mesh.cpp
+		tests/test_fem_rigid_coupling.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE

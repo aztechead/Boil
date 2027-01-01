@@ -202,7 +202,7 @@ void FemSolidSim::clear() noexcept {
 	m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
 	m_tets.clear();
 	m_surface_tris.clear();
-	m_surface_dirty = false;
+	m_surface_dirty = false; ++m_topology_rev;
 }
 
 void FemSolidSim::set_material(const FemMaterialDesc &mat) noexcept { m_material = sanitize_material(mat); }
@@ -262,7 +262,7 @@ Result<uint32_t> FemSolidSim::add_tet(uint32_t v0, uint32_t v1, uint32_t v2, uin
 	dm_inv.to_array(tet.dm_inv);
 	const uint32_t idx = static_cast<uint32_t>(m_tets.size());
 	if (m_tets.try_push_back(tet) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
-	m_surface_dirty = true;
+	m_surface_dirty = true; ++m_topology_rev;
 	return idx;
 }
 
@@ -628,6 +628,18 @@ void FemSolidSim::step_substep(float dt_sub) noexcept {
 	const float max_ps = m_material.max_plastic_strain, damp = m_material.damping;
 	constexpr float kSqrt6 = 2.449489742783178f;
 
+	// Uniform mesh-wide CFL stiffness scaling avoids intra-cell Kuhn 5-tet skew while preserving momentum.
+	float min_h = 0.0f;
+	for (const FemTet &t : m_tets.span()) {
+		if (t.h_min > 1.0e-6f && (min_h == 0.0f || t.h_min < min_h)) min_h = t.h_min;
+	}
+	float global_cfl = 1.0f;
+	const float wave_dist = p_wave_speed * dt_sub, cfl_limit = 0.45f * min_h;
+	if (min_h > 0.0f && wave_dist > cfl_limit && wave_dist > 1.0e-9f) {
+		const float r = cfl_limit / wave_dist;
+		global_cfl = r * r;
+	}
+
 	for (uint32_t e = 0u; e < nt; ++e) {
 		FemTet &tet = m_tets[e];
 		const uint32_t i0 = tet.v0, i1 = tet.v1, i2 = tet.v2, i3 = tet.v3;
@@ -684,13 +696,7 @@ void FemSolidSim::step_substep(float dt_sub) noexcept {
 			P = P + (F * E_dot) * c_v;
 		}
 
-		// Uniform per-tet CFL stiffness scaling preserves exact linear & angular momentum balance.
-		float cfl_scale = 1.0f;
-		const float wave_dist = p_wave_speed * dt_sub, cfl_limit = 0.45f * tet.h_min;
-		if (wave_dist > cfl_limit && wave_dist > 1.0e-9f) {
-			const float r = cfl_limit / wave_dist;
-			cfl_scale = r * r;
-		}
+		const float cfl_scale = (tet.h_min > 1.0e-6f) ? global_cfl : 0.0f;
 		const Mat3 H_mat = P.mul_transpose(Dm_inv) * (-tet.rest_volume * cfl_scale);
 		if (!H_mat.is_finite()) continue;
 		Vec3 f1 = H_mat.c0, f2 = H_mat.c1, f3 = H_mat.c2, f0 = -(f1 + f2 + f3);

@@ -89,13 +89,14 @@ Result<void> propagate_kepler_universal(
 
 	const double sqrt_mu = std::sqrt(mu), rdotv = math::SimdDVec3::dot(r0, v0), vr0 = rdotv / sqrt_mu;
 	const double alpha = 2.0 / r0_mag - v0.length_sq() / mu;
+	const double alpha_r0 = alpha * r0_mag;
 	double dt_rem = dt, chi = 0.0;
-	if (alpha > 1.0e-12) {
+	if (alpha_r0 > 1.0e-12) {
 		const double period = units::kTwoPi / (sqrt_mu * alpha * std::sqrt(alpha));
 		if (std::isfinite(period) && period > 0.0) dt_rem = std::remainder(dt, period);
 		if (dt_rem == 0.0) { out_r = r0; out_v = v0; return Result<void>::success(); }
 		chi = sqrt_mu * alpha * dt_rem;
-	} else if (alpha < -1.0e-12) {
+	} else if (alpha_r0 < -1.0e-12) {
 		const double a = 1.0 / alpha, sgn = (dt_rem >= 0.0) ? 1.0 : -1.0;
 		const double den = rdotv + sgn * std::sqrt(-mu * a) * (1.0 - r0_mag * alpha);
 		const double ratio = (std::abs(den) > 1.0e-30) ? ((-2.0 * mu * alpha * dt_rem) / den) : 0.0;
@@ -106,7 +107,7 @@ Result<void> propagate_kepler_universal(
 		chi = (std::abs(lin) < r0_mag) ? lin : std::cbrt(6.0 * sqrt_mu * dt_rem);
 	}
 
-	const double sqrt_mu_dt = sqrt_mu * dt_rem, chi_cap = (alpha < -1.0e-12) ? std::sqrt(kMaxNegZ / alpha) : std::numeric_limits<double>::infinity();
+	const double sqrt_mu_dt = sqrt_mu * dt_rem, chi_cap = (alpha_r0 < -1.0e-12) ? std::sqrt(kMaxNegZ / alpha) : std::numeric_limits<double>::infinity();
 	double step = std::max(std::abs(chi), std::abs(sqrt_mu_dt) / r0_mag);
 	if (!std::isfinite(step) || step <= 0.0) step = std::sqrt(r0_mag);
 	step = std::min(step, 0.5 * chi_cap);

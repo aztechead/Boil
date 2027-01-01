@@ -712,7 +712,7 @@ void VehicleController::update(
 				: (bekker_crr * f_normal);
 			f_bekker = std::copysign(std::min(bekker_crr * f_normal, f_cap), v_long);
 		}
-		const double t_bekker = (f_bekker != 0.0) ? (bekker_crr * f_normal * wheel_r) : 0.0;
+		const double t_bekker = std::abs(f_bekker) * wheel_r;
 
 		ws.long_slip = static_cast<float>(std::clamp((rolling_linear_speed(omega_eq, wheel_r) - v_long) / v_ref, -2.0, 2.0));
 		ws.lat_slip_rad = static_cast<float>(slip_angle);
