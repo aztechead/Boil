@@ -262,6 +262,100 @@ TEST_SUITE("L5_WaterHydrodynamics") {
 		CHECK(max_boat_dx > 0.02);
 	}
 
+	TEST_CASE("MultiBodySplashConservesVolumeNoWallPileupAndDecays") {
+		constexpr double kG = boil::units::kGravityEarth;
+		constexpr float kDt = 1.0f / 120.0f;
+
+		// Exact Divers Stress ocean geometry & WaterDesc defaults (4 m cells, rest_depth=8 m, viscosity=0.01).
+		WaterVolumeDesc desc{};
+		desc.origin = SpacePos::from_dvec3(SimdDVec3(88.0, 0.0, 0.0));
+		desc.cell_size = 4.0f;
+		desc.dim_x = 28u;
+		desc.dim_y = 8u;
+		desc.dim_z = 16u;
+		desc.surface_y = 0.0f;
+		desc.rest_depth = 8.0f;
+		desc.density_kg_m3 = 1025.0f;
+		desc.viscosity = 0.01f;
+		desc.gravity = static_cast<float>(kG);
+		desc.enable_3d_gpu = false;
+
+		WaterSolver water;
+		REQUIRE(water.init(desc).ok());
+
+		ShapeStore shapes;
+		auto float_sh = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3(0.68f, 0.28f, 0.56f)));
+		auto sink_sh = shapes.add_primitive(ConvexPrimitive::make_sphere(0.34f));
+		REQUIRE(float_sh.ok());
+		REQUIRE(sink_sh.ok());
+
+		BodyStore bodies;
+		for (int i = 0; i < 60; ++i) {
+			const bool is_float = (i % 2) == 0;
+			BodyCreateDesc bd{};
+			const double px = 48.0 + static_cast<double>(i % 15) * 5.2;
+			const double pz = -18.0 + static_cast<double>(i / 15) * 12.0;
+			bd.position = SpacePos::from_dvec3(SimdDVec3(px, 0.8 + 0.1 * (i % 5), pz));
+			bd.linear_velocity = SimdDVec3(10.0, -12.0, (i % 3 - 1) * 3.0);
+			bd.shape = is_float ? float_sh.value() : sink_sh.value();
+			bd.motion_type = MotionType::Dynamic;
+			bd.mass = is_float ? 260.0f : 380.0f;
+			bd.inertia_diag = SimdVec3::splat(is_float ? 80.0f : 20.0f);
+			bd.linear_damping = 0.35f;
+			bd.angular_damping = 0.40f;
+			REQUIRE(bodies.create(bd).ok());
+		}
+
+		const AdaptiveBudget budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::CpuOnly, false);
+		boil::core::AlignedBuffer<FluidWrench> wrenches;
+		double peak_abs_eta = 0.0;
+		double peak_right_edge = 0.0;
+		double max_abs_mean_eta = 0.0;
+
+		for (int step = 0; step < 360; ++step) {
+			apply_wrenches_and_step(water, bodies, shapes, wrenches, kDt, kG, budget);
+			if ((step % 12) == 11) {
+				double sum_eta = 0.0;
+				uint32_t samples = 0u;
+				for (uint32_t iz = 0u; iz < 16u; ++iz) {
+					const double wz = -30.0 + static_cast<double>(iz) * 4.0;
+					for (uint32_t ix = 0u; ix < 28u; ++ix) {
+						const double wx = 34.0 + static_cast<double>(ix) * 4.0;
+						const float eta = water.sample_water(SpacePos::from_dvec3(SimdDVec3(wx, -0.5, wz))).surface_y;
+						REQUIRE(std::isfinite(eta));
+						sum_eta += static_cast<double>(eta);
+						++samples;
+						peak_abs_eta = std::max(peak_abs_eta, static_cast<double>(std::fabs(eta)));
+						if (ix >= 25u) peak_right_edge = std::max(peak_right_edge, static_cast<double>(std::fabs(eta)));
+					}
+				}
+				max_abs_mean_eta = std::max(max_abs_mean_eta, std::fabs(sum_eta / static_cast<double>(samples)));
+			}
+		}
+
+		// After bodies settle/leave, ocean surface waves must decay smoothly rather than staying pinned at walls.
+		for (int step = 0; step < 600; ++step) {
+			REQUIRE(water.step(kDt, budget).ok());
+		}
+		double post_decay_peak = 0.0;
+		for (uint32_t iz = 0u; iz < 16u; ++iz) {
+			const double wz = -30.0 + static_cast<double>(iz) * 4.0;
+			for (uint32_t ix = 0u; ix < 28u; ++ix) {
+				const double wx = 34.0 + static_cast<double>(ix) * 4.0;
+				const float eta = water.sample_water(SpacePos::from_dvec3(SimdDVec3(wx, -0.5, wz))).surface_y;
+				post_decay_peak = std::max(post_decay_peak, static_cast<double>(std::fabs(eta)));
+			}
+		}
+
+		std::printf("[Boil L5_Water] MultiSplash | peak_eta=%.3f m | right_edge=%.3f m | max_|mean_eta|=%.4f m | post_decay=%.4f m\n",
+			peak_abs_eta, peak_right_edge, max_abs_mean_eta, post_decay_peak);
+		CHECK(peak_abs_eta > 0.01);
+		CHECK(peak_abs_eta < 3.0);
+		CHECK(peak_right_edge < 2.0);
+		CHECK(max_abs_mean_eta < 0.002);
+		CHECK(post_decay_peak < 0.20);
+	}
+
 	TEST_CASE("ThermalGovernorZeroDimSkipsGpuDispatches") {
 		WaterVolumeDesc desc{};
 		desc.cell_size = 0.5f;

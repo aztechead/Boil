@@ -42,6 +42,18 @@ void for_each_candidate(const BodyStore &bodies, std::span<const uint32_t> candi
 	}
 }
 
+template <typename Fn>
+void for_each_target(
+	const BodyStore &bodies, std::span<const uint32_t> cands, const CandidateSource *bp,
+	const SpaceBounds &bounds, const QueryFilter &filter, Fn &&fn) noexcept {
+	auto run = [&](uint32_t slot) noexcept { if (QueryEngine::passes_filter(slot, filter, bodies)) fn(slot); };
+	if (bp == nullptr || bp->for_each_in_bounds == nullptr) for_each_candidate(bodies, cands, run);
+	else {
+		struct Ctx { decltype(run) *fn; } ctx{&run};
+		bp->for_each_in_bounds(bp->ctx, bounds, [](void *u, uint32_t s) noexcept { (*static_cast<Ctx *>(u)->fn)(s); }, &ctx);
+	}
+}
+
 [[nodiscard]] bool has_valid_scale(SimdDVec3 s) noexcept {
 	return std::abs(s.x()) > 1.0e-12 && std::abs(s.y()) > 1.0e-12 && std::abs(s.z()) > 1.0e-12;
 }
@@ -213,6 +225,15 @@ template <typename LeafRayFn>
 		if (sdf == nullptr || !sdf->is_initialized()) return out;
 		return run_shifted_leaf_ray(sdf->active_bounds(), !is_unbounded_solid_sdf(shapes, *rec), orig, dir, max_t, [&](const Ray3f &r) noexcept { return sdf->ray_cast(r); });
 	}
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		const double dir_len = dir.length();
+		if (st == nullptr || !st->is_initialized() || dir_len <= kDirEps) return out;
+		const geom::SphericalRayHit h = st->ray_cast(orig, dir / dir_len, max_t * dir_len);
+		if (!h.hit) return out;
+		const double t = h.distance / dir_len;
+		return (t >= 0.0 && t <= max_t) ? LocalQueryHit{true, t, SubShapeId::empty(), kDefaultMaterialId, h.point, h.normal} : out;
+	}
 	case ShapeKind::Scaled: {
 		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
 		if (!has_valid_scale(s)) return out;
@@ -266,240 +287,376 @@ template <typename LeafRayFn>
 	}
 }
 
-struct PointSupport {
-	SimdVec3 p = SimdVec3::zero();
-	[[nodiscard]] static SimdVec3 eval(const void *ctx, SimdVec3) noexcept { return static_cast<const PointSupport *>(ctx)->p; }
-	[[nodiscard]] SupportFn as_support() const noexcept { return SupportFn{this, &PointSupport::eval}; }
+struct CapQuerySupport {
+	SimdVec3 a = SimdVec3::zero(), b = SimdVec3::zero();
+	float r = 0.0f;
+	[[nodiscard]] static SimdVec3 eval(const void *ctx, SimdVec3 dir) noexcept {
+		const auto *q = static_cast<const CapQuerySupport *>(ctx);
+		const SimdVec3 p = (SimdVec3::dot(dir, q->b - q->a) >= 0.0f) ? q->b : q->a;
+		return (q->r > 0.0f) ? (p + dir.normalized_or(SimdVec3::zero()) * q->r) : p;
+	}
+	[[nodiscard]] SupportFn as_support() const noexcept { return SupportFn{this, &CapQuerySupport::eval}; }
 };
 
-struct HullLocalSupport {
+struct ScaledConvexSupport {
+	const ConvexPrimitive *prim = nullptr;
 	const ConvexHull *hull = nullptr;
-	[[nodiscard]] static SimdVec3 eval(const void *ctx, SimdVec3 dir) noexcept { return static_cast<const HullLocalSupport *>(ctx)->hull->support_point(dir); }
-	[[nodiscard]] SupportFn as_support() const noexcept { return SupportFn{this, &HullLocalSupport::eval}; }
+	SimdVec3 scale = SimdVec3::splat(1.0f);
+	[[nodiscard]] static SimdVec3 eval(const void *ctx, SimdVec3 dir) noexcept {
+		const auto *s = static_cast<const ScaledConvexSupport *>(ctx);
+		const SimdVec3 sd = dir * s->scale;
+		return (s->hull ? s->hull->support_point(sd) : geom::support_point(*s->prim, sd)) * s->scale;
+	}
+	[[nodiscard]] SupportFn as_support() const noexcept { return SupportFn{this, &ScaledConvexSupport::eval}; }
 };
 
-[[nodiscard]] LocalQueryHit closest_point_hull_local(const ConvexHull &hull, SimdDVec3 p, double max_dist) noexcept {
-	LocalQueryHit out;
-	const SimdVec3 pf = p.to_vec3f();
-	if (hull.contains_point(pf, 0.0f)) {
-		float best_signed = -1.0e30f;
-		SimdVec3 best_n = SimdVec3::unit_y();
-		for (const auto &f : hull.faces()) {
-			if (const float d = SimdVec3::dot(f.normal, pf) + f.d; d > best_signed) { best_signed = d; best_n = f.normal; }
-		}
-		const double surf_dist = static_cast<double>(std::max(0.0f, -best_signed + hull.convex_radius()));
-		if (surf_dist <= max_dist) {
-			const SimdDVec3 n = SimdDVec3::from_vec3f(best_n);
-			return LocalQueryHit{true, surf_dist, SubShapeId{0u}, kDefaultMaterialId, p + n * surf_dist, n};
-		}
-		return out;
-	}
-	const HullLocalSupport hsup{&hull};
-	const PointSupport psup{pf};
-	const geom::GjkResult gjk = geom::gjk_closest_points(hsup.as_support(), psup.as_support(), (pf - hull.centroid()).normalized_or(SimdVec3::unit_x()));
-	if (gjk.intersecting) return LocalQueryHit{true, 0.0, SubShapeId{0u}, kDefaultMaterialId, p, SimdDVec3::unit_y()};
-	if (static_cast<double>(gjk.distance) <= max_dist) {
-		const SimdDVec3 pt = SimdDVec3::from_vec3f(gjk.point_a);
-		return LocalQueryHit{true, static_cast<double>(gjk.distance), SubShapeId{0u}, kDefaultMaterialId, pt, (p - pt).normalized_or(SimdDVec3::unit_y())};
-	}
-	return out;
+[[nodiscard]] bool overlap_cap_support(
+	SimdDVec3 la, SimdDVec3 lb, double radius, SupportFn shape_sup,
+	SubShapeId sub_id, MaterialId mat_id, LocalQueryHit &out) noexcept {
+	const CapQuerySupport cap{la.to_vec3f(), lb.to_vec3f(), static_cast<float>(radius)};
+	const SimdVec3 init_dir = (-((la + lb) * 0.5)).normalized_or(SimdDVec3::unit_x()).to_vec3f();
+	const geom::GjkResult gjk = geom::gjk_closest_points(cap.as_support(), shape_sup, init_dir);
+	if (!gjk.intersecting) return false;
+	const geom::EpaResult epa = geom::epa_penetration(cap.as_support(), shape_sup, gjk);
+	if (!epa.valid) return false;
+	out = LocalQueryHit{true, static_cast<double>(std::max(0.0f, epa.penetration)), sub_id, mat_id,
+		SimdDVec3::from_vec3f(epa.point_b), -SimdDVec3::from_vec3f(epa.normal).normalized_or(SimdDVec3::unit_y())};
+	return true;
 }
 
-[[nodiscard]] LocalQueryHit closest_point_shape_d(
-	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 p, double max_dist, uint32_t depth = 0u) noexcept {
-	LocalQueryHit out;
-	if (depth >= kMaxShapeDepth || max_dist < 0.0) return out;
-	const ShapeRecord *rec = shapes.find(h);
-	if (rec == nullptr || rec->kind == ShapeKind::Empty) return out;
-	const bool is_deco = rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom;
-	if (!is_deco && rec->kind != ShapeKind::Plane && !is_unbounded_solid_sdf(shapes, *rec)) {
-		if (dist_sq_point_bounds_d(p, rec->local_bounds) > max_dist * max_dist) return out;
-	}
+[[nodiscard]] bool eval_point_sdf_shape_d(
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 p, double max_d,
+	bool for_overlap, bool want_deepest, LocalQueryHit &out, uint32_t depth = 0u) noexcept;
 
+[[nodiscard]] bool eval_point_sdf_scaled_d(
+	ShapeHandle child, const ShapeStore &shapes, SimdDVec3 p, double max_d,
+	SimdDVec3 s, bool for_overlap, bool want_deepest, LocalQueryHit &out, uint32_t depth) noexcept {
+	if (!has_valid_scale(s)) return false;
+	if (is_uniform_scale(s)) {
+		const double abs_s = std::abs(s.x());
+		if (!eval_point_sdf_shape_d(child, shapes, p / s, max_d / abs_s, for_overlap, want_deepest, out, depth)) return false;
+		out.point = out.point * s; out.normal = (out.normal / s).normalized_or(out.normal); out.t *= abs_s;
+		return true;
+	}
+	if (for_overlap) {
+		if (eval_point_sdf_shape_d(child, shapes, p / s, 0.0, true, want_deepest, out, depth)) {
+			LocalQueryHit cp;
+			const bool has_cp = eval_point_sdf_shape_d(child, shapes, p / s, 1.0e28, false, true, cp, depth);
+			const SimdDVec3 pt = (has_cp ? cp.point : out.point) * s;
+			const SimdDVec3 n = has_cp ? cp.normal : out.normal;
+			out = LocalQueryHit{true, max_d + (p - pt).length(), has_cp ? cp.sub_shape : out.sub_shape, has_cp ? cp.material_id : out.material_id, pt, (n / s).normalized_or(n)};
+			return true;
+		}
+	}
+	const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
+	LocalQueryHit cp;
+	if (!eval_point_sdf_shape_d(child, shapes, p / s, max_d / min_s, false, true, cp, depth)) return false;
+	const SimdDVec3 pt = cp.point * s;
+	const double dist = (p - pt).length();
+	if (dist > max_d) return false;
+	out = LocalQueryHit{true, for_overlap ? (max_d - dist) : dist, cp.sub_shape, cp.material_id, pt, (cp.normal / s).normalized_or(cp.normal)};
+	return true;
+}
+
+[[nodiscard]] bool eval_point_sdf_shape_d(
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 p, double max_d,
+	bool for_overlap, bool want_deepest, LocalQueryHit &out, uint32_t depth) noexcept {
+	if (depth >= kMaxShapeDepth || max_d < 0.0) return false;
+	const ShapeRecord *rec = shapes.find(h);
+	if (rec == nullptr || rec->kind == ShapeKind::Empty) return false;
+	const bool is_deco = rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom;
+	if (!is_deco && rec->kind != ShapeKind::Plane && !is_unbounded_solid_sdf(shapes, *rec) && dist_sq_point_bounds_d(p, rec->local_bounds) > max_d * max_d) return false;
+	auto accept_sd = [&](double sd, SimdDVec3 pt, SimdDVec3 n, SubShapeId sub, MaterialId mat) noexcept {
+		const double metric = for_overlap ? (max_d - sd) : std::abs(sd);
+		if (for_overlap ? (sd > max_d) : (metric > max_d)) return false;
+		out = LocalQueryHit{true, metric, sub, mat, pt, n.normalized_or(SimdDVec3::unit_y())};
+		return true;
+	};
 	switch (rec->kind) {
 	case ShapeKind::Sphere: {
-		const double r = static_cast<double>(std::max(0.0f, rec->primitive.data.sphere.radius)), len = p.length(), dist = std::abs(len - r);
-		if (dist > max_dist) return out;
+		const double r = static_cast<double>(std::max(0.0f, rec->primitive.data.sphere.radius)), len = p.length();
 		const SimdDVec3 n = (len > 1.0e-12) ? (p / len) : SimdDVec3::unit_y();
-		return LocalQueryHit{true, dist, SubShapeId::empty(), kDefaultMaterialId, n * r, n};
+		return accept_sd(len - r, n * r, n, SubShapeId::empty(), kDefaultMaterialId);
 	}
 	case ShapeKind::Plane: {
 		const SimdDVec3 n = SimdDVec3::from_vec3f(rec->primitive.data.plane.normal).normalized_or(SimdDVec3::unit_y());
 		const double sd = SimdDVec3::dot(n, p) + static_cast<double>(rec->primitive.data.plane.constant);
-		return (std::abs(sd) <= max_dist) ? LocalQueryHit{true, std::abs(sd), SubShapeId::empty(), kDefaultMaterialId, p - n * sd, n} : out;
+		return accept_sd(sd, p - n * sd, n, SubShapeId::empty(), kDefaultMaterialId);
 	}
 	case ShapeKind::Box: case ShapeKind::Capsule: case ShapeKind::TaperedCapsule: case ShapeKind::Cylinder: case ShapeKind::TaperedCylinder: case ShapeKind::Triangle: {
 		const ClosestPointResult cp = geom::closest_point(rec->primitive, p.to_vec3f());
-		const SimdDVec3 pt = SimdDVec3::from_vec3f(cp.point);
-		const double dist = (p - pt).length();
-		return (dist <= max_dist) ? LocalQueryHit{true, dist, cp.sub_shape, cp.material_id, pt, SimdDVec3::from_vec3f(cp.normal).normalized_or(SimdDVec3::unit_y())} : out;
+		return accept_sd(static_cast<double>(cp.signed_distance), SimdDVec3::from_vec3f(cp.point), SimdDVec3::from_vec3f(cp.normal), cp.sub_shape, cp.material_id);
 	}
 	case ShapeKind::ConvexHull: {
 		const ConvexHull *hull = shapes.hull(rec->payload_index);
-		return (hull != nullptr && hull->valid()) ? closest_point_hull_local(*hull, p, max_dist) : out;
-	}
-	case ShapeKind::TriangleMesh: {
-		const geom::TriangleMesh *mesh = shapes.mesh(rec->payload_index);
-		if (mesh == nullptr || !mesh->valid()) return out;
-		const ClosestPointResult cp = mesh->closest_point(p.to_vec3f(), static_cast<float>(std::min(max_dist, 1.0e28)));
-		if (cp.sub_shape.is_empty()) return out;
-		const SimdDVec3 pt = SimdDVec3::from_vec3f(cp.point);
-		const double dist = (p - pt).length();
-		return (dist <= max_dist) ? LocalQueryHit{true, dist, cp.sub_shape, cp.material_id, pt, SimdDVec3::from_vec3f(cp.normal).normalized_or(SimdDVec3::unit_y())} : out;
-	}
-	case ShapeKind::HeightField: {
-		const geom::HeightFieldGrid *hf = shapes.heightfield(rec->payload_index);
-		if (hf == nullptr || !hf->is_initialized()) return out;
-		const LocalBounds box{(p - SimdDVec3::splat(max_dist)).to_vec3f(), (p + SimdDVec3::splat(max_dist)).to_vec3f()};
-		double best_d = max_dist;
-		hf->query_aabb_triangles(box, [&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId mat_id) noexcept {
-			const ClosestPointResult cp = geom::closest_point(ConvexPrimitive::make_triangle(v0, v1, v2), p.to_vec3f());
-			const SimdDVec3 pt = SimdDVec3::from_vec3f(cp.point);
-			const double dist = (p - pt).length();
-			if (dist <= best_d) { best_d = dist; out = LocalQueryHit{true, dist, sub_id, mat_id, pt, SimdDVec3::from_vec3f(cp.normal).normalized_or(SimdDVec3::unit_y())}; }
-		});
-		return out;
-	}
-	case ShapeKind::SdfVolume: {
-		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
-		if (sdf == nullptr || !sdf->is_initialized()) return out;
-		const geom::SdfSample s = sdf->sample_sdf(p.to_vec3f());
-		if (!s.valid || std::abs(static_cast<double>(s.distance)) > max_dist) return out;
-		const SimdDVec3 n = SimdDVec3::from_vec3f(s.normal).normalized_or(SimdDVec3::unit_y());
-		return LocalQueryHit{true, std::abs(static_cast<double>(s.distance)), geom::SdfVolume::encode_brick_sub_shape_id(sdf->world_to_brick(p.to_vec3f())), sdf->default_material(), p - n * static_cast<double>(s.distance), n};
-	}
-	case ShapeKind::Scaled: {
-		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
-		if (!has_valid_scale(s)) return out;
-		const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
-		LocalQueryHit c = closest_point_shape_d(rec->decorator.child, shapes, p / s, max_dist / min_s, depth + 1u);
-		if (c.hit) { c.point = c.point * s; c.t = (p - c.point).length(); c.normal = (c.normal / s).normalized_or(c.normal); c.hit = (c.t <= max_dist); }
-		return c;
-	}
-	case ShapeKind::Transformed: {
-		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation);
-		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
-		LocalQueryHit c = closest_point_shape_d(rec->decorator.child, shapes, q.inv_rotate(p - t), max_dist, depth + 1u);
-		if (c.hit) { c.point = q.rotate(c.point) + t; c.normal = q.rotate(c.normal); }
-		return c;
-	}
-	case ShapeKind::OffsetCom: {
-		const SimdDVec3 off = SimdDVec3::from_vec3f(rec->decorator.com_offset);
-		LocalQueryHit c = closest_point_shape_d(rec->decorator.child, shapes, p + off, max_dist, depth + 1u);
-		if (c.hit) c.point = c.point - off;
-		return c;
-	}
-	case ShapeKind::Compound: {
-		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
-		if (comp == nullptr || comp->empty()) return out;
-		double best_d = max_dist;
-		(void)comp->bvh().query_closest(p.to_vec3f(), static_cast<float>(std::min(max_dist * max_dist, 1.0e30)), [&](uint32_t idx, float &io_dsq) noexcept {
-			const geom::CompoundChild &ch = comp->child(idx);
-			const SimdDVec3 s = SimdDVec3::from_vec3f(ch.scale);
-			if (!has_valid_scale(s)) return;
-			const SimdDVec3 pos = SimdDVec3::from_vec3f(ch.pos);
-			const DQuat rot = DQuat::from_quat_f32(ch.rot);
-			const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
-			const LocalQueryHit c = closest_point_shape_d(ch.shape, shapes, rot.inv_rotate(p - pos) / s, best_d / min_s, depth + 1u);
-			if (c.hit) {
-				const SimdDVec3 pt_p = rot.rotate(c.point * s) + pos;
-				const double d = (p - pt_p).length();
-				if (d <= best_d) {
-					best_d = d;
-					io_dsq = static_cast<float>(std::min(best_d * best_d, 1.0e30));
-					out = LocalQueryHit{true, d, comp->encode_child_sub_shape(idx, c.sub_shape), c.material_id, pt_p, rot.rotate((c.normal / s).normalized_or(c.normal))};
-				}
-			}
-		});
-		return out;
-	}
-	default: return out;
-	}
-}
-
-[[nodiscard]] bool overlaps_sphere_shape_d(
-	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 center, double radius, uint32_t depth = 0u) noexcept {
-	if (depth >= kMaxShapeDepth || radius < 0.0) return false;
-	const ShapeRecord *rec = shapes.find(h);
-	if (rec == nullptr || rec->kind == ShapeKind::Empty) return false;
-	const bool is_deco = rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom;
-	if (!is_deco && rec->kind != ShapeKind::Plane && !is_unbounded_solid_sdf(shapes, *rec)) {
-		if (dist_sq_point_bounds_d(center, rec->local_bounds) > radius * radius) return false;
-	}
-
-	switch (rec->kind) {
-	case ShapeKind::Sphere: {
-		const double r_sum = radius + static_cast<double>(std::max(0.0f, rec->primitive.data.sphere.radius));
-		return center.length_sq() <= r_sum * r_sum;
-	}
-	case ShapeKind::Plane: {
-		const SimdDVec3 n = SimdDVec3::from_vec3f(rec->primitive.data.plane.normal).normalized_or(SimdDVec3::unit_y());
-		return SimdDVec3::dot(n, center) + static_cast<double>(rec->primitive.data.plane.constant) <= radius;
-	}
-	case ShapeKind::Box: case ShapeKind::Capsule: case ShapeKind::TaperedCapsule: case ShapeKind::Cylinder: case ShapeKind::TaperedCylinder: case ShapeKind::Triangle:
-		return static_cast<double>(geom::closest_point(rec->primitive, center.to_vec3f()).signed_distance) <= radius;
-	case ShapeKind::ConvexHull: {
-		const ConvexHull *hull = shapes.hull(rec->payload_index);
-		return hull != nullptr && hull->valid() && (hull->contains_point(center.to_vec3f(), 0.0f) || closest_point_hull_local(*hull, center, radius).hit);
+		if (hull == nullptr || !hull->valid()) return false;
+		const ClosestPointResult cp = hull->closest_point(p.to_vec3f());
+		return accept_sd(static_cast<double>(cp.signed_distance), SimdDVec3::from_vec3f(cp.point), SimdDVec3::from_vec3f(cp.normal), cp.sub_shape, cp.material_id);
 	}
 	case ShapeKind::TriangleMesh: {
 		const geom::TriangleMesh *mesh = shapes.mesh(rec->payload_index);
 		if (mesh == nullptr || !mesh->valid()) return false;
-		const ClosestPointResult cp = mesh->closest_point(center.to_vec3f(), static_cast<float>(std::min(radius, 1.0e28)));
-		return !cp.sub_shape.is_empty() && static_cast<double>(cp.signed_distance) <= radius;
+		const ClosestPointResult cp = mesh->closest_point(p.to_vec3f(), static_cast<float>(std::min(max_d, 1.0e28)));
+		return !cp.sub_shape.is_empty() && accept_sd(static_cast<double>(cp.signed_distance), SimdDVec3::from_vec3f(cp.point), SimdDVec3::from_vec3f(cp.normal), cp.sub_shape, cp.material_id);
 	}
 	case ShapeKind::HeightField: {
 		const geom::HeightFieldGrid *hf = shapes.heightfield(rec->payload_index);
 		if (hf == nullptr || !hf->is_initialized()) return false;
 		bool found = false;
-		hf->query_aabb_triangles(LocalBounds{(center - SimdDVec3::splat(radius)).to_vec3f(), (center + SimdDVec3::splat(radius)).to_vec3f()},
-			[&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId, MaterialId) noexcept {
-				if (!found && static_cast<double>(geom::closest_point(ConvexPrimitive::make_triangle(v0, v1, v2), center.to_vec3f()).signed_distance) <= radius) found = true;
+		double best_d = max_d;
+		const double r = std::min(max_d, 1.0e20);
+		hf->query_aabb_triangles(LocalBounds{(p - SimdDVec3::splat(r)).to_vec3f(), (p + SimdDVec3::splat(r)).to_vec3f()},
+			[&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId mat_id) noexcept {
+				if (found && for_overlap && !want_deepest) return;
+				const ClosestPointResult cp = geom::closest_point(ConvexPrimitive::make_triangle(v0, v1, v2), p.to_vec3f());
+				const SimdDVec3 pt = SimdDVec3::from_vec3f(cp.point);
+				const double val = for_overlap ? (max_d - static_cast<double>(cp.signed_distance)) : (p - pt).length();
+				if (for_overlap ? (val >= 0.0 && (!found || val > out.t)) : (val <= best_d)) {
+					found = true; best_d = val;
+					out = LocalQueryHit{true, val, sub_id, mat_id, pt, SimdDVec3::from_vec3f(cp.normal).normalized_or(SimdDVec3::unit_y())};
+				}
 			});
 		return found;
 	}
 	case ShapeKind::SdfVolume: {
 		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
 		if (sdf == nullptr || !sdf->is_initialized()) return false;
-		const geom::SdfSample s = sdf->sample_sdf(center.to_vec3f());
-		return s.valid && static_cast<double>(s.distance) <= radius;
+		const geom::SdfSample s = sdf->sample_sdf(p.to_vec3f());
+		if (!s.valid) return false;
+		const SimdDVec3 n = SimdDVec3::from_vec3f(s.normal).normalized_or(SimdDVec3::unit_y());
+		return accept_sd(static_cast<double>(s.distance), p - n * static_cast<double>(s.distance), n, geom::SdfVolume::encode_brick_sub_shape_id(sdf->world_to_brick(p.to_vec3f())), sdf->default_material());
 	}
-	case ShapeKind::Scaled: {
-		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
-		if (!has_valid_scale(s)) return false;
-		return is_uniform_scale(s)
-			? overlaps_sphere_shape_d(rec->decorator.child, shapes, center / s, radius / std::abs(s.x()), depth + 1u)
-			: closest_point_shape_d(h, shapes, center, radius, depth + 1u).hit;
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		if (st == nullptr || !st->is_initialized()) return false;
+		if (for_overlap) {
+			const geom::SphericalContact c = st->collide_sphere(p, max_d);
+			if (!c.hit) return false;
+			out = LocalQueryHit{true, c.penetration, SubShapeId::empty(), kDefaultMaterialId, c.point, c.normal.normalized_or(SimdDVec3::unit_y())};
+			return true;
+		}
+		const double len = p.length();
+		const SimdDVec3 dir = (len > 1.0e-12) ? (p / len) : SimdDVec3::unit_y();
+		const double r_surf = st->sample_radius(dir);
+		return accept_sd(len - r_surf, dir * r_surf, st->sample_normal(dir), SubShapeId::empty(), kDefaultMaterialId);
 	}
+	case ShapeKind::Scaled: return eval_point_sdf_scaled_d(rec->decorator.child, shapes, p, max_d, SimdDVec3::from_vec3f(rec->decorator.scale), for_overlap, want_deepest, out, depth + 1u);
 	case ShapeKind::Transformed: {
-		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
-		return overlaps_sphere_shape_d(rec->decorator.child, shapes, q.inv_rotate(center - SimdDVec3::from_vec3f(rec->decorator.translation)), radius, depth + 1u);
+		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation); const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
+		if (!eval_point_sdf_shape_d(rec->decorator.child, shapes, q.inv_rotate(p - t), max_d, for_overlap, want_deepest, out, depth + 1u)) return false;
+		out.point = q.rotate(out.point) + t; out.normal = q.rotate(out.normal); return true;
 	}
-	case ShapeKind::OffsetCom:
-		return overlaps_sphere_shape_d(rec->decorator.child, shapes, center + SimdDVec3::from_vec3f(rec->decorator.com_offset), radius, depth + 1u);
+	case ShapeKind::OffsetCom: {
+		const SimdDVec3 off = SimdDVec3::from_vec3f(rec->decorator.com_offset);
+		if (!eval_point_sdf_shape_d(rec->decorator.child, shapes, p + off, max_d, for_overlap, want_deepest, out, depth + 1u)) return false;
+		out.point = out.point - off; return true;
+	}
 	case ShapeKind::Compound: {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
 		if (comp == nullptr || comp->empty()) return false;
+		const double r = std::min(max_d, 1.0e20);
 		bool found = false;
-		comp->query_sphere(center.to_vec3f(), static_cast<float>(std::min(radius, 1.0e28)), [&](uint32_t idx) noexcept {
+		double best_d = max_d;
+		comp->query_aabb(LocalBounds{(p - SimdDVec3::splat(r)).to_vec3f(), (p + SimdDVec3::splat(r)).to_vec3f()}, [&](uint32_t idx) noexcept {
+			if (!comp->is_child_enabled(idx)) return true;
 			const geom::CompoundChild &ch = comp->child(idx);
-			const SimdDVec3 s = SimdDVec3::from_vec3f(ch.scale);
-			if (!has_valid_scale(s)) return true;
-			const SimdDVec3 cc = DQuat::from_quat_f32(ch.rot).inv_rotate(center - SimdDVec3::from_vec3f(ch.pos));
-			bool hit = false;
-			if (is_uniform_scale(s)) hit = overlaps_sphere_shape_d(ch.shape, shapes, cc / s, radius / std::abs(s.x()), depth + 1u);
-			else {
-				const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
-				const LocalQueryHit cp = closest_point_shape_d(ch.shape, shapes, cc / s, radius / min_s, depth + 1u);
-				hit = cp.hit && (cc - cp.point * s).length_sq() <= radius * radius;
+			const SimdDVec3 pos = SimdDVec3::from_vec3f(ch.pos); const DQuat rot = DQuat::from_quat_f32(ch.rot);
+			LocalQueryHit ch_hit;
+			const double child_max = for_overlap ? max_d : best_d;
+			if (!eval_point_sdf_scaled_d(ch.shape, shapes, rot.inv_rotate(p - pos), child_max, SimdDVec3::from_vec3f(ch.scale), for_overlap, want_deepest, ch_hit, depth + 1u)) return true;
+			const SimdDVec3 pt_p = rot.rotate(ch_hit.point) + pos;
+			const double metric = for_overlap ? ch_hit.t : (p - pt_p).length();
+			if (for_overlap ? (!found || metric > out.t) : (metric <= best_d)) {
+				found = true; best_d = metric;
+				out = LocalQueryHit{true, metric, comp->encode_child_sub_shape(idx, ch_hit.sub_shape), ch_hit.material_id, pt_p, rot.rotate(ch_hit.normal).normalized_or(SimdDVec3::unit_y())};
+				if (for_overlap && !want_deepest) return false;
 			}
-			if (hit) { found = true; return false; }
 			return true;
 		});
 		return found;
 	}
 	default: return false;
 	}
+}
+
+[[nodiscard]] LocalQueryHit closest_point_shape_d(ShapeHandle h, const ShapeStore &shapes, SimdDVec3 p, double max_dist) noexcept {
+	LocalQueryHit out;
+	(void)eval_point_sdf_shape_d(h, shapes, p, max_dist, false, true, out);
+	return out;
+}
+
+[[nodiscard]] bool sphere_overlap_shape_d(
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 center, double radius, LocalQueryHit &out, bool want_deepest) noexcept {
+	return eval_point_sdf_shape_d(h, shapes, center, radius, true, want_deepest, out);
+}
+
+[[nodiscard]] bool capsule_overlap_shape_d(
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 la, SimdDVec3 lb, double radius,
+	LocalQueryHit &out, uint32_t depth = 0u) noexcept;
+
+[[nodiscard]] bool capsule_overlap_scaled_d(
+	ShapeHandle child, const ShapeStore &shapes, SimdDVec3 la, SimdDVec3 lb, double radius,
+	SimdDVec3 s, LocalQueryHit &out, uint32_t depth) noexcept {
+	if (!has_valid_scale(s)) return false;
+	if (is_uniform_scale(s)) {
+		const double abs_s = std::abs(s.x());
+		if (!capsule_overlap_shape_d(child, shapes, la / s, lb / s, radius / abs_s, out, depth)) return false;
+		out.point = out.point * s; out.normal = (out.normal / s).normalized_or(out.normal); out.t *= abs_s;
+		return true;
+	}
+	const ShapeRecord *cr = shapes.find(child);
+	if (cr != nullptr && cr->kind >= ShapeKind::Sphere && cr->kind <= ShapeKind::ConvexHull && cr->kind != ShapeKind::Plane) {
+		const ScaledConvexSupport sup{(cr->kind == ShapeKind::ConvexHull) ? nullptr : &cr->primitive,
+			(cr->kind == ShapeKind::ConvexHull) ? shapes.hull(cr->payload_index) : nullptr, s.to_vec3f()};
+		if (cr->kind == ShapeKind::ConvexHull && (sup.hull == nullptr || !sup.hull->valid())) return false;
+		return overlap_cap_support(la, lb, radius, sup.as_support(), (cr->kind == ShapeKind::ConvexHull) ? SubShapeId{0u} : SubShapeId::empty(), kDefaultMaterialId, out);
+	}
+	const double min_s = std::min(std::abs(s.x()), std::min(std::abs(s.y()), std::abs(s.z())));
+	if (!capsule_overlap_shape_d(child, shapes, la / s, lb / s, radius / min_s, out, depth)) return false;
+	out.point = out.point * s; out.normal = (out.normal / s).normalized_or(out.normal); out.t *= min_s;
+	return true;
+}
+
+[[nodiscard]] bool capsule_overlap_shape_d(
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 la, SimdDVec3 lb, double radius,
+	LocalQueryHit &out, uint32_t depth) noexcept {
+	if (depth >= kMaxShapeDepth || radius < 0.0) return false;
+	const SimdDVec3 ab = lb - la;
+	if (ab.length_sq() <= 1.0e-18) return eval_point_sdf_shape_d(h, shapes, (la + lb) * 0.5, radius, true, true, out, depth);
+	const ShapeRecord *rec = shapes.find(h);
+	if (rec == nullptr || rec->kind == ShapeKind::Empty) return false;
+	const SimdDVec3 r_v = SimdDVec3::splat(radius);
+	const LocalBounds cap_bounds{(SimdDVec3::min(la, lb) - r_v).to_vec3f(), (SimdDVec3::max(la, lb) + r_v).to_vec3f()};
+	const bool is_deco = rec->kind == ShapeKind::Scaled || rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom;
+	if (!is_deco && rec->kind != ShapeKind::Plane && !is_unbounded_solid_sdf(shapes, *rec) && !rec->local_bounds.overlaps(cap_bounds)) return false;
+
+	switch (rec->kind) {
+	case ShapeKind::Sphere: {
+		const double t = std::clamp(-SimdDVec3::dot(la, ab) / ab.length_sq(), 0.0, 1.0);
+		return eval_point_sdf_shape_d(h, shapes, la + ab * t, radius, true, true, out, depth);
+	}
+	case ShapeKind::Plane: {
+		const SimdDVec3 n = SimdDVec3::from_vec3f(rec->primitive.data.plane.normal).normalized_or(SimdDVec3::unit_y());
+		const double c = static_cast<double>(rec->primitive.data.plane.constant);
+		const double sda = SimdDVec3::dot(n, la) + c, sdb = SimdDVec3::dot(n, lb) + c;
+		const double sd = std::min(sda, sdb);
+		if (sd > radius) return false;
+		out = LocalQueryHit{true, radius - sd, SubShapeId::empty(), kDefaultMaterialId, ((sda <= sdb) ? la : lb) - n * sd, n};
+		return true;
+	}
+	case ShapeKind::Capsule: {
+		const float hh = std::max(0.0f, rec->primitive.data.capsule.half_height), rb = std::max(0.0f, rec->primitive.data.capsule.radius);
+		float s = 0.0f, t = 0.0f; SimdVec3 ca, cb;
+		geom::closest_points_segment_segment(la.to_vec3f(), lb.to_vec3f(), SimdVec3(0.0f, -hh, 0.0f), SimdVec3(0.0f, hh, 0.0f), s, t, ca, cb);
+		const SimdVec3 diff = ca - cb; const float dist = diff.length(); const double sd = static_cast<double>(dist - rb);
+		if (sd > radius) return false;
+		const SimdVec3 n = (dist > 1.0e-6f) ? (diff / dist) : SimdVec3::unit_x();
+		out = LocalQueryHit{true, radius - sd, SubShapeId::empty(), kDefaultMaterialId, SimdDVec3::from_vec3f(cb + n * rb), SimdDVec3::from_vec3f(n)};
+		return true;
+	}
+	case ShapeKind::Box: case ShapeKind::TaperedCapsule: case ShapeKind::Cylinder: case ShapeKind::TaperedCylinder: case ShapeKind::Triangle: {
+		const ScaledConvexSupport sup{&rec->primitive, nullptr, SimdVec3::splat(1.0f)};
+		return overlap_cap_support(la, lb, radius, sup.as_support(), SubShapeId::empty(), kDefaultMaterialId, out);
+	}
+	case ShapeKind::ConvexHull: {
+		const ConvexHull *hull = shapes.hull(rec->payload_index);
+		if (hull == nullptr || !hull->valid()) return false;
+		const ScaledConvexSupport sup{nullptr, hull, SimdVec3::splat(1.0f)};
+		return overlap_cap_support(la, lb, radius, sup.as_support(), SubShapeId{0u}, kDefaultMaterialId, out);
+	}
+	case ShapeKind::TriangleMesh: case ShapeKind::HeightField: {
+		bool found = false;
+		auto test_tri = [&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId mat_id) noexcept {
+			const ConvexPrimitive tp = ConvexPrimitive::make_triangle(v0, v1, v2);
+			const ScaledConvexSupport sup{&tp, nullptr, SimdVec3::splat(1.0f)};
+			LocalQueryHit htri;
+			if (overlap_cap_support(la, lb, radius, sup.as_support(), sub_id, mat_id, htri) && (!found || htri.t > out.t)) { found = true; out = htri; }
+		};
+		if (rec->kind == ShapeKind::TriangleMesh) {
+			const geom::TriangleMesh *mesh = shapes.mesh(rec->payload_index);
+			if (mesh == nullptr || !mesh->valid()) return false;
+			const auto verts = mesh->vertices();
+			mesh->query_aabb(cap_bounds, [&](SubShapeId id) noexcept { const auto &t = mesh->get_triangle(id); test_tri(verts[t.i0], verts[t.i1], verts[t.i2], id, t.material_id); });
+		} else {
+			const geom::HeightFieldGrid *hf = shapes.heightfield(rec->payload_index);
+			if (hf == nullptr || !hf->is_initialized()) return false;
+			hf->query_aabb_triangles(cap_bounds, test_tri);
+		}
+		return found;
+	}
+	case ShapeKind::SdfVolume: {
+		const geom::SdfVolume *sdf = shapes.sdf(rec->payload_index);
+		if (sdf == nullptr || !sdf->is_initialized()) return false;
+		const int steps = std::clamp(static_cast<int>(std::ceil(ab.length() / std::max(0.5 * static_cast<double>(sdf->voxel_size()), 1.0e-4))), 1, 64);
+		double best_sd = radius + 1.0;
+		for (int i = 0; i <= steps; ++i) {
+			const SimdDVec3 q = la + ab * (static_cast<double>(i) / static_cast<double>(steps));
+			const geom::SdfSample s = sdf->sample_sdf(q.to_vec3f());
+			if (s.valid && static_cast<double>(s.distance) <= radius && static_cast<double>(s.distance) < best_sd) {
+				best_sd = static_cast<double>(s.distance);
+				const SimdDVec3 n = SimdDVec3::from_vec3f(s.normal).normalized_or(SimdDVec3::unit_y());
+				out = LocalQueryHit{true, radius - best_sd, geom::SdfVolume::encode_brick_sub_shape_id(sdf->world_to_brick(q.to_vec3f())), sdf->default_material(), q - n * best_sd, n};
+			}
+		}
+		return best_sd <= radius;
+	}
+	case ShapeKind::SphericalTerrain: {
+		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec->payload_index);
+		if (st == nullptr || !st->is_initialized()) return false;
+		const double t_mid = std::clamp(-SimdDVec3::dot(la, ab) / ab.length_sq(), 0.0, 1.0);
+		const SimdDVec3 pts[3] = {la, lb, la + ab * t_mid};
+		bool found = false;
+		for (const SimdDVec3 &p : pts) {
+			if (const auto c = st->collide_sphere(p, radius); c.hit && (!found || c.penetration > out.t)) {
+				found = true; out = LocalQueryHit{true, c.penetration, SubShapeId::empty(), kDefaultMaterialId, c.point, c.normal};
+			}
+		}
+		return found;
+	}
+	case ShapeKind::Scaled:
+		return capsule_overlap_scaled_d(rec->decorator.child, shapes, la, lb, radius, SimdDVec3::from_vec3f(rec->decorator.scale), out, depth + 1u);
+	case ShapeKind::Transformed: {
+		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation);
+		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
+		if (!capsule_overlap_shape_d(rec->decorator.child, shapes, q.inv_rotate(la - t), q.inv_rotate(lb - t), radius, out, depth + 1u)) return false;
+		out.point = q.rotate(out.point) + t; out.normal = q.rotate(out.normal);
+		return true;
+	}
+	case ShapeKind::OffsetCom: {
+		const SimdDVec3 off = SimdDVec3::from_vec3f(rec->decorator.com_offset);
+		if (!capsule_overlap_shape_d(rec->decorator.child, shapes, la + off, lb + off, radius, out, depth + 1u)) return false;
+		out.point = out.point - off;
+		return true;
+	}
+	case ShapeKind::Compound: {
+		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
+		if (comp == nullptr || comp->empty()) return false;
+		bool found = false;
+		comp->query_aabb(cap_bounds, [&](uint32_t idx) noexcept {
+			if (!comp->is_child_enabled(idx)) return;
+			const geom::CompoundChild &ch = comp->child(idx);
+			const SimdDVec3 pos = SimdDVec3::from_vec3f(ch.pos);
+			const DQuat rot = DQuat::from_quat_f32(ch.rot);
+			LocalQueryHit ch_hit;
+			if (!capsule_overlap_scaled_d(ch.shape, shapes, rot.inv_rotate(la - pos), rot.inv_rotate(lb - pos), radius, SimdDVec3::from_vec3f(ch.scale), ch_hit, depth + 1u)) return;
+			ch_hit.point = rot.rotate(ch_hit.point) + pos;
+			ch_hit.normal = rot.rotate(ch_hit.normal).normalized_or(ch_hit.normal);
+			ch_hit.sub_shape = comp->encode_child_sub_shape(idx, ch_hit.sub_shape);
+			if (!found || ch_hit.t > out.t) { found = true; out = ch_hit; }
+		});
+		return found;
+	}
+	default: return false;
+	}
+}
+
+[[nodiscard]] DetailedOverlapHit to_overlap_hit(
+	uint32_t slot, const BodyStore &bodies, const SpacePos &ref_pos, const DQuat &body_rot, const LocalQueryHit &lh) noexcept {
+	return DetailedOverlapHit{bodies.handle_at_slot(slot), lh.sub_shape,
+		(lh.material_id != kDefaultMaterialId) ? lh.material_id : bodies.materials()[slot],
+		ref_pos.translated(body_rot.rotate(lh.point)),
+		body_rot.rotate(lh.normal).normalized_or(SimdDVec3::unit_y()).to_vec3f(),
+		static_cast<float>(std::max(0.0, lh.t))};
 }
 
 [[nodiscard]] SpaceRayHit to_space_hit(
@@ -586,77 +743,57 @@ CcdHit QueryEngine::shape_cast_closest(
 	return best.hit ? best : first_outward;
 }
 
-void QueryEngine::overlap_sphere(
+static void run_overlap_sphere(
 	const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies,
-	const ShapeStore &shapes, std::span<const uint32_t> candidates,
-	core::AlignedBuffer<uint32_t> &out_slots) noexcept {
-	out_slots.clear();
+	const ShapeStore &shapes, std::span<const uint32_t> cands, const CandidateSource *bp,
+	core::AlignedBuffer<uint32_t> *out_slots, core::AlignedBuffer<DetailedOverlapHit> *out_hits) noexcept {
+	if (out_slots) out_slots->clear(); if (out_hits) out_hits->clear();
 	if (radius < 0.0) return;
-	for_each_candidate(bodies, candidates, [&](uint32_t slot) noexcept {
-		if (!passes_filter(slot, filter, bodies)) return;
-		if (overlaps_sphere_shape_d(bodies.shapes()[slot], shapes, bodies.rotations()[slot].inv_rotate(center - bodies.positions()[slot]), radius)) {
-			(void)out_slots.try_push_back(slot);
-		}
+	for_each_target(bodies, cands, bp, SpaceBounds::from_center_extents(center, SimdDVec3::splat(radius)), filter, [&](uint32_t slot) noexcept {
+		const SpacePos bpos = bodies.positions()[slot]; const DQuat brot = bodies.rotations()[slot]; LocalQueryHit lh;
+		if (!sphere_overlap_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(center - bpos), radius, lh, out_hits != nullptr)) return;
+		if (out_slots) (void)out_slots->try_push_back(slot);
+		if (out_hits) (void)out_hits->try_push_back(to_overlap_hit(slot, bodies, bpos, brot, lh));
 	});
 }
-
-void QueryEngine::overlap_sphere(
-	const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies,
-	const ShapeStore &shapes, const CandidateSource &broadphase,
-	core::AlignedBuffer<uint32_t> &out_slots) noexcept {
-	out_slots.clear();
+static void run_overlap_capsule(
+	const SpacePos &a, const SpacePos &b, double radius, const QueryFilter &filter, const BodyStore &bodies,
+	const ShapeStore &shapes, std::span<const uint32_t> cands, const CandidateSource *bp, core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept {
+	out_hits.clear();
 	if (radius < 0.0) return;
-	if (broadphase.for_each_in_bounds == nullptr) {
-		overlap_sphere(center, radius, filter, bodies, shapes, std::span<const uint32_t>{}, out_slots);
-		return;
-	}
-	struct Ctx { const SpacePos *center; double radius; const QueryFilter *filter; const BodyStore *bodies; const ShapeStore *shapes; core::AlignedBuffer<uint32_t> *out_slots; }
-		ctx{&center, radius, &filter, &bodies, &shapes, &out_slots};
-	broadphase.for_each_in_bounds(broadphase.ctx, SpaceBounds::from_center_extents(center, SimdDVec3::splat(radius)),
-		[](void *user_ctx, uint32_t slot) noexcept {
-			auto *c = static_cast<Ctx *>(user_ctx);
-			if (!QueryEngine::passes_filter(slot, *c->filter, *c->bodies)) return;
-			if (overlaps_sphere_shape_d(c->bodies->shapes()[slot], *c->shapes, c->bodies->rotations()[slot].inv_rotate(*c->center - c->bodies->positions()[slot]), c->radius)) {
-				(void)c->out_slots->try_push_back(slot);
-			}
-		}, &ctx);
+	const SimdDVec3 half = (b - a) * 0.5;
+	for_each_target(bodies, cands, bp, SpaceBounds::from_center_extents(a.translated(half), half.abs() + SimdDVec3::splat(radius)), filter, [&](uint32_t slot) noexcept {
+		const SpacePos bpos = bodies.positions()[slot]; const DQuat brot = bodies.rotations()[slot]; LocalQueryHit lh;
+		if (capsule_overlap_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(a - bpos), brot.inv_rotate(b - bpos), radius, lh)) (void)out_hits.try_push_back(to_overlap_hit(slot, bodies, bpos, brot, lh));
+	});
 }
-
-SpaceRayHit QueryEngine::closest_point(
+static SpaceRayHit run_closest_point(
 	const SpacePos &point, double max_dist, const QueryFilter &filter, const BodyStore &bodies,
-	const ShapeStore &shapes, std::span<const uint32_t> candidates) noexcept {
-	SpaceRayHit best;
-	best.t = max_dist;
+	const ShapeStore &shapes, std::span<const uint32_t> cands, const CandidateSource *bp) noexcept {
+	SpaceRayHit best; best.t = max_dist;
 	if (max_dist < 0.0) return best;
-	for_each_candidate(bodies, candidates, [&](uint32_t slot) noexcept {
-		if (!passes_filter(slot, filter, bodies)) return;
-		const SpacePos bpos = bodies.positions()[slot];
-		const DQuat brot = bodies.rotations()[slot];
+	for_each_target(bodies, cands, bp, SpaceBounds::from_center_extents(point, SimdDVec3::splat(max_dist)), filter, [&](uint32_t slot) noexcept {
+		const SpacePos bpos = bodies.positions()[slot]; const DQuat brot = bodies.rotations()[slot];
 		const LocalQueryHit lh = closest_point_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(point - bpos), best.t);
 		if (lh.hit && (!best.hit ? lh.t <= best.t : lh.t < best.t)) best = to_space_hit(slot, bodies, bpos, brot, lh);
 	});
 	return best;
 }
 
-SpaceRayHit QueryEngine::closest_point(
-	const SpacePos &point, double max_dist, const QueryFilter &filter, const BodyStore &bodies,
-	const ShapeStore &shapes, const CandidateSource &broadphase) noexcept {
-	if (broadphase.for_each_in_bounds == nullptr) return closest_point(point, max_dist, filter, bodies, shapes, std::span<const uint32_t>{});
-	SpaceRayHit best;
-	best.t = max_dist;
-	if (max_dist < 0.0) return best;
-	struct Ctx { const SpacePos *point; const QueryFilter *filter; const BodyStore *bodies; const ShapeStore *shapes; SpaceRayHit *best; }
-		ctx{&point, &filter, &bodies, &shapes, &best};
-	broadphase.for_each_in_bounds(broadphase.ctx, SpaceBounds::from_center_extents(point, SimdDVec3::splat(max_dist)),
-		[](void *user_ctx, uint32_t slot) noexcept {
-			auto *c = static_cast<Ctx *>(user_ctx);
-			if (!QueryEngine::passes_filter(slot, *c->filter, *c->bodies)) return;
-			const SpacePos bpos = c->bodies->positions()[slot];
-			const DQuat brot = c->bodies->rotations()[slot];
-			const LocalQueryHit lh = closest_point_shape_d(c->bodies->shapes()[slot], *c->shapes, brot.inv_rotate(*c->point - bpos), c->best->t);
-			if (lh.hit && (!c->best->hit ? lh.t <= c->best->t : lh.t < c->best->t)) *c->best = to_space_hit(slot, *c->bodies, bpos, brot, lh);
-		}, &ctx);
-	return best;
+void QueryEngine::overlap_sphere(const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, std::span<const uint32_t> candidates, core::AlignedBuffer<uint32_t> &out_slots) noexcept { run_overlap_sphere(center, radius, filter, bodies, shapes, candidates, nullptr, &out_slots, nullptr); }
+void QueryEngine::overlap_sphere(const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, const CandidateSource &broadphase, core::AlignedBuffer<uint32_t> &out_slots) noexcept { run_overlap_sphere(center, radius, filter, bodies, shapes, {}, &broadphase, &out_slots, nullptr); }
+void QueryEngine::overlap_sphere_detailed(const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, std::span<const uint32_t> candidates, core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept { run_overlap_sphere(center, radius, filter, bodies, shapes, candidates, nullptr, nullptr, &out_hits); }
+void QueryEngine::overlap_sphere_detailed(const SpacePos &center, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, const CandidateSource &broadphase, core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept { run_overlap_sphere(center, radius, filter, bodies, shapes, {}, &broadphase, nullptr, &out_hits); }
+void QueryEngine::overlap_capsule(const SpacePos &a, const SpacePos &b, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, std::span<const uint32_t> candidates, core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept { run_overlap_capsule(a, b, radius, filter, bodies, shapes, candidates, nullptr, out_hits); }
+void QueryEngine::overlap_capsule(const SpacePos &a, const SpacePos &b, double radius, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, const CandidateSource &broadphase, core::AlignedBuffer<DetailedOverlapHit> &out_hits) noexcept { run_overlap_capsule(a, b, radius, filter, bodies, shapes, {}, &broadphase, out_hits); }
+SpaceRayHit QueryEngine::closest_point(const SpacePos &point, double max_dist, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, std::span<const uint32_t> candidates) noexcept { return run_closest_point(point, max_dist, filter, bodies, shapes, candidates, nullptr); }
+SpaceRayHit QueryEngine::closest_point(const SpacePos &point, double max_dist, const QueryFilter &filter, const BodyStore &bodies, const ShapeStore &shapes, const CandidateSource &broadphase) noexcept { return run_closest_point(point, max_dist, filter, bodies, shapes, {}, &broadphase); }
+
+ClosestPointHit QueryEngine::closest_point_closest(
+	const SpacePos &probe, double max_radius, const QueryFilter &filter,
+	const BodyStore &bodies, const ShapeStore &shapes, std::span<const uint32_t> candidates) noexcept {
+	const SpaceRayHit rh = closest_point(probe, max_radius, filter, bodies, shapes, candidates);
+	return rh.hit ? ClosestPointHit{true, rh.body, rh.sub_shape, rh.material_id, rh.point, rh.normal, rh.t} : ClosestPointHit{};
 }
 
 } // namespace boil::spatial

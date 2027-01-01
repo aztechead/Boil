@@ -4,6 +4,7 @@
 #include "L5_domains/rigid/contact_solver.hpp"
 
 #include "L1_substrate/math_mat_quat.hpp"
+#include "L3_matter/body_store.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +30,18 @@ BOIL_FORCE_INLINE void store_vec3_scalar(float dst[3], const math::SimdVec3 &v, 
 	const matter::LocalSolverBody &b, const math::SimdVec3 &r) noexcept
 {
 	return b.vel + math::SimdVec3::cross(b.omega, r);
+}
+
+[[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 mask_lin_dof(
+	const math::SimdVec3 &v, uint8_t dof) noexcept
+{
+	if ((dof & matter::kDofTranslationMask) == matter::kDofTranslationMask) {
+		return v;
+	}
+	return math::SimdVec3(
+		(dof & matter::kDofTx) != 0u ? v.x() : 0.0f,
+		(dof & matter::kDofTy) != 0u ? v.y() : 0.0f,
+		(dof & matter::kDofTz) != 0u ? v.z() : 0.0f);
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE math::SimdVec3 apply_inv_inertia(
@@ -79,6 +92,8 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	c.b_dynamic = b_dyn ? 1u : 0u;
 	c.friction_static = std::max(0.0f, m.friction_static);
 	c.friction_kinetic = std::max(0.0f, m.friction_kinetic);
+	c.friction_rolling = std::max(0.0f, m.friction_rolling);
+	c.friction_spin = std::max(0.0f, m.friction_spin);
 
 	cold.manifold_index = mi;
 	cold.local_a = m.slot_a;
@@ -90,7 +105,11 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	cold.restitution = std::clamp(m.restitution, 0.0f, 1.0f);
 	cold.restitution_threshold = std::max(0.0f, config.restitution_velocity_threshold);
 
-	const float inv_mass_sum = (a_dyn ? ba.inv_mass : 0.0f) + (b_dyn ? bb.inv_mass : 0.0f);
+	const bool a_all_lin = a_dyn && ((ba.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const bool b_all_lin = b_dyn && ((bb.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const float inv_mass_n_sum =
+		(a_dyn ? (a_all_lin ? ba.inv_mass : (ba.inv_mass * mask_lin_dof(n, ba.dof_mask).length_sq())) : 0.0f) +
+		(b_dyn ? (b_all_lin ? bb.inv_mass : (bb.inv_mass * mask_lin_dof(n, bb.dof_mask).length_sq())) : 0.0f);
 	const math::SimdQuat inv_rot_a = ba.rot.conjugate();
 	const math::SimdQuat inv_rot_b = bb.rot.conjugate();
 
@@ -101,6 +120,10 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	const math::SimdVec3 u_a2 = a_dyn ? apply_inv_inertia(ba, t2) : math::SimdVec3::zero();
 	const math::SimdVec3 u_b1 = b_dyn ? apply_inv_inertia(bb, t1) : math::SimdVec3::zero();
 	const math::SimdVec3 u_b2 = b_dyn ? apply_inv_inertia(bb, t2) : math::SimdVec3::zero();
+
+	const math::SimdVec3 grav_a = a_dyn ? ba.grav_delta_v : math::SimdVec3::zero();
+	const math::SimdVec3 grav_b = b_dyn ? bb.grav_delta_v : math::SimdVec3::zero();
+	const float vn_grav = math::SimdVec3::dot(grav_b - grav_a, n);
 
 	math::SimdVec3 anchor_a_acc = math::SimdVec3::zero();
 	math::SimdVec3 anchor_b_acc = math::SimdVec3::zero();
@@ -128,14 +151,15 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 		const math::SimdVec3 rb_n = t1 * b1 + t2 * b2;
 		const math::SimdVec3 inv_i_a_rn = a_dyn ? (u_a1 * a1 + u_a2 * a2) : math::SimdVec3::zero();
 		const math::SimdVec3 inv_i_b_rn = b_dyn ? (u_b1 * b1 + u_b2 * b2) : math::SimdVec3::zero();
-		const float k_n = inv_mass_sum
+		const float k_n = inv_mass_n_sum
 			+ (a_dyn ? math::SimdVec3::dot(inv_i_a_rn, ra_n) : 0.0f)
 			+ (b_dyn ? math::SimdVec3::dot(inv_i_b_rn, rb_n) : 0.0f);
 
 		const math::SimdVec3 v_rel = point_velocity(bb, rb) - point_velocity(ba, ra);
 		const float vn = math::SimdVec3::dot(v_rel, n);
-		const float rest_bias = (vn < -cold.restitution_threshold && cold.restitution > 0.0f)
-			? (-cold.restitution * vn) : 0.0f;
+		const float vn_impact = vn - vn_grav;
+		const float rest_bias = (-vn_impact > cold.restitution_threshold && cold.restitution > 0.0f)
+			? std::max(0.0f, -cold.restitution * vn_impact) : 0.0f;
 
 		c.alpha1[i] = a1;
 		c.alpha2[i] = a2;
@@ -144,6 +168,9 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 		c.inv_k_n[i] = (k_n > kMinEffectiveMass) ? (1.0f / k_n) : 0.0f;
 		c.restitution_bias[i] = rest_bias;
 		c.normal_impulse[i] = std::max(0.0f, src.normal_impulse);
+		if (src.normal_impulse <= 0.0f) {
+			cold.is_new_mask |= static_cast<uint8_t>(1u << i);
+		}
 
 		inv_rot_a.rotate(ra).store3(cold.r_a_local[i]);
 		inv_rot_b.rotate(rb).store3(cold.r_b_local[i]);
@@ -164,9 +191,13 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	friction_pt.store3(cold.friction_point);
 
 	float max_radius = 0.0f;
+	float sum_radius = 0.0f;
 	for (uint32_t i = 0u; i < count; ++i) {
-		max_radius = std::max(max_radius, (world_pts[i] - friction_pt).length());
+		const float r_len = (world_pts[i] - friction_pt).length();
+		max_radius = std::max(max_radius, r_len);
+		sum_radius += r_len;
 	}
+	const float avg_radius = sum_radius * inv_count;
 	cold.footprint_radius = std::max(0.1f, max_radius);
 
 	// Exact 2x2 tangent effective mass inverse: r x t1 = s_n*t2 - s_2*n, r x t2 = s_1*n - s_n*t1.
@@ -186,13 +217,28 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 	const math::SimdVec3 inv_a_rt2 = a_dyn ? (u_an * s_a1 - u_a1 * s_an) : math::SimdVec3::zero();
 	const math::SimdVec3 inv_b_rt2 = b_dyn ? (u_bn * s_b1 - u_b1 * s_bn) : math::SimdVec3::zero();
 
-	const float k00 = inv_mass_sum
+	const math::SimdVec3 t1_a = a_dyn ? mask_lin_dof(t1, ba.dof_mask) : math::SimdVec3::zero();
+	const math::SimdVec3 t2_a = a_dyn ? mask_lin_dof(t2, ba.dof_mask) : math::SimdVec3::zero();
+	const math::SimdVec3 t1_b = b_dyn ? mask_lin_dof(t1, bb.dof_mask) : math::SimdVec3::zero();
+	const math::SimdVec3 t2_b = b_dyn ? mask_lin_dof(t2, bb.dof_mask) : math::SimdVec3::zero();
+	const float lin_k00 =
+		(a_dyn ? (a_all_lin ? ba.inv_mass : (ba.inv_mass * t1_a.length_sq())) : 0.0f) +
+		(b_dyn ? (b_all_lin ? bb.inv_mass : (bb.inv_mass * t1_b.length_sq())) : 0.0f);
+	const float lin_k11 =
+		(a_dyn ? (a_all_lin ? ba.inv_mass : (ba.inv_mass * t2_a.length_sq())) : 0.0f) +
+		(b_dyn ? (b_all_lin ? bb.inv_mass : (bb.inv_mass * t2_b.length_sq())) : 0.0f);
+	const float lin_k01 =
+		((a_dyn && !a_all_lin) ? (ba.inv_mass * math::SimdVec3::dot(t1_a, t2_a)) : 0.0f) +
+		((b_dyn && !b_all_lin) ? (bb.inv_mass * math::SimdVec3::dot(t1_b, t2_b)) : 0.0f);
+
+	const float k00 = lin_k00
 		+ (a_dyn ? math::SimdVec3::dot(inv_a_rt1, ra_t1) : 0.0f)
 		+ (b_dyn ? math::SimdVec3::dot(inv_b_rt1, rb_t1) : 0.0f);
-	const float k11 = inv_mass_sum
+	const float k11 = lin_k11
 		+ (a_dyn ? math::SimdVec3::dot(inv_a_rt2, ra_t2) : 0.0f)
 		+ (b_dyn ? math::SimdVec3::dot(inv_b_rt2, rb_t2) : 0.0f);
-	const float k01 = (a_dyn ? math::SimdVec3::dot(inv_a_rt1, ra_t2) : 0.0f)
+	const float k01 = lin_k01
+		+ (a_dyn ? math::SimdVec3::dot(inv_a_rt1, ra_t2) : 0.0f)
 		+ (b_dyn ? math::SimdVec3::dot(inv_b_rt1, rb_t2) : 0.0f);
 
 	float kt00 = 0.0f, kt01 = 0.0f, kt11 = 0.0f;
@@ -209,11 +255,23 @@ void build_tangent_basis(const math::SimdVec3 &n, math::SimdVec3 &out_t1, math::
 
 	float inv_k_twist = 0.0f;
 	float twist_radius = 0.0f;
-	if (config.twist_friction_scale > 0.0f && max_radius > 1e-4f) {
+	if (c.friction_spin <= 0.0f && config.twist_friction_scale > 0.0f && avg_radius > 1e-4f) {
 		const float k_twist = (a_dyn ? math::SimdVec3::dot(u_an, n) : 0.0f)
 			+ (b_dyn ? math::SimdVec3::dot(u_bn, n) : 0.0f);
 		inv_k_twist = (k_twist > kMinEffectiveMass) ? (1.0f / k_twist) : 0.0f;
-		twist_radius = max_radius * config.twist_friction_scale;
+		twist_radius = avg_radius * (0.55f * config.twist_friction_scale);
+	}
+	if (c.friction_rolling > 0.0f || c.friction_spin > 0.0f) {
+		if (c.friction_spin > 0.0f) {
+			const float k_n = math::SimdVec3::dot(u_an + u_bn, n);
+			c.spin_mass = (k_n > kMinEffectiveMass) ? (1.0f / k_n) : 0.0f;
+		}
+		if (c.friction_rolling > 0.0f) {
+			const float k_t1 = math::SimdVec3::dot(u_a1 + u_b1, t1);
+			const float k_t2 = math::SimdVec3::dot(u_a2 + u_b2, t2);
+			c.roll_mass_1 = (k_t1 > kMinEffectiveMass) ? (1.0f / k_t1) : 0.0f;
+			c.roll_mass_2 = (k_t2 > kMinEffectiveMass) ? (1.0f / k_t2) : 0.0f;
+		}
 	}
 
 	store_vec3_scalar(c.normal, n, kt00);
@@ -237,7 +295,10 @@ void ContactSolver::update_world_inv_inertia(matter::LocalSolverBody &body) noex
 		body.world_inv_inertia = math::SimdMat44::zero();
 		return;
 	}
-	const math::SimdMat44 rot = math::SimdMat44::from_quat(body.rot);
+	const math::SimdQuat q_eff = (body.inertia_rot.x() == 0.0f && body.inertia_rot.y() == 0.0f && body.inertia_rot.z() == 0.0f)
+		? body.rot
+		: (body.rot * body.inertia_rot).normalized();
+	const math::SimdMat44 rot = math::SimdMat44::from_quat(q_eff);
 	const math::SimdVec3 d = body.inv_inertia_diag;
 	const math::SimdMat44 scaled(
 		(math::SimdVec3(rot.c[0]) * d.x()).to_vec4(0.0f),
@@ -267,6 +328,16 @@ void ContactSolver::compile(
 	uint32_t parallel_threshold) const noexcept
 {
 	m_cached_split_valid = false;
+	m_sp_active = false;
+	m_has_gravity = false;
+	m_up = math::SimdVec3::unit_y();
+	for (const matter::LocalSolverBody &b : bodies) {
+		if (b.is_dynamic() && b.grav_delta_v.length_sq() > 1e-12f) {
+			m_up = (-b.grav_delta_v).normalized_or(math::SimdVec3::unit_y());
+			m_has_gravity = true;
+			break;
+		}
+	}
 	const uint32_t manifold_count = static_cast<uint32_t>(manifolds.size());
 	out_compiled.clear();
 	m_cold_contacts.clear();
@@ -285,6 +356,9 @@ void ContactSolver::compile(
 				out_compiled.push_back(c);
 				m_cold_contacts.push_back(cold);
 			}
+		}
+		if (m_has_gravity && out_compiled.size() > 1u) {
+			sort_contacts_bottom_up(out_compiled);
 		}
 		return;
 	}
@@ -332,12 +406,16 @@ void ContactSolver::compile(
 		out_compiled.resize(write);
 		m_cold_contacts.resize(write);
 	}
+	if (m_has_gravity && out_compiled.size() > 1u) {
+		sort_contacts_bottom_up(out_compiled);
+	}
 }
 
 void ContactSolver::warm_start(
 	std::span<matter::LocalSolverBody> bodies,
 	std::span<const CompiledContactConstraint> compiled) const noexcept
 {
+	m_sp_active = false;
 	const uint32_t count = static_cast<uint32_t>(compiled.size());
 	for (uint32_t idx = 0u; idx < count; ++idx) {
 		if (idx + 2u < count) {
@@ -373,7 +451,7 @@ void ContactSolver::warm_start(
 		const float inv_c = kInvCountLut[c.point_count];
 
 		if (a_dyn) {
-			ba.vel -= lin_imp * ba.inv_mass;
+			ba.vel -= mask_lin_dof(lin_imp, ba.dof_mask) * ba.inv_mass;
 			const math::SimdVec3 u_a1 = load_vec3_packed(c.u_a1);
 			const math::SimdVec3 u_a2 = load_vec3_packed(c.u_a2);
 			math::SimdVec3 ang = u_a1 * sum_a1 + u_a2 * sum_a2;
@@ -386,7 +464,7 @@ void ContactSolver::warm_start(
 			ba.omega -= ang;
 		}
 		if (b_dyn) {
-			bb.vel += lin_imp * bb.inv_mass;
+			bb.vel += mask_lin_dof(lin_imp, bb.dof_mask) * bb.inv_mass;
 			const math::SimdVec3 u_b1 = load_vec3_packed(c.u_b1);
 			const math::SimdVec3 u_b2 = load_vec3_packed(c.u_b2);
 			math::SimdVec3 ang = u_b1 * sum_b1 + u_b2 * sum_b2;
@@ -422,13 +500,19 @@ void ContactSolver::solve_constraint_velocity(
 	math::SimdVec3 v_b = bb.vel, w_b = bb.omega;
 	const float inv_ma = a_dyn ? ba.inv_mass : 0.0f;
 	const float inv_mb = b_dyn ? bb.inv_mass : 0.0f;
-	const float inv_m_sum = inv_ma + inv_mb;
+	const math::SimdVec3 n_a = a_dyn ? mask_lin_dof(n, ba.dof_mask) : math::SimdVec3::zero();
+	const math::SimdVec3 n_b = b_dyn ? mask_lin_dof(n, bb.dof_mask) : math::SimdVec3::zero();
+	const bool a_all_lin = a_dyn && ((ba.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const bool b_all_lin = b_dyn && ((bb.dof_mask & matter::kDofTranslationMask) == matter::kDofTranslationMask);
+	const float inv_m_sum =
+		(a_all_lin ? inv_ma : (inv_ma * n_a.length_sq())) +
+		(b_all_lin ? inv_mb : (inv_mb * n_b.length_sq()));
 
 	float vn_lin = math::SimdVec3::dot(v_b - v_a, n);
-	float wa_t1 = a_dyn ? math::SimdVec3::dot(w_a, t1) : 0.0f;
-	float wa_t2 = a_dyn ? math::SimdVec3::dot(w_a, t2) : 0.0f;
-	float wb_t1 = b_dyn ? math::SimdVec3::dot(w_b, t1) : 0.0f;
-	float wb_t2 = b_dyn ? math::SimdVec3::dot(w_b, t2) : 0.0f;
+	float wa_t1 = math::SimdVec3::dot(w_a, t1);
+	float wa_t2 = math::SimdVec3::dot(w_a, t2);
+	float wb_t1 = math::SimdVec3::dot(w_b, t1);
+	float wb_t2 = math::SimdVec3::dot(w_b, t2);
 
 	const float m_a11 = a_dyn ? math::SimdVec3::dot(u_a1, t1) : 0.0f;
 	const float m_a12 = a_dyn ? math::SimdVec3::dot(u_a1, t2) : 0.0f;
@@ -474,11 +558,11 @@ void ContactSolver::solve_constraint_velocity(
 
 	if (sum_applied_n != 0.0f) {
 		if (a_dyn) {
-			v_a -= n * (inv_ma * sum_applied_n);
+			v_a -= n_a * (inv_ma * sum_applied_n);
 			w_a -= u_a1 * sum_a1_n + u_a2 * sum_a2_n;
 		}
 		if (b_dyn) {
-			v_b += n * (inv_mb * sum_applied_n);
+			v_b += n_b * (inv_mb * sum_applied_n);
 			w_b += u_b1 * sum_b1_n + u_b2 * sum_b2_n;
 		}
 	}
@@ -496,15 +580,15 @@ void ContactSolver::solve_constraint_velocity(
 	// 2. Shared 2-axis isotropic Coulomb friction disk with static -> kinetic transition (CNT-09/10/12).
 	if (c.friction_static > 0.0f || c.friction_kinetic > 0.0f) {
 		const float inv_c = kInvCountLut[pt_count];
-		const float s_a2 = a_dyn ? (vaddvq_f32(vld1q_f32(c.alpha1)) * inv_c) : 0.0f;
-		const float s_a1 = a_dyn ? (-vaddvq_f32(vld1q_f32(c.alpha2)) * inv_c) : 0.0f;
-		const float s_b2 = b_dyn ? (vaddvq_f32(vld1q_f32(c.beta1)) * inv_c) : 0.0f;
-		const float s_b1 = b_dyn ? (-vaddvq_f32(vld1q_f32(c.beta2)) * inv_c) : 0.0f;
+		const float s_a2 = vaddvq_f32(vld1q_f32(c.alpha1)) * inv_c;
+		const float s_a1 = -vaddvq_f32(vld1q_f32(c.alpha2)) * inv_c;
+		const float s_b2 = vaddvq_f32(vld1q_f32(c.beta1)) * inv_c;
+		const float s_b1 = -vaddvq_f32(vld1q_f32(c.beta2)) * inv_c;
 		const float s_an = c.s_an, s_bn = c.s_bn;
 
 		const math::SimdVec3 dv = v_b - v_a;
-		const float wa_n = a_dyn ? math::SimdVec3::dot(w_a, n) : 0.0f;
-		const float wb_n = b_dyn ? math::SimdVec3::dot(w_b, n) : 0.0f;
+		const float wa_n = math::SimdVec3::dot(w_a, n);
+		const float wb_n = math::SimdVec3::dot(w_b, n);
 		const float vt1 = math::SimdVec3::dot(dv, t1) + (s_bn * wb_t2 - s_b2 * wb_n) - (s_an * wa_t2 - s_a2 * wa_n);
 		const float vt2 = math::SimdVec3::dot(dv, t2) + (s_b1 * wb_n - s_bn * wb_t1) - (s_a1 * wa_n - s_an * wa_t1);
 
@@ -527,12 +611,12 @@ void ContactSolver::solve_constraint_velocity(
 		if (applied_t1 != 0.0f || applied_t2 != 0.0f) {
 			const math::SimdVec3 t_imp = t1 * applied_t1 + t2 * applied_t2;
 			if (a_dyn) {
-				v_a -= t_imp * inv_ma;
+				v_a -= mask_lin_dof(t_imp, ba.dof_mask) * inv_ma;
 				w_a -= u_a1 * (-s_an * applied_t2) + u_a2 * (s_an * applied_t1)
 					+ u_an * (s_a1 * applied_t2 - s_a2 * applied_t1);
 			}
 			if (b_dyn) {
-				v_b += t_imp * inv_mb;
+				v_b += mask_lin_dof(t_imp, bb.dof_mask) * inv_mb;
 				w_b += u_b1 * (-s_bn * applied_t2) + u_b2 * (s_bn * applied_t1)
 					+ u_bn * (s_b1 * applied_t2 - s_b2 * applied_t1);
 			}
@@ -550,6 +634,33 @@ void ContactSolver::solve_constraint_velocity(
 		if (applied_tw != 0.0f) {
 			if (a_dyn) { w_a -= u_an * applied_tw; }
 			if (b_dyn) { w_b += u_bn * applied_tw; }
+		}
+	}
+
+	// 4. Optional torsional (spin) friction about n and circular-cone rolling resistance about t1, t2.
+	if (c.friction_rolling > 0.0f || c.friction_spin > 0.0f) {
+		if (c.friction_spin > 0.0f && c.spin_mass > 0.0f) {
+			const float max_s = c.friction_spin * sum_lambda_n;
+			const float new_s = std::clamp(c.lambda_spin - math::SimdVec3::dot(w_b - w_a, n) * c.spin_mass, -max_s, max_s);
+			const float ds = new_s - c.lambda_spin;
+			c.lambda_spin = new_s;
+			if (ds != 0.0f) { if (a_dyn) { w_a -= u_an * ds; } if (b_dyn) { w_b += u_bn * ds; } }
+		}
+		if (c.friction_rolling > 0.0f && (c.roll_mass_1 > 0.0f || c.roll_mass_2 > 0.0f)) {
+			const math::SimdVec3 dw = w_b - w_a;
+			float new_r1 = c.lambda_roll_1 - math::SimdVec3::dot(dw, t1) * c.roll_mass_1;
+			float new_r2 = c.lambda_roll_2 - math::SimdVec3::dot(dw, t2) * c.roll_mass_2;
+			const float max_r = c.friction_rolling * sum_lambda_n, r_sq = new_r1 * new_r1 + new_r2 * new_r2;
+			if (r_sq > max_r * max_r) {
+				const float mag = std::sqrt(r_sq), scale = (mag > 1e-12f) ? (max_r / mag) : 0.0f;
+				new_r1 *= scale; new_r2 *= scale;
+			}
+			const float dr1 = new_r1 - c.lambda_roll_1, dr2 = new_r2 - c.lambda_roll_2;
+			c.lambda_roll_1 = new_r1; c.lambda_roll_2 = new_r2;
+			if (dr1 != 0.0f || dr2 != 0.0f) {
+				if (a_dyn) { w_a -= u_a1 * dr1 + u_a2 * dr2; }
+				if (b_dyn) { w_b += u_b1 * dr1 + u_b2 * dr2; }
+			}
 		}
 	}
 
@@ -604,6 +715,7 @@ void ContactSolver::solve_velocity(
 	}
 
 	if (scheduler == nullptr || count < parallel_threshold) {
+		undo_shock_propagation(bodies);
 		for (uint32_t iter = 0u; iter < iterations; ++iter) {
 			for (uint32_t i = 0u; i < count; ++i) {
 				if (i + 2u < count) {
@@ -612,9 +724,13 @@ void ContactSolver::solve_velocity(
 				solve_constraint_velocity(bodies, compiled[i]);
 			}
 		}
+		if (m_has_gravity && iterations > 1u) {
+			apply_shock_propagation(bodies, compiled);
+		}
 		return;
 	}
 
+	undo_shock_propagation(bodies);
 	ensure_color_split(bodies, compiled, splitter);
 
 	// Permute into contiguous color order ONCE so iterations stream linearly with zero order[] gather.
@@ -663,7 +779,13 @@ void ContactSolver::solve_velocity(
 		dst.tangent1_impulse = src.tangent1_impulse;
 		dst.tangent2_impulse = src.tangent2_impulse;
 		dst.twist_impulse = src.twist_impulse;
+		dst.lambda_spin = src.lambda_spin;
+		dst.lambda_roll_1 = src.lambda_roll_1;
+		dst.lambda_roll_2 = src.lambda_roll_2;
 		vst1q_f32(dst.normal_impulse, vld1q_f32(src.normal_impulse));
+	}
+	if (m_has_gravity && iterations > 1u) {
+		apply_shock_propagation(bodies, compiled);
 	}
 }
 

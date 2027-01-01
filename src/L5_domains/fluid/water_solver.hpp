@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <boil/handles.hpp>
 #include <boil/platform.hpp>
 #include <boil/result.hpp>
 #include <boil/units.hpp>
@@ -14,9 +15,12 @@
 #include "L2_geometry/shape_store.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/exchange_buffers.hpp"
+#include "L3_matter/gravity_field.hpp"
 #include "L3_matter/space_coord.hpp"
+#include "L5_domains/fluid/fluid_surface.hpp"
 
 #include <cstdint>
+#include <span>
 
 namespace boil::fluid {
 
@@ -42,15 +46,33 @@ struct WaterVolumeDesc {
 	float drag_coefficient = 1.05f;
 	float angular_drag = 0.8f;
 	float buoyancy_accel = 0.0f;    ///< Optional 3D passive-scalar vertical buoyancy acceleration.
+	bool auto_added_mass = false;   ///< Auto-estimate geometry-derived added mass/inertia via Lamb (1932).
 };
 
 /// Read-only hydrodynamic sample at a world-space point.
 struct WaterSample {
-	float surface_y = 0.0f; ///< Water surface elevation in volume-local Y (relative to origin).
-	float depth = 0.0f;     ///< Positive when submerged (surface_y - local_y).
+	float surface_y = 0.0f;        ///< Water surface elevation in volume-local Y (relative to origin).
+	float depth = 0.0f;            ///< Positive when submerged (surface_y - local_y).
 	math::SimdVec3 velocity = math::SimdVec3::zero();
-	float pressure = 0.0f;  ///< Hydrostatic (+ 3D dynamic) pressure in Pascals.
+	float pressure = 0.0f;         ///< Gauge hydrostatic (+ 3D dynamic) pressure in Pascals (0 above surface).
+	float pressure_pa = 101325.0f; ///< Absolute hydrostatic pressure in Pascals (101325 + rho*g*max(0, depth)).
 	bool submerged = false;
+};
+
+/// Submarine dive plane, rudder, or hydrofoil attached to a rigid body.
+struct HydroSurface {
+	BodyHandle body;
+	FluidSurfaceSpec spec;
+};
+
+/// Per-body submarine/vessel buoyancy override, variable ballast, COB offset, and added mass.
+struct BuoyancyBodyParams {
+	float displaced_volume_m3 = 0.0f;
+	float ballast_mass_kg = 0.0f;
+	math::SimdVec3 cob_offset_local = math::SimdVec3::zero();
+	math::SimdVec3 added_mass_diag = math::SimdVec3::zero();
+	math::SimdVec3 added_inertia_diag = math::SimdVec3::zero();
+	bool use_auto_added_mass = false;
 };
 
 /// Per-step execution telemetry for adaptive-budget and GPU profiling validation.
@@ -97,6 +119,14 @@ public:
 		float radius,
 		float strength = 1.0f) noexcept;
 
+	/// Injects a zero-mean volume-conserving radial surface depression and outward wave momentum
+	/// driven by directed exhaust/jet impingement pressure (e.g., hovering lander rocket plume).
+	void inject_surface_pressure(
+		const matter::SpacePos &world_p,
+		float radius_m,
+		float pressure_pa,
+		float dt) noexcept;
+
 	/// Tier 2: Runs one batched Metal 4 FP16 Eulerian step (advect -> divergence -> Jacobi -> project)
 	/// capped to budget.fluid_grid_max_dim. Dim == 0 gracefully skips GPU work (0 dispatches).
 	[[nodiscard]] Result<void> step_3d_gpu(
@@ -108,6 +138,13 @@ public:
 		float dt,
 		const substrate::AdaptiveBudget &budget) noexcept;
 
+	/// Wakes sleeping Dynamic bodies inside the water XZ footprint if submerged with active
+	/// waves (|eta| > 0.005 m or speed^2 > 0.01 (m/s)^2) or upward buoyancy mismatch.
+	uint32_t wake_sleeping_in_waves(
+		matter::BodyStore &bodies,
+		const geom::ShapeStore &shapes,
+		const matter::GravityField *gravity = nullptr) const noexcept;
+
 	/// Two-way rigid-body coupling: computes exact Archimedes buoyancy at true COB, wave slope
 	/// pressure-gradient push, quadratic hydrodynamic drag, angular damping, and injects displacement
 	/// back into the water grid. Clears out_wrenches before writing (zero double-counting).
@@ -115,10 +152,23 @@ public:
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		float dt,
-		core::AlignedBuffer<matter::FluidWrench> &out_wrenches) noexcept;
+		core::AlignedBuffer<matter::FluidWrench> &out_wrenches,
+		const matter::GravityField *gravity = nullptr) noexcept;
+
+	/// Registers submarine dive planes, rudders, or hydrofoils evaluated during couple_bodies().
+	[[nodiscard]] Result<uint32_t> add_hydro_surface(const HydroSurface &s) noexcept;
+	bool set_hydro_surface_deflection(uint32_t idx, float rad) noexcept;
+	void clear_hydro_surfaces() noexcept { m_hydro_surfaces.clear(); }
+
+	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.
+	[[nodiscard]] Result<void> set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept;
+	[[nodiscard]] const BuoyancyBodyParams *body_buoyancy_params(BodyHandle body) const noexcept { return find_buoyancy_params(body); }
+	void set_auto_added_mass(bool enabled) noexcept { m_desc.auto_added_mass = enabled; }
 
 	/// Read-only water surface, depth, velocity, and pressure query at world_p.
-	[[nodiscard]] WaterSample sample_water(const matter::SpacePos &world_p) const noexcept;
+	[[nodiscard]] WaterSample sample_water(
+		const matter::SpacePos &world_p,
+		const matter::GravityField *gravity = nullptr) const noexcept;
 
 	/// Injects a localized 3D velocity impulse (and optional passive scalar dye) into unified-memory vel_a.
 	[[nodiscard]] Result<void> inject_3d_velocity_impulse(
@@ -143,33 +193,44 @@ public:
 	[[nodiscard]] uint32_t shallow_dim_x() const noexcept { return m_sw_nx; }
 	[[nodiscard]] uint32_t shallow_dim_z() const noexcept { return m_sw_nz; }
 	[[nodiscard]] float shallow_cell_size() const noexcept { return m_sw_dx; }
+	[[nodiscard]] std::span<const float> shallow_eta() const noexcept { return m_eta.span(); }
+	[[nodiscard]] std::span<const float> shallow_vx() const noexcept { return m_vx.span(); }
+	[[nodiscard]] std::span<const float> shallow_vz() const noexcept { return m_vz.span(); }
+	[[nodiscard]] std::span<float> shallow_eta_mut() noexcept { return m_eta.span(); }
+	[[nodiscard]] std::span<float> shallow_vx_mut() noexcept { return m_vx.span(); }
+	[[nodiscard]] std::span<float> shallow_vz_mut() noexcept { return m_vz.span(); }
 	[[nodiscard]] uint64_t gpu_memory_bytes() const noexcept { return m_gpu_total_bytes; }
 
 private:
 	[[nodiscard]] Result<void> init_gpu(gpu::MetalRuntime *external_runtime, const char *shader_path) noexcept;
 	void release_gpu() noexcept;
 	void clear_3d_buffers() noexcept;
+	void resample_3d_buffers(uint32_t ox, uint32_t oy, uint32_t oz, uint32_t nx, uint32_t ny, uint32_t nz) noexcept;
 	void inject_3d_world_nudge(
 		const math::SimdDVec3 &local_p,
 		const math::SimdVec3 &vel,
 		float radius,
 		float weight) noexcept;
+	void world_to_3d_coords(
+		float lx, float ly, float lz,
+		float &out_gx, float &out_gy, float &out_gz,
+		float &out_ec_x, float &out_ec_y, float &out_ec_z) const noexcept;
+	[[nodiscard]] math::SimdVec3 combine_water_vel(float vx, float vz, const math::SimdVec3 &v3) const noexcept;
 	void sample_surface_and_grad(
-		float local_x,
-		float local_z,
-		float &out_eta,
-		float &out_deta_dx,
-		float &out_deta_dz,
-		float &out_vx,
-		float &out_vz) const noexcept;
+		float local_x, float local_z, float &out_eta, float &out_deta_dx, float &out_deta_dz,
+		float &out_vx, float &out_vz) const noexcept;
+	struct BuoyancyBodyEntry {
+		BodyHandle body;
+		BuoyancyBodyParams params;
+	};
+	[[nodiscard]] const BuoyancyBodyParams *find_buoyancy_params(BodyHandle body) const noexcept;
 	[[nodiscard]] math::SimdVec3 sample_3d_vel_pressure(
-		float local_x,
-		float local_y,
-		float local_z,
-		float *out_pressure_scaled) const noexcept;
+		float local_x, float local_y, float local_z, float *out_pressure_scaled) const noexcept;
 
 	WaterVolumeDesc m_desc{};
 	WaterStepStats m_last_stats{};
+	core::AlignedBuffer<HydroSurface, 16> m_hydro_surfaces;
+	core::AlignedBuffer<BuoyancyBodyEntry, 16> m_buoyancy_params;
 
 	// Tier 1 staggered MAC 2.5D shallow-water state (64-byte aligned SoA).
 	uint32_t m_sw_nx = 0u;

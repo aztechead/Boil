@@ -98,6 +98,37 @@ struct MetalRuntime::Impl {
 	std::vector<BufferSlot> buffers;
 	std::vector<uint32_t> free_buffers;
 	std::vector<PipelineSlot> pipelines;
+	bool deferred_active = false;
+	std::vector<DispatchDesc> deferred_descs;
+	std::vector<BufferBinding> deferred_bindings;
+	std::vector<uint8_t> deferred_push_bytes;
+	std::vector<uint32_t> deferred_bind_offsets;
+	std::vector<uint32_t> deferred_push_offsets;
+	std::vector<uint32_t> deferred_seen_buffers;
+
+	void clear_deferred() noexcept {
+		deferred_descs.clear();
+		deferred_bindings.clear();
+		deferred_push_bytes.clear();
+		deferred_bind_offsets.clear();
+		deferred_push_offsets.clear();
+		deferred_seen_buffers.clear();
+	}
+
+	[[nodiscard]] bool deferred_uses_buffer(uint32_t buf_id) const noexcept {
+		for (uint32_t seen : deferred_seen_buffers) {
+			if (seen == buf_id) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void deferred_record_buffer(uint32_t buf_id) noexcept {
+		if (!deferred_uses_buffer(buf_id)) {
+			deferred_seen_buffers.push_back(buf_id);
+		}
+	}
 
 	~Impl() noexcept {
 		@autoreleasepool {
@@ -330,7 +361,7 @@ struct MetalRuntime::Impl {
 
 			for (uint32_t i = 0u; i < count; ++i) {
 				const DispatchDesc &d = descs[i];
-				if (i > 0u) {
+				if (i > 0u && d.barrier_before) {
 					[enc barrierAfterEncoderStages:MTLStageDispatch
 							   beforeEncoderStages:MTLStageDispatch
 								 visibilityOptions:MTL4VisibilityOptionDevice];
@@ -404,7 +435,7 @@ struct MetalRuntime::Impl {
 
 		for (uint32_t i = 0u; i < count; ++i) {
 			const DispatchDesc &d = descs[i];
-			if (i > 0u) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+			if (i > 0u && d.barrier_before) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 			[enc setComputePipelineState:lookup_slot(pipelines, d.pipeline)->state];
 			for (uint32_t b = 0u; b < d.buffer_count; ++b) {
 				const BufferBinding &bind = d.buffers[b];
@@ -480,6 +511,7 @@ Result<MetalRuntime *> MetalRuntime::create() noexcept {
 void MetalRuntime::destroy(MetalRuntime *runtime) noexcept { delete runtime; }
 DeviceInfo MetalRuntime::device_info() const noexcept { return m_impl->info; }
 bool MetalRuntime::using_metal4_path() const noexcept { return m_impl->use_metal4; }
+bool MetalRuntime::has_library() const noexcept { return m_impl != nullptr && m_impl->library != nil; }
 const char *MetalRuntime::last_error() const noexcept { return m_impl->error_buf; }
 
 Result<void> MetalRuntime::load_library_from_file(const char *metallib_path) noexcept {
@@ -646,6 +678,46 @@ uint64_t MetalRuntime::buffer_size(BufferHandle handle) const noexcept {
 	return (slot != nullptr) ? slot->size : 0u;
 }
 
+void MetalRuntime::begin_deferred_batch() noexcept {
+	if (!m_impl->deferred_active) {
+		m_impl->clear_deferred();
+	}
+	m_impl->deferred_active = true;
+}
+
+bool MetalRuntime::is_deferred_batch_active() const noexcept {
+	return m_impl->deferred_active;
+}
+
+Result<void> MetalRuntime::flush_deferred_batch(double *out_gpu_ms) noexcept {
+	@autoreleasepool {
+		m_impl->deferred_active = false;
+		if (out_gpu_ms != nullptr) { *out_gpu_ms = 0.0; }
+		const uint32_t count = static_cast<uint32_t>(m_impl->deferred_descs.size());
+		if (count == 0u) {
+			m_impl->clear_deferred();
+			m_impl->clear_error();
+			return Result<void>::success();
+		}
+		for (uint32_t i = 0u; i < count; ++i) {
+			DispatchDesc &d = m_impl->deferred_descs[i];
+			d.buffers = (d.buffer_count > 0u) ? (m_impl->deferred_bindings.data() + m_impl->deferred_bind_offsets[i]) : nullptr;
+			d.push_bytes = (d.push_size > 0u) ? (m_impl->deferred_push_bytes.data() + m_impl->deferred_push_offsets[i]) : nullptr;
+		}
+		uint64_t push_bytes = 0u;
+		Result<void> res = m_impl->validate_batch(m_impl->deferred_descs.data(), count, push_bytes);
+		if (res) {
+			res = m_impl->ensure_push_buffer(push_bytes)
+				? (m_impl->use_metal4
+					? m_impl->dispatch_metal4(m_impl->deferred_descs.data(), count, out_gpu_ms)
+					: m_impl->dispatch_metal3(m_impl->deferred_descs.data(), count, out_gpu_ms))
+				: ErrorCode::OutOfMemory;
+		}
+		m_impl->clear_deferred();
+		return res;
+	}
+}
+
 Result<void> MetalRuntime::dispatch_batch_sync(
 	const DispatchDesc *descs, uint32_t count, double *out_gpu_ms) noexcept {
 	@autoreleasepool {
@@ -654,6 +726,47 @@ Result<void> MetalRuntime::dispatch_batch_sync(
 		const Result<void> valid = m_impl->validate_batch(descs, count, push_bytes);
 		if (!valid) { return valid; }
 		if (count == 0u) {
+			m_impl->clear_error();
+			return Result<void>::success();
+		}
+		if (m_impl->deferred_active) {
+			const size_t base_desc = m_impl->deferred_descs.size();
+			bool overlaps_prior = false;
+			if (base_desc > 0u) {
+				// Any pass from pass 0 up to the first intra-batch barrier can race prior queued passes.
+				for (uint32_t k = 0u; k < count && !overlaps_prior; ++k) {
+					if (k > 0u && descs[k].barrier_before) {
+						break;
+					}
+					for (uint32_t b = 0u; b < descs[k].buffer_count; ++b) {
+						if (m_impl->deferred_uses_buffer(descs[k].buffers[b].buffer.id)) {
+							overlaps_prior = true;
+							break;
+						}
+					}
+				}
+			}
+			for (uint32_t i = 0u; i < count; ++i) {
+				DispatchDesc copy = descs[i];
+				if (i == 0u && base_desc > 0u) { copy.barrier_before = overlaps_prior; }
+				const uint32_t b_off = static_cast<uint32_t>(m_impl->deferred_bindings.size());
+				if (copy.buffer_count > 0u) {
+					m_impl->deferred_bindings.insert(m_impl->deferred_bindings.end(), copy.buffers, copy.buffers + copy.buffer_count);
+					for (uint32_t b = 0u; b < copy.buffer_count; ++b) {
+						m_impl->deferred_record_buffer(copy.buffers[b].buffer.id);
+					}
+				}
+				const uint32_t p_off = static_cast<uint32_t>(m_impl->deferred_push_bytes.size());
+				if (copy.push_size > 0u) {
+					const auto *src = static_cast<const uint8_t *>(copy.push_bytes);
+					m_impl->deferred_push_bytes.insert(m_impl->deferred_push_bytes.end(), src, src + copy.push_size);
+				}
+				copy.buffers = nullptr;
+				copy.push_bytes = nullptr;
+				m_impl->deferred_bind_offsets.push_back(b_off);
+				m_impl->deferred_push_offsets.push_back(p_off);
+				m_impl->deferred_descs.push_back(copy);
+			}
 			m_impl->clear_error();
 			return Result<void>::success();
 		}

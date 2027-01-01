@@ -1,91 +1,898 @@
 namespace blood_showcase
 
-test "boil_c_abi_roundtrip" {
+test "boil_c_abi_v2_version_and_roundtrip" {
     provide { BoilC } {
+        assert World.abi_version() == 2u32
         assert World.abi_version() == BOIL_C_ABI_VERSION
         let w_opt = World.create(.Balanced, vec3d(0.0, -9.80665, 0.0))
         assert w_opt.is_some()
-        let w = match w_opt {
-            .Some(world) => world,
-            .None => World.empty(),
-        }
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
         defer w.destroy()
 
         let floor = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
         assert BoilHandle.is_valid(floor)
-
         let ball = w.create_sphere(0.5, BoilWorldPos.local(0.0, 5.0, 0.0), vec3d(0.0, 0.0, 0.0), 2.0, .Dynamic, .LinearCast)
         assert BoilHandle.is_valid(ball)
         assert w.body_count() == 2u32
-
         assert w.apply_impulse(ball, vec3d(4.0, 0.0, 0.0)) == .Ok
         let i: u64 = 0u64
-        while i < 30u64 {
-            assert w.step(1.0 / 60.0, 1u32) == .Ok
-            i = i + 1u64
-        }
+        while i < 30u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; i = i + 1u64 }
         let pose = w.pose(ball)
         assert pose.position.local_y < 5.0
         assert pose.position.local_x > 0.2
-
-        let telem = w.telemetry()
-        assert telem.step_time_us >= 0.0
-        assert telem.thermal_state <= 3u8
     }
 }
 
-test "showcase_pyramid_cannonball" {
+test "scene01_pyramid_demolition" {
     provide { BoilC } {
         let s = create_state(.Pyramid)
         defer s.destroy()
         assert s.bodies.len() == 21u64
+        let prev_cx = -10.5
+        let min_dx = 999.0
+        let min_box_y = 999.0
         let f: u64 = 0u64
-        while f < 60u64 {
-            if f == 12u64 { s.fire_cannonball() }
+        while f < 650u64 {
+            if f == 10u64 { s.fire_cannonball() }
             s.step_frame()
+            assert s.stress_finite_ok
+            if f == 10u64 {
+                prev_cx = world_pos_x(s.world.pose(s.cannonball).position)
+            } else if f >= 11u64 && f <= 40u64 {
+                let cx = world_pos_x(s.world.pose(s.cannonball).position)
+                let dx = cx - prev_cx
+                if dx < min_dx { min_dx = dx }
+                prev_cx = cx
+            }
+            let bi: u64 = 0u64
+            while bi < s.bodies.len() {
+                if s.bodies[bi].kind == .BoxPyramid && s.bodies[bi].y < min_box_y { min_box_y = s.bodies[bi].y }
+                bi = bi + 1u64
+            }
             f = f + 1u64
         }
+        let max_spd = 0.0
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            if s.bodies[bi].kind == .BoxPyramid {
+                let v = s.world.velocity(s.bodies[bi].handle)
+                let sp = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+                if sp > max_spd { max_spd = sp }
+            }
+            bi = bi + 1u64
+        }
         assert s.cannon_fired
-        assert s.max_pyramid_disp > 0.05
+        assert s.cannon_impacted
+        assert s.cannon_trail.len() >= 10u64
+        assert min_dx > 0.25
+        assert min_box_y >= 0.40
+        assert s.max_pyramid_disp > 8.0
+        assert max_spd < 0.05
     }
 }
 
-test "showcase_crater_deforms_terrain" {
+test "scene02_joints_contraptions" {
     provide { BoilC } {
-        let s = create_state(.Crater)
+        let s = create_state(.Joints)
         defer s.destroy()
-        s.drop_asteroid()
-        assert s.last_crater.deformed
-        assert s.last_crater.new_revision > 0u64
-        assert s.last_crater.depth > 0.0
-        assert s.terrain_profile.len() == 32u64
+        let wm_prev: f32 = 0.0
+        let br_pre_sag: f64 = 0.0
+        let spr_min_y = 999.0
+        let spr_max_y = -999.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            if f == 60u64 { s.drop_bridge_anvil() }
+            s.step_frame()
+            assert s.stress_finite_ok
+            let wm_o = unwrap_delta(s.windmill_angle, wm_prev) * 60.0
+            wm_prev = s.windmill_angle
+            if f >= 30u64 {
+                assert wm_o < -3.05 && wm_o > -3.35
+            }
+            if f == 59u64 {
+                assert !s.bridge_broken
+                assert br_pre_sag < 0.05
+            }
+            let ji: u64 = 0u64
+            while ji < s.bodies.len() {
+                let b = s.bodies[ji]
+                if b.kind == .PendulumBob {
+                    let dx = b.x - b.init_x
+                    let dy = b.y - b.init_y
+                    let d = std.f64.sqrt(dx * dx + dy * dy + b.z * b.z)
+                    assert std.f64.abs(d - 2.7) < 0.08
+                    assert b.y > 1.0
+                }
+                if b.kind == .SpringBob {
+                    assert b.y > 0.5
+                    if b.y < spr_min_y { spr_min_y = b.y }
+                    if b.y > spr_max_y { spr_max_y = b.y }
+                }
+                if b.kind == .BridgeSpan && f < 60u64 {
+                    let sag = std.f64.abs(b.y - b.init_y)
+                    if sag > br_pre_sag { br_pre_sag = sag }
+                }
+                ji = ji + 1u64
+            }
+            f = f + 1u64
+        }
+        assert (spr_max_y - spr_min_y) > 1.0
+        let ratio = s.gear_b_delta / s.gear_a_delta
+        assert std.f32.abs(ratio + 3.0) < 0.15
+        assert s.bridge_broken
+        assert s.bridge_l_broken && !s.bridge_r_broken
     }
 }
 
-test "showcase_buoyancy_wood_vs_steel" {
+test "scene03_ragdoll_16_bones_stairs" {
+    provide { BoilC } {
+        let s = create_state(.Ragdoll)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 320u64 {
+            s.step_frame()
+            assert s.ragdoll_poses.len() == 32u64
+            assert min_ragdoll_bottom_y(s) >= 0.0
+            assert max_ragdoll_joint_err(s) < 0.15
+            let i: u64 = 0u64
+            while i < 32u64 {
+                let bp = s.ragdoll_poses[i]
+                assert std.f32.is_finite(bp.x0) && std.f32.is_finite(bp.y0)
+                assert std.f32.is_finite(bp.x1) && std.f32.is_finite(bp.y1)
+                i = i + 1u64
+            }
+            f = f + 1u64
+        }
+        assert max_ragdoll_bone_speed(s) < 0.10
+        assert s.telemetry.active_bodies == 0u32
+    }
+}
+
+test "scene04_vehicle_bumpy_terrain" {
+    provide { BoilC } {
+        let s = create_state(.Vehicle)
+        defer s.destroy()
+        let min_susp: f32 = 999.0
+        let max_susp: f32 = 0.0
+        let all_four_frames: u32 = 0u32
+        let prev_spin: f32 = 0.0
+        let total_spin: f32 = 0.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            let gy = s.world.terrain_sample_height(s.vehicle_terrain, BoilWorldPos.local(s.vehicle_x, 0.0, s.vehicle_z))
+            assert s.vehicle_y > gy + 0.25
+            assert std.f32.abs(s.vehicle_angle) < 0.6
+            let fg: u32 = 0u32
+            let wi: u64 = 0u64
+            while wi < 4u64 {
+                if s.vehicle_wheels[wi].grounded { fg = fg + 1u32 }
+                let sl = s.vehicle_wheels[wi].suspension_len
+                if sl < min_susp { min_susp = sl }
+                if sl > max_susp { max_susp = sl }
+                wi = wi + 1u64
+            }
+            if fg == 4u32 { all_four_frames = all_four_frames + 1u32 }
+            let cur_sp = s.vehicle_wheels[0].spin_angle_rad
+            assert std.f32.is_finite(cur_sp)
+            if f > 0u64 { total_spin = total_spin + std.f32.abs(unwrap_delta(cur_sp, prev_spin)) }
+            prev_spin = cur_sp
+            f = f + 1u64
+        }
+        assert s.vehicle_x > 8.0
+        assert (max_susp - min_susp) > 0.02
+        assert all_four_frames >= 120u32
+        let grounded: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if s.vehicle_wheels[i].grounded { grounded = grounded + 1u32 }
+            assert std.f32.is_finite(s.vehicle_wheels[i].spin_angle_rad)
+            i = i + 1u64
+        }
+        assert grounded >= 2u32
+        assert total_spin > 5.0
+        let vx0 = s.world.velocity(s.vehicle_chassis).x
+        s.vehicle_handbrake = true
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.world.velocity(s.vehicle_chassis).x < vx0 * 0.5
+    }
+}
+
+test "scene05_parallel_characters" {
+    provide { BoilC } {
+        let s = create_state(.Characters)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 100u64 {
+            s.step_frame()
+            assert s.world.pose(s.ch_crate).position.local_y >= 0.48
+            f = f + 1u64
+        }
+        assert s.ch_stairs_state.position.local_y > s.ch_stairs_init_y + 0.60
+        assert s.ch_ramp_saw_steep
+        // Steep 65 deg ramp: character slides down under gravity to floor and cannot climb back up.
+        assert s.ch_ramp_state.position.local_y < 1.25
+        assert s.ch_ramp_state.position.local_x < 1.8
+        assert s.ch_crate_x > s.ch_crate_init_x + 1.50
+        let j0 = s.ch_pusher_state.position.local_y
+        let j_peak = j0
+        s.jump_characters()
+        f = 0u64
+        while f < 90u64 {
+            s.step_frame()
+            let py = s.ch_pusher_state.position.local_y
+            if py > j_peak { j_peak = py }
+            f = f + 1u64
+        }
+        assert j_peak > j0 + 1.0
+        assert std.f64.abs(s.ch_pusher_state.position.local_y - j0) < 0.20
+    }
+}
+
+test "scene06_real_impact_terrain_and_sdf_tunnel" {
+    provide { BoilC } {
+        let s = create_state(.TerrainTunnel)
+        defer s.destroy()
+        assert s.tunnel_excavated_vol > 0.0
+        let min_bx = 999.0
+        let max_bx = -999.0
+        let f: u64 = 0u64
+        while f < 150u64 {
+            s.step_frame()
+            if s.tunnel_ball_x < min_bx { min_bx = s.tunnel_ball_x }
+            if s.tunnel_ball_x > max_bx { max_bx = s.tunnel_ball_x }
+            assert s.tunnel_ball_x > -7.3 && s.tunnel_ball_x < 7.3
+            assert s.tunnel_ball_y > 2.7 && s.tunnel_ball_y < 5.3
+            assert std.f64.abs(s.tunnel_ball_z) < 0.1
+            f = f + 1u64
+        }
+        assert (max_bx - min_bx) > 4.0
+        assert s.terrain_rev_cur > s.terrain_rev_init
+        let min_h = 999.0
+        let ti: u64 = 0u64
+        while ti < s.terrain_profile.len() {
+            if s.terrain_profile[ti].to_f64() < min_h { min_h = s.terrain_profile[ti].to_f64() }
+            ti = ti + 1u64
+        }
+        assert (-min_h) > 0.10
+        let b0 = s.bodies[0]
+        let h0 = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(b0.x, 0.0, b0.z))
+        let clr0 = (b0.y - b0.half_w.to_f64()) - h0
+        assert clr0 >= -0.05 && clr0 <= 0.20
+        // Verify [T] branch tunnel carve lets tunnel_ball actually enter the upper branch (y > 5.2)!
+        s.carve_extra_tunnel()
+        let branch_max_y = 0.0
+        f = 0u64
+        while f < 90u64 {
+            s.step_frame()
+            if s.tunnel_ball_y > branch_max_y { branch_max_y = s.tunnel_ball_y }
+            f = f + 1u64
+        }
+        assert branch_max_y > 5.2
+    }
+}
+
+test "scene07_buoyancy_and_bow_waves" {
     provide { BoilC } {
         let s = create_state(.Buoyancy)
         defer s.destroy()
         let f: u64 = 0u64
-        while f < 60u64 {
+        while f < 150u64 {
             s.step_frame()
+            let wi: u64 = 0u64
+            while wi < s.water_surface.len() {
+                let e = s.water_surface[wi]
+                assert std.f32.is_finite(e) && std.f32.abs(e) < 1.5
+                if wi + 1u64 < s.water_surface.len() {
+                    assert std.f32.abs(s.water_surface[wi + 1u64] - e) < 0.3
+                }
+                wi = wi + 1u64
+            }
             f = f + 1u64
         }
-        assert s.water_probe.submerged
-        assert s.average_y_of(.BoxWood) > s.average_y_of(.BoxSteel)
+        assert s.water_surface.len() == 64u64
+        let wood_y = s.average_y_of(.BoatWood)
+        let steel_y = s.average_y_of(.SteelBlock)
+        assert wood_y > -0.2 && wood_y < 0.55
+        assert steel_y >= -3.6 && steel_y <= -3.3
+        assert s.water_peak_eta > 0.02
+        assert s.boat_target_disp > 0.005
     }
 }
 
-test "showcase_space_atmosphere_and_interstellar_ray" {
+test "scene08_aero_glider_vs_rock" {
     provide { BoilC } {
-        let s = create_state(.Space)
+        let s = create_state(.AeroGlider)
         defer s.destroy()
-        assert s.air_sea.density > 1.2
-        assert s.air_sea.density < 1.25
-        assert s.air_scale_h.density > 0.4
-        assert s.air_scale_h.density < 0.5
-        assert s.air_orbit.density < 0.0001
-        assert s.last_ray.hit
-        assert s.last_ray.point.cell_x == CELL_1E15
+        let headwind_max_y = s.glider_y
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            assert std.f64.is_finite(s.glider_x) && std.f64.is_finite(s.glider_y) && std.f64.is_finite(s.rock_y)
+            assert std.f64.is_finite(s.magnus_y) && std.f64.is_finite(s.magnus_ref_y) && std.f64.is_finite(s.balloon_y)
+            assert s.glider_pitch_deg >= -20.0 && s.glider_pitch_deg <= 60.0
+            if s.glider_y > headwind_max_y { headwind_max_y = s.glider_y }
+            f = f + 1u64
+        }
+        // Headwind (default 14 m/s): glider soars above launch altitude, beats rock, live diag, Magnus curve, balloon rise.
+        assert headwind_max_y > 14.0
+        assert s.glider_y > s.rock_y + 4.0
+        assert s.glider_diag.valid
+        assert s.magnus_y > s.magnus_ref_y + 0.1
+        assert s.balloon_y > 4.0
+
+        // Calm air (0 m/s): steady realistic glide (> 100 m range, L/D > 12) and clean landing floor clearance.
+        s.wind_speed = 0.0
+        s.relaunch_glider()
+        let start_gx = s.glider_x
+        let calm_min_gy = 999.0
+        let calm_max_gx = start_gx
+        let calm_ld_sample = 0.0
+        f = 0u64
+        while f < 540u64 {
+            s.step_frame()
+            assert std.f64.is_finite(s.glider_x) && std.f64.is_finite(s.glider_y)
+            if f == 120u64 {
+                assert s.glider_y > s.rock_y + 4.0
+                assert s.glider_diag.valid
+                calm_ld_sample = s.glider_ld
+            }
+            if s.glider_x > calm_max_gx { calm_max_gx = s.glider_x }
+            if s.glider_y < calm_min_gy { calm_min_gy = s.glider_y }
+            f = f + 1u64
+        }
+        assert calm_ld_sample > 12.0
+        assert (calm_max_gx - start_gx) > 100.0
+        assert calm_min_gy >= 0.05
+    }
+}
+
+test "scene09_soft_cloth_and_hair_wind" {
+    provide { BoilC } {
+        let s = create_state(.SoftHair)
+        defer s.destroy()
+        let f: u64 = 0u64
+        while f < 90u64 {
+            s.step_frame()
+            let i: u64 = 0u64
+            while i < s.cloth_v_verts.len() {
+                let v = s.cloth_v_verts[i]
+                assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+                assert std.f32.abs(v.x) < 10.0 && std.f32.abs(v.y) < 10.0 && std.f32.abs(v.z) < 10.0
+                i = i + 1u64
+            }
+            i = 0u64
+            while i < s.cloth_h_verts.len() {
+                let v = s.cloth_h_verts[i]
+                assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+                assert std.f32.abs(v.x) < 10.0 && std.f32.abs(v.y) < 10.0 && std.f32.abs(v.z) < 10.0
+                i = i + 1u64
+            }
+            i = 0u64
+            while i < s.hair_verts.len() {
+                let v = s.hair_verts[i]
+                assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+                assert std.f32.abs(v.x) < 10.0 && std.f32.abs(v.y) < 10.0 && std.f32.abs(v.z) < 10.0
+                i = i + 1u64
+            }
+            f = f + 1u64
+        }
+        assert s.cloth_mean_x > 0.3
+        assert s.hair_tip_dx > 0.3
+        let cv = s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()]
+        let pp = s.world.pose(s.cloth_payload)
+        let ro = quat_rotate_vec3d(pp.rotation, 0.0, 0.28, 0.0)
+        let dx = cv.x.to_f64() - (world_pos_x(pp.position) + ro.x)
+        let dy = (3.8 + cv.y.to_f64()) - (world_pos_y(pp.position) + ro.y)
+        let dz = cv.z.to_f64() - (world_pos_z(pp.position) + ro.z)
+        assert std.f64.sqrt(dx * dx + dy * dy + dz * dz) < 0.15
+        let wind_cloth = s.cloth_mean_x
+        let wind_hair = s.hair_tip_dx
+        s.load_scene(.SoftHair)
+        s.toggle_soft_wind()
+        assert !s.wind_enabled
+        f = 0u64
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert std.f32.abs(s.cloth_mean_x) < wind_cloth * 0.5
+        assert std.f32.abs(s.hair_tip_dx) < wind_hair * 0.5
+    }
+}
+
+test "scene10_space_orbit_and_1e15m_ray" {
+    provide { BoilC } {
+        let s = create_state(.SpaceOrbit)
+        defer s.destroy()
+        assert s.last_ray.hit && s.last_ray.point.cell_x == CELL_1E15
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let pa = s.world.pose(s.ship_pod_a)
+            let pb = s.world.pose(s.ship_pod_b)
+            let dx = world_pos_x(pb.position) - world_pos_x(pa.position)
+            let dy = world_pos_y(pb.position) - world_pos_y(pa.position)
+            let dz = world_pos_z(pb.position) - world_pos_z(pa.position)
+            assert std.f64.abs(std.f64.sqrt(dx * dx + dy * dy + dz * dz) - 8.0) < 0.01
+            f = f + 1u64
+        }
+        assert (s.orbit_max_r - s.orbit_min_r) < 0.25
+        assert s.air_sea.density > 1.20 && s.air_sea.density < 1.25
+        assert s.air_scale_h.density > 0.42 && s.air_scale_h.density < 0.48
+        assert s.air_orbit.density == 0.0
+        assert std.f64.abs(s.ship_speed_x - 30000.0) < 1.0
+        let pa_end = s.world.pose(s.ship_pod_a)
+        s.ping_interstellar_ray()
+        assert s.last_ray.hit && s.last_ray.body == s.ship_pod_a && s.last_ray.point.cell_x == pa_end.position.cell_x
+        assert s.orbit_trail.len() > 80u64
+        // Relativistic 0.8660254c cruiser: gamma = 2.000 -> after t = 3.0 s, proper time tau = 1.500 s!
+        assert BoilHandle.is_valid(s.rel_cruiser)
+        assert s.rel_beta > 0.86 && s.rel_beta < 0.87
+        assert s.rel_gamma > 1.98 && s.rel_gamma < 2.02
+        assert s.rel_proper_time > 1.47 && s.rel_proper_time < 1.53
+        assert std.f64.abs(s.rel_coord_time - 3.0) < 0.01
+    }
+}
+
+test "scene11_stress_batch_1000" {
+    provide { BoilC } {
+        let s = create_state(.StressBench)
+        defer s.destroy()
+        assert s.stress_bodies_spawned == 1000u32
+        let sum_us = 0.0
+        let min_y = 999.0
+        let f: u64 = 0u64
+        while f < 60u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            sum_us = sum_us + s.telemetry.step_time_us
+            let si: u64 = 0u64
+            while si < s.bodies.len() {
+                if s.bodies[si].y < min_y { min_y = s.bodies[si].y }
+                si = si + 1u64
+            }
+            f = f + 1u64
+        }
+        assert min_y >= 0.25
+        assert (sum_us / 60.0) < 1200.0
+        let vy0 = s.world.velocity(s.bodies[0].handle).y
+        s.stress_burst_impulse()
+        assert (s.world.velocity(s.bodies[0].handle).y - vy0) > 5.0
+
+        s.stress_target = 100u32
+        s.load_scene(.StressBench)
+        assert s.stress_bodies_spawned == 100u32
+        f = 0u64
+        while f < 30u64 { s.step_frame(); assert s.stress_finite_ok; f = f + 1u64 }
+    }
+}
+
+test "metal_gpu_world_init_and_step" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Performance, vec3d(0.0, -9.80665, 0.0), true, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let b = w.create_sphere(0.5, BoilWorldPos.local(0.0, 3.0, 0.0), vec3d(0.0, 0.0, 0.0), 1.0, .Dynamic, .Discrete)
+        assert BoilHandle.is_valid(b)
+        assert w.step(1.0 / 60.0, 1u32) == .Ok
+        // Honest GPU status check: CPU-only world reports (false, false); invalid metallib path reports lib_ok = false!
+        let (w_cpu_opt, gpu_cpu_ok) = World.create_ex_at(.CpuOnly, vec3d(0.0, -9.80665, 0.0), false, 32u32, "")
+        assert w_cpu_opt.is_some() && !gpu_cpu_ok
+        let w_cpu = match w_cpu_opt { .Some(world) => world, .None => World.empty() }
+        defer w_cpu.destroy()
+        let (m0, l0) = w_cpu.gpu_status()
+        assert !m0 && !l0
+        let (w_bad_opt, gpu_bad_ok) = World.create_ex_at(.Performance, vec3d(0.0, -9.80665, 0.0), true, 32u32, "/nonexistent/boil_missing.metallib")
+        assert w_bad_opt.is_some() && !gpu_bad_ok
+        let w_bad = match w_bad_opt { .Some(world) => world, .None => World.empty() }
+        defer w_bad.destroy()
+        let (_m1, l1) = w_bad.gpu_status()
+        assert !l1
+    }
+}
+
+test "wave1g_ux_and_fidelity_fixes" {
+    provide { BoilC } {
+        let s = create_state(.Pyramid)
+        defer s.destroy()
+
+        // 1. Latched directional keys & handbrake clear on load_scene / Reset.
+        s.input_left = true
+        s.input_right = true
+        s.input_up = true
+        s.input_down = true
+        s.vehicle_handbrake = true
+        s.load_scene(.Pyramid)
+        assert !s.input_left && !s.input_right && !s.input_up && !s.input_down && !s.vehicle_handbrake
+
+        // 3. Pyramid 2nd cannonball does not trigger muzzle burst on frame 0/1.
+        s.fire_cannonball()
+        let f: u64 = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.cannon_impacted && s.max_pyramid_disp > 1.0
+        s.fire_cannonball()
+        assert !s.cannon_impacted
+        s.step_frame()
+        assert !s.cannon_impacted
+
+        // 8. Joints 5x anvils spawn cleanly staggered (no overlap).
+        s.load_scene(.Joints)
+        let d: u32 = 0u32
+        while d < 5u32 { s.drop_bridge_anvil(); d = d + 1u32 }
+        let anvils: Vec<SceneBody> = Vec.new()
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            if s.bodies[bi].kind == .Anvil { anvils.push(s.bodies[bi]) }
+            bi = bi + 1u64
+        }
+        assert anvils.len() == 5u64
+        let ai: u64 = 0u64
+        while ai < 5u64 {
+            let aj: u64 = ai + 1u64
+            while aj < 5u64 {
+                let dx = anvils[ai].init_x - anvils[aj].init_x
+                let dy = anvils[ai].init_y - anvils[aj].init_y
+                assert std.f64.abs(dx) > 1.4 || std.f64.abs(dy) > 1.2
+                aj = aj + 1u64
+            }
+            ai = ai + 1u64
+        }
+
+        // 1 (Vehicle). Manual brake overrides auto_cruise; out-of-bounds respawns safely.
+        s.load_scene(.Vehicle)
+        s.auto_cruise = true
+        s.input_down = true
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.vehicle_x < 0.5
+        s.input_down = false
+        let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+        let _ = s.world.set_pose(s.vehicle_chassis, BoilWorldPose { position: BoilWorldPos.local(0.0, 0.95, 10.0), rotation: rot_y90 }, true)
+        s.sync_vehicle()
+        assert std.f64.abs(s.vehicle_x) < 0.1 && std.f64.abs(s.vehicle_z) < 0.1 && s.vehicle_y > 0.5
+
+        // 7. Characters stair climber patrols onto upper landing past 2.8s; jump gated on grounded.
+        s.load_scene(.Characters)
+        f = 0u64
+        while f < 190u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_stairs_state.position.local_y > 1.4
+        // Verify jump is strictly gated on GROUND_ON_GROUND (no mid-air double-jump).
+        s.input_left = true
+        f = 0u64
+        while f < 20u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_pusher_state.ground_state == GROUND_ON_GROUND
+        s.jump_characters()
+        f = 0u64
+        while f < 10u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ch_pusher_state.ground_state != GROUND_ON_GROUND
+        let vy_before = s.ch_pusher_state.velocity.y
+        s.jump_characters()
+        let vy_after = s.world.character_state(s.ch_pusher).velocity.y
+        assert vy_after <= vy_before + 0.01
+        s.input_left = false
+
+        // 6. Buoyancy disables 3D GPU water in BatterySaver.
+        s.enable_metal_gpu = true
+        s.profile = .BatterySaver
+        s.load_scene(.Buoyancy)
+        assert !s.water_gpu_active
+        s.enable_metal_gpu = false
+        s.profile = .Balanced
+
+        // 2. Aero Glider floor plane stops rock at y >= 0.30 and auto-relaunches past 600 frames.
+        s.load_scene(.AeroGlider)
+        f = 0u64
+        while f < 120u64 { s.step_frame(); f = f + 1u64 }
+        assert s.rock_y >= 0.28 && s.rock_y < 0.50
+        assert s.aero_flight_frames > 0u32 && s.aero_flight_frames <= 600u32
+        f = 0u64
+        while f < 520u64 { s.step_frame(); f = f + 1u64 }
+        assert s.aero_flight_frames < 520u32
+
+        // 4. Cloth & Hair wind slider works down to 0.0 m/s and payload spawns centered at (1.08, 3.52, 1.08).
+        s.wind_speed = 0.0
+        s.load_scene(.SoftHair)
+        let pp0 = s.world.pose(s.cloth_payload)
+        assert std.f64.abs(world_pos_x(pp0.position) - 1.08) < 0.01
+        assert std.f64.abs(world_pos_y(pp0.position) - 3.52) < 0.01
+        assert std.f64.abs(world_pos_z(pp0.position) - 1.08) < 0.01
+        f = 0u64
+        while f < 90u64 { s.step_frame(); f = f + 1u64 }
+        assert std.f32.abs(s.cloth_mean_x) < 0.1
+        assert std.f32.abs(s.hair_tip_dx) < 0.1
+        s.wind_speed = 14.0
+
+        // 9. Space live ship_cell_x advances without Space press & air_curve uses sample_air.
+        s.load_scene(.SpaceOrbit)
+        assert s.ship_cell_x == CELL_1E15
+        assert s.air_curve.len() == 29u64
+        assert s.air_curve[0] > 1.20 && s.air_curve[0] < 1.25
+        assert s.air_curve[28] == 0.0
+        f = 0u64
+        while f < 60u64 { s.step_frame(); f = f + 1u64 }
+        assert s.ship_cell_x > CELL_1E15
+
+        // 5. Stress Bench 5x bursts remain strictly contained within walls, ceiling, and +-Z bounds.
+        s.stress_target = 100u32
+        s.load_scene(.StressBench)
+        let b_cnt: u32 = 0u32
+        while b_cnt < 5u32 {
+            s.stress_burst_impulse()
+            s.step_frame()
+            s.step_frame()
+            b_cnt = b_cnt + 1u32
+        }
+        f = 0u64
+        while f < 40u64 {
+            s.step_frame()
+            let si: u64 = 0u64
+            while si < s.bodies.len() {
+                let sb = s.bodies[si]
+                assert sb.y >= -0.1 && sb.y <= 24.5
+                assert sb.x >= -16.5 && sb.x <= 16.5
+                assert sb.z >= -6.0 && sb.z <= 10.0
+                si = si + 1u64
+            }
+            f = f + 1u64
+        }
+    }
+}
+
+test "divers_stress_emulation_proof" {
+    provide { BoilC } {
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        assert s.divers_spawned >= 6u32
+        assert s.divers_live >= 6u32
+        assert s.divers_air_rho > 1.15 && s.divers_air_rho < 1.30
+        assert s.divers_terrain_profile.len() == DIVERS_TERRAIN_W.to_u64()
+        assert s.divers_water_surface.len() == 56u64
+
+        // Step 360 exact ticks at 120 Hz (3.0 s simulated time — multiple headland craters & ocean splashes).
+        let t: u64 = 0u64
+        while t < 360u64 {
+            s.step_divers_tick()
+            assert s.stress_finite_ok
+            t = t + 1u64
+        }
+        s.sync_divers_visuals()
+
+        // Verify diver speeds stay in Driftfall's 150-400 m/s dive envelope, craters carved, shards spawned, zero NaNs.
+        assert s.divers_max_speed >= 150.0 && s.divers_max_speed <= 420.0
+        assert s.divers_crashes >= 2u32
+        assert s.divers_craters >= 1u32
+        assert s.divers_debris_count >= 80u32
+        assert s.divers_terrain_rev_cur > s.divers_terrain_rev_init
+        assert std.f64.is_finite(s.divers_step_ms) && s.divers_step_ms >= 0.0
+
+        // Confirm real terrain heightfield actually dented (> 0.1 m carved below baseline).
+        let max_dent: f32 = 0.0
+        let i: u64 = 0u64
+        while i < s.divers_terrain_profile.len() {
+            let d = s.divers_base_profile[i] - s.divers_terrain_profile[i]
+            if d > max_dent { max_dent = d }
+            i = i + 1u64
+        }
+        assert max_dent > 0.1
+
+        // Verify run-wide & live ocean wave heights are finite and physically bounded (never pinned at 6.80 m clamp!).
+        assert s.divers_water_max_eta < 3.5
+        assert s.divers_water_peak_eta < 3.5
+        let wi: u64 = 0u64
+        while wi < s.divers_water_surface.len() {
+            let e = s.divers_water_surface[wi]
+            assert std.f32.is_finite(e) && std.f32.abs(e) < 3.5
+            wi = wi + 1u64
+        }
+        assert std.f32.abs(s.divers_water_surface[55u64]) < 2.5
+
+        // Verify every live debris shard pose is finite AND strictly contained inside the basin walls + bedrock!
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            assert is_finite_pose(p)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            assert bx >= -142.0 && bx <= 146.0
+            assert bz >= -33.0 && bz <= 33.0
+            assert by >= -16.5
+            bi = bi + 1u64
+        }
+
+        // Verify [Space] launches +4 extra divers immediately and [P] cycles power profile cleanly.
+        let sp0 = s.divers_spawned
+        s.trigger_action()
+        assert s.divers_spawned == sp0 + 4u32
+        let prof0 = s.profile
+        s.cycle_power_profile()
+        assert s.profile != prof0
+    }
+}
+
+test "divers_stress_full_endurance_containment_and_water_stability" {
+    provide { BoilC } {
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        let max_eta_seen: f32 = 0.0
+        let max_right_eta: f32 = 0.0
+        let t: u64 = 0u64
+        while t < 1200u64 {
+            s.step_divers_tick()
+            assert s.stress_finite_ok
+            if s.divers_water_peak_eta > max_eta_seen { max_eta_seen = s.divers_water_peak_eta }
+            if s.divers_water_surface.len() == 56u64 {
+                let re = std.f32.abs(s.divers_water_surface[55u64])
+                if re > max_right_eta { max_right_eta = re }
+            }
+            t = t + 1u64
+        }
+        assert s.divers_debris_count >= 2500u32
+        assert s.divers_splashes >= 10u32
+        assert max_eta_seen > 0.05 && max_eta_seen < 3.5
+        assert max_right_eta < 2.5
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            assert is_finite_pose(p)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            assert bx >= -142.0 && bx <= 146.0
+            assert bz >= -33.0 && bz <= 33.0
+            assert by >= -16.5
+            bi = bi + 1u64
+        }
+    }
+}
+
+test "dzhanibekov_implicit_flip_proof" {
+    provide { BoilC } {
+        let s = create_state(.SpaceOrbit)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.dzhan_handle)
+        let p0 = s.world.pose(s.dzhan_handle)
+        assert p0.position.cell_x == CELL_1E15
+        assert s.dzhan_L0 > 13.9 && s.dzhan_L0 < 14.1
+        assert s.dzhan_ke_rot0 > 97.9 && s.dzhan_ke_rot0 < 98.1
+
+        let w0_world = s.world.angular_velocity(s.dzhan_handle)
+        let wl0 = quat_inv_rotate_vec3d(p0.rotation, w0_world.x, w0_world.y, w0_world.z)
+        let l0_v = quat_rotate_vec3d(p0.rotation, DZHAN_IX * wl0.x, DZHAN_IY * wl0.y, DZHAN_IZ * wl0.z)
+
+        let max_l_vec_drift_pct = 0.0
+        let max_ke_drift_pct = 0.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let p = s.world.pose(s.dzhan_handle)
+            assert is_finite_pose(p)
+            assert p.position.cell_x == CELL_1E15
+            let ww = s.world.angular_velocity(s.dzhan_handle)
+            assert std.f64.is_finite(ww.x) && std.f64.is_finite(ww.y) && std.f64.is_finite(ww.z)
+            let wl = quat_inv_rotate_vec3d(p.rotation, ww.x, ww.y, ww.z)
+            let lv = quat_rotate_vec3d(p.rotation, DZHAN_IX * wl.x, DZHAN_IY * wl.y, DZHAN_IZ * wl.z)
+            let dx = lv.x - l0_v.x
+            let dy = lv.y - l0_v.y
+            let dz = lv.z - l0_v.z
+            let vec_drift_pct = (std.f64.sqrt(dx * dx + dy * dy + dz * dz) / s.dzhan_L0) * 100.0
+            if vec_drift_pct > max_l_vec_drift_pct { max_l_vec_drift_pct = vec_drift_pct }
+            let ke_drift_pct = (std.f64.abs(s.dzhan_ke_rot - s.dzhan_ke_rot0) / s.dzhan_ke_rot0) * 100.0
+            if ke_drift_pct > max_ke_drift_pct { max_ke_drift_pct = ke_drift_pct }
+            assert s.dzhan_L_drift_pct < 0.5
+            f = f + 1u64
+        }
+
+        assert s.dzhan_flips >= 2i32
+        assert s.dzhan_L_drift_pct < 0.5
+        assert max_l_vec_drift_pct < 0.5
+        assert max_ke_drift_pct < 0.5
+        assert s.dzhan_trace.len() >= 100u64
+    }
+}
+
+test "parachute_cluster_heavy_craft_proof" {
+    provide { BoilC } {
+        let s = create_state(.ParachuteCluster)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.chute_craft)
+        assert s.chute_craft_parts.len() == 9u64
+        assert s.chute_craft_joints.len() == 8u64
+        assert s.chute_verts_0.len() == 121u64
+        assert s.chute_verts_1.len() == 121u64
+        assert s.chute_verts_2.len() == 121u64
+        assert s.chute_craft_mass == 5000.0
+        assert s.chute_finite_ok
+
+        // Verify ALL 36 shroud lines start with ZERO initial overstretch (max initial strain <= 1e-4 m)!
+        let ci0: u32 = 0u32
+        while ci0 < 3u32 {
+            let orig0 = match ci0 { 0u32 => s.chute_orig_0, 1u32 => s.chute_orig_1, _ => s.chute_orig_2 }
+            let la0 = chute_riser_anchor_local(ci0)
+            let si0: u32 = 0u32
+            while si0 < 12u32 {
+                let v_idx = chute_skirt_vertex(si0, CHUTE_NX, CHUTE_NZ)
+                let vx = orig0.x + (v_idx % CHUTE_NX).to_f32() * CHUTE_SPACING
+                let vz = orig0.z + (v_idx / CHUTE_NX).to_f32() * CHUTE_SPACING
+                let dx = vx - la0.x
+                let dy = orig0.y - (CHUTE_DROP_ALT_M.to_f32() + la0.y)
+                let dz = vz - la0.z
+                let init_d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                let rest_l = chute_shroud_rest_len(ci0, si0, orig0)
+                assert init_d <= rest_l + 1.0e-4
+                si0 = si0 + 1u32
+            }
+            ci0 = ci0 + 1u32
+        }
+
+        let init_mean_y = s.chute_canopy_mean_y
+        let min_canopy_y: f32 = 9999.0
+        let vy_2s: f64 = -999.0
+        let dome_2s: f32 = 0.0
+        let span_2s: f32 = 0.0
+
+        // Step 540 frames (9.0 s): 3 massive canopies inflate into domes, brake 5,000 kg craft, touch down & drape!
+        let f: u64 = 0u64
+        while f < 540u64 {
+            s.step_frame()
+            assert s.chute_finite_ok
+            assert s.stress_finite_ok
+            if s.chute_canopy_min_y < min_canopy_y { min_canopy_y = s.chute_canopy_min_y }
+            if f == 119u64 {
+                vy_2s = s.chute_craft_vy
+                span_2s = s.chute_span_x
+                let c0 = s.chute_verts_0[60u64].y - 0.25 * (s.chute_verts_0[0u64].y + s.chute_verts_0[10u64].y + s.chute_verts_0[110u64].y + s.chute_verts_0[120u64].y)
+                let c1 = s.chute_verts_1[60u64].y - 0.25 * (s.chute_verts_1[0u64].y + s.chute_verts_1[10u64].y + s.chute_verts_1[110u64].y + s.chute_verts_1[120u64].y)
+                let c2 = s.chute_verts_2[60u64].y - 0.25 * (s.chute_verts_2[0u64].y + s.chute_verts_2[10u64].y + s.chute_verts_2[110u64].y + s.chute_verts_2[120u64].y)
+                dome_2s = (c0 + c1 + c2) / 3.0
+            }
+            // Check rotated craft-local pressure hull non-penetration periodically across descent & touchdown!
+            if (f % 30u64) == 29u64 {
+                let vi: u64 = 0u64
+                while vi < 121u64 {
+                    let ci: u32 = 0u32
+                    while ci < 3u32 {
+                        let o = match ci { 0u32 => s.chute_orig_0, 1u32 => s.chute_orig_1, _ => s.chute_orig_2 }
+                        let lv = match ci { 0u32 => s.chute_verts_0[vi], 1u32 => s.chute_verts_1[vi], _ => s.chute_verts_2[vi] }
+                        let rel = quat_inv_rotate_vec3d(
+                            s.chute_craft_rot,
+                            (o.x + lv.x).to_f64() - s.chute_craft_x,
+                            (o.y + lv.y).to_f64() - s.chute_craft_y,
+                            (o.z + lv.z).to_f64() - s.chute_craft_z,
+                        )
+                        let inside_hull = (rel.x * rel.x + rel.z * rel.z) < 0.85 && rel.y > -0.78 && rel.y < 0.78
+                        assert !inside_hull
+                        ci = ci + 1u32
+                    }
+                    vi = vi + 1u64
+                }
+            }
+            f = f + 1u64
+        }
+
+        // Verify real aerodynamic braking (vs -25.6 m/s free-fall), 3D dome inflation, cluster spread, touchdown & drape!
+        assert vy_2s > -16.0
+        assert dome_2s > 1.5
+        assert span_2s > 16.0
+        assert s.chute_craft_y < 4.0 && s.chute_craft_y > 0.5
+        assert min_canopy_y >= -0.01
+        assert s.chute_canopy_mean_y < init_mean_y - 30.0
+        assert s.chute_phase == CHUTE_PHASE_DRAPE
+
+        // Verify [Space] after landing re-drops cleanly from y = 40 m, and mid-descent [Space] gust stays finite & sways!
+        s.trigger_action()
+        assert s.chute_craft_y > 38.0
+        assert s.chute_phase == CHUTE_PHASE_DESCENT
+        let w0 = s.chute_wind_x
+        s.trigger_action()
+        assert s.chute_wind_x != w0 && s.chute_gust_timer > 0u32
+        let gf: u64 = 0u64
+        while gf < 30u64 {
+            s.step_frame()
+            assert s.chute_finite_ok && s.stress_finite_ok
+            gf = gf + 1u64
+        }
     }
 }

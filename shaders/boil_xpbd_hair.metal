@@ -12,7 +12,7 @@ using namespace metal;
 struct BOIL_SHADER_ALIGN(16) BoilXpbdSphereCollider { boil_f32 cx, cy, cz, radius; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdEdge { boil_u32 v0, v1; boil_f32 rest_len, compliance; boil_u32 flags, _pad0, _pad1, _pad2; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdBend { boil_u32 v0, v1, v2, v3; boil_f32 rest_angle, compliance, _pad0, _pad1; };
-struct BOIL_SHADER_ALIGN(16) BoilXpbdPredictParams { boil_u32 vert_count; boil_f32 dt, damping; boil_u32 _pad0; BoilVec4f accel, wind_vel; };
+struct BOIL_SHADER_ALIGN(16) BoilXpbdPredictParams { boil_u32 vert_count; boil_f32 dt, damping, drag_coeff; BoilVec4f accel, wind_vel; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdEdgeParams { boil_u32 edge_offset, edge_count; boil_f32 inv_dt_sq; boil_u32 first_iter; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdBendParams { boil_u32 bend_offset, bend_count; boil_f32 inv_dt_sq; boil_u32 first_iter; };
 struct BOIL_SHADER_ALIGN(16) BoilXpbdFinalizeParams {
@@ -38,10 +38,11 @@ BOIL_STATIC_ASSERT(sizeof(BoilXpbdBendParams) == 16, "BendParams must be 16 B");
 BOIL_STATIC_ASSERT(sizeof(BoilXpbdFinalizeParams) == 32, "FinalizeParams must be 32 B");
 BOIL_STATIC_ASSERT(sizeof(BoilHairParams) == 80, "HairParams must be 80 B");
 
-inline float3 boil_wind_accel(float3 v, float w, BoilVec4f wind) {
-	if (wind.w <= 0.0f) return float3(0.0f);
+inline float3 boil_wind_accel(float3 v, float w, BoilVec4f wind, float drag_coeff, float dt) {
+	if (wind.w <= 0.0f || drag_coeff <= 0.0f) return float3(0.0f);
 	const float3 rel = float3(wind.x, wind.y, wind.z) - v;
-	return rel * (0.5f * wind.w * 0.02f * length(rel) * w);
+	const float k = 0.5f * wind.w * drag_coeff * length(rel) * w;
+	return rel * (k / fma(k, dt, 1.0f));
 }
 
 inline bool boil_resolve_spheres(
@@ -104,7 +105,7 @@ kernel void boil_xpbd_predict(
 	const float w = inv_mass[gid];
 	if (w <= 0.0f) { vel_x[gid] = 0.0f; vel_y[gid] = 0.0f; vel_z[gid] = 0.0f; return; }
 	float3 v = float3(vel_x[gid], vel_y[gid], vel_z[gid]) * params.damping;
-	const float3 a = float3(params.accel.x, params.accel.y, params.accel.z) + boil_wind_accel(v, w, params.wind_vel);
+	const float3 a = float3(params.accel.x, params.accel.y, params.accel.z) + boil_wind_accel(v, w, params.wind_vel, params.drag_coeff, params.dt);
 	v = fma(a, float3(params.dt), v);
 	vel_x[gid] = v.x; vel_y[gid] = v.y; vel_z[gid] = v.z;
 	pos_x[gid] = fma(v.x, params.dt, px);
@@ -266,6 +267,7 @@ kernel void boil_hair_step_strand(
 	const float alpha_s = params.stretch_compliance * inv_dt_sq;
 	const float alpha_b = params.bend_compliance * inv_dt_sq;
 	const float3 root_p = float3(pos_x[base], pos_y[base], pos_z[base]);
+	const bool root_pinned = (inv_mass[base] <= 0.0f);
 	const float3 g = float3(params.accel.x, params.accel.y, params.accel.z);
 
 	for (uint i = 0u; i < count; ++i) {
@@ -275,7 +277,7 @@ kernel void boil_hair_step_strand(
 		const float w = inv_mass[vi];
 		if (w <= 0.0f) { vel_x[vi] = 0.0f; vel_y[vi] = 0.0f; vel_z[vi] = 0.0f; continue; }
 		float3 v = float3(vel_x[vi], vel_y[vi], vel_z[vi]) * params.damping;
-		v = fma(g + boil_wind_accel(v, w, params.wind_vel), float3(dt), v);
+		v = fma(g + boil_wind_accel(v, w, params.wind_vel, 0.02f, dt), float3(dt), v);
 		const float3 pn = fma(v, float3(dt), p);
 		pos_x[vi] = pn.x; pos_y[vi] = pn.y; pos_z[vi] = pn.z;
 	}
@@ -288,7 +290,7 @@ kernel void boil_hair_step_strand(
 			}
 			if (inv_mass[i1] > 0.0f) {
 				float3 p1 = float3(pos_x[i1], pos_y[i1], pos_z[i1]);
-				boil_clamp_lra(p1, root_p, lra_rest_len[i1], params.lra_slack);
+				if (root_pinned) boil_clamp_lra(p1, root_p, lra_rest_len[i1], params.lra_slack);
 				float3 n = float3(0.0f, 1.0f, 0.0f);
 				(void)boil_resolve_spheres(p1, spheres, params.sphere_count, params.hair_radius, n);
 				pos_x[i1] = p1.x; pos_y[i1] = p1.y; pos_z[i1] = p1.z;
@@ -301,7 +303,7 @@ kernel void boil_hair_step_strand(
 		const uint vi = base + i;
 		if (inv_mass[vi] <= 0.0f) { vel_x[vi] = 0.0f; vel_y[vi] = 0.0f; vel_z[vi] = 0.0f; continue; }
 		float3 p = float3(pos_x[vi], pos_y[vi], pos_z[vi]);
-		if (i > 0u) boil_clamp_lra(p, root_p, lra_rest_len[vi], params.lra_slack);
+		if (root_pinned && i > 0u) boil_clamp_lra(p, root_p, lra_rest_len[vi], params.lra_slack);
 		float3 n = float3(0.0f, 1.0f, 0.0f);
 		const bool hit = boil_resolve_spheres(p, spheres, params.sphere_count, params.hair_radius, n);
 		float3 v = (p - float3(prev_x[vi], prev_y[vi], prev_z[vi])) * params.inv_dt;

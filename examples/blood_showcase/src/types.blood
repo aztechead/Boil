@@ -1,0 +1,909 @@
+namespace blood_showcase
+
+pub const EARTH_RADIUS_M: f64 = 6371000.0
+pub const CELL_1E15: i64 = 244140625000i64
+pub const DZHAN_IX: f64 = 0.30
+pub const DZHAN_IY: f64 = 1.00
+pub const DZHAN_IZ: f64 = 1.25
+pub const DZHAN_W0_X: f64 = 0.06
+pub const DZHAN_W0_Y: f64 = 14.0
+pub const DZHAN_W0_Z: f64 = 0.0
+pub const PI_F: f32 = 3.14159265
+pub const TWO_PI_F: f32 = 6.2831853
+
+@derive(Copy, Eq, Show)
+pub enum SceneKind {
+    Pyramid
+    Joints
+    Ragdoll
+    Vehicle
+    Characters
+    TerrainTunnel
+    Buoyancy
+    AeroGlider
+    SoftHair
+    SpaceOrbit
+    StressBench
+    DiversStress
+    ParachuteCluster
+    RocketFracture
+    RoverSoilPlume
+    OrbitalEvaDock
+    UniversalLab
+    ContinuumLab
+    Driftfall2x
+}
+
+pub const SCENE_COUNT: u32 = 19u32
+
+pub fn SceneKind.title(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "1. Pyramid & LinearCast Cannonball Demolition",
+        .Joints => "2. Joints & Contraptions (Point / Hinge / Slider / Gear / Breakable)",
+        .Ragdoll => "3. 16-Bone Humanoid Ragdolls & Staircase",
+        .Vehicle => "4. Wheeled Vehicle Suspension over Bumpy Terrain",
+        .Characters => "5. Parallel Character Controllers (Stairs / 65° Ramp / Push)",
+        .TerrainTunnel => "6. Real-Impact Deformable Terrain & Volumetric SDF Tunnel",
+        .Buoyancy => "7. 2-Way Water Buoyancy & Real Shallow-Water Bow Waves",
+        .AeroGlider => "8. 3D Aerodynamics Glider vs Bare Rock & Wind Tunnel",
+        .SoftHair => "9. XPBD Soft Cloth Canopy, Pinned Payload & Strand Hair",
+        .SpaceOrbit => "10. Keplerian Orbit, Atmosphere & 10^15 m Relativistic Ship",
+        .StressBench => "11. Live Stress, Thermal & Power Benchmark (Batch Spawn)",
+        .DiversStress => "12. Divers Stress (Driftfall Coastal Headland @ 120 Hz)",
+        .ParachuteCluster => "13. Parachute Cluster (3 Canopies + 5,000 kg Multi-Part Lander)",
+        .RocketFracture => "14. Multi-Stage Rocket, Atomic Split, Wake & Thermal Ablation",
+        .RoverSoilPlume => "15. 6WD Ackermann Rover, Soil Ruts, Plume Scour & Checkpoint",
+        .OrbitalEvaDock => "16. Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA",
+        .UniversalLab => "17. Universal Lab (Relativity, J2, Roll/Spin, EM & Thermal)",
+        .ContinuumLab => "18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)",
+        .Driftfall2x => "19. Driftfall 2x (Representative World, Hybrid Craft & 4.0 ms Budget)",
+    }
+}
+
+pub fn SceneKind.short_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "01. Pyramid CCD",
+        .Joints => "02. Joints Lab",
+        .Ragdoll => "03. Ragdoll 16",
+        .Vehicle => "04. Vehicle 4WD",
+        .Characters => "05. Characters",
+        .TerrainTunnel => "06. Terrain + SDF",
+        .Buoyancy => "07. Water Waves",
+        .AeroGlider => "08. Aero Glider",
+        .SoftHair => "09. Cloth & Hair",
+        .SpaceOrbit => "10. Space 10^15m",
+        .StressBench => "11. Stress Bench",
+        .DiversStress => "12. Divers Stress",
+        .ParachuteCluster => "13. Chute Cluster",
+        .RocketFracture => "14. Rocket & Split",
+        .RoverSoilPlume => "15. Rover & Plume",
+        .OrbitalEvaDock => "16. Orbit & EVA",
+        .UniversalLab => "17. Universal",
+        .ContinuumLab => "18. Continuum",
+        .Driftfall2x => "19. Driftfall 2x",
+    }
+}
+
+pub fn SceneKind.action_label(k: SceneKind) -> str {
+    match k {
+        .Pyramid => "Fire Cannonball [Space]",
+        .Joints => "Drop Bridge Anvil [Space]",
+        .Ragdoll => "Spawn Ragdoll [Space]",
+        .Vehicle => "Handbrake [Space]",
+        .Characters => "Jump All [Space]",
+        .TerrainTunnel => "Drop Heavy Boulder [Space]",
+        .Buoyancy => "Launch Motorboat [Space]",
+        .AeroGlider => "Relaunch / Gust [Space]",
+        .SoftHair => "Toggle Wind/Vacuum [Space]",
+        .SpaceOrbit => "Fire Laser Pulse [Space]",
+        .StressBench => "Burst +Impulse [Space]",
+        .DiversStress => "Launch +4 Divers [Space]",
+        .ParachuteCluster => "Gust / Re-Drop [Space]",
+        .RocketFracture => "Release / Split [Space]",
+        .RoverSoilPlume => "Rewind Checkpoint [Space]",
+        .OrbitalEvaDock => "Warp / EVA Pulse [Space]",
+        .UniversalLab => "Fire 0.95c & Skid [Space]",
+        .ContinuumLab => "Strike FEM & Meteor [Space]",
+        .Driftfall2x => "Salvo + Relaunch [Space]",
+    }
+}
+
+pub fn scene_at(idx: u32) -> SceneKind {
+    match idx {
+        0u32 => .Pyramid,
+        1u32 => .Joints,
+        2u32 => .Ragdoll,
+        3u32 => .Vehicle,
+        4u32 => .Characters,
+        5u32 => .TerrainTunnel,
+        6u32 => .Buoyancy,
+        7u32 => .AeroGlider,
+        8u32 => .SoftHair,
+        9u32 => .SpaceOrbit,
+        10u32 => .StressBench,
+        11u32 => .DiversStress,
+        12u32 => .ParachuteCluster,
+        13u32 => .RocketFracture,
+        14u32 => .RoverSoilPlume,
+        15u32 => .OrbitalEvaDock,
+        16u32 => .UniversalLab,
+        17u32 => .ContinuumLab,
+        18u32 => .Driftfall2x,
+        _ => .OrbitalEvaDock,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BodyVisualKind {
+    BoxPyramid
+    Cannonball
+    PendulumBob
+    WindmillArm
+    SpringBob
+    GearWheel
+    BridgeSpan
+    Anvil
+    Chassis
+    Crate
+    Boulder
+    TunnelBall
+    BoatWood
+    BoatTarget
+    Motorboat
+    SteelBlock
+    Glider
+    RockControl
+    MagnusBall
+    HotAirBalloon
+    ClothPayload
+    ShipPod
+    TargetSphere
+    StressSphere
+    StressBox
+    StressCyl
+    DiverDebrisBox
+    DiverDebrisCap
+    DiverDebrisSph
+    DiverDebrisFloat
+    LanderHull
+    LanderHeatshield
+    LanderCollar
+    LanderPod
+    LanderStrut
+    RocketBooster
+    RocketUpper
+    ReentryPod
+    StationHull
+    DockModule
+    OrbitalShip
+}
+
+@derive(Copy)
+pub struct SceneBody {
+    pub handle: BoilHandle
+    pub kind: BodyVisualKind
+    pub half_w: f32
+    pub half_h: f32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub angle_z: f32
+    pub init_x: f64
+    pub init_y: f64
+}
+
+@derive(Copy)
+pub struct BonePose {
+    pub x: f32
+    pub y: f32
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub z: f32
+    pub half_h: f32
+    pub radius: f32
+    pub idx: u32
+}
+
+@derive(Copy)
+pub struct OrbitPt {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Copy)
+pub struct CraterMarker {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub age: u32
+    pub is_water: bool
+}
+
+pub struct DiverCraft {
+    pub core: BoilHandle
+    pub nose: BoilHandle
+    pub booster: BoilHandle
+    pub j_nose: BoilHandle
+    pub j_booster: BoilHandle
+    pub alive: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub angle_z: f32
+    pub prev_y: f64
+    pub prev_spd: f64
+    pub launch_spd: f64
+    pub aim_x: f64
+    pub age_ticks: u32
+    pub trail: Vec<OrbitPt>
+}
+
+pub struct Df2xDiver {
+    pub handle: BoilHandle
+    pub alive: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub prev_y: f64
+    pub prev_spd: f64
+    pub angle_z: f32
+    pub trail: Vec<OrbitPt>
+}
+
+pub struct Df2xCraft {
+    pub core: BoilHandle
+    pub pod: BoilHandle
+    pub joint: BoilHandle
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub angle_z: f32
+}
+
+pub struct ShowcaseState {
+    pub world: World
+    pub aux_world: World
+    pub scene: SceneKind
+    pub profile: BoilPowerProfile
+    pub enable_metal_gpu: bool
+    pub metallib_path: str
+    pub gpu_metallib_found: bool
+    pub gpu_init_ok: bool
+    pub gpu_fell_back: bool
+    pub water_gpu_active: bool
+    pub running: bool
+    pub frame: u64
+    pub abi_version: u32
+    pub telemetry: BoilTelemetry
+    pub bodies: Vec<SceneBody>
+    pub step_history: Vec<f32>
+
+    // Live interactive controls
+    pub input_left: bool
+    pub input_right: bool
+    pub input_up: bool
+    pub input_down: bool
+    pub auto_cruise: bool
+    pub pyramid_rows: u32
+    pub cannon_speed: f32
+    pub wind_speed: f32
+    pub stress_target: u32
+
+    // 1. Pyramid
+    pub cannonball: BoilHandle
+    pub cannon_fired: bool
+    pub last_cannon_speed: f32
+    pub max_pyramid_disp: f64
+    pub cannon_trail: Vec<OrbitPt>
+    pub cannon_impacted: bool
+    pub cannon_impact_x: f32
+    pub cannon_impact_y: f32
+    pub cannon_burst_age: u32
+    pub cannon_prev_vx: f64
+    pub cannon_prev_max_disp: f64
+    pub cannon_shot_age: u32
+
+    // 2. Joints
+    pub j_pendulum: BoilHandle
+    pub j_windmill: BoilHandle
+    pub j_spring: BoilHandle
+    pub j_gear_a: BoilHandle
+    pub j_gear_b: BoilHandle
+    pub j_bridge_l: BoilHandle
+    pub j_bridge_r: BoilHandle
+    pub bridge_anvil_dropped: bool
+    pub bridge_broken: bool
+    pub bridge_l_broken: bool
+    pub bridge_r_broken: bool
+    pub anvil_drop_count: u32
+    pub windmill_angle: f32
+    pub gear_a_angle: f32
+    pub gear_b_angle: f32
+    pub gear_a_delta: f32
+    pub gear_b_delta: f32
+    pub windmill_omega: f32
+    pub gear_a_init: f32
+    pub gear_b_init: f32
+
+    // 3. Ragdoll
+    pub ragdoll_handles: Vec<BoilHandle>
+    pub ragdoll_bone_handles: Vec<BoilHandle>
+    pub ragdoll_poses: Vec<BonePose>
+    pub ragdoll_count: u32
+
+    // 4. Vehicle
+    pub vehicle: BoilHandle
+    pub vehicle_terrain: BoilHandle
+    pub vehicle_chassis: BoilHandle
+    pub vehicle_wheels: Vec<BoilWheelState>
+    pub vehicle_profile: Vec<f32>
+    pub vehicle_handbrake: bool
+    pub vehicle_x: f64
+    pub vehicle_y: f64
+    pub vehicle_z: f64
+    pub vehicle_angle: f32
+
+    // 5. Characters
+    pub ch_stairs: BoilHandle
+    pub ch_ramp: BoilHandle
+    pub ch_pusher: BoilHandle
+    pub ch_stairs_state: BoilCharacterState
+    pub ch_ramp_state: BoilCharacterState
+    pub ch_pusher_state: BoilCharacterState
+    pub ch_crate: BoilHandle
+    pub ch_stairs_init_y: f64
+    pub ch_stairs_dir: f64
+    pub ch_crate_init_x: f64
+    pub ch_crate_x: f64
+    pub ch_ramp_saw_steep: bool
+
+    // 6. Deformable Terrain & SDF Tunnel
+    pub terrain: BoilHandle
+    pub sdf_terrain: BoilHandle
+    pub tunnel_ball: BoilHandle
+    pub terrain_profile: Vec<f32>
+    pub terrain_rev_init: u64
+    pub terrain_rev_cur: u64
+    pub tunnel_excavated_vol: f64
+    pub tunnel_extra_carved: bool
+    pub tunnel_ball_x: f64
+    pub tunnel_ball_y: f64
+    pub tunnel_ball_z: f64
+    pub last_impact_x: f64
+    pub boulder_drops: u32
+
+    // 7. Water Buoyancy & Real Bow Waves
+    pub water: BoilHandle
+    pub water_probe: BoilWaterSample
+    pub water_surface: Vec<f32>
+    pub water_peak_eta: f32
+    pub boat_target_init_x: f64
+    pub boat_target_disp: f64
+    pub motorboat_handle: BoilHandle
+    pub motorboat_launched: bool
+    pub motorboat_trail: Vec<OrbitPt>
+    pub wave_drop_count: u32
+
+    // 8. Aero Glider
+    pub glider_handle: BoilHandle
+    pub rock_handle: BoilHandle
+    pub glider_y: f64
+    pub glider_x: f64
+    pub rock_y: f64
+    pub rock_x: f64
+    pub glider_trail: Vec<OrbitPt>
+    pub rock_trail: Vec<OrbitPt>
+    pub glider_vx: f64
+    pub glider_vy: f64
+    pub aero_flight_frames: u32
+    pub glider_sh: BoilHandle
+    pub rock_sh: BoilHandle
+    pub magnus_sh: BoilHandle
+    pub balloon_sh: BoilHandle
+    pub glider_wing_idx: u32
+    pub glider_tail_idx: u32
+    pub glider_diag: BoilAeroSurfaceDiag
+    pub glider_pitch_deg: f64
+    pub glider_aoa_deg: f64
+    pub glider_airspeed: f64
+    pub glider_ld: f64
+    pub glider_max_y: f64
+    pub magnus_handle: BoilHandle
+    pub magnus_ref_handle: BoilHandle
+    pub magnus_x: f64
+    pub magnus_y: f64
+    pub magnus_ref_y: f64
+    pub magnus_trail: Vec<OrbitPt>
+    pub balloon_handle: BoilHandle
+    pub balloon_x: f64
+    pub balloon_y: f64
+    pub aero_gust_age: u32
+
+    // 9. Soft Cloth & Hair
+    pub cloth_vertical: BoilHandle
+    pub cloth_canopy: BoilHandle
+    pub cloth_payload: BoilHandle
+    pub hair_handle: BoilHandle
+    pub cloth_v_verts: Vec<BoilVec3f>
+    pub cloth_h_verts: Vec<BoilVec3f>
+    pub hair_verts: Vec<BoilVec3f>
+    pub cloth_nx: u32
+    pub cloth_nz: u32
+    pub hair_strands: u32
+    pub hair_v_per_strand: u32
+    pub wind_enabled: bool
+    pub cloth_mean_x: f32
+    pub hair_tip_dx: f32
+
+    // 10. Space, Orbit & 10^15 m Ship
+    pub orbit_sat: BoilHandle
+    pub orbit_trail: Vec<OrbitPt>
+    pub orbit_min_r: f64
+    pub orbit_max_r: f64
+    pub orbit_grav_y: f64
+    pub probe_alt_m: f64
+    pub air_probe: BoilAirSample
+    pub air_sea: BoilAirSample
+    pub air_scale_h: BoilAirSample
+    pub air_orbit: BoilAirSample
+    pub air_curve: Vec<f32>
+    pub ship_pod_a: BoilHandle
+    pub ship_pod_b: BoilHandle
+    pub rel_cruiser: BoilHandle
+    pub rel_beta: f64
+    pub rel_gamma: f64
+    pub rel_proper_time: f64
+    pub rel_coord_time: f64
+    pub ship_cell_x: i64
+    pub ship_speed_x: f64
+    pub ship_overlap_cnt: u32
+    pub last_ray: BoilRayHit
+    pub ray_pulse: u32
+    pub dzhan_handle: BoilHandle
+    pub dzhan_stem_y_sign: i32
+    pub dzhan_flips: i32
+    pub dzhan_L0: f64
+    pub dzhan_L_cur: f64
+    pub dzhan_L_drift_pct: f64
+    pub dzhan_ke_rot: f64
+    pub dzhan_ke_rot0: f64
+    pub dzhan_stem_dir: (f64, f64, f64)
+    pub dzhan_bar_dir: (f64, f64, f64)
+    pub dzhan_trace: Vec<f32>
+
+    // 11. Stress Benchmark
+    pub stress_bodies_spawned: u32
+    pub stress_finite_ok: bool
+    pub stress_peak_us: f32
+
+    // 12. Divers Stress (Driftfall shipping-divers emulation @ 120 Hz)
+    pub divers_base_profile: Vec<f32>
+    pub divers_terrain_profile: Vec<f32>
+    pub divers_water_surface: Vec<f32>
+    pub divers_water_peak_eta: f32
+    pub divers_water_max_eta: f32
+    pub divers_crafts: Vec<DiverCraft>
+    pub divers_markers: Vec<CraterMarker>
+    pub divers_rng: u64
+    pub divers_ticks: u64
+    pub divers_spawned: u32
+    pub divers_live: u32
+    pub divers_crashes: u32
+    pub divers_splashes: u32
+    pub divers_craters: u32
+    pub divers_debris_count: u32
+    pub divers_total_bodies: u32
+    pub divers_active_bodies: u32
+    pub divers_terrain_rev_init: u64
+    pub divers_terrain_rev_cur: u64
+    pub divers_max_speed: f64
+    pub divers_step_ms: f64
+    pub divers_step_sum_ms: f64
+    pub divers_peak_step_ms: f64
+    pub divers_air_rho: f32
+    pub divers_mat_soil: u32
+    pub divers_sh_hull: BoilHandle
+    pub divers_sh_nose: BoilHandle
+    pub divers_sh_booster: BoilHandle
+    pub divers_sh_dbox: BoilHandle
+    pub divers_sh_dcap: BoilHandle
+    pub divers_sh_dsph: BoilHandle
+    pub divers_sh_dfloat: BoilHandle
+
+    // 13. Parachute Cluster (3 massive 11x11=363 vert XPBD canopies + 5,000 kg multi-part lander)
+    pub chute_craft: BoilHandle
+    pub chute_craft_parts: Vec<BoilHandle>
+    pub chute_craft_joints: Vec<BoilHandle>
+    pub chute_craft_x: f64
+    pub chute_craft_y: f64
+    pub chute_craft_z: f64
+    pub chute_craft_vy: f64
+    pub chute_craft_rot: BoilQuatd
+    pub chute_craft_mass: f32
+    pub chute_sb_0: BoilHandle
+    pub chute_sb_1: BoilHandle
+    pub chute_sb_2: BoilHandle
+    pub chute_orig_0: BoilVec3f
+    pub chute_orig_1: BoilVec3f
+    pub chute_orig_2: BoilVec3f
+    pub chute_verts_0: Vec<BoilVec3f>
+    pub chute_verts_1: Vec<BoilVec3f>
+    pub chute_verts_2: Vec<BoilVec3f>
+    pub chute_nx: u32
+    pub chute_nz: u32
+    pub chute_spacing: f32
+    pub chute_init_y: f32
+    pub chute_canopy_min_y: f32
+    pub chute_canopy_max_y: f32
+    pub chute_canopy_mean_y: f32
+    pub chute_span_x: f32
+    pub chute_wind_x: f32
+    pub chute_gust_timer: u32
+    pub chute_gust_dir: f32
+    pub chute_phase: u32
+    pub chute_touchdown_frame: u64
+    pub chute_finite_ok: bool
+
+    // 14. Multi-Stage Rocket, Atomic Fracture, Wake Occlusion & Thermal Ablation
+    pub rkt_stage_main: BoilHandle
+    pub rkt_payload: BoilHandle
+    pub rkt_clamp_joint: BoilHandle
+    pub rkt_interstage_joint: BoilHandle
+    pub rkt_split_a: BoilHandle
+    pub rkt_split_b: BoilHandle
+    pub rkt_reentry_pod: BoilHandle
+    pub rkt_wake_shield: BoilHandle
+    pub rkt_wake_exposed_probe: BoilHandle
+    pub rkt_sh_booster: BoilHandle
+    pub rkt_sh_upper: BoilHandle
+    pub rkt_phase: u32
+    pub rkt_clamp_reaction_n: f32
+    pub rkt_prop_burned_kg: f64
+    pub rkt_alt_m: f64
+    pub rkt_vy_mps: f64
+    pub rkt_split_p_err: f64
+    pub rkt_split_l_err: f64
+    pub rkt_wake_occl: f32
+    pub rkt_wake_exposed: f32
+    pub rkt_thermal: BoilBodyThermalState
+    pub rkt_contact_count: u32
+    pub rkt_contact_energy_j: f32
+    pub rkt_impact_flash_age: u32
+    pub rkt_impact_flash_x: f32
+    pub rkt_trail_a: Vec<OrbitPt>
+    pub rkt_trail_b: Vec<OrbitPt>
+    pub rkt_reentry_trail: Vec<OrbitPt>
+
+    // 15. 6WD Ackermann Rover, Soil Ruts, Talus, Plume Scour & Binary Checkpoint
+    pub rvr_terrain: BoilHandle
+    pub rvr_water: BoilHandle
+    pub rvr_chassis: BoilHandle
+    pub rvr_vehicle: BoilHandle
+    pub rvr_wheels: Vec<BoilWheelState>
+    pub rvr_base_profile: Vec<f32>
+    pub rvr_cur_profile: Vec<f32>
+    pub rvr_rut_profile: Vec<f32>
+    pub rvr_water_surface: Vec<f32>
+    pub rvr_x: f64
+    pub rvr_y: f64
+    pub rvr_z: f64
+    pub rvr_angle: f32
+    pub rvr_ackermann_diff: f32
+    pub rvr_rut_depth: f32
+    pub rvr_pad_cells: u32
+    pub rvr_talus_cells: u32
+    pub rvr_plume_x: f64
+    pub rvr_plume_soil_vol: f32
+    pub rvr_plume_pad_vol: f32
+    pub rvr_plume_water_hit: bool
+    pub rvr_plume_spray_flux: f32
+    pub rvr_plume_last_report: BoilPlumeScourReport
+    pub rvr_ckpt_bytes: Vec<u8>
+    pub rvr_ckpt_hash: u64
+    pub rvr_ckpt_frame: u64
+    pub rvr_ckpt_soil_vol: f32
+    pub rvr_ckpt_pad_vol: f32
+    pub rvr_ckpt_rut_depth: f32
+    pub rvr_ckpt_talus: u32
+    pub rvr_ckpt_ack: f32
+    pub rvr_cur_hash: u64
+    pub rvr_rewind_count: u32
+    pub rvr_rewind_exact: bool
+
+    // 16. Orbital Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA + Spherical Moon
+    pub eva_station: BoilHandle
+    pub eva_dock_module: BoilHandle
+    pub eva_dock_joint: BoilHandle
+    pub eva_dock_locked: bool
+    pub eva_dock_anchor_x: f32
+    pub eva_backpack_anchor: BoilHandle
+    pub eva_rail_ship: BoilHandle
+    pub eva_rail_warps: u32
+    pub eva_rail_r0: f64
+    pub eva_rail_r_cur: f64
+    pub eva_rail_r_err: f64
+    pub eva_rail_trail: Vec<OrbitPt>
+    pub eva_cabin_ch: BoilHandle
+    pub eva_cabin_state: BoilCharacterStateEx
+    pub eva_cabin_seated: bool
+    pub eva_crouch_ok: bool
+    pub eva_headroom_blocked: bool
+    pub eva_astronaut: BoilHandle
+    pub eva_astro_state: BoilCharacterStateEx
+    pub eva_tether_cable: BoilHandle
+    pub eva_cable_verts: Vec<BoilVec3f>
+    pub eva_tether_max_dist: f64
+    pub eva_moon_terrain: BoilHandle
+    pub eva_moon_ch: BoilHandle
+    pub eva_moon_probe: BoilHandle
+    pub eva_moon_probe_r: f64
+    pub eva_moon_alt0: f64
+    pub eva_moon_alt_crater: f64
+    pub eva_moon_jump_cur: f64
+    pub eva_moon_jump_peak: f64
+    pub eva_station_angle: f32
+
+    // 17. Universal Lab (Relativity, Binary, J2, Roll/Spin, EM & Thermal)
+    pub u17_rel_a: BoilHandle
+    pub u17_rel_b: BoilHandle
+    pub u17_rel_trail_a: Vec<OrbitPt>
+    pub u17_rel_trail_b: Vec<OrbitPt>
+    pub u17_rel_angle_deg: f64
+    pub u17_rel_collided: bool
+    pub u17_rel_e_err: f64
+    pub u17_bin_a: BoilHandle
+    pub u17_bin_b: BoilHandle
+    pub u17_bin_trail_a: Vec<OrbitPt>
+    pub u17_bin_trail_b: Vec<OrbitPt>
+    pub u17_bary_err: f64
+    pub u17_j2_sat: BoilHandle
+    pub u17_j2_ref: BoilHandle
+    pub u17_j2_trail: Vec<OrbitPt>
+    pub u17_j2_prec_deg: f64
+    pub u17_roll_b: BoilHandle
+    pub u17_roll_c: BoilHandle
+    pub u17_spin_b: BoilHandle
+    pub u17_spin_c: BoilHandle
+    pub u17_roll_vx: f64
+    pub u17_roll_ctrl_vx: f64
+    pub u17_spin_wy: f64
+    pub u17_spin_ctrl_wy: f64
+    pub u17_cyc_body: BoilHandle
+    pub u17_cyc_trail: Vec<OrbitPt>
+    pub u17_cyc_r: f64
+    pub u17_cyc_v_err: f64
+    pub u17_dip_a: BoilHandle
+    pub u17_dip_b: BoilHandle
+    pub u17_dip_dist: f64
+    pub u17_eddy_body: BoilHandle
+    pub u17_eddy_vx: f64
+    pub u17_th_a: BoilHandle
+    pub u17_th_b: BoilHandle
+    pub u17_th_ta: f64
+    pub u17_th_tb: f64
+    pub u17_th_cons_err: f64
+    pub u17_skid_body: BoilHandle
+    pub u17_skid_temp: f64
+    pub u17_skid_x: f64
+    pub u17_ecl_sat: BoilHandle
+    pub u17_ecl_temp: f64
+    pub u17_ecl_in_shadow: bool
+    pub u17_sail_body: BoilHandle
+    pub u17_sail_vx: f64
+    pub u17_sail_x: f64
+
+    // 18. Continuum Lab (FEM Solid, Tearing, Water Buoyancy, Added Mass & Ablation)
+    pub u18_fem: BoilHandle
+    pub u18_fem_hammer: BoilHandle
+    pub u18_fem_verts: Vec<BoilVec3f>
+    pub u18_fem_stats: BoilFemSolidStats
+    pub u18_fem_hammer_x: f64
+    pub u18_fem_hammer_y: f64
+    pub u18_tear_cloth: BoilHandle
+    pub u18_tear_verts: Vec<BoilVec3f>
+    pub u18_torn_edges: u32
+    pub u18_water: BoilHandle
+    pub u18_water_cloth: BoilHandle
+    pub u18_water_cloth_verts: Vec<BoilVec3f>
+    pub u18_water_cloth_mean_y: f64
+    pub u18_water_surface: Vec<f32>
+    pub u18_am_auto_ball: BoilHandle
+    pub u18_am_plain_ball: BoilHandle
+    pub u18_am_auto_y: f64
+    pub u18_am_plain_y: f64
+    pub u18_terr: BoilHandle
+    pub u18_meteor: BoilHandle
+    pub u18_terr_profile: Vec<f32>
+    pub u18_ejecta_cnt: u32
+    pub u18_ejecta_pts: Vec<OrbitPt>
+    pub u18_planet_terr: BoilHandle
+    pub u18_planet_cloth: BoilHandle
+    pub u18_planet_cloth_verts: Vec<BoilVec3f>
+    pub u18_planet_cloth_min_r: f64
+
+    // 19. Driftfall 2x (Representative World, Hybrid Craft & 4.0 ms Budget @ 120 Hz)
+    pub df2x_ticks: u64
+    pub df2x_rng: u64
+    pub df2x_last_ms: f64
+    pub df2x_avg_ms: f64
+    pub df2x_p95_ms: f64
+    pub df2x_peak_ms: f64
+    pub df2x_step_sum_ms: f64
+    pub df2x_step_ms_samples: Vec<f32>
+    pub df2x_total_bodies: u32
+    pub df2x_active_bodies: u32
+    pub df2x_sleeping_bodies: u32
+    pub df2x_actions: u32
+
+    pub df2x_q1_pad: BoilHandle
+    pub df2x_q1_water: BoilHandle
+    pub df2x_q1_rocket: BoilHandle
+    pub df2x_q1_clamp: BoilHandle
+    pub df2x_q1_fairing_l: BoilHandle
+    pub df2x_q1_fairing_r: BoilHandle
+    pub df2x_q1_j_fair_l: BoilHandle
+    pub df2x_q1_j_fair_r: BoilHandle
+    pub df2x_q1_booster: BoilHandle
+    pub df2x_q1_lander: BoilHandle
+    pub df2x_q1_sh_booster: BoilHandle
+    pub df2x_q1_sh_lander: BoilHandle
+    pub df2x_q1_sh_rocket: BoilHandle
+    pub df2x_q1_sh_fairing: BoilHandle
+    pub df2x_q1_chutes: Vec<BoilHandle>
+    pub df2x_q1_chute_verts: Vec<BoilVec3f>
+    pub df2x_q1_phase: u32
+    pub df2x_q1_phase_tick: u64
+    pub df2x_q1_prop_burned: f64
+    pub df2x_q1_clamp_reaction_n: f32
+    pub df2x_q1_split_p_err: f64
+    pub df2x_q1_split_l_err: f64
+    pub df2x_q1_rocket_x: f64
+    pub df2x_q1_rocket_y: f64
+    pub df2x_q1_rocket_ang: f32
+    pub df2x_q1_booster_x: f64
+    pub df2x_q1_booster_y: f64
+    pub df2x_q1_booster_ang: f32
+    pub df2x_q1_lander_x: f64
+    pub df2x_q1_lander_y: f64
+    pub df2x_q1_lander_vy: f64
+    pub df2x_q1_lander_ang: f32
+    pub df2x_q1_fair_l_x: f64
+    pub df2x_q1_fair_l_y: f64
+    pub df2x_q1_fair_r_x: f64
+    pub df2x_q1_fair_r_y: f64
+    pub df2x_q1_splashed: bool
+    pub df2x_q1_trail: Vec<OrbitPt>
+
+    pub df2x_q2_terrain: BoilHandle
+    pub df2x_q2_rover: BoilHandle
+    pub df2x_q2_vehicle: BoilHandle
+    pub df2x_q2_wheels: Vec<BoilWheelState>
+    pub df2x_q2_terrain_profile: Vec<f32>
+    pub df2x_q2_base_profile: Vec<f32>
+    pub df2x_q2_rover_x: f64
+    pub df2x_q2_rover_y: f64
+    pub df2x_q2_rover_z: f64
+    pub df2x_q2_rover_ang: f32
+    pub df2x_q2_ack_diff: f32
+    pub df2x_q2_rut_depth: f32
+    pub df2x_q2_pad_cells: u32
+    pub df2x_q2_astro_a: BoilHandle
+    pub df2x_q2_astro_b: BoilHandle
+    pub df2x_q2_anchor_a: BoilHandle
+    pub df2x_q2_anchor_b: BoilHandle
+    pub df2x_q2_pylon: BoilHandle
+    pub df2x_q2_tether_a: BoilHandle
+    pub df2x_q2_tether_b: BoilHandle
+    pub df2x_q2_astro_a_pos: BoilVec3f
+    pub df2x_q2_astro_b_pos: BoilVec3f
+    pub df2x_q2_tether_a_verts: Vec<BoilVec3f>
+    pub df2x_q2_tether_b_verts: Vec<BoilVec3f>
+
+    pub df2x_q3_plane: BoilHandle
+    pub df2x_q3_wing_idx: u32
+    pub df2x_q3_tail_idx: u32
+    pub df2x_q3_plane_x: f64
+    pub df2x_q3_plane_y: f64
+    pub df2x_q3_plane_vx: f64
+    pub df2x_q3_plane_vy: f64
+    pub df2x_q3_pitch_deg: f64
+    pub df2x_q3_aoa_deg: f64
+    pub df2x_q3_ld: f64
+    pub df2x_q3_airspeed: f64
+    pub df2x_q3_diag: BoilAeroSurfaceDiag
+    pub df2x_q3_trail: Vec<OrbitPt>
+
+    pub df2x_q4_terrain: BoilHandle
+    pub df2x_q4_water: BoilHandle
+    pub df2x_q4_sh_diver: BoilHandle
+    pub df2x_q4_sh_core: BoilHandle
+    pub df2x_q4_sh_pod: BoilHandle
+    pub df2x_q4_walls: Vec<BoilHandle>
+    pub df2x_q4_crafts: Vec<Df2xCraft>
+    pub df2x_q4_divers: Vec<Df2xDiver>
+    pub df2x_q4_base_profile: Vec<f32>
+    pub df2x_q4_terrain_profile: Vec<f32>
+    pub df2x_q4_water_surface: Vec<f32>
+    pub df2x_q4_ejecta_pts: Vec<OrbitPt>
+    pub df2x_q4_markers: Vec<CraterMarker>
+    pub df2x_q4_terrain_rev_init: u64
+    pub df2x_q4_terrain_rev_cur: u64
+    pub df2x_q4_ejecta_cnt: u32
+    pub df2x_q4_ejecta_retired: u32
+    pub df2x_q4_crashes: u32
+    pub df2x_q4_splashes: u32
+    pub df2x_q4_craters: u32
+    pub df2x_q4_max_speed: f64
+    pub df2x_q4_water_peak_eta: f32
+    pub df2x_q4_salvo_count: u32
+}
+
+pub fn fmt_fixed(v: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(v) { return "NaN" }
+    let neg = v < 0.0
+    let a = std.f64.abs(v)
+    let scale: f64 = 1.0
+    let d: u32 = 0u32
+    while d < decimals {
+        scale = scale * 10.0f64
+        d = d + 1u32
+    }
+    let scaled = (a * scale + 0.5).to_i64()
+    let whole = scaled / scale.to_i64()
+    let frac = scaled - whole * scale.to_i64()
+    let sign = if neg { "-" } else { "" }
+    if decimals == 0u32 { return "${sign}${whole}" }
+    let frac_s = "${frac}"
+    while frac_s.len() < decimals.to_u64() { frac_s = "0${frac_s}" }
+    "${sign}${whole}.${frac_s}"
+}
+
+pub fn quat_z_angle(q: BoilQuatd) -> f32 {
+    let siny = 2.0 * (q.w * q.z + q.x * q.y)
+    let cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    std.f64.atan2(siny, cosy).to_f32()
+}
+
+pub fn quat_rotate_vec3d(q: BoilQuatd, vx: f64, vy: f64, vz: f64) -> BoilVec3d {
+    let tx = 2.0 * (q.y * vz - q.z * vy)
+    let ty = 2.0 * (q.z * vx - q.x * vz)
+    let tz = 2.0 * (q.x * vy - q.y * vx)
+    vec3d(
+        vx + q.w * tx + (q.y * tz - q.z * ty),
+        vy + q.w * ty + (q.z * tx - q.x * tz),
+        vz + q.w * tz + (q.x * ty - q.y * tx),
+    )
+}
+
+pub fn quat_inv_rotate_vec3d(q: BoilQuatd, vx: f64, vy: f64, vz: f64) -> BoilVec3d {
+    quat_rotate_vec3d(BoilQuatd { x: -q.x, y: -q.y, z: -q.z, w: q.w }, vx, vy, vz)
+}
+
+pub fn unwrap_delta(cur: f32, prev: f32) -> f32 {
+    let d = cur - prev
+    while d > PI_F { d = d - TWO_PI_F }
+    while d < -PI_F { d = d + TWO_PI_F }
+    d
+}
+
+pub fn world_pos_x(p: BoilWorldPos) -> f64 { p.cell_x.to_f64() * BOIL_CELL_SIZE_M + p.local_x }
+pub fn world_pos_y(p: BoilWorldPos) -> f64 { p.cell_y.to_f64() * BOIL_CELL_SIZE_M + p.local_y }
+pub fn world_pos_z(p: BoilWorldPos) -> f64 { p.cell_z.to_f64() * BOIL_CELL_SIZE_M + p.local_z }
+
+pub fn is_finite_pose(p: BoilWorldPose) -> bool {
+    std.f64.is_finite(p.position.local_x) &&
+    std.f64.is_finite(p.position.local_y) &&
+    std.f64.is_finite(p.position.local_z) &&
+    std.f64.is_finite(p.rotation.w)
+}
+
+pub fn print_str(msg: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(msg)
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () }
+}

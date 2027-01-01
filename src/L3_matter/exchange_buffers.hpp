@@ -45,14 +45,55 @@ struct DirtyTerrainRegion {
 	uint64_t revision = 0u;
 };
 
+/// Emitted by L5A DeformableTerrain/KineticAblationModel -> L6 World -> BodyStore (crust peel-off ejecta).
+struct alignas(16) EjectaSpawn {
+	SpacePos world_pos = SpacePos::origin();
+	math::SimdDVec3 velocity = math::SimdDVec3::zero();
+	math::SimdDVec3 angular_velocity = math::SimdDVec3::zero();
+	float radius = 0.25f;
+	float mass = 1.0f;
+	MaterialId material = kDefaultMaterialId;
+};
+
+/// Emitted by L5A FluidMedia (Sutton-Graves atmospheric heating) -> L6 World -> BodyStore.
+struct alignas(16) ThermalLoad {
+	uint32_t body_slot = kInvalidIndex;
+	float heat_flux_w_m2 = 0.0f;
+	float mach_number = 0.0f;
+	float ablated_mass_kg = 0.0f;
+	float surface_temp_k = 293.15f;
+};
+
+/// Contact event emitted for rigid/sensor contact callbacks, audio, fracture, and telemetry.
+struct alignas(16) ContactEvent {
+	SpacePos world_point = SpacePos::origin();
+	math::SimdVec3 world_normal = math::SimdVec3::zero();
+	BodyHandle body_a = BodyHandle::invalid();
+	BodyHandle body_b = BodyHandle::invalid();
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kDefaultMaterialId;
+	MaterialId material_b = kDefaultMaterialId;
+	float normal_impulse = 0.0f;
+	float tangent_impulse = 0.0f;
+	float dissipated_energy_j = 0.0f;
+	float penetration_depth = 0.0f;
+	float closing_speed = 0.0f;
+	bool is_sensor = false;
+	bool is_new = false;
+	uint16_t _pad = 0u;
+};
+
 /// Island-local FP32 NEON solver body projected from BodyStore's FP64 SpacePos/DQuat/SimdDVec3.
 /// Caches world-space inverse inertia tensor so both velocity and position solvers avoid recomputing it.
 struct alignas(16) LocalSolverBody {
 	math::SimdVec3 pos = math::SimdVec3::zero();              // meters relative to island origin_pos
 	math::SimdVec3 vel = math::SimdVec3::zero();              // m/s relative to island origin_vel
 	math::SimdVec3 omega = math::SimdVec3::zero();            // rad/s
+	math::SimdVec3 grav_delta_v = math::SimdVec3::zero();     // pre-solve gravity velocity kick g * dt applied before contact compilation, used by ContactSolver so gravity never inflates restitution bounces
 	math::SimdQuat rot = math::SimdQuat::identity();          // orientation
-	math::SimdMat44 world_inv_inertia = math::SimdMat44::zero(); // cached R * diag(invI) * R^T
+	math::SimdQuat inertia_rot = math::SimdQuat::identity();  // principal-axes rotation relative to body frame
+	math::SimdMat44 world_inv_inertia = math::SimdMat44::zero(); // cached R_eff * diag(invI) * R_eff^T
 	math::SimdVec3 inv_inertia_diag = math::SimdVec3::zero();
 	float inv_mass = 0.0f;
 	uint32_t body_slot = kInvalidIndex;

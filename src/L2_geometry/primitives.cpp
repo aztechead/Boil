@@ -642,8 +642,9 @@ ContactPatch collide_capsule_capsule(const CapsuleDesc &a, const SimdMat44 &tf_a
 	return patch;
 }
 
-ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const BoxDesc &b, const SimdMat44 &tf_b) noexcept {
+ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const BoxDesc &b, const SimdMat44 &tf_b, float contact_slop) noexcept {
 	ContactPatch patch;
+	const float slop = std::max(kContactSlop, contact_slop);
 	const SimdVec3 ua[3] = {SimdVec3(tf_a.c[0]).normalized_or(SimdVec3::unit_x()), SimdVec3(tf_a.c[1]).normalized_or(SimdVec3::unit_y()), SimdVec3(tf_a.c[2]).normalized_or(SimdVec3::unit_z())};
 	const SimdVec3 ub[3] = {SimdVec3(tf_b.c[0]).normalized_or(SimdVec3::unit_x()), SimdVec3(tf_b.c[1]).normalized_or(SimdVec3::unit_y()), SimdVec3(tf_b.c[2]).normalized_or(SimdVec3::unit_z())};
 	const float ha[3] = {a.half_extents.x(), a.half_extents.y(), a.half_extents.z()};
@@ -657,13 +658,13 @@ ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const 
 	for (int i = 0; i < 3; ++i) {
 		const float rb = hb[0] * abs_r[i][0] + hb[1] * abs_r[i][1] + hb[2] * abs_r[i][2];
 		const float dist = SimdVec3::dot(d, ua[i]), pen = ha[i] + rb - std::abs(dist);
-		if (pen < -kContactSlop) return patch;
+		if (pen < -slop) return patch;
 		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = i; best_face_n = (dist >= 0.0f) ? ua[i] : -ua[i]; }
 	}
 	for (int j = 0; j < 3; ++j) {
 		const float ra = ha[0] * abs_r[0][j] + ha[1] * abs_r[1][j] + ha[2] * abs_r[2][j];
 		const float dist = SimdVec3::dot(d, ub[j]), pen = ra + hb[j] - std::abs(dist);
-		if (pen < -kContactSlop) return patch;
+		if (pen < -slop) return patch;
 		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = 3 + j; best_face_n = (dist >= 0.0f) ? ub[j] : -ub[j]; }
 	}
 
@@ -677,7 +678,7 @@ ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const 
 			const float ra = ha[0] * std::abs(SimdVec3::dot(ua[0], n)) + ha[1] * std::abs(SimdVec3::dot(ua[1], n)) + ha[2] * std::abs(SimdVec3::dot(ua[2], n));
 			const float rb = hb[0] * std::abs(SimdVec3::dot(ub[0], n)) + hb[1] * std::abs(SimdVec3::dot(ub[1], n)) + hb[2] * std::abs(SimdVec3::dot(ub[2], n));
 			const float dist = SimdVec3::dot(d, n), pen = ra + rb - std::abs(dist);
-			if (pen < -kContactSlop) return patch;
+			if (pen < -slop) return patch;
 			if (pen < best_edge_pen) { best_edge_pen = pen; best_ei = i; best_ej = j; best_edge_n = (dist >= 0.0f) ? n : -n; }
 		}
 	}
@@ -716,7 +717,7 @@ ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const 
 	const SimdVec3 ref_pt = ref_c + ref_n * ref_h[ref_idx];
 	for (uint32_t i = 0; i < clip_n && cand_n < 16u; ++i) {
 		const float depth = SimdVec3::dot(ref_pt - clipped[i], ref_n);
-		if (depth >= -kContactSlop) {
+		if (depth >= -slop) {
 			const SimdVec3 on_ref = clipped[i] + ref_n * depth;
 			cand_a[cand_n] = ref_is_a ? on_ref : clipped[i];
 			cand_b[cand_n] = ref_is_a ? clipped[i] : on_ref;
@@ -729,8 +730,9 @@ ContactPatch collide_box_box_sat(const BoxDesc &a, const SimdMat44 &tf_a, const 
 
 ContactPatch collide_convex_plane(
 	const ConvexPrimitive &convex, const SimdMat44 &tf_convex,
-	const PlaneDesc &plane, const SimdMat44 &tf_plane) noexcept {
+	const PlaneDesc &plane, const SimdMat44 &tf_plane, float contact_slop) noexcept {
 	ContactPatch patch;
+	const float slop = std::max(kContactSlop, contact_slop);
 	const SimdVec3 n_local = plane.normal.normalized_or(SimdVec3::unit_y());
 	const SimdVec3 n_world = tf_plane.transform_dir(n_local).normalized_or(SimdVec3::unit_y());
 	const SimdVec3 p0_world = tf_plane.transform_point(-n_local * plane.constant);
@@ -739,7 +741,7 @@ ContactPatch collide_convex_plane(
 	auto add_pt = [&](SimdVec3 pa) noexcept {
 		if (cand_n >= 16u) return;
 		const float sd = SimdVec3::dot(n_world, pa - p0_world);
-		if (sd <= kContactSlop) {
+		if (sd <= slop) {
 			cand_a[cand_n] = pa; cand_b[cand_n] = pa - n_world * sd; cand_d[cand_n++] = std::max(0.0f, -sd);
 		}
 	};

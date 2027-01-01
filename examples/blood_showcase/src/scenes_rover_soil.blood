@@ -1,0 +1,684 @@
+namespace blood_showcase
+
+// Scene 15: 6WD Ackermann Rover, Deformable Regolith Ruts, Talus Relaxation,
+// Smoothly Gliding Hover Lander Plume Scour (Soft Soil / Hardened Pad / Water Basin)
+// & Deterministic Binary World Checkpoint / Atomic Rewind (True 1:1 Isotropic Scale!).
+
+pub const RVR_TERRAIN_OX: f64 = -18.0
+pub const RVR_TERRAIN_OZ: f64 = -12.0
+pub const RVR_TERRAIN_W: u32 = 64u32
+pub const RVR_TERRAIN_H: u32 = 24u32
+pub const RVR_PROFILE_X0: f64 = -16.0
+pub const RVR_PROFILE_LEN: i64 = 57i64 // x in [-16, +40] -> 56 m exact 1:1 diorama!
+pub const RVR_PAD_X: f64 = 20.0
+pub const RVR_PAD_R: f32 = 5.0
+pub const RVR_PAD_Y: f32 = 0.6
+pub const RVR_WATER_SURFACE_Y: f32 = -0.3
+pub const RVR_PLUME_Y: f64 = 6.0
+pub const RVR_PLUME_THRUST_N: f32 = 95000.0
+pub const RVR_PLUME_EXIT_R: f32 = 0.45
+pub const RVR_PLUME_DT: f32 = 0.04
+pub const RVR_BEKKER_CRR: f32 = 0.08 // Dimensionless Bekker compaction rolling resistance coeff
+
+fn rvr_terrain_height(wx: f32) -> f32 {
+    if wx < 25.0 {
+        return 0.35 + 0.18 * std.f32.sin(wx * 0.24) + 0.08 * std.f32.cos(wx * 0.52)
+    }
+    if wx < 27.0 {
+        let u = (wx - 25.0) / 2.0
+        let s = u * u * (3.0 - 2.0 * u)
+        let h25 = 0.35 + 0.18 * std.f32.sin(25.0 * 0.24) + 0.08 * std.f32.cos(25.0 * 0.52)
+        return h25 * (1.0 - s)
+    }
+    if wx < 31.0 {
+        // Coastal embankment steeper than tan(0.55 rad) = 0.613 so talus relaxation slumps authentically.
+        let u = (wx - 27.0) / 4.0
+        return -3.6 * u
+    }
+    if wx <= 41.0 {
+        return -3.6 + 0.08 * std.f32.sin(wx * 0.6)
+    }
+    let u = (wx - 41.0) / 4.0
+    let uc = if u > 1.0 { 1.0 } else { u }
+    -3.6 + 2.4 * uc
+}
+
+fn rvr_smoothstep(u: f64) -> f64 {
+    let t = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+    0.5 - 0.5 * std.f64.cos(t * 3.141592653589793)
+}
+
+fn rvr_sample_profile_row(mut s: ShowcaseState, wz: f64, mut out: Vec<f32>) needs { BoilC } {
+    out.clear()
+    if !BoilHandle.is_valid(s.rvr_terrain) { return }
+    let i: i64 = 0i64
+    while i < RVR_PROFILE_LEN {
+        let wx = RVR_PROFILE_X0 + i.to_f64()
+        let h = s.world.terrain_sample_height(s.rvr_terrain, BoilWorldPos.local(wx, 0.0, wz))
+        out.push(h.to_f32())
+        i = i + 1i64
+    }
+}
+
+fn rvr_plume_cycle_x(cf: u32) -> (f64, bool, u32) {
+    // Smooth continuous cosine glide across all 3 zones (ZERO teleporting!):
+    // Zone 0: soft regolith (x=7.0), Zone 1: hardened pad edge clear of parked rover (x=22.8), Zone 2: coastal water (x=34.5).
+    if cf < 48u32 {
+        return (7.0, true, 0u32)
+    }
+    if cf < 66u32 {
+        let u = rvr_smoothstep((cf - 48u32).to_f64() / 18.0)
+        return (7.0 + 15.8 * u, false, 1u32)
+    }
+    if cf < 104u32 {
+        return (22.8, true, 1u32)
+    }
+    if cf < 122u32 {
+        let u = rvr_smoothstep((cf - 104u32).to_f64() / 18.0)
+        return (22.8 + 11.7 * u, false, 2u32)
+    }
+    if cf < 160u32 {
+        return (34.5, true, 2u32)
+    }
+    let u = rvr_smoothstep((cf - 160u32).to_f64() / 20.0)
+    (34.5 - 27.5 * u, false, 0u32)
+}
+
+pub fn ShowcaseState.setup_rover_soil_plume(mut s: ShowcaseState) needs { BoilC } {
+    s.bodies.clear()
+    s.rvr_terrain = BoilHandle.invalid()
+    s.rvr_water = BoilHandle.invalid()
+    s.rvr_chassis = BoilHandle.invalid()
+    s.rvr_vehicle = BoilHandle.invalid()
+    s.rvr_wheels.clear()
+    s.rvr_base_profile.clear()
+    s.rvr_cur_profile.clear()
+    s.rvr_rut_profile.clear()
+    s.rvr_water_surface.clear()
+    s.rvr_x = -10.5
+    s.rvr_y = 1.45
+    s.rvr_z = 0.0
+    s.rvr_angle = 0.0
+    s.rvr_ackermann_diff = 0.0
+    s.rvr_rut_depth = 0.0
+    s.rvr_pad_cells = 0u32
+    s.rvr_talus_cells = 0u32
+    s.rvr_plume_x = 7.0
+    s.rvr_plume_soil_vol = 0.0
+    s.rvr_plume_pad_vol = 0.0
+    s.rvr_plume_water_hit = false
+    s.rvr_plume_spray_flux = 0.0
+    s.rvr_plume_last_report = BoilPlumeScourReport {}
+    s.rvr_ckpt_bytes.clear()
+    s.rvr_ckpt_hash = 0u64
+    s.rvr_ckpt_frame = 0u64
+    s.rvr_ckpt_soil_vol = 0.0
+    s.rvr_ckpt_pad_vol = 0.0
+    s.rvr_ckpt_rut_depth = 0.0
+    s.rvr_ckpt_talus = 0u32
+    s.rvr_ckpt_ack = 0.0
+    s.rvr_cur_hash = 0u64
+    s.rvr_rewind_count = 0u32
+    s.rvr_rewind_exact = false
+
+    // Note: create_terrain uses Boil's default terrain material 0 because BoilTerrainDesc.initial_heights
+    // takes a raw u64 pointer (which would require an unsafe pointer cast in Blood).
+    // Deformable heightfield spanning x in [-18, 45], z in [-12, 12].
+    let heights: Vec<f32> = Vec.new()
+    let gz: u32 = 0u32
+    while gz < RVR_TERRAIN_H {
+        let wz = RVR_TERRAIN_OZ.to_f32() + gz.to_f32()
+        let z_ripple = 0.04 * std.f32.sin(wz * 0.35)
+        let gx: u32 = 0u32
+        while gx < RVR_TERRAIN_W {
+            let wx = RVR_TERRAIN_OX.to_f32() + gx.to_f32()
+            let base_h = rvr_terrain_height(wx)
+            let h = if wx < 25.0 { base_h + z_ripple } else { base_h }
+            heights.push(h)
+            gx = gx + 1u32
+        }
+        gz = gz + 1u32
+    }
+    s.rvr_terrain = s.world.create_terrain(
+        BoilWorldPos.local(RVR_TERRAIN_OX, 0.0, RVR_TERRAIN_OZ),
+        RVR_TERRAIN_W,
+        RVR_TERRAIN_H,
+        vec3f(1.0, 1.0, 1.0),
+        Option.Some(heights.view_of()),
+        true,
+    )
+
+    // Sintered hardened landing pad centered at x = 20.0 m (radius 5.0 m -> x in [15, 25]).
+    s.rvr_pad_cells = s.world.terrain_apply_level_pad(
+        s.rvr_terrain,
+        BoilWorldPos.local(RVR_PAD_X, 0.0, 0.0),
+        RVR_PAD_R,
+        2.0,
+        RVR_PAD_Y,
+        true,
+    )
+
+    // Shallow coastal water basin centered at x = 35.0 m covering x in [27, 43], z in [-12, 12] (depth ~3.3 m).
+    s.rvr_water = s.world.create_water(
+        BoilWorldPos.local(35.0, 0.0, 0.0),
+        1.0,
+        16u32,
+        4u32,
+        24u32,
+        RVR_WATER_SURFACE_Y,
+        1000.0,
+        false,
+    )
+
+    // Containment margins so manual steering stays cleanly inside the diorama.
+    let _ = s.world.create_box(vec3f(0.4, 3.0, 12.5), BoilWorldPos.local(-17.5, 2.0, 0.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(34.0, 3.0, 0.4), BoilWorldPos.local(14.0, 2.0, -11.5), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(34.0, 3.0, 0.4), BoilWorldPos.local(14.0, 2.0, 11.5), 0.0, .Static, 0.0, 0.0)
+
+    let base_buf: Vec<f32> = Vec.new()
+    rvr_sample_profile_row(mut s, 0.0, mut base_buf)
+    s.rvr_base_profile = move base_buf
+
+    // 6-Wheel Ackermann lunar/Mars rover: rotate +90 deg around Y so local +Z faces world +X.
+    let rot_y90 = quat_from_axis_angle_d(0.0, 1.0, 0.0, 1.57079632679)
+    let chassis = s.world.create_box_rot(
+        vec3f(1.15, 0.34, 2.55),
+        BoilWorldPos.local(-10.5, 1.45, 0.0),
+        rot_y90,
+        1200.0,
+        .Dynamic,
+        0.04,
+        0.08,
+        0u32,
+    )
+    s.rvr_chassis = chassis
+    s.bodies.push(SceneBody {
+        handle: chassis, kind: .Chassis, half_w: 2.55, half_h: 0.34,
+        x: -10.5, y: 1.45, z: 0.0, angle_z: 0.0, init_x: -10.5, init_y: 1.45,
+    })
+
+    // 3 evenly spaced axles: front (+1.95), mid (0.0), rear (-1.95); left/right at +-1.15.
+    let wheels: Vec<BoilWheelDesc> = Vec.new()
+    let widths: Vec<f32> = Vec.new()
+    let handbraked: Vec<bool> = Vec.new()
+    let steers: Vec<f32> = Vec.new()
+    let lx_arr = [-1.15f32, 1.15f32, -1.15f32, 1.15f32, -1.15f32, 1.15f32]
+    let lz_arr = [1.95f32, 1.95f32, 0.0f32, 0.0f32, -1.95f32, -1.95f32]
+    let wi: u64 = 0u64
+    while wi < 6u64 {
+        let wd = BoilC.wheel_desc_default()
+        wd.local_attach = vec3f(lx_arr[wi], -0.10, lz_arr[wi])
+        wd.min_len = 0.14
+        wd.max_len = 0.64
+        wd.spring_k = 28000.0
+        wd.damper_c = 3800.0
+        wd.wheel_radius = 0.44
+        wd.max_steer_rad = 0.55
+        wd.is_driven = true
+        wd.is_steerable = wi < 2u64 || wi >= 4u64
+        wheels.push(wd)
+        widths.push(0.45)
+        handbraked.push(wi >= 4u64)
+        let sc: f32 = if wi < 2u64 { 1.0 } else if wi >= 4u64 { -0.5 } else { 0.0 }
+        steers.push(sc)
+        wi = wi + 1u64
+    }
+    s.rvr_vehicle = s.world.vehicle_create_ex(
+        VEHICLE_WHEELED,
+        chassis,
+        wheels.view_of(),
+        Option.Some(widths.view_of()),
+        Option.Some(handbraked.view_of()),
+        Option.Some(steers.view_of()),
+        9000.0,
+        true,
+        true,
+        RVR_BEKKER_CRR,
+    )
+    let k: u32 = 0u32
+    while k < 6u32 {
+        s.rvr_wheels.push(BoilWheelState {})
+        k = k + 1u32
+    }
+    s.sync_rover_soil_plume()
+}
+
+pub fn ShowcaseState.step_rover_soil_plume(mut s: ShowcaseState) needs { BoilC } {
+    // 1. Capture deterministic binary world checkpoint once at frame 30.
+    if s.frame == 30u64 && s.rvr_ckpt_bytes.len() == 0u64 {
+        let probe_buf: Vec<u8> = Vec.new()
+        let probe_opt: Option<[u8]> = Option.Some(probe_buf.view_of_mut())
+        let (st_sz, sz) = s.world.export_checkpoint(mut probe_opt)
+        if st_sz == .Ok && sz > 0u32 {
+            let buf: Vec<u8> = Vec.new()
+            let bi: u32 = 0u32
+            while bi < sz { buf.push(0u8); bi = bi + 1u32 }
+            let some_opt: Option<[u8]> = Option.Some(buf.view_of_mut())
+            let (st_ex, _written) = s.world.export_checkpoint(mut some_opt)
+            if st_ex == .Ok {
+                s.rvr_ckpt_bytes = move buf
+                s.rvr_ckpt_hash = s.world.state_hash()
+                s.rvr_ckpt_frame = s.frame
+                s.rvr_ckpt_soil_vol = s.rvr_plume_soil_vol
+                s.rvr_ckpt_pad_vol = s.rvr_plume_pad_vol
+                s.rvr_ckpt_rut_depth = s.rvr_rut_depth
+                s.rvr_ckpt_talus = s.rvr_talus_cells
+                s.rvr_ckpt_ack = s.rvr_ackermann_diff
+            }
+        }
+    }
+
+    // 2. Drive rover smoothly onto the hardened landing pad (target x ~ 18.0-19.0) or unlock full manual WASD.
+    if BoilHandle.is_valid(s.rvr_vehicle) {
+        let vx_cur = s.world.velocity(s.rvr_chassis).x
+        let manual_active = s.input_up || s.input_down || s.input_left || s.input_right
+        if manual_active {
+            s.auto_cruise = false
+        }
+        let auto_on = s.auto_cruise && !manual_active
+        let speed_lim: f32 = if s.rvr_x < 15.5 {
+            4.8
+        } else if s.rvr_x < 18.5 {
+            4.8 * (1.0 - (s.rvr_x - 15.5).to_f32() / 3.0)
+        } else {
+            0.0
+        }
+        let throttle: f32 = if s.input_down {
+            if vx_cur < 0.2 { -0.6 } else { 0.0 }
+        } else if s.input_up {
+            1.0
+        } else if auto_on {
+            if s.rvr_x >= 18.5 || vx_cur > 4.8 {
+                0.0
+            } else if s.rvr_x < 15.5 {
+                let target_err = 4.8 - vx_cur.to_f32()
+                let t_cmd = 0.35 + target_err * 0.22
+                if t_cmd > 0.72 { 0.72 } else if t_cmd < 0.0 { 0.0 } else { t_cmd }
+            } else if vx_cur.to_f32() < speed_lim - 0.15 && s.rvr_x < 18.0 {
+                0.25
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+        let brake: f32 = if s.input_down {
+            if vx_cur >= 0.2 { 1.0 } else { 0.0 }
+        } else if auto_on && s.rvr_x >= 18.5 {
+            1.0
+        } else if auto_on && s.rvr_x >= 15.5 && vx_cur.to_f32() > speed_lim + 0.15 {
+            let b_cmd = (vx_cur.to_f32() - speed_lim) * 0.45
+            if b_cmd > 1.0 { 1.0 } else if b_cmd < 0.15 { 0.15 } else { b_cmd }
+        } else {
+            0.0
+        }
+        let hb: f32 = if auto_on && s.rvr_x >= 17.0 && vx_cur < 0.4 { 1.0 } else { 0.0 }
+        let steer_wave = 0.42 * std.f32.sin(s.frame.to_f32() * 0.065)
+        let steer: f32 = if s.input_left {
+            0.65
+        } else if s.input_right {
+            -0.65
+        } else if hb > 0.5 {
+            0.0
+        } else if s.rvr_x >= 11.0 {
+            let z_corr = s.rvr_z.to_f32() * 0.25
+            if z_corr > 0.45 { 0.45 } else if z_corr < -0.45 { -0.45 } else { z_corr }
+        } else if s.rvr_z > 2.0 {
+            0.35
+        } else if s.rvr_z < -2.0 {
+            -0.35
+        } else {
+            steer_wave
+        }
+        let _ = s.world.vehicle_set_input(s.rvr_vehicle, BoilVehicleInput { throttle, brake, steer, handbrake: hb })
+    }
+
+    // 3. Step Boil physics (2 substeps).
+    let _ = s.world.step(1.0 / 60.0, 2u32)
+
+    // 4. Carve real wheel ruts beneath grounded front/rear wheels every 3 frames on soft soil (x < 14).
+    if s.frame > 0u64 && s.frame % 3u64 == 0u64 && s.rvr_x < 14.0 && BoilHandle.is_valid(s.rvr_chassis) && s.rvr_wheels.len() == 6u64 {
+        let p = s.world.pose(s.rvr_chassis)
+        let lx_arr = [-1.15f64, 1.15f64, -1.15f64, 1.15f64, -1.15f64, 1.15f64]
+        let lz_arr = [1.95f64, 1.95f64, 0.0f64, 0.0f64, -1.95f64, -1.95f64]
+        let wi: u64 = 0u64
+        while wi < 6u64 {
+            if wi != 2u64 && wi != 3u64 {
+                let ws = s.rvr_wheels[wi]
+                if ws.grounded {
+                    let sl = if ws.suspension_len > 0.05 { ws.suspension_len.to_f64() } else { 0.44 }
+                    let off = quat_rotate_vec3d(p.rotation, lx_arr[wi], -0.10 - sl - 0.44, lz_arr[wi])
+                    let cx = world_pos_x(p.position) + off.x
+                    let cy = world_pos_y(p.position) + off.y
+                    let cz = world_pos_z(p.position) + off.z
+                    if cx < 14.0 {
+                        let _ = s.world.terrain_carve_rut(s.rvr_terrain, BoilWorldPos.local(cx, cy, cz), 0.45, 0.06)
+                    }
+                }
+            }
+            wi = wi + 1u64
+        }
+    }
+
+    // 5. Relax talus slopes every 15 frames around rover track and at the coastal embankment.
+    if s.frame > 0u64 && s.frame % 15u64 == 0u64 && BoilHandle.is_valid(s.rvr_terrain) {
+        let d_trk = s.world.terrain_relax_talus(s.rvr_terrain, BoilWorldPos.local(s.rvr_x, 0.0, s.rvr_z), 4.0, 2u32)
+        s.rvr_talus_cells = s.rvr_talus_cells + d_trk
+        if s.frame == 15u64 || s.frame == 150u64 {
+            let d_emb = s.world.terrain_relax_talus(s.rvr_terrain, BoilWorldPos.local(28.5, 0.0, 0.0), 4.5, 2u32)
+            s.rvr_talus_cells = s.rvr_talus_cells + d_emb
+        }
+    }
+
+    // 6. Smoothly glide hovering descent lander across soft regolith -> hardened pad -> water basin.
+    let cf = (s.frame % 180u64).to_u32()
+    let (px, firing, zone) = rvr_plume_cycle_x(cf)
+    s.rvr_plume_x = px
+    if firing && BoilHandle.is_valid(s.rvr_terrain) {
+        let rep = s.world.terrain_evaluate_plume_scour(
+            s.rvr_terrain,
+            BoilWorldPos.local(px, RVR_PLUME_Y, 0.0),
+            vec3f(0.0, -1.0, 0.0),
+            RVR_PLUME_THRUST_N,
+            RVR_PLUME_EXIT_R,
+            RVR_PLUME_DT,
+            true,
+        )
+        s.rvr_plume_last_report = rep
+        if zone == 0u32 {
+            s.rvr_plume_soil_vol = s.rvr_plume_soil_vol + rep.eroded_volume_m3
+        } else if zone == 1u32 {
+            s.rvr_plume_pad_vol = s.rvr_plume_pad_vol + rep.eroded_volume_m3
+        } else {
+            if rep.hit_water { s.rvr_plume_water_hit = true }
+            if rep.spray_flux_kg_s > s.rvr_plume_spray_flux { s.rvr_plume_spray_flux = rep.spray_flux_kg_s }
+        }
+    } else {
+        s.rvr_plume_last_report = BoilPlumeScourReport {}
+    }
+}
+
+pub fn ShowcaseState.sync_rover_soil_plume(mut s: ShowcaseState) needs { BoilC } {
+    if BoilHandle.is_valid(s.rvr_chassis) {
+        let p = s.world.pose(s.rvr_chassis)
+        s.rvr_x = world_pos_x(p.position)
+        s.rvr_y = world_pos_y(p.position)
+        s.rvr_z = world_pos_z(p.position)
+        let fwd = quat_rotate_vec3d(p.rotation, 0.0, 0.0, 1.0)
+        let horiz = std.f64.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        s.rvr_angle = std.f64.atan2(fwd.y, if horiz > 1.0e-6 { horiz } else { 1.0e-6 }).to_f32()
+    }
+    if BoilHandle.is_valid(s.rvr_vehicle) && s.rvr_wheels.len() == 6u64 {
+        let _ = s.world.vehicle_get_wheels(s.rvr_vehicle, mut s.rvr_wheels.view_of_mut())
+        let ack_d = std.f32.abs(s.rvr_wheels[0u64].steer_angle_rad - s.rvr_wheels[1u64].steer_angle_rad)
+        if ack_d > s.rvr_ackermann_diff { s.rvr_ackermann_diff = ack_d }
+    }
+
+    let cur_buf: Vec<f32> = Vec.new()
+    rvr_sample_profile_row(mut s, 0.0, mut cur_buf)
+    s.rvr_cur_profile = move cur_buf
+
+    let rut_buf: Vec<f32> = Vec.new()
+    rvr_sample_profile_row(mut s, 1.15, mut rut_buf)
+    s.rvr_rut_profile = move rut_buf
+
+    // Sample live coastal water heights across x in [27, 40].
+    s.rvr_water_surface.clear()
+    if BoilHandle.is_valid(s.rvr_water) {
+        let wi: i64 = 0i64
+        while wi < 28i64 {
+            let wx = 27.0 + wi.to_f64() * 0.5
+            let smp = s.world.sample_water(s.rvr_water, BoilWorldPos.local(wx, -0.5, 0.0))
+            s.rvr_water_surface.push(smp.surface_y)
+            wi = wi + 1i64
+        }
+    }
+
+    // Measure real rut depth strictly along the wheel-track lanes (z = +-1.15)
+    // so centerline plume scour at z = 0 never falsely inflates rvr_rut_depth.
+    let max_drop: f32 = s.rvr_rut_depth
+    if BoilHandle.is_valid(s.rvr_terrain) {
+        let sx: i64 = -14i64
+        while sx <= 14i64 {
+            let fx = sx.to_f64()
+            let base_l = rvr_terrain_height(sx.to_f32()) + 0.04 * std.f32.sin(1.15 * 0.35)
+            let base_r = rvr_terrain_height(sx.to_f32()) + 0.04 * std.f32.sin(-1.15 * 0.35)
+            let hl = s.world.terrain_sample_height(s.rvr_terrain, BoilWorldPos.local(fx, 0.0, 1.15)).to_f32()
+            let hr = s.world.terrain_sample_height(s.rvr_terrain, BoilWorldPos.local(fx, 0.0, -1.15)).to_f32()
+            if base_l - hl > max_drop { max_drop = base_l - hl }
+            if base_r - hr > max_drop { max_drop = base_r - hr }
+            sx = sx + 1i64
+        }
+    }
+    s.rvr_rut_depth = max_drop
+    s.rvr_cur_hash = s.world.state_hash()
+}
+
+pub fn ShowcaseState.trigger_rover_soil_action(mut s: ShowcaseState) needs { BoilC } {
+    if s.rvr_ckpt_bytes.len() == 0u64 { return }
+    let st = s.world.import_checkpoint(s.rvr_ckpt_bytes.view_of())
+    if st == .Ok {
+        let h_after = s.world.state_hash()
+        s.rvr_cur_hash = h_after
+        s.rvr_rewind_exact = (h_after == s.rvr_ckpt_hash)
+        s.rvr_rewind_count = s.rvr_rewind_count + 1u32
+        s.frame = s.rvr_ckpt_frame
+        s.rvr_plume_soil_vol = s.rvr_ckpt_soil_vol
+        s.rvr_plume_pad_vol = s.rvr_ckpt_pad_vol
+        s.rvr_rut_depth = s.rvr_ckpt_rut_depth
+        s.rvr_talus_cells = s.rvr_ckpt_talus
+        s.rvr_ackermann_diff = s.rvr_ckpt_ack
+        s.rvr_plume_water_hit = false
+        s.rvr_plume_spray_flux = 0.0
+        s.rvr_plume_last_report = BoilPlumeScourReport {}
+        let (px_ckpt, _firing_ckpt, _zone_ckpt) = rvr_plume_cycle_x((s.rvr_ckpt_frame % 180u64).to_u32())
+        s.rvr_plume_x = px_ckpt
+        s.sync_rover_soil_plume()
+    }
+}
+
+pub fn draw_rover_soil_plume(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
+    // True 1:1 isotropic world-to-screen scale across x in [-16, +40] m (zero squished rover or slope distortion!)
+    let margin_x: f32 = 34.0
+    let span_w = w - margin_x * 2.0
+    let scale = span_w / 56.0
+    let gy = h * 0.65
+    let x_min: f32 = -16.0
+
+    // Dusky atmospheric sky backdrop
+    tri_quad_vgrad(mut out, 0.0, 0.0, w, gy + 80.0,
+        ui.Color.srgb(12u8, 17u8, 30u8, 0.55),
+        ui.Color.srgb(42u8, 30u8, 34u8, 0.42))
+
+    // Coastal water basin (x in [27, 40], 100% REAL live WaterSolver surface waves from plume pressure injection!)
+    let cf = (s.frame % 180u64).to_u32()
+    let (_px, firing, zone) = rvr_plume_cycle_x(cf)
+    let wy_b = gy + 4.4 * scale
+    let w_top = ui.Color.srgb(34u8, 134u8, 212u8, 0.76)
+    let w_bot = ui.Color.srgb(10u8, 42u8, 86u8, 0.92)
+    let wn = s.rvr_water_surface.len()
+    let wi: u64 = 0u64
+    while wi + 1u64 < wn {
+        let wx0 = 27.0 + wi.to_f32() * 0.5
+        let wx1 = wx0 + 0.5
+        let sx0 = margin_x + (wx0 - x_min) * scale
+        let sx1 = margin_x + (wx1 - x_min) * scale
+        let sy0 = gy - s.rvr_water_surface[wi] * scale
+        let sy1 = gy - s.rvr_water_surface[wi + 1u64] * scale
+        tri_grad(mut out, sx0, sy0, sx1, sy1, sx1, wy_b, w_top, w_top, w_bot)
+        tri_grad(mut out, sx0, sy0, sx1, wy_b, sx0, wy_b, w_top, w_bot, w_bot)
+        tri_line(mut out, sx0, sy0, sx1, sy1, 2.2, ui.Color.srgb(142u8, 236u8, 255u8, 0.95))
+        wi = wi + 1u64
+    }
+
+    // Deformable regolith cross-section + baseline ghost curve + glowing excavation delta
+    let soil_top = ui.Color.srgb(162u8, 104u8, 66u8, 0.96)
+    let soil_bot = ui.Color.srgb(58u8, 36u8, 26u8, 0.98)
+    let rim_col = ui.Color.srgb(238u8, 174u8, 114u8, 1.0)
+    let n = s.rvr_cur_profile.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let sx0 = margin_x + i.to_f32() * scale
+        let sx1 = margin_x + (i + 1u64).to_f32() * scale
+        let sy0 = gy - s.rvr_cur_profile[i] * scale
+        let sy1 = gy - s.rvr_cur_profile[i + 1u64] * scale
+        tri_grad(mut out, sx0, sy0, sx1, sy1, sx1, h, soil_top, soil_top, soil_bot)
+        tri_grad(mut out, sx0, sy0, sx1, h, sx0, h, soil_top, soil_bot, soil_bot)
+        if i + 1u64 < s.rvr_base_profile.len() {
+            let by0 = gy - s.rvr_base_profile[i] * scale
+            let by1 = gy - s.rvr_base_profile[i + 1u64] * scale
+            if s.rvr_base_profile[i] - s.rvr_cur_profile[i] > 0.002 {
+                let scar = ui.Color.srgb(255u8, 126u8, 52u8, 0.65)
+                tri_solid(mut out, sx0, by0, sx1, by1, sx1, sy1, scar)
+                tri_solid(mut out, sx0, by0, sx1, sy1, sx0, sy0, scar)
+            }
+            if i % 2u64 == 0u64 {
+                tri_line(mut out, sx0, by0, sx1, by1, 1.2, ui.Color.srgb(208u8, 224u8, 246u8, 0.45))
+            }
+        }
+        tri_line(mut out, sx0, sy0, sx1, sy1, 2.3, rim_col)
+        i = i + 1u64
+    }
+
+    // Real carved wheel-rut lane (z = +1.15 m) highlighted in glowing amber-orange so ruts stand out clearly!
+    let rn = s.rvr_rut_profile.len()
+    let ri: u64 = 0u64
+    while ri + 1u64 < rn {
+        let wx0 = x_min + ri.to_f32()
+        let wx1 = wx0 + 1.0
+        if wx0 < 15.0 {
+            let sx0 = margin_x + ri.to_f32() * scale
+            let sx1 = margin_x + (ri + 1u64).to_f32() * scale
+            let base0 = rvr_terrain_height(wx0) + 0.04 * std.f32.sin(1.15 * 0.35)
+            let base1 = rvr_terrain_height(wx1) + 0.04 * std.f32.sin(1.15 * 0.35)
+            let r0 = s.rvr_rut_profile[ri]
+            let r1 = s.rvr_rut_profile[ri + 1u64]
+            let by0 = gy - base0 * scale
+            let by1 = gy - base1 * scale
+            let ry0 = gy - r0 * scale
+            let ry1 = gy - r1 * scale
+            if (base0 - r0 > 0.008) || (base1 - r1 > 0.008) {
+                let rut_fill = ui.Color.srgb(255u8, 148u8, 36u8, 0.58)
+                tri_solid(mut out, sx0, by0, sx1, by1, sx1, ry1, rut_fill)
+                tri_solid(mut out, sx0, by0, sx1, ry1, sx0, ry0, rut_fill)
+            }
+            tri_line(mut out, sx0, ry0, sx1, ry1, 2.2, ui.Color.srgb(255u8, 174u8, 52u8, 0.92))
+        }
+        ri = ri + 1u64
+    }
+
+    // Sintered metallic hardened landing pad deck flush with terrain surface (x in [15, 25], y = 0.6 m)
+    let pad_l = margin_x + (15.0 - x_min) * scale
+    let pad_r = margin_x + (25.0 - x_min) * scale
+    let pad_top = gy - RVR_PAD_Y * scale
+    tri_quad(mut out, pad_l, pad_top, pad_r, pad_top + 9.0, ui.Color.srgb(84u8, 98u8, 118u8, 0.98))
+    tri_line(mut out, pad_l, pad_top, pad_r, pad_top, 2.6, ui.Color.srgb(198u8, 228u8, 255u8, 1.0))
+    let pi: i64 = 0i64
+    while pi < 5i64 {
+        let tx = pad_l + (pi.to_f32() + 0.5) * ((pad_r - pad_l) / 5.0)
+        tri_line(mut out, tx - 7.0, pad_top + 8.0, tx + 7.0, pad_top + 1.0, 2.0, ui.Color.srgb(255u8, 198u8, 68u8, 0.85))
+        pi = pi + 1i64
+    }
+
+    // 6-Wheel Ackermann Rover rendered at exact 1:1 physical proportions!
+    let rcx = margin_x + (s.rvr_x.to_f32() - x_min) * scale
+    let rcy = gy - s.rvr_y.to_f32() * scale
+    let ang = s.rvr_angle
+    let ca = std.f32.cos(-ang)
+    let sa = std.f32.sin(-ang)
+    tri_rot_box(mut out, rcx, rcy, 2.55 * scale, 0.34 * scale, ang,
+        ui.Color.srgb(226u8, 232u8, 240u8, 0.98), ui.Color.srgb(72u8, 128u8, 178u8, 1.0))
+    // Solar deck & camera mast
+    let mast_x = rcx + ca * 1.30 * scale + sa * 1.15 * scale
+    let mast_y = rcy + sa * 1.30 * scale - ca * 1.15 * scale
+    tri_line(mut out, rcx + ca * 1.15 * scale + sa * 0.34 * scale, rcy + sa * 1.15 * scale - ca * 0.34 * scale,
+        mast_x, mast_y, 2.6, ui.Color.srgb(192u8, 206u8, 224u8, 1.0))
+    tri_rot_box(mut out, mast_x, mast_y, 0.44 * scale, 0.22 * scale, ang,
+        ui.Color.srgb(68u8, 178u8, 248u8, 0.95), ui.Color.srgb(218u8, 246u8, 255u8, 1.0))
+    tri_rot_box(mut out, rcx - ca * 0.85 * scale + sa * 0.50 * scale, rcy - sa * 0.85 * scale - ca * 0.50 * scale,
+        1.10 * scale, 0.14 * scale, ang,
+        ui.Color.srgb(42u8, 86u8, 168u8, 0.95), ui.Color.srgb(148u8, 206u8, 255u8, 1.0))
+
+    let axle_x = [1.95f32, 0.0f32, -1.95f32]
+    let near_idx = [0u64, 2u64, 4u64]
+    let wr = 0.44 * scale
+    let ai: u64 = 0u64
+    while ai < 3u64 {
+        let ws = if near_idx[ai] < s.rvr_wheels.len() { s.rvr_wheels[near_idx[ai]] } else { BoilWheelState {} }
+        let att_x = rcx + ca * axle_x[ai] * scale - sa * 0.10 * scale
+        let att_y = rcy + sa * axle_x[ai] * scale + ca * 0.10 * scale
+        let sl = if ws.suspension_len > 0.05 { ws.suspension_len } else { 0.44 }
+        let wh_x = att_x - sa * sl * scale
+        let wh_y = att_y + ca * sl * scale
+        let strut_c = if ws.grounded { ui.Color.srgb(96u8, 255u8, 164u8, 1.0) } else { ui.Color.srgb(255u8, 192u8, 82u8, 1.0) }
+        tri_line(mut out, att_x, att_y, wh_x, wh_y, 2.8, strut_c)
+        tri_disc(mut out, wh_x, wh_y, wr, ui.Color.srgb(30u8, 36u8, 46u8, 1.0), 14i64)
+        tri_ring(mut out, wh_x, wh_y, wr, 1.8, ui.Color.srgb(202u8, 214u8, 232u8, 1.0), 14i64)
+        let sp = ws.spin_angle_rad
+        let dx = std.f32.cos(sp) * wr * 0.78
+        let dy = std.f32.sin(sp) * wr * 0.78
+        tri_line(mut out, wh_x - dx, wh_y - dy, wh_x + dx, wh_y + dy, 1.8, ui.Color.srgb(255u8, 198u8, 84u8, 1.0))
+        if ws.grounded {
+            tri_disc(mut out, wh_x, wh_y + wr, 2.6, ui.Color.srgb(104u8, 255u8, 168u8, 0.95), 8i64)
+        }
+        ai = ai + 1u64
+    }
+
+    // Smoothly gliding hovering descent lander & continuous rocket plume (hover throttle during transit, full thrust over zone!)
+    let lx = margin_x + (s.rvr_plume_x.to_f32() - x_min) * scale
+    let ly = gy - RVR_PLUME_Y.to_f32() * scale
+    let soil_hit_h = if 23u64 < s.rvr_cur_profile.len() { s.rvr_cur_profile[23u64] } else { 0.35f32 }
+    let hit_y = if zone == 2u32 { gy - RVR_WATER_SURFACE_Y * scale } else if zone == 1u32 { pad_top } else { gy - soil_hit_h * scale }
+    if firing {
+        let cone_w = RVR_PLUME_EXIT_R * scale * 3.0 + 18.0
+        let tip_c = if zone == 2u32 { ui.Color.srgb(122u8, 236u8, 255u8, 0.85) } else if zone == 1u32 { ui.Color.srgb(168u8, 212u8, 255u8, 0.85) } else { ui.Color.srgb(255u8, 232u8, 132u8, 0.90) }
+        let rim_p = if zone == 2u32 { ui.Color.srgb(186u8, 248u8, 255u8, 0.30) } else if zone == 1u32 { ui.Color.srgb(112u8, 178u8, 255u8, 0.30) } else { ui.Color.srgb(255u8, 112u8, 42u8, 0.38) }
+        tri_grad(mut out, lx - 6.0, ly + 10.0, lx + 6.0, ly + 10.0, lx + cone_w, hit_y, tip_c, tip_c, rim_p)
+        tri_grad(mut out, lx - 6.0, ly + 10.0, lx + cone_w, hit_y, lx - cone_w, hit_y, tip_c, rim_p, rim_p)
+        let pj: i64 = 0i64
+        while pj < 8i64 {
+            let side: f32 = if pj % 2i64 == 0i64 { 1.0 } else { -1.0 }
+            let phase = ((s.frame + pj.to_u64() * 5u64) % 16u64).to_f32() / 16.0
+            let sx = lx + side * (10.0 + phase * 44.0)
+            let sy = hit_y - std.f32.sin(phase * PI_F) * (if zone == 2u32 { 32.0 } else if zone == 1u32 { 9.0 } else { 20.0 })
+            let pc = if zone == 2u32 { ui.Color.srgb(182u8, 244u8, 255u8, 1.0 - phase) } else if zone == 1u32 { ui.Color.srgb(180u8, 224u8, 255u8, (1.0 - phase) * 0.7) } else { ui.Color.srgb(232u8, 152u8, 86u8, 1.0 - phase) }
+            tri_disc(mut out, sx, sy, 2.8 + phase * 3.5, pc, 8i64)
+            pj = pj + 1i64
+        }
+    } else {
+        // Gentle hover flame during smooth lateral transit between zones
+        tri_solid(mut out, lx - 5.0, ly + 10.0, lx + 5.0, ly + 10.0, lx, ly + 36.0, ui.Color.srgb(255u8, 178u8, 72u8, 0.72))
+        tri_solid(mut out, lx - 3.0, ly + 10.0, lx + 3.0, ly + 10.0, lx, ly + 24.0, ui.Color.srgb(255u8, 242u8, 168u8, 0.90))
+    }
+    // Detailed lunar hover lander silhouette (angled landing legs + thermal foil descent stage + ascent cabin + bell nozzle)
+    tri_line(mut out, lx - 14.0, ly - 10.0, lx - 24.0, ly + 8.0, 2.2, ui.Color.srgb(176u8, 188u8, 206u8, 0.95))
+    tri_line(mut out, lx + 14.0, ly - 10.0, lx + 24.0, ly + 8.0, 2.2, ui.Color.srgb(176u8, 188u8, 206u8, 0.95))
+    tri_line(mut out, lx - 28.0, ly + 8.0, lx - 20.0, ly + 8.0, 2.4, ui.Color.srgb(236u8, 204u8, 118u8, 1.0))
+    tri_line(mut out, lx + 20.0, ly + 8.0, lx + 28.0, ly + 8.0, 2.4, ui.Color.srgb(236u8, 204u8, 118u8, 1.0))
+    tri_rot_box(mut out, lx, ly - 14.0, 17.0, 9.0, 0.0,
+        ui.Color.srgb(228u8, 182u8, 64u8, 0.98), ui.Color.srgb(255u8, 234u8, 168u8, 1.0))
+    tri_rot_box(mut out, lx, ly - 27.0, 11.0, 6.0, 0.0,
+        ui.Color.srgb(198u8, 208u8, 224u8, 0.98), ui.Color.srgb(112u8, 164u8, 212u8, 1.0))
+    tri_solid(mut out, lx - 7.0, ly - 5.0, lx + 7.0, ly - 5.0, lx + 10.0, ly + 10.0, ui.Color.srgb(88u8, 98u8, 116u8, 1.0))
+    tri_solid(mut out, lx - 7.0, ly - 5.0, lx + 10.0, ly + 10.0, lx - 10.0, ly + 10.0, ui.Color.srgb(88u8, 98u8, 116u8, 1.0))
+
+    // Top-right mini top-down Ackermann wheel-angle indicator + sparkline
+    let bx = w - 168.0
+    let by = 14.0
+    tri_quad(mut out, bx, by, bx + 154.0, by + 98.0, ui.Color.srgb(12u8, 16u8, 24u8, 0.90))
+    tri_rect_outline(mut out, bx, by, bx + 154.0, by + 98.0, 1.2, ui.Color.srgb(68u8, 96u8, 138u8, 0.92))
+    let mcx = bx + 77.0
+    let mcy = by + 49.0
+    tri_rot_box(mut out, mcx, mcy, 44.0, 18.0, 0.0,
+        ui.Color.srgb(38u8, 56u8, 82u8, 0.9), ui.Color.srgb(112u8, 178u8, 238u8, 0.9))
+    let m_ax = [30.0f32, 30.0f32, 0.0f32, 0.0f32, -30.0f32, -30.0f32]
+    let m_ay = [-26.0f32, 26.0f32, -26.0f32, 26.0f32, -26.0f32, 26.0f32]
+    let mi: u64 = 0u64
+    while mi < 6u64 {
+        let sa_w = if mi < s.rvr_wheels.len() { s.rvr_wheels[mi].steer_angle_rad } else { 0.0 }
+        let wc = if mi < 2u64 { ui.Color.srgb(104u8, 248u8, 168u8, 1.0) } else if mi >= 4u64 { ui.Color.srgb(255u8, 198u8, 96u8, 1.0) } else { ui.Color.srgb(168u8, 192u8, 224u8, 1.0) }
+        tri_rot_box(mut out, mcx + m_ax[mi], mcy + m_ay[mi], 9.0, 4.0, -sa_w, wc, ui.Color.srgb(240u8, 248u8, 255u8, 0.95))
+        mi = mi + 1u64
+    }
+    tri_sparkline(mut out, w - 168.0, 120.0, 154.0, 48.0, s.step_history.view_of())
+}

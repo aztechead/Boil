@@ -443,6 +443,137 @@ ClosestPointResult TriangleMesh::closest_point(math::SimdVec3 point, float max_d
 	return res;
 }
 
+namespace {
+
+inline constexpr std::size_t kFastDynamicBuildThreshold = 2048u;
+
+inline void accumulate_inertia_part(
+	IncrementalMassAccumulator &acc,
+	double sign,
+	double mass,
+	math::SimdDVec3 local_com,
+	const math::SimdMat44 &inertia_about_part_com,
+	const math::DQuat &local_rot) noexcept {
+	if (!(mass > 0.0) || !std::isfinite(mass) || !local_com.is_finite()) {
+		return;
+	}
+
+	const math::DQuat q = local_rot.normalized_or_identity();
+	const math::SimdDMat44 rm = math::SimdDMat44::from_rotation_translation(q, math::SimdDVec3::zero());
+	const double r[3][3] = {
+		{rm.c[0].x(), rm.c[1].x(), rm.c[2].x()},
+		{rm.c[0].y(), rm.c[1].y(), rm.c[2].y()},
+		{rm.c[0].z(), rm.c[1].z(), rm.c[2].z()},
+	};
+
+	const double a00 = static_cast<double>(inertia_about_part_com.c[0].x());
+	const double a11 = static_cast<double>(inertia_about_part_com.c[1].y());
+	const double a22 = static_cast<double>(inertia_about_part_com.c[2].z());
+	const double a01 = 0.5 * (static_cast<double>(inertia_about_part_com.c[1].x()) + static_cast<double>(inertia_about_part_com.c[0].y()));
+	const double a02 = 0.5 * (static_cast<double>(inertia_about_part_com.c[2].x()) + static_cast<double>(inertia_about_part_com.c[0].z()));
+	const double a12 = 0.5 * (static_cast<double>(inertia_about_part_com.c[2].y()) + static_cast<double>(inertia_about_part_com.c[1].z()));
+	const double a[3][3] = {
+		{a00, a01, a02},
+		{a01, a11, a12},
+		{a02, a12, a22},
+	};
+
+	double t[3][3] = {};
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		for (uint32_t k = 0u; k < 3u; ++k) {
+			t[i][k] = r[i][0] * a[0][k] + r[i][1] * a[1][k] + r[i][2] * a[2][k];
+		}
+	}
+
+	const double ir00 = t[0][0] * r[0][0] + t[0][1] * r[0][1] + t[0][2] * r[0][2];
+	const double ir01 = t[0][0] * r[1][0] + t[0][1] * r[1][1] + t[0][2] * r[1][2];
+	const double ir02 = t[0][0] * r[2][0] + t[0][1] * r[2][1] + t[0][2] * r[2][2];
+	const double ir11 = t[1][0] * r[1][0] + t[1][1] * r[1][1] + t[1][2] * r[1][2];
+	const double ir12 = t[1][0] * r[2][0] + t[1][1] * r[2][1] + t[1][2] * r[2][2];
+	const double ir22 = t[2][0] * r[2][0] + t[2][1] * r[2][1] + t[2][2] * r[2][2];
+
+	const double cx = local_com.x();
+	const double cy = local_com.y();
+	const double cz = local_com.z();
+	const double m = sign * mass;
+
+	acc.total_mass += m;
+	acc.sx += m * cx;
+	acc.sy += m * cy;
+	acc.sz += m * cz;
+
+	acc.j00 += sign * ir00 + m * (cy * cy + cz * cz);
+	acc.j01 += sign * ir01 - m * cx * cy;
+	acc.j02 += sign * ir02 - m * cx * cz;
+	acc.j11 += sign * ir11 + m * (cx * cx + cz * cz);
+	acc.j12 += sign * ir12 - m * cy * cz;
+	acc.j22 += sign * ir22 + m * (cx * cx + cy * cy);
+}
+
+} // namespace
+
+void IncrementalMassAccumulator::reset() noexcept {
+	total_mass = 0.0;
+	sx = 0.0;
+	sy = 0.0;
+	sz = 0.0;
+	j00 = 0.0;
+	j01 = 0.0;
+	j02 = 0.0;
+	j11 = 0.0;
+	j12 = 0.0;
+	j22 = 0.0;
+}
+
+void IncrementalMassAccumulator::add_part(
+	double mass,
+	math::SimdDVec3 local_com,
+	const math::SimdMat44 &inertia_about_part_com,
+	const math::DQuat &local_rot) noexcept {
+	accumulate_inertia_part(*this, 1.0, mass, local_com, inertia_about_part_com, local_rot);
+}
+
+void IncrementalMassAccumulator::remove_part(
+	double mass,
+	math::SimdDVec3 local_com,
+	const math::SimdMat44 &inertia_about_part_com,
+	const math::DQuat &local_rot) noexcept {
+	accumulate_inertia_part(*this, -1.0, mass, local_com, inertia_about_part_com, local_rot);
+}
+
+MassProperties IncrementalMassAccumulator::finalize() const noexcept {
+	MassProperties out;
+	if (!(total_mass > 0.0) || !std::isfinite(total_mass)) {
+		return out;
+	}
+
+	const double inv_m = 1.0 / total_mass;
+	const double cx = sx * inv_m;
+	const double cy = sy * inv_m;
+	const double cz = sz * inv_m;
+
+	double i00 = j00 - total_mass * (cy * cy + cz * cz);
+	double i11 = j11 - total_mass * (cx * cx + cz * cz);
+	double i22 = j22 - total_mass * (cx * cx + cy * cy);
+	const double i01 = j01 + total_mass * cx * cy;
+	const double i02 = j02 + total_mass * cx * cz;
+	const double i12 = j12 + total_mass * cy * cz;
+
+	if (i00 < 0.0) i00 = 0.0;
+	if (i11 < 0.0) i11 = 0.0;
+	if (i22 < 0.0) i22 = 0.0;
+
+	out.mass = static_cast<float>(total_mass);
+	out.volume = 0.0f;
+	out.center_of_mass = math::SimdVec3(static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(cz));
+	out.inertia = math::SimdMat44(
+		math::SimdVec4(static_cast<float>(i00), static_cast<float>(i01), static_cast<float>(i02), 0.0f),
+		math::SimdVec4(static_cast<float>(i01), static_cast<float>(i11), static_cast<float>(i12), 0.0f),
+		math::SimdVec4(static_cast<float>(i02), static_cast<float>(i12), static_cast<float>(i22), 0.0f),
+		math::SimdVec4(0.0f, 0.0f, 0.0f, 1.0f));
+	return out;
+}
+
 Result<CompoundLayout> CompoundLayout::build(
 	std::span<const CompoundChild> children,
 	uint32_t max_leaf_items) noexcept {
@@ -453,26 +584,44 @@ Result<CompoundLayout> CompoundLayout::build(
 	CompoundLayout layout;
 	if (children.empty()) {
 		layout.m_child_id_bits = 1u;
+		layout.m_local_bounds = LocalBounds::empty();
 		return layout;
 	}
 
+	const std::size_t word_count = (children.size() + 63u) >> 6u;
 	if (layout.m_children.try_resize(children.size()) != ErrorCode::Ok ||
-	    layout.m_child_bounds.try_resize(children.size()) != ErrorCode::Ok) {
+	    layout.m_child_bounds.try_resize(children.size()) != ErrorCode::Ok ||
+	    layout.m_active_bounds.try_resize(children.size()) != ErrorCode::Ok ||
+	    layout.m_enabled_words.try_resize(word_count, ~0ull) != ErrorCode::Ok) {
 		return ErrorCode::OutOfMemory;
+	}
+
+	const std::size_t tail_bits = children.size() & 63u;
+	if (tail_bits != 0u) {
+		layout.m_enabled_words[word_count - 1u] = (1ull << tail_bits) - 1ull;
 	}
 
 	for (std::size_t i = 0u; i < children.size(); ++i) {
 		layout.m_children[i] = children[i];
 		layout.m_child_bounds[i] = children[i].child_bounds;
+		layout.m_active_bounds[i] = children[i].child_bounds;
 	}
+	layout.m_active_child_count = static_cast<uint32_t>(children.size());
 
 	// Reserve at least one all-1s sentinel pattern so `child_index` never collides with `kEmptySubShapeId`.
 	layout.m_child_id_bits = std::max(1u, static_cast<uint32_t>(std::bit_width(static_cast<uint32_t>(children.size()))));
 
-	const Result<void> bvh_res = layout.m_bvh.build(layout.m_child_bounds.span(), max_leaf_items);
+	Result<void> bvh_res;
+	if (children.size() >= kFastDynamicBuildThreshold) {
+		Bvh4BuildScratch scratch;
+		bvh_res = layout.m_bvh.build_fast_dynamic(layout.m_active_bounds.span(), scratch, max_leaf_items);
+	} else {
+		bvh_res = layout.m_bvh.build(layout.m_active_bounds.span(), max_leaf_items);
+	}
 	if (!bvh_res.ok()) {
 		return bvh_res.error();
 	}
+	layout.m_local_bounds = layout.m_bvh.root_bounds();
 	return layout;
 }
 
@@ -492,11 +641,58 @@ Result<void> CompoundLayout::update_child_transform(
 	c.scale = scale;
 	c.child_bounds = world_b;
 	m_child_bounds[index] = world_b;
+	if (is_child_enabled(index)) {
+		m_active_bounds[index] = world_b;
+	}
+	return Result<void>::success();
+}
+
+Result<void> CompoundLayout::set_child_enabled(uint32_t index, bool enabled) noexcept {
+	if (index >= static_cast<uint32_t>(m_children.size())) {
+		return ErrorCode::InvalidArgument;
+	}
+
+	const uint32_t word_idx = index >> 6u;
+	const uint64_t bit = 1ull << (index & 63u);
+	const bool was_enabled = (m_enabled_words[word_idx] & bit) != 0ull;
+	if (was_enabled == enabled) {
+		return Result<void>::success();
+	}
+
+	const LocalBounds prev_active = m_active_bounds[index];
+	if (enabled) {
+		m_enabled_words[word_idx] |= bit;
+		++m_active_child_count;
+		m_active_bounds[index] = m_child_bounds[index];
+	} else {
+		m_enabled_words[word_idx] &= ~bit;
+		--m_active_child_count;
+		m_active_bounds[index] = LocalBounds::empty();
+	}
+
+	const Result<void> idx_res = m_bvh.ensure_incremental_index();
+	if (!idx_res.ok() || !m_bvh.refit_item(index, m_active_bounds.span())) {
+		if (enabled) {
+			m_enabled_words[word_idx] &= ~bit;
+			--m_active_child_count;
+		} else {
+			m_enabled_words[word_idx] |= bit;
+			++m_active_child_count;
+		}
+		m_active_bounds[index] = prev_active;
+		return idx_res.ok() ? Result<void>(ErrorCode::InvalidState) : idx_res;
+	}
+
+	m_local_bounds = m_bvh.root_bounds();
 	return Result<void>::success();
 }
 
 Result<void> CompoundLayout::refit() noexcept {
-	return m_bvh.refit(m_child_bounds.span());
+	const Result<void> res = m_bvh.refit(m_active_bounds.span());
+	if (res.ok()) {
+		m_local_bounds = m_bvh.root_bounds();
+	}
+	return res;
 }
 
 SubShapeId CompoundLayout::encode_child_sub_shape(

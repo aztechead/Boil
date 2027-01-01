@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <tuple>
+#include <utility>
 
 namespace boil::matter {
 
@@ -55,6 +57,7 @@ struct BodyCreateDesc {
 	MaterialId material = kDefaultMaterialId;
 	CollisionLayer layer = kDefaultLayer;
 	CollisionMask mask = kAllLayersMask;
+	uint32_t collision_group = 0u; ///< 0 = normal layer/mask filtering; identical non-zero groups skip broadphase collision.
 	MotionType motion_type = MotionType::Dynamic;
 	MotionQuality quality = MotionQuality::Discrete;
 	uint8_t dof_mask = kDofAll;
@@ -64,12 +67,36 @@ struct BodyCreateDesc {
 	float angular_damping = 0.0f;
 	bool start_active = true;
 	uint64_t user_data = 0u;
+	uint8_t min_velocity_iters = 0u;
+	uint8_t min_position_iters = 0u;
+	uint8_t min_substeps = 0u;
+	math::SimdDVec3 internal_angular_momentum = math::SimdDVec3::zero();
+	float initial_surface_temp_k = 293.15f;
+	bool can_sleep = true;
+	bool is_sensor = false;
+	uint32_t collision_subgroup = 0u;
+	uint32_t solid_id = 0u;
+	uint32_t part_tag = 0u;
+	math::SimdQuat inertia_rot = math::SimdQuat::identity();
 };
 
 struct MassTransferResult {
 	double new_mass = 0.0;
 	math::SimdDVec3 delta_linear_velocity = math::SimdDVec3::zero();
 	math::SimdDVec3 delta_angular_velocity = math::SimdDVec3::zero();
+	double kinetic_energy_delta = 0.0;
+};
+
+struct SplitBodyResult {
+	BodyHandle body_a = BodyHandle::invalid();
+	BodyHandle body_b = BodyHandle::invalid();
+	double total_mass = 0.0;
+	double kinetic_energy_delta = 0.0;
+};
+
+struct WeldBodyResult {
+	BodyHandle welded = BodyHandle::invalid();
+	double total_mass = 0.0;
 	double kinetic_energy_delta = 0.0;
 };
 
@@ -87,6 +114,9 @@ struct MassTransferResult {
 class BodyStore {
 public:
 	BodyStore() noexcept = default;
+	BodyStore(BodyStore &&other) noexcept;
+	BodyStore &operator=(BodyStore &&other) noexcept;
+	~BodyStore() noexcept = default;
 
 	[[nodiscard]] ErrorCode reserve(std::size_t new_capacity) noexcept;
 
@@ -107,9 +137,14 @@ public:
 
 	bool activate(BodyHandle handle) noexcept;
 	bool deactivate(BodyHandle handle) noexcept;
+	/// Sleeps a dynamic body only if `m_can_sleep[slot] != 0u`. Returns false if blocked or invalid.
+	bool try_sleep(BodyHandle handle) noexcept;
+	[[nodiscard]] bool can_sleep(BodyHandle handle) const noexcept;
+	[[nodiscard]] bool can_slot_sleep(uint32_t slot) const noexcept;
 	[[nodiscard]] bool is_active(BodyHandle handle) const noexcept;
 	[[nodiscard]] std::span<const uint32_t> active_slots() const noexcept { return m_active_slots.span(); }
 	[[nodiscard]] std::size_t active_count() const noexcept { return m_active_slots.size(); }
+	[[nodiscard]] uint32_t nonstatic_count() const noexcept { return m_nonstatic_count; }
 
 	/// Accumulates world-space force (N) on a Dynamic body, respecting locked translation DOFs (DYN-16).
 	bool apply_force(BodyHandle handle, math::SimdDVec3 force, bool wake = true) noexcept;
@@ -142,6 +177,80 @@ public:
 		math::SimdDVec3 packet_velocity,
 		math::SimdDVec3 world_offset_from_com = math::SimdDVec3::zero()) noexcept;
 
+	/// Mutates mass, principal inertia, and optional body-local COM shift while conserving linear momentum
+	/// (or shifting COM velocity to v_old + omega x r_shift when com_shift_local is non-zero) and total angular
+	/// momentum L_world = R * (I * omega_local + L_int) with internal rotor L_int held invariant.
+	[[nodiscard]] Result<MassTransferResult> set_mass_properties_conserving_momentum(
+		BodyHandle h,
+		float new_mass,
+		math::SimdVec3 new_inertia_diag,
+		math::SimdDVec3 com_shift_local = math::SimdDVec3::zero()) noexcept;
+
+	/// Sets an arbitrary symmetric 3x3 local inertia tensor via FP64 cyclic Jacobi eigensolver,
+	/// storing exact principal moments and principal-axes rotation `m_inertia_rot`.
+	[[nodiscard]] Result<void> set_inertia_tensor_3x3(
+		BodyHandle h,
+		float ixx, float iyy, float izz,
+		float ixy, float ixz, float iyz) noexcept;
+
+	/// Changes motion type at runtime; validates and applies mass/inertia when transitioning to Dynamic.
+	[[nodiscard]] Result<void> set_motion_type(
+		BodyHandle h,
+		MotionType type,
+		float mass_if_dynamic = 1.0f,
+		math::SimdVec3 inertia_if_dynamic = math::SimdVec3(1.0f, 1.0f, 1.0f)) noexcept;
+
+	bool set_shape(BodyHandle h, ShapeHandle shape) noexcept;
+	bool set_can_sleep(BodyHandle h, bool can_sleep) noexcept;
+	bool set_is_sensor(BodyHandle h, bool is_sensor) noexcept;
+	bool set_dof_mask(BodyHandle h, uint8_t dof_mask) noexcept;
+	bool set_collision_group_subgroup(BodyHandle h, uint32_t group, uint32_t subgroup) noexcept;
+	bool set_thermal_ablation_params(
+		BodyHandle h,
+		bool enabled,
+		float nose_radius,
+		float area_m2,
+		float ablation_temp_k,
+		float heat_of_ablation,
+		float specific_heat,
+		float emissivity,
+		float min_dry_mass_kg) noexcept;
+	[[nodiscard]] math::SimdDVec3 get_internal_angular_momentum(BodyHandle h) const noexcept;
+
+	/// Splits `parent` into two dynamic bodies at COM offsets `local_offset_a` and `-(m_a/m_b)*local_offset_a`,
+	/// conserving exact total mass M, linear momentum P, angular momentum L_C, and Steiner 3x3 inertia.
+	/// Optional `separation_impulse_world` applies (+J, -J) at the split point (parent COM) so L_C stays exact.
+	[[nodiscard]] Result<SplitBodyResult> split_body_conserving_momentum(
+		BodyHandle parent,
+		double mass_fraction_a,
+		math::SimdDVec3 local_offset_a,
+		math::SimdDVec3 separation_impulse_world = math::SimdDVec3::zero(),
+		ShapeHandle shape_a = ShapeHandle::invalid(),
+		ShapeHandle shape_b = ShapeHandle::invalid()) noexcept;
+
+	/// Inelastically welds `body_a` and `body_b` into `body_a` (destroying `body_b`), conserving exact
+	/// total mass M, COM, linear momentum P, angular momentum L_C, and Steiner 3x3 inertia.
+	[[nodiscard]] Result<WeldBodyResult> weld_bodies_conserving_momentum(
+		BodyHandle body_a,
+		BodyHandle body_b,
+		ShapeHandle welded_shape = ShapeHandle::invalid()) noexcept;
+
+	/// Composes `q_eff = m_rot[slot] * DQuat::from_quat_f32(m_inertia_rot[slot])` (normalized).
+	[[nodiscard]] math::DQuat effective_inertia_rotation(uint32_t slot) const noexcept;
+	/// Returns world-space inverse inertia tensor `R_eff * diag(inv_I) * R_eff^T` (zero for non-Dynamic).
+	[[nodiscard]] math::SimdMat44 world_inv_inertia_tensor(uint32_t slot) const noexcept;
+
+	/// Packs per-body solver floor overrides: bits[0..7]=vel_iters, [8..15]=pos_iters, [16..23]=substeps; 0=world default.
+	[[nodiscard]] static constexpr uint32_t pack_solver_overrides(
+		uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps = 0u) noexcept {
+		return static_cast<uint32_t>(min_vel_iters) |
+		       (static_cast<uint32_t>(min_pos_iters) << 8u) |
+		       (static_cast<uint32_t>(min_substeps) << 16u);
+	}
+
+	/// Deterministic FNV-1a/SplitMix64 state hash over all live bodies sorted by (handle.index, handle.generation).
+	[[nodiscard]] uint64_t compute_deterministic_state_hash() const noexcept;
+
 	// Hot SoA columns (64-byte aligned)
 	[[nodiscard]] std::span<SpacePos> positions() noexcept { return m_pos.span(); }
 	[[nodiscard]] std::span<const SpacePos> positions() const noexcept { return m_pos.span(); }
@@ -161,6 +270,8 @@ public:
 	[[nodiscard]] std::span<const float> inv_masses() const noexcept { return m_inv_mass.span(); }
 	[[nodiscard]] std::span<math::SimdVec3> inv_inertia_diags() noexcept { return m_inv_inertia_diag.span(); }
 	[[nodiscard]] std::span<const math::SimdVec3> inv_inertia_diags() const noexcept { return m_inv_inertia_diag.span(); }
+	[[nodiscard]] std::span<math::SimdQuat> inertia_rots() noexcept { return m_inertia_rot.span(); }
+	[[nodiscard]] std::span<const math::SimdQuat> inertia_rots() const noexcept { return m_inertia_rot.span(); }
 	[[nodiscard]] std::span<float> linear_dampings() noexcept { return m_linear_damping.span(); }
 	[[nodiscard]] std::span<const float> linear_dampings() const noexcept { return m_linear_damping.span(); }
 	[[nodiscard]] std::span<float> angular_dampings() noexcept { return m_angular_damping.span(); }
@@ -186,6 +297,59 @@ public:
 	[[nodiscard]] std::span<const CollisionLayer> layers() const noexcept { return m_layer.span(); }
 	[[nodiscard]] std::span<CollisionMask> masks() noexcept { return m_mask.span(); }
 	[[nodiscard]] std::span<const CollisionMask> masks() const noexcept { return m_mask.span(); }
+	[[nodiscard]] std::span<const uint32_t> collision_groups() const noexcept { return m_collision_group.span(); }
+	[[nodiscard]] std::span<const uint32_t> collision_subgroups() const noexcept { return m_collision_subgroup.span(); }
+	bool set_collision_group(BodyHandle handle, uint32_t group) noexcept;
+
+	[[nodiscard]] std::span<uint8_t> can_sleep_flags() noexcept { return m_can_sleep.span(); }
+	[[nodiscard]] std::span<const uint8_t> can_sleep_flags() const noexcept { return m_can_sleep.span(); }
+	[[nodiscard]] std::span<uint8_t> is_sensor_flags() noexcept { return m_is_sensor.span(); }
+	[[nodiscard]] std::span<const uint8_t> is_sensor_flags() const noexcept { return m_is_sensor.span(); }
+	[[nodiscard]] std::span<uint32_t> solid_ids() noexcept { return m_solid_id.span(); }
+	[[nodiscard]] std::span<const uint32_t> solid_ids() const noexcept { return m_solid_id.span(); }
+	[[nodiscard]] std::span<uint32_t> part_tags() noexcept { return m_part_tag.span(); }
+	[[nodiscard]] std::span<const uint32_t> part_tags() const noexcept { return m_part_tag.span(); }
+
+	[[nodiscard]] std::span<math::SimdDVec3> internal_ang_moms() noexcept { return m_internal_ang_mom.span(); }
+	[[nodiscard]] std::span<const math::SimdDVec3> internal_ang_moms() const noexcept { return m_internal_ang_mom.span(); }
+	bool set_internal_angular_momentum(BodyHandle h, math::SimdDVec3 L_local) noexcept;
+
+	[[nodiscard]] std::span<double> proper_times() noexcept { return m_proper_time.span(); }
+	[[nodiscard]] std::span<const double> proper_times() const noexcept { return m_proper_time.span(); }
+
+	[[nodiscard]] std::span<float> surface_temps_k() noexcept { return m_surface_temp_k.span(); }
+	[[nodiscard]] std::span<const float> surface_temps_k() const noexcept { return m_surface_temp_k.span(); }
+	bool set_surface_temp_k(BodyHandle h, float temp_k) noexcept;
+
+	[[nodiscard]] std::span<float> dynamic_pressures_pa() noexcept { return m_dynamic_pressure_pa.span(); }
+	[[nodiscard]] std::span<const float> dynamic_pressures_pa() const noexcept { return m_dynamic_pressure_pa.span(); }
+	[[nodiscard]] std::span<float> heat_doses_j_m2() noexcept { return m_heat_dose_j_m2.span(); }
+	[[nodiscard]] std::span<const float> heat_doses_j_m2() const noexcept { return m_heat_dose_j_m2.span(); }
+	[[nodiscard]] std::span<uint8_t> thermal_enabled_flags() noexcept { return m_thermal_enabled.span(); }
+	[[nodiscard]] std::span<const uint8_t> thermal_enabled_flags() const noexcept { return m_thermal_enabled.span(); }
+	[[nodiscard]] std::span<float> nose_radii_m() noexcept { return m_nose_radius_m.span(); }
+	[[nodiscard]] std::span<const float> nose_radii_m() const noexcept { return m_nose_radius_m.span(); }
+	[[nodiscard]] std::span<float> ablation_temps_k() noexcept { return m_ablation_temp_k.span(); }
+	[[nodiscard]] std::span<const float> ablation_temps_k() const noexcept { return m_ablation_temp_k.span(); }
+	[[nodiscard]] std::span<float> heats_of_ablation() noexcept { return m_heat_of_ablation.span(); }
+	[[nodiscard]] std::span<const float> heats_of_ablation() const noexcept { return m_heat_of_ablation.span(); }
+	[[nodiscard]] std::span<float> thermal_areas_m2() noexcept { return m_thermal_area_m2.span(); }
+	[[nodiscard]] std::span<const float> thermal_areas_m2() const noexcept { return m_thermal_area_m2.span(); }
+	[[nodiscard]] std::span<float> specific_heats_j_kg_k() noexcept { return m_specific_heat_j_kg_k.span(); }
+	[[nodiscard]] std::span<const float> specific_heats_j_kg_k() const noexcept { return m_specific_heat_j_kg_k.span(); }
+	[[nodiscard]] std::span<float> emissivities() noexcept { return m_emissivity.span(); }
+	[[nodiscard]] std::span<const float> emissivities() const noexcept { return m_emissivity.span(); }
+	[[nodiscard]] std::span<float> min_dry_masses_kg() noexcept { return m_min_dry_mass_kg.span(); }
+	[[nodiscard]] std::span<const float> min_dry_masses_kg() const noexcept { return m_min_dry_mass_kg.span(); }
+	[[nodiscard]] std::span<float> total_ablated_kg() noexcept { return m_total_ablated_kg.span(); }
+	[[nodiscard]] std::span<const float> total_ablated_kg() const noexcept { return m_total_ablated_kg.span(); }
+
+	[[nodiscard]] std::span<const uint32_t> solver_overrides() const noexcept { return m_solver_overrides.span(); }
+	bool set_solver_overrides(
+		BodyHandle h,
+		uint8_t min_vel_iters,
+		uint8_t min_pos_iters,
+		uint8_t min_substeps = 0u) noexcept;
 
 	// Cold SoA columns (16-byte aligned)
 	[[nodiscard]] std::span<uint64_t> user_data() noexcept { return m_user_data.span(); }
@@ -206,33 +370,24 @@ private:
 		return (next == 0u) ? 1u : next;
 	}
 
+	auto dense_columns() noexcept {
+		return std::tie(
+			m_pos, m_rot, m_lin_vel, m_ang_vel, m_force, m_torque,
+			m_inv_mass, m_inv_inertia_diag, m_inertia_rot, m_linear_damping, m_angular_damping,
+			m_motion_type, m_motion_quality, m_dof_mask, m_active, m_can_sleep, m_is_sensor,
+			m_world_bounds, m_shape, m_frame, m_material, m_layer, m_mask,
+			m_collision_group, m_collision_subgroup, m_solid_id, m_part_tag,
+			m_internal_ang_mom, m_proper_time, m_surface_temp_k, m_dynamic_pressure_pa,
+			m_heat_dose_j_m2, m_thermal_enabled, m_nose_radius_m, m_ablation_temp_k,
+			m_heat_of_ablation, m_thermal_area_m2, m_specific_heat_j_kg_k, m_emissivity,
+			m_min_dry_mass_kg, m_total_ablated_kg, m_solver_overrides,
+			m_user_data, m_sleep_timer, m_island_id,
+			m_dense_to_sparse, m_active_index_in_list);
+	}
+
 	template <typename Fn>
 	void for_each_dense_column(Fn &&fn) noexcept {
-		fn(m_pos);
-		fn(m_rot);
-		fn(m_lin_vel);
-		fn(m_ang_vel);
-		fn(m_force);
-		fn(m_torque);
-		fn(m_inv_mass);
-		fn(m_inv_inertia_diag);
-		fn(m_linear_damping);
-		fn(m_angular_damping);
-		fn(m_motion_type);
-		fn(m_motion_quality);
-		fn(m_dof_mask);
-		fn(m_active);
-		fn(m_world_bounds);
-		fn(m_shape);
-		fn(m_frame);
-		fn(m_material);
-		fn(m_layer);
-		fn(m_mask);
-		fn(m_user_data);
-		fn(m_sleep_timer);
-		fn(m_island_id);
-		fn(m_dense_to_sparse);
-		fn(m_active_index_in_list);
+		std::apply([&](auto &...cols) noexcept { (fn(cols), ...); }, dense_columns());
 	}
 
 	[[nodiscard]] ErrorCode ensure_capacity(std::size_t needed) noexcept;
@@ -249,18 +404,40 @@ private:
 	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_torque;
 	core::AlignedBuffer<float, kBodyHotColumnAlign> m_inv_mass;
 	core::AlignedBuffer<math::SimdVec3, kBodyHotColumnAlign> m_inv_inertia_diag;
+	core::AlignedBuffer<math::SimdQuat, kBodyHotColumnAlign> m_inertia_rot;
 	core::AlignedBuffer<float, kBodyHotColumnAlign> m_linear_damping;
 	core::AlignedBuffer<float, kBodyHotColumnAlign> m_angular_damping;
 	core::AlignedBuffer<uint8_t, kBodyHotColumnAlign> m_motion_type;
 	core::AlignedBuffer<uint8_t, kBodyHotColumnAlign> m_motion_quality;
 	core::AlignedBuffer<uint8_t, kBodyHotColumnAlign> m_dof_mask;
 	core::AlignedBuffer<uint8_t, kBodyHotColumnAlign> m_active;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_can_sleep;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_is_sensor;
 	core::AlignedBuffer<AABB64, kBodyHotColumnAlign> m_world_bounds;
 	core::AlignedBuffer<ShapeHandle, kBodyHotColumnAlign> m_shape;
 	core::AlignedBuffer<FrameHandle, kBodyHotColumnAlign> m_frame;
 	core::AlignedBuffer<MaterialId, kBodyHotColumnAlign> m_material;
 	core::AlignedBuffer<CollisionLayer, kBodyHotColumnAlign> m_layer;
 	core::AlignedBuffer<CollisionMask, kBodyHotColumnAlign> m_mask;
+	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_collision_group;
+	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_collision_subgroup;
+	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> m_solid_id;
+	core::AlignedBuffer<uint32_t, BOIL_SIMD_ALIGN> m_part_tag;
+	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_internal_ang_mom;
+	core::AlignedBuffer<double, kBodyHotColumnAlign> m_proper_time;
+	core::AlignedBuffer<float, kBodyHotColumnAlign> m_surface_temp_k;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_dynamic_pressure_pa;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_heat_dose_j_m2;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_thermal_enabled;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_nose_radius_m;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_ablation_temp_k;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_heat_of_ablation;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_thermal_area_m2;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_specific_heat_j_kg_k;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_emissivity;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_min_dry_mass_kg;
+	core::AlignedBuffer<float, BOIL_SIMD_ALIGN> m_total_ablated_kg;
+	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_solver_overrides;
 
 	// Cold SoA columns
 	core::AlignedBuffer<uint64_t, BOIL_SIMD_ALIGN> m_user_data;
@@ -273,6 +450,7 @@ private:
 	core::AlignedBuffer<uint32_t, kBodyHotColumnAlign> m_active_slots;
 	core::AlignedBuffer<SparseSlot, BOIL_CACHE_LINE_SIZE> m_sparse_slots;
 	uint32_t m_free_head = kInvalidIndex;
+	uint32_t m_nonstatic_count = 0u;
 };
 
 } // namespace boil::matter

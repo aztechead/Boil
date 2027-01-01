@@ -63,6 +63,12 @@ public:
 	/// True if `p` lies inside (or within `convex_radius + tolerance` of) every outward face plane.
 	[[nodiscard]] bool contains_point(math::SimdVec3 p, float tolerance = 1.0e-5f) const noexcept;
 
+	/// Exact signed distance from `p` to the hull surface (negative inside), minus `convex_radius`.
+	[[nodiscard]] float signed_distance(math::SimdVec3 p) const noexcept;
+
+	/// Exact closest surface point, outward normal, and signed distance (accounting for `convex_radius`).
+	[[nodiscard]] ClosestPointResult closest_point(math::SimdVec3 p) const noexcept;
+
 	/// Exact signed-tetrahedron volume (m^3) of the closed polyhedron core.
 	[[nodiscard]] float volume() const noexcept { return m_volume; }
 

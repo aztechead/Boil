@@ -50,11 +50,12 @@ struct AdaptiveBudget {
 	uint32_t rigid_gpu_threshold = 10'000u;
 	uint32_t soft_gpu_threshold = 5'000u;
 	uint32_t fluid_grid_max_dim = 64u; ///< 0 selects 2.5D shallow-water fallback.
-	uint32_t velocity_solver_iters = 10u;
-	uint32_t position_solver_iters = 2u;
+	uint32_t velocity_solver_iters = 12u;
+	uint32_t position_solver_iters = 3u;
 	bool allow_gpu_offload = true;
 	bool allow_sme2 = true;
 	bool prefer_ecores_for_light_work = true;
+	bool allow_all_core_fanout = false;
 	ThermalLevel thermal_level = ThermalLevel::Nominal;
 	PowerMode power_mode = PowerMode::Balanced;
 	bool low_power_mode = false;
@@ -74,7 +75,8 @@ struct AdaptiveBudget {
 	ThermalLevel thermal,
 	bool low_power_mode,
 	PowerMode mode,
-	bool gpu_render_active = true) noexcept
+	bool gpu_render_active = true,
+	bool scale_solver_iters_thermally = false) noexcept
 {
 	AdaptiveBudget budget{};
 	budget.thermal_level = thermal;
@@ -93,19 +95,44 @@ struct AdaptiveBudget {
 		(thermal == ThermalLevel::Serious) ||
 		(thermal == ThermalLevel::Critical);
 
+	// Dual-pool fanout across Performance + Efficiency cores is allowed only in Performance mode
+	// when thermals are Nominal/Fair and Low Power Mode is disabled.
+	budget.allow_all_core_fanout =
+		(mode == PowerMode::Performance) &&
+		!low_power_mode &&
+		(thermal == ThermalLevel::Nominal || thermal == ThermalLevel::Fair);
+
 	// Velocity & position solver iteration budgets.
-	if (thermal == ThermalLevel::Critical) {
-		budget.velocity_solver_iters = 4u;
-		budget.position_solver_iters = 1u;
-	} else if (thermal == ThermalLevel::Serious || low_power_mode || mode == PowerMode::BatterySaver) {
-		budget.velocity_solver_iters = 6u;
-		budget.position_solver_iters = 1u;
-	} else if (thermal == ThermalLevel::Fair) {
-		budget.velocity_solver_iters = 8u;
-		budget.position_solver_iters = 2u;
+	// Keep rigid-body solver iterations deterministic across live thermal states in
+	// CpuOnly/Balanced/Performance unless thermal scaling is explicitly opted into.
+	if (scale_solver_iters_thermally) {
+		if (thermal == ThermalLevel::Critical) {
+			budget.velocity_solver_iters = 4u;
+			budget.position_solver_iters = 1u;
+		} else if (thermal == ThermalLevel::Serious || low_power_mode || mode == PowerMode::BatterySaver) {
+			budget.velocity_solver_iters = 6u;
+			budget.position_solver_iters = 1u;
+		} else if (thermal == ThermalLevel::Fair) {
+			budget.velocity_solver_iters = 8u;
+			budget.position_solver_iters = 2u;
+		} else {
+			budget.velocity_solver_iters = 12u;
+			budget.position_solver_iters = 3u;
+		}
+	} else if (mode == PowerMode::BatterySaver) {
+		if (thermal == ThermalLevel::Critical) {
+			budget.velocity_solver_iters = 6u;
+			budget.position_solver_iters = 1u;
+		} else if (thermal == ThermalLevel::Serious || thermal == ThermalLevel::Fair) {
+			budget.velocity_solver_iters = 8u;
+			budget.position_solver_iters = 2u;
+		} else {
+			budget.velocity_solver_iters = 10u;
+			budget.position_solver_iters = 2u;
+		}
 	} else {
-		budget.velocity_solver_iters = 10u;
-		budget.position_solver_iters = 2u;
+		budget.velocity_solver_iters = 12u;
+		budget.position_solver_iters = 3u;
 	}
 
 	// Fluid volumetric grid dimension cap (0 = 2.5D shallow-water fallback).
@@ -210,6 +237,9 @@ public:
 	void set_override_for_testing(ThermalLevel level, bool low_power_mode) noexcept;
 	void clear_override_for_testing() noexcept;
 	[[nodiscard]] bool has_override_for_testing() const noexcept;
+
+	/// Explicit opt-in to reduce rigid solver iterations under live thermal pressure.
+	bool scale_solver_iters_thermally = false;
 
 private:
 	// Packed: bit 0 = override active, bits 1..2 = ThermalLevel, bit 3 = low_power_mode.

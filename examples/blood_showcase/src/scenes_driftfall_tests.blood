@@ -1,0 +1,732 @@
+namespace blood_showcase
+
+fn make_zero_events(n: u64) -> Vec<BoilContactEvent> {
+    let v: Vec<BoilContactEvent> = Vec.new()
+    let i: u64 = 0u64
+    while i < n { v.push(BoilContactEvent {}); i = i + 1u64 }
+    v
+}
+
+fn export_world_bytes(w: World) -> Vec<u8> needs { BoilC } {
+    let probe_buf: Vec<u8> = Vec.new()
+    let probe_opt: Option<[u8]> = Option.Some(probe_buf.view_of_mut())
+    let (st0, sz) = w.export_checkpoint(mut probe_opt)
+    let buf: Vec<u8> = Vec.new()
+    if st0 != .Ok || sz == 0u32 { return buf }
+    let i: u32 = 0u32
+    while i < sz { buf.push(0u8); i = i + 1u32 }
+    let some_opt: Option<[u8]> = Option.Some(buf.view_of_mut())
+    let (st1, sz2) = w.export_checkpoint(mut some_opt)
+    if st1 != .Ok || sz2 != sz {
+        let empty: Vec<u8> = Vec.new()
+        return empty
+    }
+    buf
+}
+
+test "scene14_rocket_fracture_wake_and_ablation" {
+    provide { BoilC } {
+        let s = create_state(.RocketFracture)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.rkt_stage_main)
+        assert BoilHandle.is_valid(s.rkt_payload)
+        assert BoilHandle.is_valid(s.rkt_clamp_joint)
+        assert BoilHandle.is_valid(s.rkt_reentry_pod)
+        assert BoilHandle.is_valid(s.rkt_wake_exposed_probe)
+        assert s.rkt_phase == 0u32
+
+        let max_pitch = 0.0
+        let f: u64 = 0u64
+        while f < 220u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            if s.rkt_phase == 1u32 && BoilHandle.is_valid(s.rkt_stage_main) {
+                let ang = std.f32.abs(quat_z_angle(s.world.pose(s.rkt_stage_main).rotation)).to_f64()
+                if ang > max_pitch { max_pitch = ang }
+            }
+            f = f + 1u64
+        }
+
+        assert s.rkt_phase == 2u32
+        assert max_pitch > 0.14
+        assert s.rkt_clamp_reaction_n > 100.0
+        assert s.rkt_prop_burned_kg > 50.0
+        assert s.rkt_alt_m > 10.0
+        assert s.rkt_split_p_err < 1.0e-3
+        assert s.rkt_split_l_err < 1.0e-3
+        let xa = world_pos_x(s.world.pose(s.rkt_split_a).position)
+        let xb = world_pos_x(s.world.pose(s.rkt_split_b).position)
+        assert std.f64.abs(xb - xa) > 2.5
+        assert s.rkt_wake_occl < s.rkt_wake_exposed
+        assert s.rkt_wake_occl < 0.75
+        assert s.rkt_wake_exposed > 0.95
+        assert s.rkt_thermal.surface_temp_k > 1000.0
+        assert s.rkt_thermal.dynamic_pressure_pa > 1000.0
+        assert s.rkt_thermal.total_ablated_kg > 0.0
+        assert s.rkt_contact_count > 0u32
+        assert s.rkt_contact_energy_j > 0.0
+    }
+}
+
+test "scene15_rover_soil_plume_and_checkpoint_rewind" {
+    provide { BoilC } {
+        let s = create_state(.RoverSoilPlume)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.rvr_terrain)
+        assert BoilHandle.is_valid(s.rvr_water)
+        assert BoilHandle.is_valid(s.rvr_vehicle)
+        assert s.rvr_pad_cells > 0u32
+
+        let max_water_amp: f32 = 0.0
+        let f: u64 = 0u64
+        while f < 260u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            // Rover must never drive off the hardened pad cliff edge (x <= 24.0) or tip nose-down!
+            assert s.rvr_x < 24.0
+            assert std.f32.abs(s.rvr_angle) < 0.35
+            let wi: u64 = 0u64
+            while wi < s.rvr_water_surface.len() {
+                let ea = std.f32.abs(s.rvr_water_surface[wi])
+                assert std.f32.is_finite(ea) && ea < 2.0
+                if ea > max_water_amp { max_water_amp = ea }
+                wi = wi + 1u64
+            }
+            f = f + 1u64
+        }
+
+        assert s.rvr_x > -6.0
+        assert s.rvr_ackermann_diff > 0.002
+        assert s.rvr_rut_depth > 0.01
+        assert s.rvr_talus_cells > 0u32
+        assert s.rvr_plume_soil_vol > 0.0
+        assert s.rvr_plume_pad_vol == 0.0
+        assert s.rvr_plume_water_hit
+        assert s.rvr_plume_spray_flux > 0.0
+        // Prove real WaterSolver plume pressure-wave propagation (zero hardcoded fake sine!)
+        assert max_water_amp > 0.015
+        assert s.rvr_ckpt_bytes.len() > 32u64
+
+        // Atomic rewind via [Space] must restore exact world state_hash and cycle frame!
+        s.trigger_rover_soil_action()
+        assert s.rvr_rewind_count == 1u32
+        assert s.rvr_rewind_exact
+        assert s.world.state_hash() == s.rvr_ckpt_hash
+        assert s.frame == s.rvr_ckpt_frame
+        assert s.rvr_rut_profile.len() == RVR_PROFILE_LEN.to_u64()
+    }
+}
+
+test "scene16_orbital_rails_dock_cabin_eva_and_moon" {
+    provide { BoilC } {
+        let s = create_state(.OrbitalEvaDock)
+        defer s.destroy()
+        assert BoilHandle.is_valid(s.eva_station)
+        assert BoilHandle.is_valid(s.eva_dock_module)
+        assert BoilHandle.is_valid(s.eva_rail_ship)
+        assert BoilHandle.is_valid(s.eva_cabin_ch)
+        assert BoilHandle.is_valid(s.eva_astronaut)
+        assert BoilHandle.is_valid(s.eva_backpack_anchor)
+        assert BoilHandle.is_valid(s.eva_moon_terrain)
+
+        // Run 300 frames (past 90 deg station inversion at f=209) proving rotating cabin NEVER escapes walls!
+        let f: u64 = 0u64
+        while f < 300u64 {
+            s.step_frame()
+            assert s.stress_finite_ok
+            let st_p = s.world.pose(s.eva_station)
+            let cab_w = vec3d(
+                world_pos_x(s.eva_cabin_state.position) - world_pos_x(st_p.position),
+                world_pos_y(s.eva_cabin_state.position) - world_pos_y(st_p.position),
+                world_pos_z(s.eva_cabin_state.position) - world_pos_z(st_p.position),
+            )
+            let cab_loc = quat_inv_rotate_vec3d(st_p.rotation, cab_w.x, cab_w.y, cab_w.z)
+            assert std.f64.abs(cab_loc.x) < 2.35
+            assert cab_loc.y > -1.15 && cab_loc.y < 1.05
+            f = f + 1u64
+        }
+
+        assert s.eva_rail_warps >= 1u32
+        assert s.eva_rail_r_err < 0.05
+        assert s.eva_dock_locked
+        assert s.eva_dock_anchor_x <= 2.86
+        assert s.eva_crouch_ok
+        assert s.eva_headroom_blocked
+        assert s.eva_tether_max_dist > 1.0 && s.eva_tether_max_dist <= 4.80
+        // Verify real 1D XPBD umbilical cable endpoint tracks EVA astronaut!
+        let c_last = s.eva_cable_verts[(EVA_CABLE_VERTS - 1u32).to_u64()]
+        let adx = c_last.x.to_f64() - world_pos_x(s.eva_astro_state.position)
+        let ady = c_last.y.to_f64() - world_pos_y(s.eva_astro_state.position)
+        assert std.f64.sqrt(adx * adx + ady * ady) < 0.55
+        assert (s.eva_moon_alt_crater - s.eva_moon_alt0) > 0.5
+        assert s.eva_moon_jump_peak > 2.4 && s.eva_moon_jump_peak < 4.0
+        // Prove rigid sphere dropped at North Pole settles INSIDE the carved SphericalHeightField crater bowl!
+        assert BoilHandle.is_valid(s.eva_moon_probe)
+        assert s.eva_moon_probe_r < (EVA_MOON_R - 1.0) && s.eva_moon_probe_r > (EVA_MOON_R - 12.0)
+    }
+}
+
+test "driftfall_scenario_a_mass_park_and_sleep" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 512u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let sh = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(0.4, 0.4, 0.4), 0.02, mut sh) == .Ok
+
+        let parked: Vec<BoilHandle> = Vec.new()
+        let i: i64 = 0i64
+        while i < 120i64 {
+            let row = i / 12i64
+            let col = i % 12i64
+            let b = w.create_body_from_shape(
+                sh,
+                BoilWorldPos.local((col - 6i64).to_f64() * 1.6, 0.42, (row - 5i64).to_f64() * 1.6),
+                BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 10.0, .Dynamic, .Discrete, 0.08, 0.08, 0u32,
+            )
+            assert BoilHandle.is_valid(b)
+            parked.push(b)
+            i = i + 1i64
+        }
+
+        // Dedicated non-sleeping sentinel body (can_sleep = false) must remain awake while 120 parked bodies sleep!
+        let awake_sentinel = w.create_body_from_shape(
+            sh, BoilWorldPos.local(30.0, 0.42, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            10.0, .Dynamic, .Discrete, 0.08, 0.08, 0u32,
+        )
+        assert w.body_set_can_sleep(awake_sentinel, false) == .Ok
+
+        let f: u64 = 0u64
+        while f < 180u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; f = f + 1u64 }
+
+        let asleep_cnt: u32 = 0u32
+        let k: u64 = 0u64
+        while k < parked.len() {
+            if !w.body_is_active(parked[k]) { asleep_cnt = asleep_cnt + 1u32 }
+            let p = w.pose(parked[k])
+            assert is_finite_pose(p)
+            assert world_pos_y(p.position) >= 0.35 && world_pos_y(p.position) <= 0.50
+            k = k + 1u64
+        }
+        assert asleep_cnt == 120u32
+        assert w.body_is_active(awake_sentinel)
+    }
+}
+
+test "driftfall_scenario_b_crash_mass_and_momentum_conservation" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, 0.0, 0.0), false, 64u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let sh_p = BoilHandle.invalid()
+        let sh_a = BoilHandle.invalid()
+        let sh_b = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(1.2, 1.2, 1.2), 0.02, mut sh_p) == .Ok
+        assert BoilC.shape_create_box(w.handle, vec3f(0.6, 0.6, 0.6), 0.02, mut sh_a) == .Ok
+        assert BoilC.shape_create_box(w.handle, vec3f(0.6, 0.6, 0.6), 0.02, mut sh_b) == .Ok
+
+        // 1. Off-diagonal 3x3 inertia tensor torque-free rotation conserves world L vector and KE_rot!
+        let rot_body = w.create_body_from_shape(
+            sh_p, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0),
+            12.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32,
+        )
+        assert w.body_set_inertia_tensor_3x3(rot_body, 6.0, 8.0, 10.0, 1.5, -0.8, 1.1) == .Ok
+        let w0_r = vec3d(1.2, 0.9, -0.7)
+        assert w.set_velocity(rot_body, vec3d(0.0, 0.0, 0.0), w0_r) == .Ok
+        let l0_r = vec3d(
+            6.0 * w0_r.x + 1.5 * w0_r.y - 0.8 * w0_r.z,
+            1.5 * w0_r.x + 8.0 * w0_r.y + 1.1 * w0_r.z,
+            -0.8 * w0_r.x + 1.1 * w0_r.y + 10.0 * w0_r.z,
+        )
+        let l0_mag = std.f64.sqrt(l0_r.x * l0_r.x + l0_r.y * l0_r.y + l0_r.z * l0_r.z)
+        let ke0_r = 0.5 * (w0_r.x * l0_r.x + w0_r.y * l0_r.y + w0_r.z * l0_r.z)
+        let step_i: u64 = 0u64
+        while step_i < 120u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; step_i = step_i + 1u64 }
+        let q_end = w.pose(rot_body).rotation
+        let w_end = w.angular_velocity(rot_body)
+        let wl = quat_inv_rotate_vec3d(q_end, w_end.x, w_end.y, w_end.z)
+        let ll = vec3d(
+            6.0 * wl.x + 1.5 * wl.y - 0.8 * wl.z,
+            1.5 * wl.x + 8.0 * wl.y + 1.1 * wl.z,
+            -0.8 * wl.x + 1.1 * wl.y + 10.0 * wl.z,
+        )
+        let lw = quat_rotate_vec3d(q_end, ll.x, ll.y, ll.z)
+        let l_err = std.f64.sqrt((lw.x - l0_r.x) * (lw.x - l0_r.x) + (lw.y - l0_r.y) * (lw.y - l0_r.y) + (lw.z - l0_r.z) * (lw.z - l0_r.z))
+        let ke_end = 0.5 * (wl.x * ll.x + wl.y * ll.y + wl.z * ll.z)
+        assert l_err / l0_mag < 0.01
+        assert std.f64.abs(ke_end - ke0_r) / ke0_r < 0.01
+
+        // 2. Atomic split + weld momentum conservation ledger + propellant mass outflow!
+        let craft = w.create_body_from_shape(
+            sh_p, BoilWorldPos.local(20.0, 0.0, 0.0), BoilQuatd {}, vec3d(15.0, -4.0, 2.0),
+            100.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32,
+        )
+        // Eject 10 kg at exhaust velocity (-85, -4, 2) world => exhaust rel speed = -100 m/s along X => dv_x = +1000/90 = +11.111 m/s
+        assert w.body_eject_mass(craft, 10.0, vec3d(0.0, 0.0, 0.0), vec3d(-85.0, -4.0, 2.0)) == .Ok
+        let v_post_burn = w.velocity(craft)
+        assert std.f64.abs(v_post_burn.x - (15.0 + 1000.0 / 90.0)) < 1.0e-3
+
+        // Split 90 kg craft 60/40 with separation impulse; total linear momentum P must be preserved identically!
+        let p_before = vec3d(90.0 * v_post_burn.x, 90.0 * v_post_burn.y, 90.0 * v_post_burn.z)
+        let (st_sp, ca, cb) = w.body_split_conserving(
+            craft, 0.6, vec3d(-0.3, 0.0, 0.0), vec3d(0.0, 120.0, 0.0), sh_a, sh_b,
+        )
+        assert st_sp == .Ok && BoilHandle.is_valid(ca) && BoilHandle.is_valid(cb)
+        let va = w.velocity(ca)
+        let vb = w.velocity(cb)
+        let px_after = 54.0 * va.x + 36.0 * vb.x
+        let py_after = 54.0 * va.y + 36.0 * vb.y
+        let pz_after = 54.0 * va.z + 36.0 * vb.z
+        assert std.f64.abs(px_after - p_before.x) < 1.0e-3
+        assert std.f64.abs(py_after - p_before.y) < 1.0e-3
+        assert std.f64.abs(pz_after - p_before.z) < 1.0e-3
+
+        // Weld ca + cb back together conserving total linear momentum!
+        assert w.body_weld_conserving(ca, cb, sh_p) == .Ok
+        let vw = w.velocity(ca)
+        assert std.f64.abs(90.0 * vw.x - p_before.x) < 1.0e-3
+        assert std.f64.abs(90.0 * vw.y - p_before.y) < 1.0e-3
+    }
+}
+
+test "driftfall_scenario_c_resting_pile_zero_phantom_damage" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let mat_in = w.register_material(BoilMaterialDesc { friction_static: 0.7, friction_kinetic: 0.6, restitution: 0.0 })
+        let mat_el = w.register_material(BoilMaterialDesc { friction_static: 0.0, friction_kinetic: 0.0, restitution: 1.0 })
+
+        // Two separate pads so inelastic and elastic bounces never mix restitution via max()!
+        let _ = w.create_box_rot(vec3f(8.0, 0.5, 8.0), BoilWorldPos.local(0.0, -0.5, 0.0), BoilQuatd {}, 0.0, .Static, 0.0, 0.0, mat_in)
+        let _ = w.create_box_rot(vec3f(8.0, 0.5, 8.0), BoilWorldPos.local(24.0, -0.5, 0.0), BoilQuatd {}, 0.0, .Static, 0.0, 0.0, mat_el)
+
+        // Stack of 5 boxes on inelastic pad
+        let k: i64 = 0i64
+        while k < 5i64 {
+            let _ = w.create_box_rot(
+                vec3f(0.5, 0.5, 0.5), BoilWorldPos.local(0.0, 0.5 + k.to_f64() * 1.01, 0.0),
+                BoilQuatd {}, 10.0, .Dynamic, 0.08, 0.08, mat_in,
+            )
+            k = k + 1i64
+        }
+
+        // Let stack settle for 90 frames, then monitor 60 frames for zero phantom impact energy!
+        let ev = make_zero_events(64u64)
+        let f: u64 = 0u64
+        while f < 90u64 {
+            assert w.step(1.0 / 60.0, 2u32) == .Ok
+            let _ = w.drain_contacts(mut ev.view_of_mut())
+            f = f + 1u64
+        }
+        let max_phantom_e: f32 = 0.0
+        f = 0u64
+        while f < 60u64 {
+            assert w.step(1.0 / 60.0, 2u32) == .Ok
+            let n = w.drain_contacts(mut ev.view_of_mut())
+            let ei: u32 = 0u32
+            while ei < n {
+                if ev[ei.to_u64()].dissipated_energy_j > max_phantom_e {
+                    max_phantom_e = ev[ei.to_u64()].dissipated_energy_j
+                }
+                ei = ei + 1u32
+            }
+            f = f + 1u64
+        }
+        assert max_phantom_e < 1.0
+
+        // Drop an inelastic impactor vs an elastic impactor and verify exact energy dissipation separation!
+        let sh_s = BoilHandle.invalid()
+        assert BoilC.shape_create_sphere(w.handle, 0.5, mut sh_s) == .Ok
+        let b_in = w.create_body_from_shape(sh_s, BoilWorldPos.local(4.0, 0.55, 0.0), BoilQuatd {}, vec3d(0.0, -10.0, 0.0), 10.0, .Dynamic, .Discrete, 0.0, 0.0, mat_in)
+        let b_el = w.create_body_from_shape(sh_s, BoilWorldPos.local(24.0, 0.55, 0.0), BoilQuatd {}, vec3d(0.0, -10.0, 0.0), 10.0, .Dynamic, .Discrete, 0.0, 0.0, mat_el)
+
+        let e_in: f32 = 0.0
+        let e_el: f32 = 0.0
+        f = 0u64
+        while f < 8u64 {
+            assert w.step(1.0 / 60.0, 1u32) == .Ok
+            let n = w.drain_contacts(mut ev.view_of_mut())
+            let ei: u32 = 0u32
+            while ei < n {
+                let c = ev[ei.to_u64()]
+                if c.body_a == b_in || c.body_b == b_in { e_in = e_in + c.dissipated_energy_j }
+                if c.body_a == b_el || c.body_b == b_el { e_el = e_el + c.dissipated_energy_j }
+                ei = ei + 1u32
+            }
+            f = f + 1u64
+        }
+        assert e_in > 300.0
+        assert e_el < 25.0
+    }
+}
+
+test "driftfall_scenario_d_selective_wake_and_motion_type" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let sh = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(0.5, 0.5, 0.5), 0.02, mut sh) == .Ok
+
+        let c1: Vec<BoilHandle> = Vec.new()
+        let c2: Vec<BoilHandle> = Vec.new()
+        let i: i64 = 0i64
+        while i < 10i64 {
+            c1.push(w.create_body_from_shape(sh, BoilWorldPos.local(i.to_f64() * 1.4, 0.52, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 5.0, .Dynamic, .Discrete, 0.1, 0.1, 0u32))
+            c2.push(w.create_body_from_shape(sh, BoilWorldPos.local(120.0 + i.to_f64() * 1.4, 0.52, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 5.0, .Dynamic, .Discrete, 0.1, 0.1, 0u32))
+            i = i + 1i64
+        }
+        // Deep-space origin-shifted body at 10^15 m
+        let far_body = w.create_body_from_shape(sh, BoilWorldPos { cell_x: CELL_1E15, local_y: 0.52 }, BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 5.0, .Dynamic, .Discrete, 0.1, 0.1, 0u32)
+
+        // Let all bodies fall asleep
+        let f: u64 = 0u64
+        while f < 180u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; f = f + 1u64 }
+        assert !w.body_is_active(c1[0u64])
+        assert !w.body_is_active(c2[0u64])
+        assert !w.body_is_active(far_body)
+
+        // Disturb ONLY cluster 1; cluster 2 and deep-space far_body must remain asleep!
+        assert w.apply_impulse(c1[0u64], vec3d(0.0, 40.0, 0.0)) == .Ok
+        f = 0u64
+        while f < 10u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; f = f + 1u64 }
+        assert w.body_is_active(c1[0u64])
+        let k: u64 = 0u64
+        while k < c2.len() {
+            assert !w.body_is_active(c2[k])
+            k = k + 1u64
+        }
+        assert !w.body_is_active(far_body)
+
+        // Runtime motion-type mutation: Dynamic -> Static -> Dynamic cleanly!
+        let mut_b = c1[0u64]
+        assert w.body_set_motion_type(mut_b, .Static, 0.0, vec3f(0.0, 0.0, 0.0)) == .Ok
+        let y_stat = world_pos_y(w.pose(mut_b).position)
+        f = 0u64
+        while f < 20u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; f = f + 1u64 }
+        assert std.f64.abs(world_pos_y(w.pose(mut_b).position) - y_stat) < 1.0e-6
+        assert w.body_set_motion_type(mut_b, .Dynamic, 5.0, vec3f(0.8, 0.8, 0.8)) == .Ok
+        assert w.body_set_active(mut_b, true) == .Ok
+        assert w.body_is_active(mut_b)
+    }
+}
+
+test "driftfall_scenario_e_high_speed_arrival_into_parked_fleet" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 128u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let sh = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(0.8, 0.8, 0.8), 0.02, mut sh) == .Ok
+
+        let fleet: Vec<BoilHandle> = Vec.new()
+        let i: i64 = 0i64
+        while i < 16i64 {
+            let r = i / 4i64
+            let c = i % 4i64
+            fleet.push(w.create_body_from_shape(
+                sh, BoilWorldPos.local(c.to_f64() * 2.2, 0.82, (r - 1i64).to_f64() * 2.2),
+                BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 25.0, .Dynamic, .Discrete, 0.06, 0.06, 0u32,
+            ))
+            i = i + 1i64
+        }
+
+        // Park fleet to sleep
+        let f: u64 = 0u64
+        while f < 160u64 { assert w.step(1.0 / 60.0, 1u32) == .Ok; f = f + 1u64 }
+        assert w.active_body_count() == 0u32
+
+        // Launch 120 m/s LinearCast arrival ship straight into the parked fleet!
+        let arrival = w.create_sphere(0.65, BoilWorldPos.local(-18.0, 0.85, 0.0), vec3d(120.0, 0.0, 0.0), 40.0, .Dynamic, .LinearCast)
+        let ev = make_zero_events(64u64)
+        let hit_imp: f32 = 0.0
+        let hit_energy: f32 = 0.0
+        f = 0u64
+        while f < 40u64 {
+            assert w.step(1.0 / 60.0, 2u32) == .Ok
+            let n = w.drain_contacts(mut ev.view_of_mut())
+            let ei: u32 = 0u32
+            while ei < n {
+                hit_imp = hit_imp + ev[ei.to_u64()].normal_impulse
+                hit_energy = hit_energy + ev[ei.to_u64()].dissipated_energy_j
+                ei = ei + 1u32
+            }
+            f = f + 1u64
+        }
+
+        let woken: u32 = 0u32
+        let k: u64 = 0u64
+        while k < fleet.len() {
+            if w.body_is_active(fleet[k]) { woken = woken + 1u32 }
+            k = k + 1u64
+        }
+        assert woken >= 2u32
+        assert hit_imp > 500.0
+        assert hit_energy > 1000.0
+        assert w.velocity(arrival).x < 110.0
+    }
+}
+
+test "driftfall_staged_parachute_reefing_and_touchdown_cut" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 64u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let _ = w.set_atmosphere_ex(BoilAtmosphereDesc {
+            spherical: false, sea_level_y: 0.0, sea_level_density: 1.225,
+            scale_height: 8500.0, vacuum_cutoff_altitude: 120000.0, ambient_wind: vec3f(1.5, 0.0, 0.0),
+        })
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+
+        let capsule = w.create_box(vec3f(0.8, 0.8, 0.8), BoilWorldPos.local(0.0, 26.0, 0.0), 400.0, .Dynamic, 0.02, 0.08)
+        let canopy = w.create_cloth(BoilWorldPos.local(-3.0, 34.0, -3.0), 7u32, 7u32, 1.0, 12.0, false, true)
+        assert BoilHandle.is_valid(canopy)
+        assert w.soft_set_floor(canopy, true, -34.0) == .Ok
+        assert w.soft_set_params(canopy, 0.25, 0.002, 2.2, 0.05, 4u32, 8u32) == .Ok
+
+        let corners = [0u32, 6u32, 42u32, 48u32]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            assert w.soft_tether_vertex(canopy, corners[ci], capsule, vec3f(0.0, 0.8, 0.0), 8.6, 1.0e-5, true) == .Ok
+            ci = ci + 1u64
+        }
+
+        // Phase 1: Drogue descent (45 frames)
+        let f: u64 = 0u64
+        while f < 45u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+
+        // Phase 2: Disreefing / main deployment via runtime tether rest-length extension (8.6 -> 11.5 m)
+        ci = 0u64
+        while ci < 4u64 {
+            assert w.soft_set_tether_length(canopy, ci.to_u32(), 11.5) == .Ok
+            ci = ci + 1u64
+        }
+        f = 0u64
+        while f < 75u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+        assert w.velocity(capsule).y > -18.0
+
+        // Phase 3: Touchdown riser cut via soft_detach_pins -> detached canopy collapses onto floor!
+        let removed = w.soft_detach_pins(canopy, capsule)
+        assert removed == 4u32
+        f = 0u64
+        while f < 240u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+
+        let verts: Vec<BoilVec3f> = Vec.new()
+        let vi: u32 = 0u32
+        while vi < 49u32 { verts.push(BoilVec3f {}); vi = vi + 1u32 }
+        let nv = w.soft_get_vertices(canopy, mut verts.view_of_mut())
+        assert nv == 49u32
+        let orig = match w.soft_get_origin(canopy) { .Some(o) => o, .None => BoilWorldPos {} }
+        let min_y = 999.0
+        let max_y = -999.0
+        vi = 0u32
+        while vi < 49u32 {
+            let wy = world_pos_y(orig) + verts[vi.to_u64()].y.to_f64()
+            assert std.f64.is_finite(wy)
+            if wy < min_y { min_y = wy }
+            if wy > max_y { max_y = wy }
+            vi = vi + 1u32
+        }
+        assert min_y >= -0.02
+        assert max_y < 14.0
+    }
+}
+
+test "driftfall_checkpoint_corruption_and_bit_identical_replay" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, -9.80665, 0.0), false, 64u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let _ = w.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+        let b1 = w.create_box(vec3f(0.5, 0.5, 0.5), BoilWorldPos.local(-1.2, 4.0, 0.0), 5.0, .Dynamic, 0.02, 0.02)
+        let b2 = w.create_sphere(0.45, BoilWorldPos.local(1.2, 5.5, 0.0), vec3d(-3.0, 0.0, 0.0), 3.0, .Dynamic, .Discrete)
+        assert BoilHandle.is_valid(b1) && BoilHandle.is_valid(b2)
+
+        let f: u64 = 0u64
+        while f < 20u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+        let hash_20 = w.state_hash()
+        let ckpt = export_world_bytes(w)
+        assert ckpt.len() > 64u64
+
+        // Advance 40 steps and record target deterministic hash
+        f = 0u64
+        while f < 40u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+        let hash_60_a = w.state_hash()
+        assert hash_60_a != hash_20
+
+        // Corrupt a payload byte and verify atomic rejection without corrupting live world!
+        let bad: Vec<u8> = Vec.new()
+        let bi: u64 = 0u64
+        while bi < ckpt.len() { bad.push(ckpt[bi]); bi = bi + 1u64 }
+        let flip_idx = ckpt.len() / 2u64
+        bad[flip_idx] = bad[flip_idx] ^ 255u8
+        assert w.import_checkpoint(bad.view_of()) != .Ok
+        assert w.state_hash() == hash_60_a
+
+        // Import clean checkpoint -> bit-identical hash at tick 20 AND after replaying 40 steps!
+        assert w.import_checkpoint(ckpt.view_of()) == .Ok
+        assert w.state_hash() == hash_20
+        f = 0u64
+        while f < 40u64 { assert w.step(1.0 / 60.0, 2u32) == .Ok; f = f + 1u64 }
+        assert w.state_hash() == hash_60_a
+    }
+}
+
+test "driftfall_disabled_small_compound_and_rich_queries" {
+    provide { BoilC } {
+        let w_opt = World.create_ex(.Balanced, vec3d(0.0, 0.0, 0.0), false, 64u32)
+        assert w_opt.is_some()
+        let w = match w_opt { .Some(world) => world, .None => World.empty() }
+        defer w.destroy()
+
+        let sh_box = BoilHandle.invalid()
+        assert BoilC.shape_create_box(w.handle, vec3f(0.5, 0.5, 0.5), 0.02, mut sh_box) == .Ok
+        let children: Vec<BoilCompoundChildDesc> = Vec.new()
+        children.push(BoilCompoundChildDesc { shape: sh_box, local_pos: vec3f(-2.0, 0.0, 0.0) })
+        children.push(BoilCompoundChildDesc { shape: sh_box, local_pos: vec3f(2.0, 0.0, 0.0) })
+        children.push(BoilCompoundChildDesc { shape: sh_box, local_pos: vec3f(0.0, 3.0, 0.0) })
+        children.push(BoilCompoundChildDesc { shape: sh_box, local_pos: vec3f(0.0, -3.0, 0.0) })
+        let comp = w.shape_create_compound(children.view_of())
+        assert BoilHandle.is_valid(comp)
+
+        let body = w.create_body_from_shape(comp, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 0.0, .Static, .Discrete, 0.0, 0.0, 0u32)
+        assert BoilHandle.is_valid(body)
+        w.optimize_broadphase()
+
+        // Before disabling child 0 (-2,0,0): capsule sweep & closest point hit child 0!
+        let cap0 = w.query_shape_cast_capsule(BoilWorldPos.local(-5.0, 0.0, 0.0), BoilQuatd {}, 0.3, 0.25, vec3d(10.0, 0.0, 0.0), BoilHandle.invalid())
+        assert cap0.hit && world_pos_x(cap0.point) < -1.0
+        let (cp0, found0) = w.query_closest_point(BoilWorldPos.local(-3.0, 0.0, 0.0), 3.0, BoilHandle.invalid())
+        assert found0 && cp0.body == body && world_pos_x(cp0.point) < -1.0
+
+        // Disable child 0 on a 4-child (<=8) compound: ray & capsule sweep MUST pass straight through to child 1 (+2,0,0)!
+        assert w.shape_set_compound_child_enabled(comp, 0u32, false) == .Ok
+        let r1 = w.ray_cast(BoilWorldPos.local(-5.0, 0.0, 0.0), vec3d(1.0, 0.0, 0.0), 12.0)
+        assert r1.hit && world_pos_x(r1.point) > 1.0
+        let cap1 = w.query_shape_cast_capsule(BoilWorldPos.local(-5.0, 0.0, 0.0), BoilQuatd {}, 0.3, 0.25, vec3d(10.0, 0.0, 0.0), BoilHandle.invalid())
+        assert cap1.hit && world_pos_x(cap1.point) > 1.0
+
+        // Motorized hinge joint reaction_ex positive motor work + runtime limits & mutators!
+        let arm = w.create_box(vec3f(1.0, 0.2, 0.2), BoilWorldPos.local(0.0, 8.0, 0.0), 4.0, .Dynamic, 0.02, 0.02)
+        let jd = BoilC.joint_desc_default()
+        jd.kind = JOINT_HINGE
+        jd.body_a = BoilHandle.invalid()
+        jd.body_b = arm
+        jd.world_anchor = BoilWorldPos.local(0.0, 8.0, 0.0)
+        jd.has_world_anchor = true
+        jd.local_axis_a = vec3f(0.0, 0.0, 1.0)
+        jd.local_axis_b = vec3f(0.0, 0.0, 1.0)
+        let jh = w.create_joint(jd)
+        assert BoilHandle.is_valid(jh)
+        assert w.joint_set_motor(jh, 1u8, 4.0, 50.0) == .Ok
+        assert w.joint_set_limits(jh, true, -2.0, 2.0) == .Ok
+        assert w.joint_is_enabled(jh)
+
+        let pos_work_sum: f32 = 0.0
+        let f: u64 = 0u64
+        while f < 20u64 {
+            assert w.step(1.0 / 60.0, 2u32) == .Ok
+            let rx = w.joint_get_reaction_ex(jh)
+            if rx.solved { pos_work_sum = pos_work_sum + rx.positive_motor_work_joules }
+            f = f + 1u64
+        }
+        assert pos_work_sum > 0.5
+        assert w.joint_set_enabled(jh, false) == .Ok
+        assert !w.joint_is_enabled(jh)
+    }
+}
+
+test "regression_soft_hair_payload_calm" {
+    provide { BoilC } {
+        // Scene 9 (SoftHair): middle hanging cube must stay calmly beneath the canopy at wind=0 and wind=28!
+        let s = create_state(.SoftHair)
+        defer s.destroy()
+        s.wind_speed = 0.0
+        s.load_scene(.SoftHair)
+        let max_omega_0 = 0.0
+        let max_above_0 = -999.0
+        let f: u64 = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let pp = s.world.pose(s.cloth_payload)
+            let wv = s.world.angular_velocity(s.cloth_payload)
+            let om = std.f64.sqrt(wv.x * wv.x + wv.y * wv.y + wv.z * wv.z)
+            if om > max_omega_0 { max_omega_0 = om }
+            let cv_y = 3.8 + s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()].y.to_f64()
+            let above = world_pos_y(pp.position) - cv_y
+            if above > max_above_0 { max_above_0 = above }
+            f = f + 1u64
+        }
+        assert max_omega_0 < 1.5
+        assert max_above_0 < -0.10
+
+        s.wind_speed = 28.0
+        s.load_scene(.SoftHair)
+        let max_omega_28 = 0.0
+        let settled_omega_28 = 0.0
+        let max_above_28 = -999.0
+        f = 0u64
+        while f < 180u64 {
+            s.step_frame()
+            let pp = s.world.pose(s.cloth_payload)
+            let wv = s.world.angular_velocity(s.cloth_payload)
+            let om = std.f64.sqrt(wv.x * wv.x + wv.y * wv.y + wv.z * wv.z)
+            if om > max_omega_28 { max_omega_28 = om }
+            if f >= 90u64 && om > settled_omega_28 { settled_omega_28 = om }
+            let cv_y = 3.8 + s.cloth_h_verts[(3u32 * s.cloth_nx + 3u32).to_u64()].y.to_f64()
+            let above = world_pos_y(pp.position) - cv_y
+            if above > max_above_28 { max_above_28 = above }
+            f = f + 1u64
+        }
+        assert max_above_28 < -0.05
+        assert max_omega_28 < 9.0
+        assert settled_omega_28 < 2.5
+    }
+}
+
+test "regression_divers_zero_underground_debris" {
+    provide { BoilC } {
+        // Scene 12 (DiversStress): ZERO debris shards may fall underneath the headland terrain surface over 1,200 ticks!
+        let s = create_state(.DiversStress)
+        defer s.destroy()
+        let t: u64 = 0u64
+        while t < 1200u64 {
+            s.step_divers_tick()
+            t = t + 1u64
+        }
+        let below_cnt: u32 = 0u32
+        let bi: u64 = 0u64
+        while bi < s.bodies.len() {
+            let p = s.world.pose(s.bodies[bi].handle)
+            let bx = world_pos_x(p.position)
+            let by = world_pos_y(p.position)
+            let bz = world_pos_z(p.position)
+            if bx >= -140.0 && bx <= 144.0 && bz >= -31.0 && bz <= 31.0 {
+                let gh = s.world.terrain_sample_height(s.terrain, BoilWorldPos.local(bx, 0.0, bz))
+                if by < gh - 0.50 {
+                    below_cnt = below_cnt + 1u32
+                }
+            }
+            bi = bi + 1u64
+        }
+        assert below_cnt == 0u32
+    }
+}

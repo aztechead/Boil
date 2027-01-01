@@ -15,6 +15,7 @@
 #include "L3_matter/exchange_buffers.hpp"
 #include "L3_matter/material_table.hpp"
 #include "L3_matter/space_coord.hpp"
+#include "L5_domains/terrain/terrain_ablation.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -92,6 +93,10 @@ public:
 	void set_params(const CraterParams &params) noexcept { m_params = params; }
 	void set_terrain_origin(matter::SpacePos origin) noexcept { m_terrain_origin = origin; }
 	void set_telemetry(core::StepTelemetryRecorder *telemetry) noexcept { m_telemetry = telemetry; }
+	void set_auto_ablation(bool enabled, const AblationConfig &cfg = AblationConfig{}) noexcept {
+		m_auto_ablation = enabled;
+		m_ablation_cfg = cfg;
+	}
 
 	/// Applies a single impact event to the bound heightfield. Sub-threshold impacts leave
 	/// terrain untouched (`deformed == false`, 0 dirty tiles, revision unchanged).
@@ -105,6 +110,18 @@ public:
 		std::span<const matter::ImpactEvent> events,
 		core::AlignedBuffer<matter::DirtyTerrainRegion> *out_dirty_regions = nullptr,
 		core::AlignedBuffer<CraterResult> *out_results = nullptr) noexcept;
+
+	/// Evaluates opt-in kinetic impact ablation and crust peel-off ejecta.
+	/// Returns an empty `AblationResult{}` immediately when auto-ablation is disabled.
+	[[nodiscard]] AblationResult evaluate_impact_ablation(
+		const matter::SpacePos &world_pos,
+		const math::SimdDVec3 &surface_normal,
+		const math::SimdDVec3 &impactor_vel,
+		double impactor_mass_kg,
+		double impactor_radius_m,
+		MaterialId mat_id,
+		uint64_t seed,
+		std::span<matter::EjectaSpawn> out_ejecta) const noexcept;
 
 	/// Performs volume-conserving 8-neighbor angle-of-repose talus relaxation on the inclusive
 	/// sample patch `[gx_min, gx_max] x [gy_min, gy_max]` and commits dirty tiles atomically.
@@ -144,6 +161,8 @@ public:
 
 	[[nodiscard]] bool is_bound() const noexcept { return m_heightfield != nullptr && m_materials != nullptr; }
 	[[nodiscard]] const CraterParams &params() const noexcept { return m_params; }
+	[[nodiscard]] bool auto_ablation_enabled() const noexcept { return m_auto_ablation; }
+	[[nodiscard]] const AblationConfig &ablation_config() const noexcept { return m_ablation_cfg; }
 	[[nodiscard]] matter::SpacePos terrain_origin() const noexcept { return m_terrain_origin; }
 	[[nodiscard]] TerrainHandle terrain_handle() const noexcept { return m_terrain_handle; }
 	[[nodiscard]] ShapeHandle shape_handle() const noexcept { return m_shape_handle; }
@@ -186,6 +205,8 @@ private:
 	TerrainHandle m_terrain_handle = TerrainHandle::invalid();
 	ShapeHandle m_shape_handle = ShapeHandle::invalid();
 	core::StepTelemetryRecorder *m_telemetry = nullptr;
+	bool m_auto_ablation = false;
+	AblationConfig m_ablation_cfg{};
 
 	// Reusable per-instance scratch buffers (zero steady-state heap allocations).
 	core::AlignedBuffer<double> m_patch_heights;

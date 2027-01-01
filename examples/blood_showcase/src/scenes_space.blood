@@ -1,0 +1,337 @@
+namespace blood_showcase
+
+pub fn ShowcaseState.setup_space_orbit(mut s: ShowcaseState) needs { BoilC } {
+    // Enable true Special Relativity (c = 299,792,458 m/s) for proper-momentum & time-dilation integration!
+    let _ = s.world.set_relativity(true, 299792458.0)
+
+    // Primary world: Earth spherical atmosphere + 10^15 m relativistic 2-body constrained ship + laser raycast!
+    let atmo = BoilAtmosphereDesc {
+        spherical: true,
+        planet_center: BoilWorldPos.local(0.0, -EARTH_RADIUS_M, 0.0),
+        planet_radius: EARTH_RADIUS_M,
+        sea_level_y: 0.0,
+        sea_level_density: 1.225,
+        scale_height: 8500.0,
+        vacuum_cutoff_altitude: 120000.0,
+        ambient_wind: vec3f(0.0, 0.0, 0.0),
+        enable_3d_wake_grid: false,
+        wake_origin: BoilWorldPos.local(0.0, 0.0, 0.0),
+        wake_cell_size: 2.0,
+        wake_dim: 32u32,
+    }
+    let _ = s.world.set_atmosphere_ex(atmo)
+
+    s.air_sea = s.world.sample_air(BoilWorldPos.local(0.0, 0.0, 0.0))
+    s.air_scale_h = s.world.sample_air(BoilWorldPos.local(0.0, 8500.0, 0.0))
+    s.air_orbit = s.world.sample_air(BoilWorldPos.local(0.0, 200000.0, 0.0))
+    s.air_curve.clear()
+    let ai: i64 = 0i64
+    while ai <= 28i64 {
+        let alt = (ai.to_f64() / 28.0) * 140000.0
+        s.air_curve.push(s.world.sample_air(BoilWorldPos.local(0.0, alt, 0.0)).density)
+        ai = ai + 1i64
+    }
+    s.probe_alt_m = 200000.0
+    s.air_probe = s.world.sample_air(BoilWorldPos.local(0.0, s.probe_alt_m, 0.0))
+
+    // Exercise tapered shapes & convex hull at 10^15 m (CELL_1E15)!
+    let pod_sh_a = BoilHandle.invalid()
+    let pod_sh_b = BoilHandle.invalid()
+    let _ = BoilC.shape_create_tapered_capsule(s.world.handle, 2.2, 2.0, 3.2, mut pod_sh_a)
+    let hull_pts = [
+        vec3f(-2.5, -1.8, -1.8), vec3f(2.5, -1.8, -1.8), vec3f(-2.5, 1.8, -1.8), vec3f(2.5, 1.8, -1.8),
+        vec3f(-2.5, -1.8, 1.8), vec3f(2.5, -1.8, 1.8), vec3f(-2.5, 1.8, 1.8), vec3f(2.5, 1.8, 1.8),
+    ]
+    let _ = BoilC.shape_create_convex_hull(s.world.handle, hull_pts, std.ffi.CSize.from_u64(8u64), 0.05, mut pod_sh_b)
+
+    let pos_a = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, 0.0, 0.0)
+    let pos_b = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 8.0, 0.0, 0.0)
+    s.ship_pod_a = s.world.create_body_from_shape(pod_sh_a, pos_a, BoilQuatd {}, vec3d(30000.0, 0.0, 0.0), 5000.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32)
+    s.ship_pod_b = s.world.create_body_from_shape(pod_sh_b, pos_b, BoilQuatd {}, vec3d(30000.0, 0.0, 0.0), 4000.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32)
+    let sj = BoilC.joint_desc_default()
+    sj.kind = JOINT_FIXED
+    sj.body_a = s.ship_pod_a
+    sj.body_b = s.ship_pod_b
+    sj.local_pos_a = vec3f(4.0, 0.0, 0.0)
+    sj.local_pos_b = vec3f(-4.0, 0.0, 0.0)
+    let _ = s.world.create_joint(sj)
+
+    s.bodies.push(SceneBody { handle: s.ship_pod_a, kind: .ShipPod, half_w: 3.2, half_h: 2.2, x: 1.0e15, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15, init_y: 0.0 })
+    s.bodies.push(SceneBody { handle: s.ship_pod_b, kind: .ShipPod, half_w: 2.5, half_h: 1.8, x: 1.0e15 + 8.0, y: 0.0, z: 0.0, angle_z: 0.0, init_x: 1.0e15 + 8.0, init_y: 0.0 })
+    s.ship_cell_x = CELL_1E15
+
+    // High-beta relativistic cruiser at 0.8660254c (Lorentz gamma = 2.000 -> exact proper time dtau/dt = 0.500!).
+    let rel_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 1.5, mut rel_sh)
+    let rdesc = BoilC.body_desc_default()
+    rdesc.shape = rel_sh
+    rdesc.position = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, -30.0, 0.0)
+    rdesc.linear_velocity = vec3d(259627884.4926516, 0.0, 0.0)
+    rdesc.motion_type = .Dynamic
+    rdesc.motion_quality = .Discrete
+    rdesc.mass = 1000.0
+    rdesc.linear_damping = 0.0
+    rdesc.angular_damping = 0.0
+    rdesc.collision_mask = 0u64
+    rdesc.start_active = true
+    let rh = BoilHandle.invalid()
+    if BoilHandle.is_valid(rel_sh) && BoilC.body_create(s.world.handle, rdesc, mut rh) == .Ok {
+        s.rel_cruiser = rh
+    } else {
+        s.rel_cruiser = BoilHandle.invalid()
+    }
+    s.rel_beta = 0.86602540378
+    s.rel_gamma = 2.0
+    s.rel_proper_time = 0.0
+    s.rel_coord_time = 0.0
+
+    // Zero-g Dzhanibekov T-handle in the same CELL_1E15 deep-space region (offset +20m in Y so raycast/overlap stay clean).
+    // Exact triaxial principal moments I1 < I2 < I3 = (0.30, 1.00, 1.25) satisfying I1 + I2 >= I3 (MSP-10); zero damping; collision_mask = 0.
+    // Fast spin about unstable intermediate axis +Y with tiny +X perturbation -> implicit 180-deg flips purely from Boil Euler integration.
+    let dzhan_sh = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.95, 0.72, 0.22), 0.02, mut dzhan_sh)
+    let ddesc = BoilC.body_desc_default()
+    ddesc.shape = dzhan_sh
+    ddesc.position = BoilWorldPos.cell(CELL_1E15, 0i64, 0i64, 0.0, 20.0, 0.0)
+    ddesc.rotation = BoilQuatd {}
+    ddesc.linear_velocity = vec3d(0.0, 0.0, 0.0)
+    ddesc.angular_velocity = vec3d(DZHAN_W0_X, DZHAN_W0_Y, DZHAN_W0_Z)
+    ddesc.motion_type = .Dynamic
+    ddesc.motion_quality = .Discrete
+    ddesc.mass = 1.0
+    ddesc.inertia_diag = vec3f(DZHAN_IX.to_f32(), DZHAN_IY.to_f32(), DZHAN_IZ.to_f32())
+    ddesc.linear_damping = 0.0
+    ddesc.angular_damping = 0.0
+    ddesc.collision_mask = 0u64
+    ddesc.layer = 0u16
+    ddesc.start_active = true
+    let dh = BoilHandle.invalid()
+    if BoilHandle.is_valid(dzhan_sh) && BoilC.body_create(s.world.handle, ddesc, mut dh) == .Ok {
+        s.dzhan_handle = dh
+    } else {
+        s.dzhan_handle = BoilHandle.invalid()
+    }
+    s.dzhan_stem_y_sign = 1i32
+    s.dzhan_flips = 0i32
+    s.dzhan_trace.clear()
+    s.sample_dzhanibekov(true)
+
+    // Sibling world: visual Keplerian orbit around planetary GravitySource!
+    match World.create_ex(s.profile, vec3d(0.0, 0.0, 0.0), false, 64u32) {
+        .Some(aw) => s.aux_world = aw,
+        .None => s.aux_world = World.empty(),
+    }
+    s.orbit_trail.clear()
+    s.orbit_min_r = 999.0
+    s.orbit_max_r = 0.0
+    s.orbit_grav_y = 0.0
+    if s.aux_world.is_valid() {
+        let mu = 1200.0
+        let _ = s.aux_world.add_gravity_source(BoilWorldPos.local(0.0, 0.0, 0.0), mu, 2.2, 0.0)
+        let r0 = 7.5
+        let v_circ = std.f64.sqrt(mu / r0)
+        let sat_sh = BoilHandle.invalid()
+        if BoilC.shape_create_sphere(s.aux_world.handle, 0.45, mut sat_sh) == .Ok {
+            // Zero linear/angular damping in vacuum so Keplerian energy stays conserved!
+            s.orbit_sat = s.aux_world.create_body_from_shape(
+                sat_sh, BoilWorldPos.local(0.0, r0, 0.0), BoilQuatd {}, vec3d(v_circ, 0.0, 0.0),
+                10.0, .Dynamic, .Discrete, 0.0, 0.0, 0u32,
+            )
+        }
+        s.orbit_grav_y = s.aux_world.sample_gravity(BoilWorldPos.local(0.0, r0, 0.0)).y
+        s.orbit_min_r = r0
+        s.orbit_max_r = r0
+    }
+    s.ping_interstellar_ray()
+}
+
+pub fn ShowcaseState.ping_interstellar_ray(mut s: ShowcaseState) needs { BoilC } {
+    // Ray origin tracks slightly behind the moving ship at cell_x = CELL_1E15+ (exact integer cell precision!).
+    let p_a = s.world.pose(s.ship_pod_a)
+    let origin = BoilWorldPos.local(p_a.position.local_x, 0.0, 0.0)
+    let span = 1.0e15 + (p_a.position.cell_x - CELL_1E15).to_f64() * BOIL_CELL_SIZE_M + 50000.0
+    s.last_ray = s.world.ray_cast(origin, vec3d(1.0, 0.0, 0.0), span)
+    let hits: Vec<BoilHandle> = [BoilHandle.invalid(), BoilHandle.invalid(), BoilHandle.invalid(), BoilHandle.invalid()]
+    s.ship_overlap_cnt = s.world.overlap_sphere(p_a.position, 14.0, mut hits.view_of_mut())
+    s.ship_speed_x = s.world.velocity(s.ship_pod_a).x
+    s.ray_pulse = 45u32
+}
+
+pub fn ShowcaseState.sample_dzhanibekov(mut s: ShowcaseState, init_baseline: bool) needs { BoilC } {
+    if !BoilHandle.is_valid(s.dzhan_handle) { return }
+    let p = s.world.pose(s.dzhan_handle)
+    let q = p.rotation
+    let w_world = s.world.angular_velocity(s.dzhan_handle)
+    let wl = quat_inv_rotate_vec3d(q, w_world.x, w_world.y, w_world.z)
+    let ll_x = DZHAN_IX * wl.x
+    let ll_y = DZHAN_IY * wl.y
+    let ll_z = DZHAN_IZ * wl.z
+    let l_world = quat_rotate_vec3d(q, ll_x, ll_y, ll_z)
+    let l_mag = std.f64.sqrt(l_world.x * l_world.x + l_world.y * l_world.y + l_world.z * l_world.z)
+    let ke = 0.5 * (DZHAN_IX * wl.x * wl.x + DZHAN_IY * wl.y * wl.y + DZHAN_IZ * wl.z * wl.z)
+
+    let stem = quat_rotate_vec3d(q, 0.0, 1.0, 0.0)
+    let bar = quat_rotate_vec3d(q, 1.0, 0.0, 0.0)
+    s.dzhan_stem_dir = (stem.x, stem.y, stem.z)
+    s.dzhan_bar_dir = (bar.x, bar.y, bar.z)
+
+    if init_baseline {
+        s.dzhan_L0 = l_mag
+        s.dzhan_L_cur = l_mag
+        s.dzhan_L_drift_pct = 0.0
+        s.dzhan_ke_rot0 = ke
+        s.dzhan_ke_rot = ke
+        s.dzhan_stem_y_sign = if stem.y < 0.0 { -1i32 } else { 1i32 }
+        s.dzhan_flips = 0i32
+        s.dzhan_trace.clear()
+        s.dzhan_trace.push(stem.y.to_f32())
+        return
+    }
+
+    s.dzhan_L_cur = l_mag
+    s.dzhan_ke_rot = ke
+    s.dzhan_L_drift_pct = if s.dzhan_L0 > 1.0e-12 {
+        (std.f64.abs(l_mag - s.dzhan_L0) / s.dzhan_L0) * 100.0
+    } else {
+        0.0
+    }
+
+    if s.dzhan_stem_y_sign > 0i32 && stem.y < -0.7 {
+        s.dzhan_stem_y_sign = -1i32
+        s.dzhan_flips = s.dzhan_flips + 1i32
+    } else if s.dzhan_stem_y_sign < 0i32 && stem.y > 0.7 {
+        s.dzhan_stem_y_sign = 1i32
+        s.dzhan_flips = s.dzhan_flips + 1i32
+    }
+
+    s.dzhan_trace.push(stem.y.to_f32())
+    if s.dzhan_trace.len() > 160u64 {
+        let trimmed: Vec<f32> = Vec.new()
+        let ti: u64 = 1u64
+        while ti < s.dzhan_trace.len() { trimmed.push(s.dzhan_trace[ti]); ti = ti + 1u64 }
+        s.dzhan_trace = move trimmed
+    }
+}
+
+pub fn ShowcaseState.sync_space_orbit(mut s: ShowcaseState) needs { BoilC } {
+    s.probe_alt_m = s.probe_alt_m - 2500.0
+    if s.probe_alt_m < 0.0 { s.probe_alt_m = 200000.0 }
+    s.air_probe = s.world.sample_air(BoilWorldPos.local(0.0, s.probe_alt_m, 0.0))
+    if s.ray_pulse > 0u32 { s.ray_pulse = s.ray_pulse - 1u32 }
+
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.orbit_sat) {
+        let p = s.aux_world.pose(s.orbit_sat)
+        let sx = p.position.local_x
+        let sy = p.position.local_y
+        let r = std.f64.sqrt(sx * sx + sy * sy)
+        if r < s.orbit_min_r { s.orbit_min_r = r }
+        if r > s.orbit_max_r { s.orbit_max_r = r }
+        s.orbit_trail.push(OrbitPt { x: sx.to_f32(), y: sy.to_f32() })
+        if s.orbit_trail.len() > 140u64 {
+            let trimmed: Vec<OrbitPt> = Vec.new()
+            let i: u64 = 1u64
+            while i < s.orbit_trail.len() { trimmed.push(s.orbit_trail[i]); i = i + 1u64 }
+            s.orbit_trail = move trimmed
+        }
+    }
+    if BoilHandle.is_valid(s.ship_pod_a) {
+        let pa = s.world.pose(s.ship_pod_a)
+        s.ship_cell_x = pa.position.cell_x
+        s.ship_speed_x = s.world.velocity(s.ship_pod_a).x
+    }
+    if BoilHandle.is_valid(s.rel_cruiser) {
+        let rv = s.world.velocity(s.rel_cruiser)
+        let spd = std.f64.sqrt(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z)
+        let beta_raw = spd / 299792458.0
+        s.rel_beta = if beta_raw < 0.999999 { beta_raw } else { 0.999999 }
+        s.rel_gamma = 1.0 / std.f64.sqrt(1.0 - s.rel_beta * s.rel_beta)
+        s.rel_proper_time = s.world.body_proper_time(s.rel_cruiser)
+        s.rel_coord_time = s.frame.to_f64() / 60.0
+    }
+    s.sample_dzhanibekov(false)
+}
+
+pub fn stress_draw_cap() -> u64 { 2500u64 }
+
+pub fn ShowcaseState.setup_stress_bench(mut s: ShowcaseState) needs { BoilC } {
+    let _ = s.world.create_plane_body(vec3f(0.0, 1.0, 0.0), 0.0)
+    // Full box containment (left/right, ceiling, and +-Z walls) so even 5x burst impulses never escape the arena.
+    let _ = s.world.create_box(vec3f(0.5, 13.0, 9.0), BoilWorldPos.local(-16.5, 12.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(0.5, 13.0, 9.0), BoilWorldPos.local(16.5, 12.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 0.5, 9.0), BoilWorldPos.local(0.0, 24.5, 2.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 13.0, 0.5), BoilWorldPos.local(0.0, 12.5, -6.0), 0.0, .Static, 0.0, 0.0)
+    let _ = s.world.create_box(vec3f(17.5, 13.0, 0.5), BoilWorldPos.local(0.0, 12.5, 10.0), 0.0, .Static, 0.0, 0.0)
+
+    let target = s.stress_target
+    if target < 100u32 { target = 1000u32 }
+
+    let sh_sph = BoilHandle.invalid()
+    let sh_box = BoilHandle.invalid()
+    let sh_cyl = BoilHandle.invalid()
+    let _ = BoilC.shape_create_sphere(s.world.handle, 0.36, mut sh_sph)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.32, 0.32, 0.32), 0.02, mut sh_box)
+    let _ = BoilC.shape_create_tapered_cylinder(s.world.handle, 0.34, 0.24, 0.36, 0.02, mut sh_cyl)
+
+    let descs: Vec<BoilBodyDesc> = Vec.new()
+    let out_handles: Vec<BoilHandle> = Vec.new()
+    let base_desc = BoilC.body_desc_default()
+    base_desc.motion_type = .Dynamic
+    base_desc.mass = 1.0
+    base_desc.linear_damping = 0.05
+    base_desc.angular_damping = 0.05
+    base_desc.start_active = true
+
+    let cols: u32 = 25u32
+    let idx: u32 = 0u32
+    while idx < target {
+        let row = (idx / cols) % 20u32
+        let col = idx % cols
+        let depth = idx / (cols * 20u32)
+        let x = -13.2 + col.to_f64() * 1.1 + ((row % 2u32).to_f64() - 0.5) * 0.25
+        let y = 1.2 + row.to_f64() * 0.95
+        let z = (depth.to_f64() - 2.0) * 1.1
+        let d = base_desc
+        d.position = BoilWorldPos.local(x, y, z)
+        d.shape = match (idx % 3u32) { 0u32 => sh_sph, 1u32 => sh_box, _ => sh_cyl }
+        descs.push(d)
+        out_handles.push(BoilHandle.invalid())
+        idx = idx + 1u32
+    }
+
+    let st = s.world.create_body_batch(descs.view_of(), mut out_handles.view_of_mut())
+    s.stress_bodies_spawned = if st == .Ok { target } else { 0u32 }
+    s.stress_finite_ok = true
+    s.stress_peak_us = 0.0
+
+    let i: u32 = 0u32
+    while i < s.stress_bodies_spawned {
+        let vk = match (i % 3u32) { 0u32 => BodyVisualKind.StressSphere, 1u32 => BodyVisualKind.StressBox, _ => BodyVisualKind.StressCyl }
+        let hw: f32 = match (i % 3u32) { 0u32 => 0.36, 1u32 => 0.32, _ => 0.36 }
+        let hh: f32 = match (i % 3u32) { 0u32 => 0.36, 1u32 => 0.32, _ => 0.34 }
+        s.bodies.push(SceneBody {
+            handle: out_handles[i.to_u64()],
+            kind: vk,
+            half_w: hw,
+            half_h: hh,
+            x: descs[i.to_u64()].position.local_x,
+            y: descs[i.to_u64()].position.local_y,
+            z: descs[i.to_u64()].position.local_z,
+            angle_z: 0.0,
+            init_x: descs[i.to_u64()].position.local_x,
+            init_y: descs[i.to_u64()].position.local_y,
+        })
+        i = i + 1u32
+    }
+}
+
+pub fn ShowcaseState.stress_burst_impulse(mut s: ShowcaseState) needs { BoilC } {
+    // Apply radial upward burst impulse to every 4th body to keep pile churning live!
+    let i: u64 = 0u64
+    while i < s.bodies.len() {
+        if i % 4u64 == 0u64 && BoilHandle.is_valid(s.bodies[i].handle) {
+            let push_x = if s.bodies[i].x < 0.0 { 4.0 } else { -4.0 }
+            let _ = s.world.apply_impulse(s.bodies[i].handle, vec3d(push_x, 9.0, 0.0))
+        }
+        i = i + 1u64
+    }
+}

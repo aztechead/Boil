@@ -284,6 +284,7 @@ TEST_SUITE("L5_AirAerodynamics") {
 		bd.rotation = DQuat::from_axis_angle(SimdDVec3::unit_x(), boil::units::deg_to_rad(-10.0)); // +Z tilts toward +Y
 		bd.linear_velocity = SimdDVec3(0.0, 0.0, 40.0);
 		bd.mass = 50.0f;
+		bd.inertia_diag = SimdVec3(100.0f, 150.0f, 50.0f);
 		const auto body_h = bodies.create(bd);
 		REQUIRE(body_h.ok());
 		wing.body_slot = bodies.slot_of(body_h.value());
@@ -292,10 +293,14 @@ TEST_SUITE("L5_AirAerodynamics") {
 		AlignedBuffer<FluidWrench, 16> wrenches;
 		REQUIRE(solver.compute_body_wrenches(bodies, shapes, wrenches).ok());
 		REQUIRE(wrenches.size() == 1u);
+		const double mach_40 = 40.0 / static_cast<double>(solver.sample_air(SpacePos::origin()).speed_of_sound);
+		const double pg_40 = 1.0 / std::sqrt(1.0 - mach_40 * mach_40);
+		const double cl_10_pg = static_cast<double>(cl_10) * pg_40;
+		const double cd_10_pg = static_cast<double>(wing.cd0) + (cl_10_pg * cl_10_pg) / (boil::units::kPi * static_cast<double>(wing.aspect_ratio) * static_cast<double>(wing.oswald_efficiency));
 		const float q_expected = 0.5f * 1.225f * 40.0f * 40.0f;
 		CHECK(wrenches[0].dynamic_pressure == doctest::Approx(q_expected).epsilon(1e-3f));
-		CHECK(wrenches[0].force.y() == doctest::Approx(static_cast<double>(q_expected * cl_10 * wing.area)).epsilon(1e-2));
-		CHECK(wrenches[0].force.z() == doctest::Approx(static_cast<double>(-q_expected * cd_10 * wing.area)).epsilon(1e-2));
+		CHECK(wrenches[0].force.y() == doctest::Approx(static_cast<double>(q_expected) * cl_10_pg * static_cast<double>(wing.area)).epsilon(1e-2));
+		CHECK(wrenches[0].force.z() == doctest::Approx(-static_cast<double>(q_expected) * cd_10_pg * static_cast<double>(wing.area)).epsilon(1e-2));
 		// r_cp = (0, 0, -1.5) rotated; r x F gives positive X torque pitching the nose back down.
 		CHECK(wrenches[0].torque.x() > 1000.0);
 	}
@@ -320,7 +325,8 @@ TEST_SUITE("L5_AirAerodynamics") {
 		// Inject strong downward rotor wash at (0, 4, 0).
 		solver.inject_wake_impulse(SpacePos::from_dvec3(SimdDVec3(0.0, 4.0, 0.0)), SimdVec3(0.0f, -20.0f, 0.0f), 4.0f);
 
-		const AdaptiveBudget cpu_budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::CpuOnly);
+		AdaptiveBudget cpu_budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::CpuOnly);
+		cpu_budget.fluid_grid_max_dim = 32u;
 		for (int i = 0; i < 6; ++i) {
 			REQUIRE(solver.step(1.0 / 60.0, cpu_budget).ok());
 			CHECK(!solver.using_gpu_path());
@@ -423,5 +429,44 @@ TEST_SUITE("L5_AirAerodynamics") {
 
 		solver.shutdown();
 		MetalRuntime::destroy(rt);
+	}
+
+	TEST_CASE("GentleBreezeDoesNotWakeHeavySleepingBodiesWhileStrongWindWakesLightBodies") {
+		AtmosphereDesc desc{};
+		desc.spherical = false;
+		desc.sea_level_density = 1.225;
+		desc.ambient_wind = SimdVec3(-4.5f, 0.0f, 0.0f);
+
+		AirSolver solver;
+		REQUIRE(solver.init(desc).ok());
+
+		ShapeStore shapes;
+		const auto box_h = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3(0.55f, 0.24f, 0.42f))).value();
+
+		BodyStore bodies;
+		BodyCreateDesc heavy{};
+		heavy.position = SpacePos::from_dvec3(SimdDVec3(0.0, 2.0, 0.0));
+		heavy.shape = box_h;
+		heavy.motion_type = MotionType::Dynamic;
+		heavy.mass = 26.0f;
+		heavy.inertia_diag = SimdVec3::splat(4.0f);
+		heavy.start_active = false;
+		const auto h_heavy = bodies.create(heavy).value();
+
+		BodyCreateDesc light = heavy;
+		light.position = SpacePos::from_dvec3(SimdDVec3(4.0, 2.0, 0.0));
+		light.mass = 0.5f;
+		const auto h_light = bodies.create(light).value();
+
+		// Under Earth-gravity min_accel (1.18 m/s^2): 4.5 m/s breeze (~3.2 N) leaves 26 kg rock asleep, wakes 0.5 kg debris!
+		const uint32_t woken_grav = solver.wake_bodies_in_wind(bodies, shapes, 1.0f, 1.18f);
+		CHECK(woken_grav == 1u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_heavy)] == 0u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_light)] == 1u);
+
+		// Under zero-g default (min_accel = 0.0f): exact force_threshold_n contract wakes the unanchored 26 kg body too!
+		const uint32_t woken_zerog = solver.wake_bodies_in_wind(bodies, shapes, 1.0f, 0.0f);
+		CHECK(woken_zerog == 1u);
+		CHECK(bodies.active_flags()[bodies.slot_of(h_heavy)] == 1u);
 	}
 }

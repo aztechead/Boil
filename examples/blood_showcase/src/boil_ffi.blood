@@ -1,7 +1,34 @@
 namespace blood_showcase
 
-pub const BOIL_C_ABI_VERSION: u32 = 1u32
+pub const BOIL_C_ABI_VERSION: u32 = 2u32
 pub const BOIL_INVALID_INDEX: u32 = 4294967295u32
+pub const BOIL_CELL_SIZE_M: f64 = 4096.0
+
+pub const JOINT_FIXED: u8 = 0u8
+pub const JOINT_POINT: u8 = 1u8
+pub const JOINT_DISTANCE: u8 = 2u8
+pub const JOINT_HINGE: u8 = 3u8
+pub const JOINT_SLIDER: u8 = 4u8
+pub const JOINT_CONE: u8 = 5u8
+pub const JOINT_SWING_TWIST: u8 = 6u8
+pub const JOINT_SIX_DOF: u8 = 7u8
+pub const JOINT_GEAR: u8 = 8u8
+pub const JOINT_RACK_AND_PINION: u8 = 9u8
+pub const JOINT_PULLEY: u8 = 10u8
+pub const JOINT_PATH: u8 = 11u8
+
+pub const MOTOR_OFF: u8 = 0u8
+pub const MOTOR_VELOCITY: u8 = 1u8
+pub const MOTOR_POSITION: u8 = 2u8
+
+pub const GROUND_ON_GROUND: u8 = 0u8
+pub const GROUND_ON_STEEP: u8 = 1u8
+pub const GROUND_NOT_SUPPORTED: u8 = 2u8
+pub const GROUND_IN_AIR: u8 = 3u8
+
+pub const VEHICLE_WHEELED: u8 = 0u8
+pub const VEHICLE_TRACKED: u8 = 1u8
+pub const VEHICLE_MOTORCYCLE: u8 = 2u8
 
 @derive(Copy, Eq)
 @repr(transparent)
@@ -9,17 +36,9 @@ pub struct BoilWorld {
     priv raw: u64
 }
 
-pub fn BoilWorld.from_raw(raw: u64) -> BoilWorld {
-    BoilWorld { raw }
-}
-
-pub fn BoilWorld.is_valid(w: BoilWorld) -> bool {
-    w.raw != 0u64
-}
-
-pub fn BoilWorld.addr(w: BoilWorld) -> u64 {
-    w.raw
-}
+pub fn BoilWorld.from_raw(raw: u64) -> BoilWorld { BoilWorld { raw } }
+pub fn BoilWorld.is_valid(w: BoilWorld) -> bool { w.raw != 0u64 }
+pub fn BoilWorld.addr(w: BoilWorld) -> u64 { w.raw }
 
 @derive(Copy, Eq, Show)
 @repr(C)
@@ -28,38 +47,24 @@ pub struct BoilHandle {
     pub generation: u32 = 0u32
 }
 
-pub fn BoilHandle.invalid() -> BoilHandle {
-    BoilHandle { index: BOIL_INVALID_INDEX, generation: 0u32 }
-}
-
-pub fn BoilHandle.is_valid(h: BoilHandle) -> bool {
-    h.index != BOIL_INVALID_INDEX
-}
+pub fn BoilHandle.invalid() -> BoilHandle { BoilHandle { index: BOIL_INVALID_INDEX, generation: 0u32 } }
+pub fn BoilHandle.is_valid(h: BoilHandle) -> bool { h.index != BOIL_INVALID_INDEX }
 
 @derive(Copy)
 @repr(C)
-pub struct BoilVec3f {
-    pub x: f32 = 0.0
-    pub y: f32 = 0.0
-    pub z: f32 = 0.0
-}
+pub struct BoilVec3f { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
 
 @derive(Copy)
 @repr(C)
-pub struct BoilVec3d {
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub z: f64 = 0.0
-}
+pub struct BoilVec3d { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
 
 @derive(Copy)
 @repr(C)
-pub struct BoilQuatd {
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub z: f64 = 0.0
-    pub w: f64 = 1.0
-}
+pub struct BoilQuatf { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 1.0 }
+
+@derive(Copy)
+@repr(C)
+pub struct BoilQuatd { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0, pub w: f64 = 1.0 }
 
 @derive(Copy)
 @repr(C)
@@ -73,25 +78,11 @@ pub struct BoilWorldPos {
 }
 
 pub fn BoilWorldPos.local(x: f64, y: f64, z: f64) -> BoilWorldPos {
-    BoilWorldPos {
-        cell_x: 0i64,
-        cell_y: 0i64,
-        cell_z: 0i64,
-        local_x: x,
-        local_y: y,
-        local_z: z,
-    }
+    BoilWorldPos { cell_x: 0i64, cell_y: 0i64, cell_z: 0i64, local_x: x, local_y: y, local_z: z }
 }
 
 pub fn BoilWorldPos.cell(cx: i64, cy: i64, cz: i64, lx: f64, ly: f64, lz: f64) -> BoilWorldPos {
-    BoilWorldPos {
-        cell_x: cx,
-        cell_y: cy,
-        cell_z: cz,
-        local_x: lx,
-        local_y: ly,
-        local_z: lz,
-    }
+    BoilWorldPos { cell_x: cx, cell_y: cy, cell_z: cz, local_x: lx, local_y: ly, local_z: lz }
 }
 
 @derive(Copy)
@@ -128,24 +119,17 @@ pub enum BoilPowerProfile {
 
 @derive(Copy, Eq, Show)
 @repr(u32)
-pub enum BoilMotionType {
-    Static
-    Kinematic
-    Dynamic
-}
+pub enum BoilMotionType { Static, Kinematic, Dynamic }
 
 @derive(Copy, Eq, Show)
 @repr(u32)
-pub enum BoilMotionQuality {
-    Discrete
-    LinearCast
-}
+pub enum BoilMotionQuality { Discrete, LinearCast }
 
 @derive(Copy)
 @repr(C)
 pub struct BoilWorldDesc {
-    pub max_bodies: u32 = 4096u32
-    pub max_contacts: u32 = 8192u32
+    pub max_bodies: u32 = 8192u32
+    pub max_contacts: u32 = 16384u32
     pub worker_threads: u32 = 0u32
     pub power_profile: BoilPowerProfile = BoilPowerProfile.Balanced
     pub enable_metal_gpu: bool = false
@@ -239,11 +223,360 @@ pub struct BoilWaterSample {
     pub submerged: bool = false
 }
 
+@derive(Copy)
+@repr(C)
+pub struct BoilMaterialDesc {
+    pub friction_static: f32 = 0.5
+    pub friction_kinetic: f32 = 0.45
+    pub restitution: f32 = 0.0
+    pub density: f32 = 1000.0
+    pub hardness: f32 = 100000.0
+    pub compaction: f32 = 0.2
+    pub angle_of_repose_rad: f32 = 0.55
+    pub drag_coeff: f32 = 0.47
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilJointDesc {
+    pub kind: u8 = 0u8
+    pub body_a: BoilHandle = BoilHandle {}
+    pub body_b: BoilHandle = BoilHandle {}
+    pub local_pos_a: BoilVec3f = BoilVec3f {}
+    pub local_pos_b: BoilVec3f = BoilVec3f {}
+    pub local_axis_a: BoilVec3f = BoilVec3f { x: 1.0, y: 0.0, z: 0.0 }
+    pub local_axis_b: BoilVec3f = BoilVec3f { x: 1.0, y: 0.0, z: 0.0 }
+    pub local_normal_a: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub local_normal_b: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub ref_rel_rot: BoilQuatf = BoilQuatf {}
+    pub min_limit: f32 = 0.0
+    pub max_limit: f32 = 0.0
+    pub twist_min: f32 = -3.14159265
+    pub twist_max: f32 = 3.14159265
+    pub ratio: f32 = 1.0
+    pub frequency_hz: f32 = 0.0
+    pub damping_ratio: f32 = 0.0
+    pub motor_mode: u8 = 0u8
+    pub motor_target: f32 = 0.0
+    pub motor_kp: f32 = 0.0
+    pub motor_kd: f32 = 0.0
+    pub motor_max_effort: f32 = 1.0e20
+    pub break_force: f32 = 1.0e30
+    pub break_torque: f32 = 1.0e30
+    pub dof_locked_mask: u8 = 63u8
+    pub has_limits: bool = false
+    pub world_anchor: BoilWorldPos = BoilWorldPos {}
+    pub has_world_anchor: bool = false
+    pub fixed_point_a: BoilWorldPos = BoilWorldPos {}
+    pub fixed_point_b: BoilWorldPos = BoilWorldPos {}
+    pub has_fixed_points: bool = false
+    pub path_p0: BoilVec3f = BoilVec3f {}
+    pub path_p1: BoilVec3f = BoilVec3f {}
+    pub path_is_arc: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilTerrainDesc {
+    pub origin: BoilWorldPos = BoilWorldPos {}
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub cell_scale: BoilVec3f = BoilVec3f { x: 1.0, y: 1.0, z: 1.0 }
+    pub initial_heights: u64 = 0u64
+    pub material_id: u32 = 0u32
+    pub deformable: bool = true
+    pub attach_sdf_layer: bool = false
+    pub sdf_voxel_size: f32 = 0.25
+    pub crater_energy_threshold_j: f32 = 50.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilAtmosphereDesc {
+    pub spherical: bool = false
+    pub planet_center: BoilWorldPos = BoilWorldPos {}
+    pub planet_radius: f64 = 6371000.0
+    pub sea_level_y: f64 = 0.0
+    pub sea_level_density: f64 = 1.225
+    pub scale_height: f64 = 8500.0
+    pub vacuum_cutoff_altitude: f64 = 120000.0
+    pub ambient_wind: BoilVec3f = BoilVec3f {}
+    pub enable_3d_wake_grid: bool = false
+    pub wake_origin: BoilWorldPos = BoilWorldPos {}
+    pub wake_cell_size: f32 = 2.0
+    pub wake_dim: u32 = 64u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilCharacterDesc {
+    pub position: BoilWorldPos = BoilWorldPos {}
+    pub half_height: f32 = 0.6
+    pub radius: f32 = 0.35
+    pub mass: f32 = 75.0
+    pub max_slope_rad: f32 = 0.8726646
+    pub max_step_height: f32 = 0.35
+    pub push_strength: f32 = 100.0
+    pub collision_mask: u64 = 18446744073709551615u64
+    pub up: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub apply_gravity: bool = true
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilCharacterState {
+    pub position: BoilWorldPos = BoilWorldPos {}
+    pub velocity: BoilVec3d = BoilVec3d {}
+    pub ground_normal: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub ground_state: u8 = 3u8
+    pub support_body: BoilHandle = BoilHandle {}
+    pub walked_stairs: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilWheelDesc {
+    pub local_attach: BoilVec3f = BoilVec3f {}
+    pub suspension_dir: BoilVec3f = BoilVec3f { x: 0.0, y: -1.0, z: 0.0 }
+    pub min_len: f32 = 0.15
+    pub max_len: f32 = 0.55
+    pub spring_k: f32 = 35000.0
+    pub damper_c: f32 = 4500.0
+    pub bump_stop_k: f32 = 120000.0
+    pub wheel_radius: f32 = 0.35
+    pub wheel_inertia: f32 = 1.2
+    pub max_steer_rad: f32 = 0.55
+    pub max_brake_torque: f32 = 2500.0
+    pub grip_long: f32 = 1.2
+    pub grip_lat: f32 = 1.2
+    pub is_driven: bool = true
+    pub is_steerable: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilWheelState {
+    pub grounded: bool = false
+    pub suspension_len: f32 = 0.0
+    pub steer_angle_rad: f32 = 0.0
+    pub spin_angle_rad: f32 = 0.0
+    pub suspension_force: f32 = 0.0
+    pub force_long: f32 = 0.0
+    pub force_lat: f32 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilVehicleInput {
+    pub throttle: f32 = 0.0
+    pub brake: f32 = 0.0
+    pub steer: f32 = 0.0
+    pub handbrake: f32 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilContactEvent {
+    pub body_a: BoilHandle = BoilHandle {}
+    pub body_b: BoilHandle = BoilHandle {}
+    pub sub_shape_a: u64 = 0u64
+    pub sub_shape_b: u64 = 0u64
+    pub material_a: u32 = 0u32
+    pub material_b: u32 = 0u32
+    pub world_point: BoilWorldPos = BoilWorldPos {}
+    pub world_normal: BoilVec3f = BoilVec3f {}
+    pub normal_impulse: f32 = 0.0
+    pub tangent_impulse: f32 = 0.0
+    pub dissipated_energy_j: f32 = 0.0
+    pub penetration_depth: f32 = 0.0
+    pub closing_speed: f32 = 0.0
+    pub is_sensor: bool = false
+    pub is_new: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilJointReactionEx {
+    pub linear_impulse: f32 = 0.0
+    pub angular_impulse: f32 = 0.0
+    pub broken: bool = false
+    pub motor_work_joules: f32 = 0.0
+    pub positive_motor_work_joules: f32 = 0.0
+    pub linear_impulse_vec: BoilVec3f = BoilVec3f {}
+    pub angular_impulse_vec: BoilVec3f = BoilVec3f {}
+    pub peak_substep_impulse: f32 = 0.0
+    pub overload_fraction: f32 = 0.0
+    pub yield_work_joules: f32 = 0.0
+    pub solved: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilBodyThermalState {
+    pub surface_temp_k: f32 = 0.0
+    pub dynamic_pressure_pa: f32 = 0.0
+    pub heat_dose_j_m2: f32 = 0.0
+    pub total_ablated_kg: f32 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilPlumeScourReport {
+    pub hit: bool = false
+    pub hit_water: bool = false
+    pub impact_point: BoilWorldPos = BoilWorldPos {}
+    pub impact_distance_m: f32 = 0.0
+    pub impingement_pressure_pa: f32 = 0.0
+    pub submerged_depth_m: f32 = 0.0
+    pub spray_flux_kg_s: f32 = 0.0
+    pub eroded_volume_m3: f32 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilOverlapHit {
+    pub body: BoilHandle = BoilHandle {}
+    pub sub_shape: u64 = 0u64
+    pub material_id: u32 = 0u32
+    pub point: BoilWorldPos = BoilWorldPos {}
+    pub normal: BoilVec3f = BoilVec3f {}
+    pub penetration: f32 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilCompoundChildDesc {
+    pub shape: BoilHandle = BoilHandle {}
+    pub local_pos: BoilVec3f = BoilVec3f {}
+    pub local_rot: BoilQuatf = BoilQuatf {}
+    pub local_scale: BoilVec3f = BoilVec3f { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilFrozenCoastState {
+    pub primary_pos: BoilWorldPos = BoilWorldPos {}
+    pub primary_vel: BoilVec3d = BoilVec3d {}
+    pub rel_pos: BoilVec3d = BoilVec3d {}
+    pub rel_vel: BoilVec3d = BoilVec3d {}
+    pub rotation: BoilQuatd = BoilQuatd {}
+    pub angular_velocity: BoilVec3d = BoilVec3d {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilCharacterStateEx {
+    pub position: BoilWorldPos = BoilWorldPos {}
+    pub velocity: BoilVec3d = BoilVec3d {}
+    pub ground_normal: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub ground_state: u8 = 3u8
+    pub support_body: BoilHandle = BoilHandle {}
+    pub walked_stairs: bool = false
+    pub ground_point: BoilWorldPos = BoilWorldPos {}
+    pub ground_velocity: BoilVec3d = BoilVec3d {}
+    pub ground_material: u32 = 0u32
+    pub hardest_impact_speed: f32 = 0.0
+    pub reaction_impulse: BoilVec3f = BoilVec3f {}
+    pub zero_g: bool = false
+    pub seated: bool = false
+}
+
+// ---- Additive ABI v2: Universal Physics (Aero, Hydro, Soft, FEM, Terrain, EM, Thermal) ----
+
+@derive(Copy)
+@repr(C)
+pub struct BoilAeroSurfaceExDesc {
+    pub body: BoilHandle = BoilHandle {}
+    pub local_cp: BoilVec3f = BoilVec3f {}
+    pub local_normal: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub local_chord: BoilVec3f = BoilVec3f { x: 1.0, y: 0.0, z: 0.0 }
+    pub area: f32 = 1.0
+    pub cl_slope: f32 = 6.2831853
+    pub stall_angle_rad: f32 = 0.2617994
+    pub cd0: f32 = 0.02
+    pub aspect_ratio: f32 = 6.0
+    pub oswald_efficiency: f32 = 0.85
+    pub control_deflection_rad: f32 = 0.0
+    pub control_effectiveness: f32 = 0.6
+    pub cm0: f32 = 0.0
+    pub chord_len: f32 = 1.0
+    pub cd_flat_plate: f32 = 1.28
+    pub alpha0_rad: f32 = 0.0
+    pub cmq: f32 = 0.0
+    pub cl_slope_is_section_2d: bool = false
+    pub downwash_source_surface: u32 = 4294967295u32
+    pub downwash_factor: f32 = 0.5
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilAeroSurfaceDiag {
+    pub force_world: BoilVec3d = BoilVec3d {}
+    pub lift_world: BoilVec3d = BoilVec3d {}
+    pub drag_world: BoilVec3d = BoilVec3d {}
+    pub cl: f32 = 0.0
+    pub cd: f32 = 0.0
+    pub aoa_rad: f32 = 0.0
+    pub q_dyn: f32 = 0.0
+    pub valid: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilFemSolidDesc {
+    pub youngs_modulus_pa: f32 = 2.0e6
+    pub poissons_ratio: f32 = 0.30
+    pub density_kg_m3: f32 = 2700.0
+    pub yield_stress_pa: f32 = 0.0
+    pub hardening_modulus: f32 = 0.1
+    pub damping: f32 = 0.04
+    pub max_plastic_strain: f32 = 0.45
+    pub substeps: u32 = 8u32
+    pub has_floor: bool = false
+    pub floor_y: f32 = 0.0
+    pub pin_min_x: bool = false
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilFemSolidStats {
+    pub vertex_count: u32 = 0u32
+    pub tet_count: u32 = 0u32
+    pub max_plastic_strain: f32 = 0.0
+    pub mean_plastic_strain: f32 = 0.0
+    pub elastic_energy_j: f64 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilEmBodyDesc {
+    pub body: BoilHandle = BoilHandle {}
+    pub charge_c: f64 = 0.0
+    pub magnetic_dipole_local: BoilVec3f = BoilVec3f {}
+    pub eddy_conductivity: f64 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BoilThermalBodyDesc {
+    pub body: BoilHandle = BoilHandle {}
+    pub heat_capacity_j_k: f64 = 5000.0
+    pub emissivity: f64 = 0.85
+    pub absorptivity: f64 = 0.85
+    pub reflectivity: f64 = 0.0
+    pub radiative_area_m2: f64 = 1.0
+    pub sail_area_m2: f64 = 0.0
+    pub sail_normal_local: BoilVec3f = BoilVec3f { x: 0.0, y: 1.0, z: 0.0 }
+    pub conductivity_w_k: f64 = 0.0
+    pub temperature_k: f64 = 293.15
+    pub skid_heating_fraction: f64 = 0.5
+}
+
 pub extern service BoilC {
+    // Lifecycle (v1)
     fn c_abi_version() -> u32 = "boil_c_abi_version"
     fn world_desc_default() -> BoilWorldDesc = "boil_world_desc_default"
     fn body_desc_default() -> BoilBodyDesc = "boil_body_desc_default"
-
     fn world_create(desc: BoilWorldDesc, mut out_world: u64) -> BoilStatus = "boil_world_create"
     fn world_destroy(world: Option<BoilWorld>) = "boil_world_destroy"
     fn world_step(world: BoilWorld, dt: f64, substeps: u32) -> BoilStatus = "boil_world_step"
@@ -251,6 +584,7 @@ pub extern service BoilC {
     fn world_set_gpu_render_active(world: BoilWorld, active: bool) = "boil_world_set_gpu_render_active"
     fn world_telemetry(world: BoilWorld, mut out_telemetry: BoilTelemetry) -> BoilStatus = "boil_world_telemetry"
 
+    // Shapes (v1)
     fn shape_create_sphere(world: BoilWorld, radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_sphere"
     fn shape_create_box(world: BoilWorld, move half_extents: BoilVec3f, convex_radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_box"
     fn shape_create_capsule(world: BoilWorld, half_height: f32, radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_capsule"
@@ -266,6 +600,7 @@ pub extern service BoilC {
     ) -> BoilStatus = "boil_shape_create_mesh"
     fn shape_destroy(world: BoilWorld, move shape: BoilHandle) -> bool = "boil_shape_destroy"
 
+    // Bodies (v1)
     fn body_create(world: BoilWorld, desc: BoilBodyDesc, mut out_body: BoilHandle) -> BoilStatus = "boil_body_create"
     fn body_destroy(world: BoilWorld, move body: BoilHandle) -> bool = "boil_body_destroy"
     fn body_get_pose(world: BoilWorld, move body: BoilHandle, mut out_pose: BoilWorldPose) -> BoilStatus = "boil_body_get_pose"
@@ -275,6 +610,7 @@ pub extern service BoilC {
     fn world_body_count(world: BoilWorld) -> u32 = "boil_world_body_count"
     fn world_active_body_count(world: BoilWorld) -> u32 = "boil_world_active_body_count"
 
+    // Terrain & Fluids (v1)
     fn terrain_create(
         world: BoilWorld,
         move origin: BoilWorldPos,
@@ -305,12 +641,7 @@ pub extern service BoilC {
         enable_3d_gpu: bool,
         mut out_water: BoilHandle,
     ) -> BoilStatus = "boil_water_create"
-    fn water_sample(
-        world: BoilWorld,
-        move water: BoilHandle,
-        move pos: BoilWorldPos,
-        mut out_sample: BoilWaterSample,
-    ) -> BoilStatus = "boil_water_sample"
+    fn water_sample(world: BoilWorld, move water: BoilHandle, move pos: BoilWorldPos, mut out_sample: BoilWaterSample) -> BoilStatus = "boil_water_sample"
     fn atmosphere_set_planetary(
         world: BoilWorld,
         move planet_center: BoilWorldPos,
@@ -319,12 +650,9 @@ pub extern service BoilC {
         scale_height: f64,
         vacuum_cutoff_m: f64,
     ) -> BoilStatus = "boil_atmosphere_set_planetary"
-    fn air_sample(
-        world: BoilWorld,
-        move pos: BoilWorldPos,
-        mut out_sample: BoilAirSample,
-    ) -> BoilStatus = "boil_air_sample"
+    fn air_sample(world: BoilWorld, move pos: BoilWorldPos, mut out_sample: BoilAirSample) -> BoilStatus = "boil_air_sample"
 
+    // Queries (v1 + v2 overlap)
     fn query_ray(
         world: BoilWorld,
         move origin: BoilWorldPos,
@@ -332,14 +660,774 @@ pub extern service BoilC {
         max_distance: f64,
         mut out_hit: BoilRayHit,
     ) -> BoilStatus = "boil_query_ray"
+    fn query_overlap_sphere(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        radius: f64,
+        @ptr mut out_bodies: [BoilHandle],
+        max_bodies: u32,
+    ) -> u32 = "boil_query_overlap_sphere"
+
+    // Gravity, Frames & Materials (v2)
+    fn world_set_uniform_gravity(world: BoilWorld, move gravity: BoilVec3d) = "boil_world_set_uniform_gravity"
+    fn gravity_add_source(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        mu_gm: f64,
+        surface_radius: f64,
+        softening: f64,
+        mut out_id: u32,
+    ) -> BoilStatus = "boil_gravity_add_source"
+    fn gravity_clear_sources(world: BoilWorld) = "boil_gravity_clear_sources"
+    fn gravity_sample(world: BoilWorld, move pos: BoilWorldPos) -> BoilVec3d = "boil_gravity_sample"
+    fn material_register(world: BoilWorld, desc: BoilMaterialDesc, mut out_id: u32) -> BoilStatus = "boil_material_register"
+    fn frame_create(
+        world: BoilWorld,
+        move parent: BoilHandle,
+        move local_origin: BoilWorldPos,
+        move local_vel: BoilVec3d,
+        move local_acc: BoilVec3d,
+        move local_rot: BoilQuatd,
+        move local_omega: BoilVec3d,
+        move local_alpha: BoilVec3d,
+        mut out_frame: BoilHandle,
+    ) -> BoilStatus = "boil_frame_create"
+    fn frame_destroy(world: BoilWorld, move frame: BoilHandle) -> BoilStatus = "boil_frame_destroy"
+
+    // Extra Shapes & Body Controls (v2)
+    fn shape_create_cylinder(world: BoilWorld, half_height: f32, radius: f32, convex_radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_cylinder"
+    fn shape_create_tapered_capsule(world: BoilWorld, half_height: f32, top_radius: f32, bottom_radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_tapered_capsule"
+    fn shape_create_tapered_cylinder(world: BoilWorld, half_height: f32, top_radius: f32, bottom_radius: f32, convex_radius: f32, mut out_shape: BoilHandle) -> BoilStatus = "boil_shape_create_tapered_cylinder"
+    fn shape_create_convex_hull(
+        world: BoilWorld,
+        @ptr points: [BoilVec3f],
+        point_count: std.ffi.CSize,
+        convex_radius: f32,
+        mut out_shape: BoilHandle,
+    ) -> BoilStatus = "boil_shape_create_convex_hull"
+    fn body_create_batch(
+        world: BoilWorld,
+        @ptr descs: [BoilBodyDesc],
+        count: std.ffi.CSize,
+        @ptr mut out_bodies: [BoilHandle],
+    ) -> BoilStatus = "boil_body_create_batch"
+    fn body_set_pose(world: BoilWorld, move body: BoilHandle, move pose: BoilWorldPose, activate: bool) -> BoilStatus = "boil_body_set_pose"
+    fn body_apply_force(world: BoilWorld, move body: BoilHandle, move force: BoilVec3d) -> BoilStatus = "boil_body_apply_force"
+    fn body_apply_torque(world: BoilWorld, move body: BoilHandle, move torque: BoilVec3d) -> BoilStatus = "boil_body_apply_torque"
+    fn body_apply_impulse_at_offset(world: BoilWorld, move body: BoilHandle, move impulse: BoilVec3d, move local_offset: BoilVec3d) -> BoilStatus = "boil_body_apply_impulse_at_offset"
+
+    // Joints (v2)
+    fn joint_desc_default() -> BoilJointDesc = "boil_joint_desc_default"
+    fn joint_create(world: BoilWorld, desc: BoilJointDesc, mut out_joint: BoilHandle) -> BoilStatus = "boil_joint_create"
+    fn joint_destroy(world: BoilWorld, move joint: BoilHandle) -> bool = "boil_joint_destroy"
+    fn world_joint_count(world: BoilWorld) -> u32 = "boil_world_joint_count"
+    fn joint_is_broken(world: BoilWorld, move joint: BoilHandle) -> bool = "boil_joint_is_broken"
+    fn joint_get_reaction(world: BoilWorld, move joint: BoilHandle, mut out_lin_impulse: f32, mut out_ang_impulse: f32) -> BoilStatus = "boil_joint_get_reaction"
+
+    // Terrain SDF & Height Sampling (v2)
+    fn terrain_create_ex(world: BoilWorld, desc: BoilTerrainDesc, mut out_terrain: BoilHandle) -> BoilStatus = "boil_terrain_create_ex"
+    fn terrain_carve_tunnel(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move start: BoilWorldPos,
+        move end: BoilWorldPos,
+        radius: f32,
+        mut out_excavated_vol: f64,
+    ) -> BoilStatus = "boil_terrain_carve_tunnel"
+    fn terrain_sample_height(world: BoilWorld, move terrain: BoilHandle, move world_pos: BoilWorldPos, mut out_height: f64) -> BoilStatus = "boil_terrain_sample_height"
+    fn terrain_revision(world: BoilWorld, move terrain: BoilHandle) -> u64 = "boil_terrain_revision"
+
+    // Atmosphere & Aerodynamics (v2)
+    fn atmosphere_set_ex(world: BoilWorld, desc: BoilAtmosphereDesc) -> BoilStatus = "boil_atmosphere_set_ex"
+    fn atmosphere_set_wind(world: BoilWorld, move ambient_wind: BoilVec3f) -> BoilStatus = "boil_atmosphere_set_wind"
+    fn aero_add_surface(
+        world: BoilWorld,
+        move body: BoilHandle,
+        move local_cp: BoilVec3f,
+        move local_normal: BoilVec3f,
+        move local_chord: BoilVec3f,
+        area: f32,
+        cl_slope: f32,
+        stall_angle_rad: f32,
+        cd0: f32,
+        aspect_ratio: f32,
+    ) -> BoilStatus = "boil_aero_add_surface"
+
+    // Characters (v2)
+    fn character_desc_default() -> BoilCharacterDesc = "boil_character_desc_default"
+    fn character_create(world: BoilWorld, desc: BoilCharacterDesc, mut out_ch: BoilHandle) -> BoilStatus = "boil_character_create"
+    fn character_set_velocity(world: BoilWorld, move ch: BoilHandle, move vel: BoilVec3d, preserve_vertical: bool) -> BoilStatus = "boil_character_set_velocity"
+    fn character_jump(world: BoilWorld, move ch: BoilHandle, jump_speed: f64) -> BoilStatus = "boil_character_jump"
+    fn character_get_state(world: BoilWorld, move ch: BoilHandle, mut out_state: BoilCharacterState) -> BoilStatus = "boil_character_get_state"
+    fn character_destroy(world: BoilWorld, move ch: BoilHandle) -> bool = "boil_character_destroy"
+
+    // Vehicles (v2)
+    fn wheel_desc_default() -> BoilWheelDesc = "boil_wheel_desc_default"
+    fn vehicle_create(
+        world: BoilWorld,
+        kind: u8,
+        move chassis: BoilHandle,
+        @ptr wheels: [BoilWheelDesc],
+        wheel_count: u32,
+        max_drive_torque: f32,
+        mut out_vehicle: BoilHandle,
+    ) -> BoilStatus = "boil_vehicle_create"
+    fn vehicle_set_input(world: BoilWorld, move vehicle: BoilHandle, move input: BoilVehicleInput) -> BoilStatus = "boil_vehicle_set_input"
+    fn vehicle_get_wheels(
+        world: BoilWorld,
+        move vehicle: BoilHandle,
+        @ptr mut out_states: [BoilWheelState],
+        max_wheels: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_vehicle_get_wheels"
+    fn vehicle_destroy(world: BoilWorld, move vehicle: BoilHandle) -> bool = "boil_vehicle_destroy"
+
+    // Ragdolls (v2)
+    fn ragdoll_create_humanoid_16(
+        world: BoilWorld,
+        move root_pose: BoilWorldPose,
+        layer: u16,
+        mask: u64,
+        self_collide: bool,
+        mut out_ragdoll: BoilHandle,
+    ) -> BoilStatus = "boil_ragdoll_create_humanoid_16"
+    fn ragdoll_get_bones(
+        world: BoilWorld,
+        move ragdoll: BoilHandle,
+        @ptr mut out_bodies: [BoilHandle],
+        max_bones: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_ragdoll_get_bones"
+    fn ragdoll_destroy(world: BoilWorld, move ragdoll: BoilHandle) -> bool = "boil_ragdoll_destroy"
+
+    // Soft Bodies & Hair (v2)
+    fn soft_create_cloth(
+        world: BoilWorld,
+        move origin: BoilWorldPos,
+        nx: u32,
+        nz: u32,
+        spacing: f32,
+        total_mass: f32,
+        pin_top_corners: bool,
+        horizontal_xz: bool,
+        mut out_sb: BoilHandle,
+    ) -> BoilStatus = "boil_soft_create_cloth"
+    fn soft_set_floor(world: BoilWorld, move sb: BoilHandle, enabled: bool, floor_y: f32) -> BoilStatus = "boil_soft_set_floor"
+    fn soft_pin_vertex(world: BoilWorld, move sb: BoilHandle, vertex: u32, move body: BoilHandle, move local_anchor: BoilVec3f, compliance: f32) -> BoilStatus = "boil_soft_pin_vertex"
+    fn soft_tether_vertex(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        vertex: u32,
+        move body: BoilHandle,
+        move local_anchor: BoilVec3f,
+        rest_length: f32,
+        compliance: f32,
+        tension_only: bool,
+    ) -> BoilStatus = "boil_soft_tether_vertex"
+    fn soft_set_params(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        bend_compliance: f32,
+        stretch_compliance: f32,
+        drag_coeff: f32,
+        linear_damping: f32,
+        substeps: u32,
+        iterations: u32,
+    ) -> BoilStatus = "boil_soft_set_params"
+    fn soft_set_velocity(world: BoilWorld, move sb: BoilHandle, move velocity: BoilVec3f) -> BoilStatus = "boil_soft_set_velocity"
+    fn soft_get_origin(world: BoilWorld, move sb: BoilHandle, mut out_origin: BoilWorldPos) -> BoilStatus = "boil_soft_get_origin"
+    fn soft_get_vertices(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        @ptr mut out_local_pos: [BoilVec3f],
+        max_verts: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_soft_get_vertices"
+    fn soft_apply_impulse(world: BoilWorld, move sb: BoilHandle, vertex: u32, move impulse: BoilVec3f) -> BoilStatus = "boil_soft_apply_impulse"
+    fn soft_destroy(world: BoilWorld, move sb: BoilHandle) -> bool = "boil_soft_destroy"
+
+    fn hair_create_grid(
+        world: BoilWorld,
+        move origin: BoilWorldPos,
+        strand_count: u32,
+        verts_per_strand: u32,
+        seg_len: f32,
+        mass_per_vert: f32,
+        mut out_hair: BoilHandle,
+    ) -> BoilStatus = "boil_hair_create_grid"
+    fn hair_set_head_collider(world: BoilWorld, move hair: BoilHandle, move local_center: BoilVec3f, radius: f32) -> BoilStatus = "boil_hair_set_head_collider"
+    fn hair_get_vertices(
+        world: BoilWorld,
+        move hair: BoilHandle,
+        @ptr mut out_local_pos: [BoilVec3f],
+        max_verts: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_hair_get_vertices"
+    fn hair_destroy(world: BoilWorld, move hair: BoilHandle) -> bool = "boil_hair_destroy"
+
+    // Wave 2 ABI v2 Extensions: World Determinism, Checkpoints & Contact Drain
+    fn world_state_hash(world: BoilWorld) -> u64 = "boil_world_state_hash"
+    fn world_export_checkpoint(
+        world: BoilWorld,
+        @ptr mut out_bytes: Option<[u8]>,
+        max_bytes: u32,
+        mut out_size: u32,
+    ) -> BoilStatus = "boil_world_export_checkpoint"
+    fn world_import_checkpoint(
+        world: BoilWorld,
+        @ptr in_bytes: [u8],
+        byte_count: u32,
+    ) -> BoilStatus = "boil_world_import_checkpoint"
+    fn world_drain_contacts(
+        world: BoilWorld,
+        @ptr mut out_events: [BoilContactEvent],
+        max_events: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_world_drain_contacts"
+    fn world_optimize_broadphase(world: BoilWorld) = "boil_world_optimize_broadphase"
+
+    // Compounds, Decorators & Body Mutations / Fracture / Thermal
+    fn shape_create_compound(
+        world: BoilWorld,
+        @ptr children: [BoilCompoundChildDesc],
+        child_count: u32,
+        mut out_shape: BoilHandle,
+    ) -> BoilStatus = "boil_shape_create_compound"
+    fn shape_set_compound_child_enabled(
+        world: BoilWorld,
+        move compound: BoilHandle,
+        child_index: u32,
+        enabled: bool,
+    ) -> BoilStatus = "boil_shape_set_compound_child_enabled"
+    fn shape_create_offset_com(
+        world: BoilWorld,
+        move child: BoilHandle,
+        move com_offset: BoilVec3f,
+        mut out_shape: BoilHandle,
+    ) -> BoilStatus = "boil_shape_create_offset_com"
+    fn body_set_motion_type(
+        world: BoilWorld,
+        move body: BoilHandle,
+        motion_type: BoilMotionType,
+        mass_if_dynamic: f32,
+        move inertia_if_dynamic: BoilVec3f,
+    ) -> BoilStatus = "boil_body_set_motion_type"
+    fn body_set_shape(world: BoilWorld, move body: BoilHandle, move shape: BoilHandle) -> BoilStatus = "boil_body_set_shape"
+    fn body_set_active(world: BoilWorld, move body: BoilHandle, active: bool) -> BoilStatus = "boil_body_set_active"
+    fn body_is_active(world: BoilWorld, move body: BoilHandle) -> bool = "boil_body_is_active"
+    fn body_set_can_sleep(world: BoilWorld, move body: BoilHandle, can_sleep: bool) -> BoilStatus = "boil_body_set_can_sleep"
+    fn body_set_dof_mask(world: BoilWorld, move body: BoilHandle, dof_mask: u8) -> BoilStatus = "boil_body_set_dof_mask"
+    fn body_set_solver_overrides(
+        world: BoilWorld,
+        move body: BoilHandle,
+        min_vel_iters: u8,
+        min_pos_iters: u8,
+        min_substeps: u8,
+    ) -> BoilStatus = "boil_body_set_solver_overrides"
+    fn body_set_mass_props_conserving(
+        world: BoilWorld,
+        move body: BoilHandle,
+        new_mass: f32,
+        move new_inertia_diag: BoilVec3f,
+        move com_shift_local: BoilVec3d,
+    ) -> BoilStatus = "boil_body_set_mass_props_conserving"
+    fn body_set_inertia_tensor_3x3(
+        world: BoilWorld,
+        move body: BoilHandle,
+        ixx: f32,
+        iyy: f32,
+        izz: f32,
+        ixy: f32,
+        ixz: f32,
+        iyz: f32,
+    ) -> BoilStatus = "boil_body_set_inertia_tensor_3x3"
+    fn body_set_internal_angular_momentum(
+        world: BoilWorld,
+        move body: BoilHandle,
+        move local_l: BoilVec3d,
+    ) -> BoilStatus = "boil_body_set_internal_angular_momentum"
+    fn body_get_internal_angular_momentum(
+        world: BoilWorld,
+        move body: BoilHandle,
+        mut out_local_l: BoilVec3d,
+    ) -> BoilStatus = "boil_body_get_internal_angular_momentum"
+    fn body_set_thermal_ablation(
+        world: BoilWorld,
+        move body: BoilHandle,
+        enabled: bool,
+        nose_radius_m: f32,
+        area_m2: f32,
+        ablation_temp_k: f32,
+        heat_of_ablation: f32,
+        specific_heat: f32,
+        emissivity: f32,
+        min_dry_mass_kg: f32,
+    ) -> BoilStatus = "boil_body_set_thermal_ablation"
+    fn body_get_thermal_state(
+        world: BoilWorld,
+        move body: BoilHandle,
+        mut out_state: BoilBodyThermalState,
+    ) -> BoilStatus = "boil_body_get_thermal_state"
+    fn body_eject_mass(
+        world: BoilWorld,
+        move body: BoilHandle,
+        mass_kg: f64,
+        move local_offset: BoilVec3d,
+        move exhaust_vel_world: BoilVec3d,
+    ) -> BoilStatus = "boil_body_eject_mass"
+    fn body_split_conserving(
+        world: BoilWorld,
+        move parent: BoilHandle,
+        mass_fraction_a: f64,
+        move local_offset_a: BoilVec3d,
+        move separation_impulse_world: BoilVec3d,
+        move shape_a: BoilHandle,
+        move shape_b: BoilHandle,
+        mut out_child_a: BoilHandle,
+        mut out_child_b: BoilHandle,
+    ) -> BoilStatus = "boil_body_split_conserving"
+    fn body_weld_conserving(
+        world: BoilWorld,
+        move body_a: BoilHandle,
+        move body_b: BoilHandle,
+        move welded_shape: BoilHandle,
+    ) -> BoilStatus = "boil_body_weld_conserving"
+
+    // Joint Runtime Mutators, Rebind & Full Reaction
+    fn joint_get_reaction_ex(
+        world: BoilWorld,
+        move joint: BoilHandle,
+        mut out_reaction: BoilJointReactionEx,
+    ) -> BoilStatus = "boil_joint_get_reaction_ex"
+    fn joint_set_enabled(world: BoilWorld, move joint: BoilHandle, enabled: bool) -> BoilStatus = "boil_joint_set_enabled"
+    fn joint_is_enabled(world: BoilWorld, move joint: BoilHandle) -> bool = "boil_joint_is_enabled"
+    fn joint_set_motor(
+        world: BoilWorld,
+        move joint: BoilHandle,
+        mode: u8,
+        target: f32,
+        max_effort: f32,
+    ) -> BoilStatus = "boil_joint_set_motor"
+    fn joint_set_limits(
+        world: BoilWorld,
+        move joint: BoilHandle,
+        has_limits: bool,
+        min_limit: f32,
+        max_limit: f32,
+    ) -> BoilStatus = "boil_joint_set_limits"
+    fn joint_rebind(
+        world: BoilWorld,
+        move joint: BoilHandle,
+        move new_a: BoilHandle,
+        move new_local_pos_a: BoilVec3f,
+        move new_b: BoilHandle,
+        move new_local_pos_b: BoilVec3f,
+        preserve_warm_start: bool,
+    ) -> BoilStatus = "boil_joint_rebind"
+
+    // Soft Body Cables, Detach & Tether Remap
+    fn soft_create_cable(
+        world: BoilWorld,
+        move origin: BoilWorldPos,
+        num_verts: u32,
+        move start_local: BoilVec3f,
+        move end_local: BoilVec3f,
+        total_mass: f32,
+        stretch_compliance: f32,
+        bend_compliance: f32,
+        tension_only: bool,
+        mut out_sb: BoilHandle,
+    ) -> BoilStatus = "boil_soft_create_cable"
+    fn soft_detach_pins(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        move body: BoilHandle,
+        mut out_removed: u32,
+    ) -> BoilStatus = "boil_soft_detach_pins"
+    fn soft_set_tether_length(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        pin_index: u32,
+        new_rest_len: f32,
+    ) -> BoilStatus = "boil_soft_set_tether_length"
+
+    // Character Frame, EVA, Resize, Tether & Extended Readout
+    fn character_get_state_ex(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        mut out_state: BoilCharacterStateEx,
+    ) -> BoilStatus = "boil_character_get_state_ex"
+    fn character_apply_impulse(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        move impulse: BoilVec3d,
+    ) -> BoilStatus = "boil_character_apply_impulse"
+    fn character_set_up(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        move up_unit: BoilVec3f,
+        use_override: bool,
+    ) -> BoilStatus = "boil_character_set_up"
+    fn character_set_zero_g(world: BoilWorld, move ch: BoilHandle, zero_g: bool) -> BoilStatus = "boil_character_set_zero_g"
+    fn character_set_frame(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        move ref_body: BoilHandle,
+        seated: bool,
+        preserve_world_pose: bool,
+    ) -> BoilStatus = "boil_character_set_frame"
+    fn character_detach_frame(world: BoilWorld, move ch: BoilHandle) -> BoilStatus = "boil_character_detach_frame"
+    fn character_set_shape(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        half_height: f32,
+        radius: f32,
+        mut out_resized: bool,
+    ) -> BoilStatus = "boil_character_set_shape"
+    fn character_solve_tether(
+        world: BoilWorld,
+        move ch: BoilHandle,
+        move anchor_body: BoilHandle,
+        move local_anchor: BoilVec3f,
+        max_length: f32,
+        compliance: f32,
+        dt: f64,
+    ) -> BoilStatus = "boil_character_solve_tether"
+
+    // Ackermann / Contact-Width / ABS / Bekker Vehicle Creation
+    fn vehicle_create_ex(
+        world: BoilWorld,
+        kind: u8,
+        move chassis: BoilHandle,
+        @ptr wheels: [BoilWheelDesc],
+        @ptr contact_widths: Option<[f32]>,
+        @ptr is_handbraked: Option<[bool]>,
+        @ptr steer_scales: Option<[f32]>,
+        wheel_count: u32,
+        max_drive_torque: f32,
+        enable_ackermann: bool,
+        enable_abs: bool,
+        bekker_compaction_resistance: f32,
+        mut out_vehicle: BoilHandle,
+    ) -> BoilStatus = "boil_vehicle_create_ex"
+
+    // Terrain Soil, Scour, LevelPad, Talus & Spherical Planets
+    fn terrain_relax_talus(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move center: BoilWorldPos,
+        radius_m: f32,
+        iterations: u32,
+        mut out_cells: u32,
+    ) -> BoilStatus = "boil_terrain_relax_talus"
+    fn terrain_apply_level_pad(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move center: BoilWorldPos,
+        radius_m: f32,
+        blend_width_m: f32,
+        target_height_m: f32,
+        harden_pad: bool,
+        mut out_cells: u32,
+    ) -> BoilStatus = "boil_terrain_apply_level_pad"
+    fn terrain_carve_rut(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move contact_world: BoilWorldPos,
+        wheel_width_m: f32,
+        sinkage_m: f32,
+    ) -> BoilStatus = "boil_terrain_carve_rut"
+    fn terrain_evaluate_plume_scour(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move nozzle_world: BoilWorldPos,
+        move plume_dir_unit: BoilVec3f,
+        thrust_n: f32,
+        nozzle_exit_radius: f32,
+        dt: f32,
+        carve_terrain: bool,
+        mut out_report: BoilPlumeScourReport,
+    ) -> BoilStatus = "boil_terrain_evaluate_plume_scour"
+    fn spherical_terrain_create(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        radius_m: f64,
+        face_res: u32,
+        material_id: u32,
+        mut out_terrain: BoilHandle,
+    ) -> BoilStatus = "boil_spherical_terrain_create"
+    fn spherical_terrain_sample_altitude(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move world_pos: BoilWorldPos,
+        mut out_altitude: f64,
+    ) -> BoilStatus = "boil_spherical_terrain_sample_altitude"
+    fn spherical_terrain_apply_crater(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        move world_point: BoilWorldPos,
+        kinetic_energy_j: f32,
+        footprint_radius: f32,
+        mut out_report: BoilCraterReport,
+    ) -> BoilStatus = "boil_spherical_terrain_apply_crater"
+
+    // Wake Occlusion, Orbital Rails & Rich Queries
+    fn aero_evaluate_wake_occlusion(
+        world: BoilWorld,
+        move target: BoilHandle,
+        move flow_dir_world: BoilVec3f,
+    ) -> f32 = "boil_aero_evaluate_wake_occlusion"
+    fn orbital_freeze_to_rails(
+        world: BoilWorld,
+        move body: BoilHandle,
+        move primary_pos: BoilWorldPos,
+        move primary_vel: BoilVec3d,
+        mut out_state: BoilFrozenCoastState,
+    ) -> BoilStatus = "boil_orbital_freeze_to_rails"
+    fn orbital_thaw_from_rails(
+        world: BoilWorld,
+        move body: BoilHandle,
+        state: BoilFrozenCoastState,
+        dt: f64,
+        mu_gm: f64,
+        move primary_pos_end: BoilWorldPos,
+        move primary_vel_end: BoilVec3d,
+    ) -> BoilStatus = "boil_orbital_thaw_from_rails"
+    fn query_shape_cast_capsule(
+        world: BoilWorld,
+        move origin: BoilWorldPos,
+        move rotation: BoilQuatd,
+        half_height: f32,
+        radius: f32,
+        move displacement: BoilVec3d,
+        move ignore_body: BoilHandle,
+        mut out_hit: BoilRayHit,
+    ) -> BoilStatus = "boil_query_shape_cast_capsule"
+    fn query_closest_point(
+        world: BoilWorld,
+        move probe: BoilWorldPos,
+        max_radius: f64,
+        move ignore_body: BoilHandle,
+        mut out_hit: BoilOverlapHit,
+        mut out_found: bool,
+    ) -> BoilStatus = "boil_query_closest_point"
+    fn world_set_relativity(
+        world: BoilWorld,
+        enabled: bool,
+        speed_of_light_mps: f64,
+    ) -> BoilStatus = "boil_world_set_relativity"
+    fn body_get_proper_time(
+        world: BoilWorld,
+        move body: BoilHandle,
+        mut out_proper_time_s: f64,
+    ) -> BoilStatus = "boil_body_get_proper_time"
+    fn world_get_gpu_status(
+        world: BoilWorld,
+        mut out_metal_ready: bool,
+        mut out_library_loaded: bool,
+    ) -> BoilStatus = "boil_world_get_gpu_status"
+
+    // Additive ABI v2: Universal Physics (Aero, Hydro, Soft, FEM, Terrain, EM, Thermal)
+    fn aero_surface_ex_desc_default() -> BoilAeroSurfaceExDesc = "boil_aero_surface_ex_desc_default"
+    fn fem_solid_desc_default() -> BoilFemSolidDesc = "boil_fem_solid_desc_default"
+    fn thermal_body_desc_default() -> BoilThermalBodyDesc = "boil_thermal_body_desc_default"
+    fn material_set_rolling_spin(
+        world: BoilWorld,
+        material_id: u32,
+        friction_rolling: f32,
+        friction_spin: f32,
+    ) -> BoilStatus = "boil_material_set_rolling_spin"
+    fn gravity_add_source_ex(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        mu_gm: f64,
+        surface_radius: f64,
+        softening: f64,
+        j2: f64,
+        equatorial_radius: f64,
+        move spin_axis: BoilVec3d,
+        move owner_body: BoilHandle,
+        mut out_id: u32,
+    ) -> BoilStatus = "boil_gravity_add_source_ex"
+    fn aero_add_surface_ex(
+        world: BoilWorld,
+        surface: BoilAeroSurfaceExDesc,
+        mut out_surface_index: u32,
+    ) -> BoilStatus = "boil_aero_add_surface_ex"
+    fn aero_set_surface_deflection(
+        world: BoilWorld,
+        surface_index: u32,
+        deflection_rad: f32,
+    ) -> BoilStatus = "boil_aero_set_surface_deflection"
+    fn aero_get_surface_diag(
+        world: BoilWorld,
+        surface_index: u32,
+        mut out_diag: BoilAeroSurfaceDiag,
+    ) -> BoilStatus = "boil_aero_get_surface_diag"
+    fn aero_set_body_params(
+        world: BoilWorld,
+        move body: BoilHandle,
+        fuselage_bluff_drag_scale: f32,
+        magnus_coeff: f32,
+        buoyancy_volume_m3: f32,
+        use_compressible_drag: bool,
+    ) -> BoilStatus = "boil_aero_set_body_params"
+    fn air_configure_physics(
+        world: BoilWorld,
+        model: u8,
+        lapse_rate: f64,
+        tropopause_m: f64,
+        surface_g: f64,
+        wake_proj: bool,
+        comp_drag: bool,
+        two_way_wake: bool,
+        air_buoyancy: bool,
+    ) -> BoilStatus = "boil_air_configure_physics"
+    fn air_measure_wake_divergence(
+        world: BoilWorld,
+        mut out_pre_rms: f32,
+        mut out_post_rms: f32,
+    ) -> BoilStatus = "boil_air_measure_wake_divergence"
+    fn water_set_auto_added_mass(
+        world: BoilWorld,
+        move water: BoilHandle,
+        enabled: bool,
+    ) -> BoilStatus = "boil_water_set_auto_added_mass"
+    fn water_set_body_added_inertia(
+        world: BoilWorld,
+        move water: BoilHandle,
+        move body: BoilHandle,
+        move added_inertia_diag: BoilVec3f,
+        use_auto: bool,
+    ) -> BoilStatus = "boil_water_set_body_added_inertia"
+    fn soft_set_adiabatic_gas(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        enabled: bool,
+        gamma: f32,
+        base_pressure_pa: f32,
+        ambient_pa: f32,
+    ) -> BoilStatus = "boil_soft_set_adiabatic_gas"
+    fn soft_set_tear_strain(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        break_strain: f32,
+    ) -> BoilStatus = "boil_soft_set_tear_strain"
+    fn soft_get_torn_edge_count(
+        world: BoilWorld,
+        move sb: BoilHandle,
+    ) -> u32 = "boil_soft_get_torn_edge_count"
+    fn soft_set_water_buoyancy(
+        world: BoilWorld,
+        move sb: BoilHandle,
+        vol_per_kg: f32,
+        water_drag: f32,
+    ) -> BoilStatus = "boil_soft_set_water_buoyancy"
+    fn fem_create_box(
+        world: BoilWorld,
+        move origin: BoilWorldPos,
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        move half_extents: BoilVec3f,
+        desc: BoilFemSolidDesc,
+        mut out_fem: BoilHandle,
+    ) -> BoilStatus = "boil_fem_create_box"
+    fn fem_apply_impulse_sphere(
+        world: BoilWorld,
+        move fem: BoilHandle,
+        move local_center: BoilVec3f,
+        radius: f32,
+        move impulse: BoilVec3f,
+    ) -> BoilStatus = "boil_fem_apply_impulse_sphere"
+    fn fem_get_vertices(
+        world: BoilWorld,
+        move fem: BoilHandle,
+        @ptr mut out_local_pos: [BoilVec3f],
+        max_verts: u32,
+        mut out_count: u32,
+    ) -> BoilStatus = "boil_fem_get_vertices"
+    fn fem_get_stats(
+        world: BoilWorld,
+        move fem: BoilHandle,
+        mut out_stats: BoilFemSolidStats,
+    ) -> BoilStatus = "boil_fem_get_stats"
+    fn fem_destroy(
+        world: BoilWorld,
+        move fem: BoilHandle,
+    ) -> bool = "boil_fem_destroy"
+    fn terrain_set_auto_ablation(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        enabled: bool,
+        threshold_j: f32,
+        efficiency: f32,
+    ) -> BoilStatus = "boil_terrain_set_auto_ablation"
+    fn world_get_auto_ejecta_count(world: BoilWorld) -> u32 = "boil_world_get_auto_ejecta_count"
+    fn em_set_body(
+        world: BoilWorld,
+        desc: BoilEmBodyDesc,
+    ) -> BoilStatus = "boil_em_set_body"
+    fn em_add_field_region(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        radius_m: f64,
+        move electric_e: BoilVec3d,
+        move magnetic_b: BoilVec3d,
+        active: bool,
+        mut out_id: u32,
+    ) -> BoilStatus = "boil_em_add_field_region"
+    fn em_sample_field(
+        world: BoilWorld,
+        move pos: BoilWorldPos,
+        mut out_e: BoilVec3d,
+        mut out_b: BoilVec3d,
+    ) -> BoilStatus = "boil_em_sample_field"
+    fn thermal_set_body(
+        world: BoilWorld,
+        desc: BoilThermalBodyDesc,
+    ) -> BoilStatus = "boil_thermal_set_body"
+    fn thermal_add_star(
+        world: BoilWorld,
+        move position: BoilWorldPos,
+        luminosity_w: f64,
+        is_directional: bool,
+        move direction_unit: BoilVec3d,
+        directional_irradiance_w_m2: f64,
+        mut out_id: u32,
+    ) -> BoilStatus = "boil_thermal_add_star"
+    fn thermal_add_occluder(
+        world: BoilWorld,
+        move center: BoilWorldPos,
+        radius_m: f64,
+        move owner: BoilHandle,
+        mut out_id: u32,
+    ) -> BoilStatus = "boil_thermal_add_occluder"
+    fn thermal_add_link(
+        world: BoilWorld,
+        move body_a: BoilHandle,
+        move body_b: BoilHandle,
+        conductance_w_k: f64,
+    ) -> BoilStatus = "boil_thermal_add_link"
+    fn thermal_get_temperature(
+        world: BoilWorld,
+        move body: BoilHandle,
+    ) -> f64 = "boil_thermal_get_temperature"
+    fn thermal_is_in_eclipse(
+        world: BoilWorld,
+        move pos: BoilWorldPos,
+    ) -> bool = "boil_thermal_is_in_eclipse"
 }
 
-pub fn vec3f(x: f32, y: f32, z: f32) -> BoilVec3f {
-    BoilVec3f { x, y, z }
-}
+pub fn vec3f(x: f32, y: f32, z: f32) -> BoilVec3f { BoilVec3f { x, y, z } }
+pub fn vec3d(x: f64, y: f64, z: f64) -> BoilVec3d { BoilVec3d { x, y, z } }
 
-pub fn vec3d(x: f64, y: f64, z: f64) -> BoilVec3d {
-    BoilVec3d { x, y, z }
+pub fn quat_from_axis_angle_d(ax: f64, ay: f64, az: f64, angle: f64) -> BoilQuatd {
+    let half = angle * 0.5
+    let s = std.f64.sin(half)
+    let len = std.f64.sqrt(ax * ax + ay * ay + az * az)
+    let inv = if len > 1.0e-12 { 1.0 / len } else { 0.0 }
+    BoilQuatd { x: ax * inv * s, y: ay * inv * s, z: az * inv * s, w: std.f64.cos(half) }
 }
 
 pub fn power_profile_name(p: BoilPowerProfile) -> str {
@@ -361,48 +1449,107 @@ pub fn next_power_profile(p: BoilPowerProfile) -> BoilPowerProfile {
 }
 
 pub fn thermal_state_name(t: u8) -> str {
-    match t {
-        0u8 => "Nominal",
-        1u8 => "Fair",
-        2u8 => "Serious",
-        3u8 => "Critical",
-        _ => "Unknown",
-    }
+    match t { 0u8 => "Nominal", 1u8 => "Fair", 2u8 => "Serious", 3u8 => "Critical", _ => "Unknown" }
 }
 
-/// Safe lightweight handle wrapper over a live Boil C11 world pointer.
+pub fn ground_state_name(g: u8) -> str {
+    match g { 0u8 => "OnGround", 1u8 => "OnSteep", 2u8 => "NoSupport", _ => "InAir" }
+}
+
 @derive(Copy, Eq)
 pub struct World {
     handle: BoilWorld
 }
 
-pub fn World.empty() -> World {
-    World { handle: BoilWorld.from_raw(0u64) }
+pub fn World.empty() -> World { World { handle: BoilWorld.from_raw(0u64) } }
+pub fn World.abi_version() -> u32 needs { BoilC } { BoilC.c_abi_version() }
+
+pub fn resolve_metallib_path(exe_path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = Vec.new()
+    if exe_path != "" {
+        let resolved = try { std.sys.Fs.resolve(exe_path)? } catch { _ => exe_path.clone() }
+        let exe_dir = try { std.path.parent_in(flavor, resolved)? } catch { _ => "" }
+        if exe_dir != "" {
+            candidates.push(std.path.join_in(flavor, exe_dir, "vendor/boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "vendor/lib/boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "boil.metallib"))
+            candidates.push(std.path.join_in(flavor, exe_dir, "../vendor/boil.metallib"))
+        }
+    }
+    candidates.push("vendor/boil.metallib")
+    candidates.push("vendor/lib/boil.metallib")
+    candidates.push("examples/blood_showcase/vendor/boil.metallib")
+    candidates.push("examples/blood_showcase/vendor/lib/boil.metallib")
+    candidates.push("boil.metallib")
+
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let p = candidates[i].clone()
+        let ok = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if ok {
+            let abs = try { std.sys.Fs.resolve(p)? } catch { _ => p.clone() }
+            return abs
+        }
+        i = i + 1u64
+    }
+    ""
 }
 
-pub fn World.abi_version() -> u32 needs { BoilC } {
-    BoilC.c_abi_version()
-}
-
-pub fn World.create(profile: BoilPowerProfile, gravity: BoilVec3d) -> Option<World> needs { BoilC } {
+pub fn World.create_ex_at(
+    profile: BoilPowerProfile,
+    gravity: BoilVec3d,
+    enable_gpu: bool,
+    max_bodies: u32,
+    metallib_path: str,
+) -> (Option<World>, bool) needs { BoilC } {
     let desc = BoilC.world_desc_default()
+    desc.max_bodies = max_bodies
+    desc.max_contacts = max_bodies * 4u32
     desc.power_profile = profile
-    desc.enable_metal_gpu = false
+    desc.enable_metal_gpu = enable_gpu
     desc.gpu_render_active = false
-    desc.metallib_path = 0u64
     desc.uniform_gravity = gravity
     let raw = 0u64
-    let st = BoilC.world_create(desc, mut raw)
-    if st == .Ok && raw != 0u64 {
-        Option.Some(World { handle: BoilWorld.from_raw(raw) })
+    let st = if enable_gpu && metallib_path != "" {
+        provide { std.mem.Arena } {
+            let c_ptr = try { std.ffi.CStr.from_str(metallib_path)?.as_ptr() } catch { _ => 0u64 }
+            desc.metallib_path = c_ptr
+            BoilC.world_create(desc, mut raw)
+        }
+    } else if enable_gpu {
+        desc.metallib_path = c"vendor/boil.metallib".as_ptr()
+        BoilC.world_create(desc, mut raw)
     } else {
-        Option.None
+        desc.metallib_path = 0u64
+        BoilC.world_create(desc, mut raw)
+    }
+    if st == .Ok && raw != 0u64 {
+        let w = World { handle: BoilWorld.from_raw(raw) }
+        let (metal_ok, lib_ok) = w.gpu_status()
+        (Option.Some(w), enable_gpu && metal_ok && lib_ok)
+    } else if enable_gpu {
+        // Clean CPU fallback if Metal is unavailable in a headless/virtualized host.
+        desc.enable_metal_gpu = false
+        desc.metallib_path = 0u64
+        let raw2 = 0u64
+        let st2 = BoilC.world_create(desc, mut raw2)
+        if st2 == .Ok && raw2 != 0u64 { (Option.Some(World { handle: BoilWorld.from_raw(raw2) }), false) } else { (Option.None, false) }
+    } else {
+        (Option.None, false)
     }
 }
 
-pub fn World.is_valid(w: World) -> bool {
-    BoilWorld.is_valid(w.handle)
+pub fn World.create_ex(profile: BoilPowerProfile, gravity: BoilVec3d, enable_gpu: bool, max_bodies: u32) -> Option<World> needs { BoilC } {
+    let (w, _gpu_ok) = World.create_ex_at(profile, gravity, enable_gpu, max_bodies, "")
+    w
 }
+
+pub fn World.create(profile: BoilPowerProfile, gravity: BoilVec3d) -> Option<World> needs { BoilC } {
+    World.create_ex(profile, gravity, false, 8192u32)
+}
+
+pub fn World.is_valid(w: World) -> bool { BoilWorld.is_valid(w.handle) }
 
 pub fn World.destroy(mut w: World) needs { BoilC } {
     if BoilWorld.is_valid(w.handle) {
@@ -417,50 +1564,92 @@ pub fn World.step(w: World, dt: f64, substeps: u32) -> BoilStatus needs { BoilC 
 }
 
 pub fn World.set_power_profile(w: World, profile: BoilPowerProfile) needs { BoilC } {
-    if BoilWorld.is_valid(w.handle) {
-        BoilC.world_set_power_profile(w.handle, profile)
-    }
+    if BoilWorld.is_valid(w.handle) { BoilC.world_set_power_profile(w.handle, profile) }
+}
+
+pub fn World.set_gpu_render_active(w: World, active: bool) needs { BoilC } {
+    if BoilWorld.is_valid(w.handle) { BoilC.world_set_gpu_render_active(w.handle, active) }
+}
+
+pub fn World.set_uniform_gravity(w: World, gravity: BoilVec3d) needs { BoilC } {
+    if BoilWorld.is_valid(w.handle) { BoilC.world_set_uniform_gravity(w.handle, move gravity) }
 }
 
 pub fn World.telemetry(w: World) -> BoilTelemetry needs { BoilC } {
     let t = BoilTelemetry {}
-    if BoilWorld.is_valid(w.handle) {
-        let _ = BoilC.world_telemetry(w.handle, mut t)
-    }
+    if BoilWorld.is_valid(w.handle) { let _ = BoilC.world_telemetry(w.handle, mut t) }
     t
+}
+
+pub fn World.body_count(w: World) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { 0u32 } else { BoilC.world_body_count(w.handle) }
+}
+
+pub fn World.active_body_count(w: World) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { 0u32 } else { BoilC.world_active_body_count(w.handle) }
+}
+
+pub fn World.register_material(w: World, desc: BoilMaterialDesc) -> u32 needs { BoilC } {
+    let id = 0u32
+    if BoilC.material_register(w.handle, desc, mut id) == .Ok { id } else { 0u32 }
+}
+
+pub fn World.add_gravity_source(w: World, center: BoilWorldPos, mu_gm: f64, surface_radius: f64, softening: f64) -> u32 needs { BoilC } {
+    let id = 0u32
+    if BoilC.gravity_add_source(w.handle, move center, mu_gm, surface_radius, softening, mut id) == .Ok { id } else { BOIL_INVALID_INDEX }
+}
+
+pub fn World.sample_gravity(w: World, pos: BoilWorldPos) -> BoilVec3d needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { vec3d(0.0, 0.0, 0.0) } else { BoilC.gravity_sample(w.handle, move pos) }
+}
+
+pub fn World.create_frame(w: World, parent: BoilHandle, origin: BoilWorldPos, vel: BoilVec3d) -> BoilHandle needs { BoilC } {
+    let fh = BoilHandle.invalid()
+    let st = BoilC.frame_create(w.handle, move parent, move origin, move vel, vec3d(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0), mut fh)
+    if st == .Ok { fh } else { BoilHandle.invalid() }
+}
+
+pub fn World.create_body_from_shape(
+    w: World, shape: BoilHandle, pos: BoilWorldPos, rot: BoilQuatd, vel: BoilVec3d,
+    mass: f32, motion: BoilMotionType, quality: BoilMotionQuality, lin_damp: f32, ang_damp: f32, mat_id: u32,
+) -> BoilHandle needs { BoilC } {
+    if !BoilHandle.is_valid(shape) { return BoilHandle.invalid() }
+    let desc = BoilC.body_desc_default()
+    desc.shape = shape
+    desc.position = pos
+    desc.rotation = rot
+    desc.linear_velocity = vel
+    desc.motion_type = motion
+    desc.motion_quality = quality
+    desc.mass = mass
+    desc.material_id = mat_id
+    desc.linear_damping = lin_damp
+    desc.angular_damping = ang_damp
+    desc.start_active = motion == .Dynamic
+    let body = BoilHandle.invalid()
+    if BoilC.body_create(w.handle, desc, mut body) == .Ok { body } else { BoilHandle.invalid() }
 }
 
 pub fn World.create_plane_body(w: World, normal: BoilVec3f, constant: f32) -> BoilHandle needs { BoilC } {
     let shape = BoilHandle.invalid()
-    let st = BoilC.shape_create_plane(w.handle, move normal, constant, mut shape)
-    if st != .Ok { return BoilHandle.invalid() }
-    let desc = BoilC.body_desc_default()
-    desc.shape = shape
-    desc.motion_type = .Static
-    desc.start_active = false
-    let body = BoilHandle.invalid()
-    let bst = BoilC.body_create(w.handle, desc, mut body)
-    if bst != .Ok { return BoilHandle.invalid() }
-    body
+    if BoilC.shape_create_plane(w.handle, move normal, constant, mut shape) != .Ok { return BoilHandle.invalid() }
+    w.create_body_from_shape(shape, BoilWorldPos.local(0.0, 0.0, 0.0), BoilQuatd {}, vec3d(0.0, 0.0, 0.0), 0.0, .Static, .Discrete, 0.0, 0.0, 0u32)
 }
 
-pub fn World.create_box(
-    w: World,
-    half_extents: BoilVec3f,
-    pos: BoilWorldPos,
-    mass: f32,
-    motion: BoilMotionType,
-    lin_damp: f32,
-    ang_damp: f32,
-) -> BoilHandle needs { BoilC } {
+pub fn World.create_box(w: World, half_extents: BoilVec3f, pos: BoilWorldPos, mass: f32, motion: BoilMotionType, lin_damp: f32, ang_damp: f32) -> BoilHandle needs { BoilC } {
+    w.create_box_rot(half_extents, pos, BoilQuatd {}, mass, motion, lin_damp, ang_damp, 0u32)
+}
+
+pub fn World.create_box_rot(w: World, half_extents: BoilVec3f, pos: BoilWorldPos, rot: BoilQuatd, mass: f32, motion: BoilMotionType, lin_damp: f32, ang_damp: f32, mat_id: u32) -> BoilHandle needs { BoilC } {
     let shape = BoilHandle.invalid()
-    let st = BoilC.shape_create_box(w.handle, move half_extents, 0.02, mut shape)
-    if st != .Ok { return BoilHandle.invalid() }
+    if BoilC.shape_create_box(w.handle, move half_extents, 0.02, mut shape) != .Ok { return BoilHandle.invalid() }
     let desc = BoilC.body_desc_default()
     desc.shape = shape
     desc.position = pos
+    desc.rotation = rot
     desc.motion_type = motion
     desc.mass = mass
+    desc.material_id = mat_id
     let sx = half_extents.x * 2.0
     let sy = half_extents.y * 2.0
     let sz = half_extents.z * 2.0
@@ -470,23 +1659,20 @@ pub fn World.create_box(
     desc.angular_damping = ang_damp
     desc.start_active = motion == .Dynamic
     let body = BoilHandle.invalid()
-    let bst = BoilC.body_create(w.handle, desc, mut body)
-    if bst != .Ok { return BoilHandle.invalid() }
-    body
+    if BoilC.body_create(w.handle, desc, mut body) == .Ok { body } else { BoilHandle.invalid() }
 }
 
-pub fn World.create_sphere(
-    w: World,
-    radius: f32,
-    pos: BoilWorldPos,
-    vel: BoilVec3d,
-    mass: f32,
-    motion: BoilMotionType,
-    quality: BoilMotionQuality,
+pub fn World.create_sphere(w: World, radius: f32, pos: BoilWorldPos, vel: BoilVec3d, mass: f32, motion: BoilMotionType, quality: BoilMotionQuality) -> BoilHandle needs { BoilC } {
+    w.create_sphere_ex(radius, pos, vel, mass, 0.02, 0.02, 0u32, motion, quality)
+}
+
+pub fn World.create_sphere_ex(
+    w: World, radius: f32, pos: BoilWorldPos, vel: BoilVec3d, mass: f32,
+    lin_damp: f32, ang_damp: f32, mat_id: u32, motion: BoilMotionType, quality: BoilMotionQuality,
 ) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BoilHandle.invalid() }
     let shape = BoilHandle.invalid()
-    let st = BoilC.shape_create_sphere(w.handle, radius, mut shape)
-    if st != .Ok { return BoilHandle.invalid() }
+    if BoilC.shape_create_sphere(w.handle, radius, mut shape) != .Ok { return BoilHandle.invalid() }
     let desc = BoilC.body_desc_default()
     desc.shape = shape
     desc.position = pos
@@ -494,15 +1680,25 @@ pub fn World.create_sphere(
     desc.motion_type = motion
     desc.motion_quality = quality
     desc.mass = mass
+    desc.material_id = mat_id
     let i_s = 0.4 * mass * radius * radius
     desc.inertia_diag = vec3f(i_s, i_s, i_s)
-    desc.linear_damping = 0.02
-    desc.angular_damping = 0.02
+    desc.linear_damping = lin_damp
+    desc.angular_damping = ang_damp
     desc.start_active = motion == .Dynamic
     let body = BoilHandle.invalid()
-    let bst = BoilC.body_create(w.handle, desc, mut body)
-    if bst != .Ok { return BoilHandle.invalid() }
-    body
+    if BoilC.body_create(w.handle, desc, mut body) == .Ok { body } else { BoilHandle.invalid() }
+}
+
+pub fn World.create_cylinder(w: World, half_height: f32, radius: f32, pos: BoilWorldPos, rot: BoilQuatd, mass: f32, motion: BoilMotionType) -> BoilHandle needs { BoilC } {
+    let shape = BoilHandle.invalid()
+    if BoilC.shape_create_cylinder(w.handle, half_height, radius, 0.02, mut shape) != .Ok { return BoilHandle.invalid() }
+    w.create_body_from_shape(shape, pos, rot, vec3d(0.0, 0.0, 0.0), mass, motion, .Discrete, 0.03, 0.03, 0u32)
+}
+
+pub fn World.create_body_batch(w: World, descs: [BoilBodyDesc], mut out_bodies: [BoilHandle]) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || descs.len == 0u64 { return .InvalidArgument }
+    BoilC.body_create_batch(w.handle, descs, std.ffi.CSize.from_u64(descs.len), mut out_bodies)
 }
 
 pub fn World.destroy_body(w: World, body: BoilHandle) -> bool needs { BoilC } {
@@ -512,10 +1708,27 @@ pub fn World.destroy_body(w: World, body: BoilHandle) -> bool needs { BoilC } {
 
 pub fn World.pose(w: World, body: BoilHandle) -> BoilWorldPose needs { BoilC } {
     let out = BoilWorldPose {}
-    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) {
-        let _ = BoilC.body_get_pose(w.handle, move body, mut out)
-    }
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) { let _ = BoilC.body_get_pose(w.handle, move body, mut out) }
     out
+}
+
+pub fn World.set_pose(w: World, body: BoilHandle, pose: BoilWorldPose, activate: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_pose(w.handle, move body, move pose, activate)
+}
+
+pub fn World.velocity(w: World, body: BoilHandle) -> BoilVec3d needs { BoilC } {
+    let lin = vec3d(0.0, 0.0, 0.0)
+    let ang = vec3d(0.0, 0.0, 0.0)
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) { let _ = BoilC.body_get_velocity(w.handle, move body, mut lin, mut ang) }
+    lin
+}
+
+pub fn World.angular_velocity(w: World, body: BoilHandle) -> BoilVec3d needs { BoilC } {
+    let lin = vec3d(0.0, 0.0, 0.0)
+    let ang = vec3d(0.0, 0.0, 0.0)
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) { let _ = BoilC.body_get_velocity(w.handle, move body, mut lin, mut ang) }
+    ang
 }
 
 pub fn World.set_velocity(w: World, body: BoilHandle, linear: BoilVec3d, angular: BoilVec3d) -> BoilStatus needs { BoilC } {
@@ -528,86 +1741,813 @@ pub fn World.apply_impulse(w: World, body: BoilHandle, impulse: BoilVec3d) -> Bo
     BoilC.body_apply_impulse(w.handle, move body, move impulse)
 }
 
-pub fn World.body_count(w: World) -> u32 needs { BoilC } {
-    if !BoilWorld.is_valid(w.handle) { return 0u32 }
-    BoilC.world_body_count(w.handle)
+pub fn World.apply_force(w: World, body: BoilHandle, force: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_apply_force(w.handle, move body, move force)
 }
 
-pub fn World.create_terrain(
-    w: World,
-    origin: BoilWorldPos,
-    width: u32,
-    height: u32,
-    cell_scale: BoilVec3f,
-) -> BoilHandle needs { BoilC } {
-    let terrain = BoilHandle.invalid()
-    let st = BoilC.terrain_create(w.handle, move origin, width, height, move cell_scale, Option.None, true, mut terrain)
-    if st != .Ok { return BoilHandle.invalid() }
-    terrain
+pub fn World.apply_torque(w: World, body: BoilHandle, torque: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_apply_torque(w.handle, move body, move torque)
 }
 
-pub fn World.apply_crater(
-    w: World,
-    terrain: BoilHandle,
-    point: BoilWorldPos,
-    energy_j: f32,
-    radius: f32,
+pub fn World.create_joint(w: World, desc: BoilJointDesc) -> BoilHandle needs { BoilC } {
+    let j = BoilHandle.invalid()
+    if BoilC.joint_create(w.handle, desc, mut j) == .Ok { j } else { BoilHandle.invalid() }
+}
+
+pub fn World.destroy_joint(w: World, joint: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return false }
+    BoilC.joint_destroy(w.handle, move joint)
+}
+
+pub fn World.is_joint_broken(w: World, joint: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { false } else { BoilC.joint_is_broken(w.handle, move joint) }
+}
+
+pub fn World.joint_reaction_lin(w: World, joint: BoilHandle) -> f32 needs { BoilC } {
+    let lin = 0.0
+    let ang = 0.0
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(joint) { let _ = BoilC.joint_get_reaction(w.handle, move joint, mut lin, mut ang) }
+    lin
+}
+
+pub fn World.create_terrain(w: World, origin: BoilWorldPos, width: u32, height: u32, cell_scale: BoilVec3f, heights: Option<[f32]>, deformable: bool) -> BoilHandle needs { BoilC } {
+    let t = BoilHandle.invalid()
+    if BoilC.terrain_create(w.handle, move origin, width, height, move cell_scale, heights, deformable, mut t) == .Ok { t } else { BoilHandle.invalid() }
+}
+
+pub fn World.create_terrain_ex(w: World, desc: BoilTerrainDesc) -> BoilHandle needs { BoilC } {
+    let t = BoilHandle.invalid()
+    if BoilC.terrain_create_ex(w.handle, desc, mut t) == .Ok { t } else { BoilHandle.invalid() }
+}
+
+pub fn World.carve_tunnel(w: World, terrain: BoilHandle, start: BoilWorldPos, end: BoilWorldPos, radius: f32) -> f64 needs { BoilC } {
+    let vol = 0.0
+    if BoilC.terrain_carve_tunnel(w.handle, move terrain, move start, move end, radius, mut vol) == .Ok { vol } else { 0.0 }
+}
+
+pub fn World.terrain_sample_height(w: World, terrain: BoilHandle, pos: BoilWorldPos) -> f64 needs { BoilC } {
+    let h = 0.0
+    if BoilC.terrain_sample_height(w.handle, move terrain, move pos, mut h) == .Ok { h } else { 0.0 }
+}
+
+pub fn World.terrain_revision(w: World, terrain: BoilHandle) -> u64 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { 0u64 } else { BoilC.terrain_revision(w.handle, move terrain) }
+}
+
+pub fn World.apply_terrain_crater(
+    w: World, terrain: BoilHandle, point: BoilWorldPos, kinetic_energy_j: f32, footprint_radius: f32,
 ) -> BoilCraterReport needs { BoilC } {
-    let report = BoilCraterReport {}
+    let rep = BoilCraterReport {}
     if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(terrain) {
-        let _ = BoilC.terrain_apply_crater(w.handle, move terrain, move point, energy_j, radius, mut report)
+        let _ = BoilC.terrain_apply_crater(w.handle, move terrain, move point, kinetic_energy_j, footprint_radius, mut rep)
     }
-    report
+    rep
 }
 
-pub fn World.create_water(
-    w: World,
-    origin: BoilWorldPos,
-    cell_size: f32,
-    dim_x: u32,
-    dim_y: u32,
-    dim_z: u32,
-    surface_y: f32,
-    density: f32,
-) -> BoilHandle needs { BoilC } {
-    let water = BoilHandle.invalid()
-    let st = BoilC.water_create(w.handle, move origin, cell_size, dim_x, dim_y, dim_z, surface_y, density, false, mut water)
-    if st != .Ok { return BoilHandle.invalid() }
-    water
+pub fn World.create_water(w: World, origin: BoilWorldPos, cell_size: f32, dim_x: u32, dim_y: u32, dim_z: u32, surface_y: f32, density: f32, enable_gpu: bool) -> BoilHandle needs { BoilC } {
+    let h = BoilHandle.invalid()
+    if BoilC.water_create(w.handle, move origin, cell_size, dim_x, dim_y, dim_z, surface_y, density, enable_gpu, mut h) == .Ok { h } else { BoilHandle.invalid() }
 }
 
 pub fn World.sample_water(w: World, water: BoilHandle, pos: BoilWorldPos) -> BoilWaterSample needs { BoilC } {
     let s = BoilWaterSample {}
-    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(water) {
-        let _ = BoilC.water_sample(w.handle, move water, move pos, mut s)
-    }
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(water) { let _ = BoilC.water_sample(w.handle, move water, move pos, mut s) }
     s
 }
 
-pub fn World.set_planetary_atmosphere(
-    w: World,
-    planet_center: BoilWorldPos,
-    planet_radius: f64,
-    sea_level_density: f64,
-    scale_height: f64,
-    vacuum_cutoff_m: f64,
-) -> BoilStatus needs { BoilC } {
+pub fn World.set_atmosphere_ex(w: World, desc: BoilAtmosphereDesc) -> BoilStatus needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
-    BoilC.atmosphere_set_planetary(w.handle, move planet_center, planet_radius, sea_level_density, scale_height, vacuum_cutoff_m)
+    BoilC.atmosphere_set_ex(w.handle, desc)
+}
+
+pub fn World.set_wind(w: World, wind: BoilVec3f) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.atmosphere_set_wind(w.handle, move wind)
 }
 
 pub fn World.sample_air(w: World, pos: BoilWorldPos) -> BoilAirSample needs { BoilC } {
     let s = BoilAirSample {}
-    if BoilWorld.is_valid(w.handle) {
-        let _ = BoilC.air_sample(w.handle, move pos, mut s)
-    }
+    if BoilWorld.is_valid(w.handle) { let _ = BoilC.air_sample(w.handle, move pos, mut s) }
     s
+}
+
+pub fn World.add_aero_surface(w: World, body: BoilHandle, cp: BoilVec3f, normal: BoilVec3f, chord: BoilVec3f, area: f32, cl_slope: f32, stall_rad: f32, cd0: f32, aspect: f32) -> BoilStatus needs { BoilC } {
+    BoilC.aero_add_surface(w.handle, move body, move cp, move normal, move chord, area, cl_slope, stall_rad, cd0, aspect)
 }
 
 pub fn World.ray_cast(w: World, origin: BoilWorldPos, direction: BoilVec3d, max_distance: f64) -> BoilRayHit needs { BoilC } {
     let hit = BoilRayHit {}
+    if BoilWorld.is_valid(w.handle) { let _ = BoilC.query_ray(w.handle, move origin, move direction, max_distance, mut hit) }
+    hit
+}
+
+pub fn World.overlap_sphere(w: World, center: BoilWorldPos, radius: f64, mut out_bodies: [BoilHandle]) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || out_bodies.len == 0u64 { return 0u32 }
+    BoilC.query_overlap_sphere(w.handle, move center, radius, mut out_bodies, out_bodies.len.to_u32())
+}
+
+pub fn World.create_character(w: World, desc: BoilCharacterDesc) -> BoilHandle needs { BoilC } {
+    let ch = BoilHandle.invalid()
+    if BoilC.character_create(w.handle, desc, mut ch) == .Ok { ch } else { BoilHandle.invalid() }
+}
+
+pub fn World.character_set_velocity(w: World, ch: BoilHandle, vel: BoilVec3d, preserve_vertical: bool) -> BoilStatus needs { BoilC } {
+    BoilC.character_set_velocity(w.handle, move ch, move vel, preserve_vertical)
+}
+
+pub fn World.character_jump(w: World, ch: BoilHandle, jump_speed: f64) -> BoilStatus needs { BoilC } {
+    BoilC.character_jump(w.handle, move ch, jump_speed)
+}
+
+pub fn World.character_state(w: World, ch: BoilHandle) -> BoilCharacterState needs { BoilC } {
+    let s = BoilCharacterState {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(ch) { let _ = BoilC.character_get_state(w.handle, move ch, mut s) }
+    s
+}
+
+pub fn World.create_vehicle(w: World, kind: u8, chassis: BoilHandle, wheels: [BoilWheelDesc], max_drive_torque: f32) -> BoilHandle needs { BoilC } {
+    let vh = BoilHandle.invalid()
+    if BoilC.vehicle_create(w.handle, kind, move chassis, wheels, wheels.len.to_u32(), max_drive_torque, mut vh) == .Ok { vh } else { BoilHandle.invalid() }
+}
+
+pub fn World.vehicle_set_input(w: World, vh: BoilHandle, input: BoilVehicleInput) -> BoilStatus needs { BoilC } {
+    BoilC.vehicle_set_input(w.handle, move vh, move input)
+}
+
+pub fn World.vehicle_get_wheels(w: World, vh: BoilHandle, mut out_states: [BoilWheelState]) -> u32 needs { BoilC } {
+    let count = 0u32
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(vh) {
+        let _ = BoilC.vehicle_get_wheels(w.handle, move vh, mut out_states, out_states.len.to_u32(), mut count)
+    }
+    count
+}
+
+pub fn World.create_ragdoll_16(w: World, pose: BoilWorldPose) -> BoilHandle needs { BoilC } {
+    let rh = BoilHandle.invalid()
+    if BoilC.ragdoll_create_humanoid_16(w.handle, move pose, 0u16, 18446744073709551615u64, false, mut rh) == .Ok { rh } else { BoilHandle.invalid() }
+}
+
+pub fn World.ragdoll_get_bones(w: World, rh: BoilHandle, mut out_bones: [BoilHandle]) -> u32 needs { BoilC } {
+    let count = 0u32
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(rh) {
+        let _ = BoilC.ragdoll_get_bones(w.handle, move rh, mut out_bones, out_bones.len.to_u32(), mut count)
+    }
+    count
+}
+
+pub fn World.create_cloth(w: World, origin: BoilWorldPos, nx: u32, nz: u32, spacing: f32, total_mass: f32, pin_top: bool, horizontal_xz: bool) -> BoilHandle needs { BoilC } {
+    let sb = BoilHandle.invalid()
+    if BoilC.soft_create_cloth(w.handle, move origin, nx, nz, spacing, total_mass, pin_top, horizontal_xz, mut sb) == .Ok { sb } else { BoilHandle.invalid() }
+}
+
+pub fn World.soft_set_floor(w: World, sb: BoilHandle, enabled: bool, floor_y: f32) -> BoilStatus needs { BoilC } {
+    BoilC.soft_set_floor(w.handle, move sb, enabled, floor_y)
+}
+
+pub fn World.soft_pin_vertex(w: World, sb: BoilHandle, vertex: u32, body: BoilHandle, anchor: BoilVec3f, compliance: f32) -> BoilStatus needs { BoilC } {
+    BoilC.soft_pin_vertex(w.handle, move sb, vertex, move body, move anchor, compliance)
+}
+
+pub fn World.soft_tether_vertex(
+    w: World, sb: BoilHandle, vertex: u32, body: BoilHandle, anchor: BoilVec3f,
+    rest_length: f32, compliance: f32, tension_only: bool,
+) -> BoilStatus needs { BoilC } {
+    BoilC.soft_tether_vertex(w.handle, move sb, vertex, move body, move anchor, rest_length, compliance, tension_only)
+}
+
+pub fn World.soft_set_params(
+    w: World, sb: BoilHandle, bend_compliance: f32, stretch_compliance: f32,
+    drag_coeff: f32, linear_damping: f32, substeps: u32, iterations: u32,
+) -> BoilStatus needs { BoilC } {
+    BoilC.soft_set_params(w.handle, move sb, bend_compliance, stretch_compliance, drag_coeff, linear_damping, substeps, iterations)
+}
+
+pub fn World.soft_set_velocity(w: World, sb: BoilHandle, velocity: BoilVec3f) -> BoilStatus needs { BoilC } {
+    BoilC.soft_set_velocity(w.handle, move sb, move velocity)
+}
+
+pub fn World.soft_get_origin(w: World, sb: BoilHandle) -> Option<BoilWorldPos> needs { BoilC } {
+    let out = BoilWorldPos {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(sb) && BoilC.soft_get_origin(w.handle, move sb, mut out) == .Ok {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+pub fn World.soft_get_vertices(w: World, sb: BoilHandle, mut out_pos: [BoilVec3f]) -> u32 needs { BoilC } {
+    let count = 0u32
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(sb) {
+        let _ = BoilC.soft_get_vertices(w.handle, move sb, mut out_pos, out_pos.len.to_u32(), mut count)
+    }
+    count
+}
+
+pub fn World.create_hair(w: World, origin: BoilWorldPos, strand_count: u32, verts_per_strand: u32, seg_len: f32, mass_per_vert: f32) -> BoilHandle needs { BoilC } {
+    let hh = BoilHandle.invalid()
+    if BoilC.hair_create_grid(w.handle, move origin, strand_count, verts_per_strand, seg_len, mass_per_vert, mut hh) == .Ok { hh } else { BoilHandle.invalid() }
+}
+
+pub fn World.hair_set_head_collider(w: World, hh: BoilHandle, center: BoilVec3f, radius: f32) -> BoilStatus needs { BoilC } {
+    BoilC.hair_set_head_collider(w.handle, move hh, move center, radius)
+}
+
+pub fn World.hair_get_vertices(w: World, hh: BoilHandle, mut out_pos: [BoilVec3f]) -> u32 needs { BoilC } {
+    let count = 0u32
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(hh) {
+        let _ = BoilC.hair_get_vertices(w.handle, move hh, mut out_pos, out_pos.len.to_u32(), mut count)
+    }
+    count
+}
+
+// ---- Wave 2 ABI v2 Extensions ----
+
+pub fn World.state_hash(w: World) -> u64 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { 0u64 } else { BoilC.world_state_hash(w.handle) }
+}
+
+pub fn World.export_checkpoint(w: World, mut out_bytes: Option<[u8]>) -> (BoilStatus, u32) needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return (.InvalidArgument, 0u32) }
+    let max_bytes = match out_bytes {
+        .Some(b) => b.len.to_u32(),
+        .None => 0u32,
+    }
+    let out_size = 0u32
+    let st = BoilC.world_export_checkpoint(w.handle, mut out_bytes, max_bytes, mut out_size)
+    (st, out_size)
+}
+
+pub fn World.import_checkpoint(w: World, in_bytes: [u8]) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || in_bytes.len == 0u64 { return .InvalidArgument }
+    BoilC.world_import_checkpoint(w.handle, in_bytes, in_bytes.len.to_u32())
+}
+
+pub fn World.drain_contacts(w: World, mut out_events: [BoilContactEvent]) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || out_events.len == 0u64 { return 0u32 }
+    let count = 0u32
+    if BoilC.world_drain_contacts(w.handle, mut out_events, out_events.len.to_u32(), mut count) == .Ok { count } else { 0u32 }
+}
+
+pub fn World.optimize_broadphase(w: World) needs { BoilC } {
+    if BoilWorld.is_valid(w.handle) { BoilC.world_optimize_broadphase(w.handle) }
+}
+
+pub fn World.shape_create_compound(w: World, children: [BoilCompoundChildDesc]) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || children.len == 0u64 { return BoilHandle.invalid() }
+    let s = BoilHandle.invalid()
+    if BoilC.shape_create_compound(w.handle, children, children.len.to_u32(), mut s) == .Ok { s } else { BoilHandle.invalid() }
+}
+
+pub fn World.shape_set_compound_child_enabled(w: World, compound: BoilHandle, child_index: u32, enabled: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(compound) { return .InvalidArgument }
+    BoilC.shape_set_compound_child_enabled(w.handle, move compound, child_index, enabled)
+}
+
+pub fn World.shape_create_offset_com(w: World, child: BoilHandle, com_offset: BoilVec3f) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(child) { return BoilHandle.invalid() }
+    let s = BoilHandle.invalid()
+    if BoilC.shape_create_offset_com(w.handle, move child, move com_offset, mut s) == .Ok { s } else { BoilHandle.invalid() }
+}
+
+pub fn World.body_set_motion_type(w: World, body: BoilHandle, motion_type: BoilMotionType, mass_if_dynamic: f32, inertia_if_dynamic: BoilVec3f) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_motion_type(w.handle, move body, motion_type, mass_if_dynamic, move inertia_if_dynamic)
+}
+
+pub fn World.body_set_shape(w: World, body: BoilHandle, shape: BoilHandle) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) || !BoilHandle.is_valid(shape) { return .InvalidArgument }
+    BoilC.body_set_shape(w.handle, move body, move shape)
+}
+
+pub fn World.body_set_active(w: World, body: BoilHandle, active: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_active(w.handle, move body, active)
+}
+
+pub fn World.body_is_active(w: World, body: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { false } else { BoilC.body_is_active(w.handle, move body) }
+}
+
+pub fn World.body_set_can_sleep(w: World, body: BoilHandle, can_sleep: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_can_sleep(w.handle, move body, can_sleep)
+}
+
+pub fn World.body_set_dof_mask(w: World, body: BoilHandle, dof_mask: u8) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_dof_mask(w.handle, move body, dof_mask)
+}
+
+pub fn World.body_set_solver_overrides(w: World, body: BoilHandle, min_vel_iters: u8, min_pos_iters: u8, min_substeps: u8) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_solver_overrides(w.handle, move body, min_vel_iters, min_pos_iters, min_substeps)
+}
+
+pub fn World.body_set_mass_props_conserving(w: World, body: BoilHandle, new_mass: f32, new_inertia_diag: BoilVec3f, com_shift_local: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_mass_props_conserving(w.handle, move body, new_mass, move new_inertia_diag, move com_shift_local)
+}
+
+pub fn World.body_set_inertia_tensor_3x3(w: World, body: BoilHandle, ixx: f32, iyy: f32, izz: f32, ixy: f32, ixz: f32, iyz: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_inertia_tensor_3x3(w.handle, move body, ixx, iyy, izz, ixy, ixz, iyz)
+}
+
+pub fn World.body_set_internal_angular_momentum(w: World, body: BoilHandle, local_l: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_internal_angular_momentum(w.handle, move body, move local_l)
+}
+
+pub fn World.body_get_internal_angular_momentum(w: World, body: BoilHandle) -> BoilVec3d needs { BoilC } {
+    let out = vec3d(0.0, 0.0, 0.0)
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) {
+        let _ = BoilC.body_get_internal_angular_momentum(w.handle, move body, mut out)
+    }
+    out
+}
+
+pub fn World.body_set_thermal_ablation(
+    w: World, body: BoilHandle, enabled: bool, nose_radius_m: f32, area_m2: f32, ablation_temp_k: f32,
+    heat_of_ablation: f32, specific_heat: f32, emissivity: f32, min_dry_mass_kg: f32,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_set_thermal_ablation(
+        w.handle, move body, enabled, nose_radius_m, area_m2, ablation_temp_k,
+        heat_of_ablation, specific_heat, emissivity, min_dry_mass_kg,
+    )
+}
+
+pub fn World.body_get_thermal_state(w: World, body: BoilHandle) -> BoilBodyThermalState needs { BoilC } {
+    let s = BoilBodyThermalState {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) {
+        let _ = BoilC.body_get_thermal_state(w.handle, move body, mut s)
+    }
+    s
+}
+
+pub fn World.body_eject_mass(w: World, body: BoilHandle, mass_kg: f64, local_offset: BoilVec3d, exhaust_vel_world: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.body_eject_mass(w.handle, move body, mass_kg, move local_offset, move exhaust_vel_world)
+}
+
+pub fn World.body_split_conserving(
+    w: World, parent: BoilHandle, mass_fraction_a: f64, local_offset_a: BoilVec3d,
+    separation_impulse_world: BoilVec3d, shape_a: BoilHandle, shape_b: BoilHandle,
+) -> (BoilStatus, BoilHandle, BoilHandle) needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(parent) || !BoilHandle.is_valid(shape_a) || !BoilHandle.is_valid(shape_b) {
+        return (.InvalidArgument, BoilHandle.invalid(), BoilHandle.invalid())
+    }
+    let child_a = BoilHandle.invalid()
+    let child_b = BoilHandle.invalid()
+    let st = BoilC.body_split_conserving(
+        w.handle, move parent, mass_fraction_a, move local_offset_a,
+        move separation_impulse_world, move shape_a, move shape_b, mut child_a, mut child_b,
+    )
+    (st, child_a, child_b)
+}
+
+pub fn World.body_weld_conserving(w: World, body_a: BoilHandle, body_b: BoilHandle, welded_shape: BoilHandle) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body_a) || !BoilHandle.is_valid(body_b) || !BoilHandle.is_valid(welded_shape) {
+        return .InvalidArgument
+    }
+    BoilC.body_weld_conserving(w.handle, move body_a, move body_b, move welded_shape)
+}
+
+pub fn World.joint_get_reaction_ex(w: World, joint: BoilHandle) -> BoilJointReactionEx needs { BoilC } {
+    let r = BoilJointReactionEx {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(joint) {
+        let _ = BoilC.joint_get_reaction_ex(w.handle, move joint, mut r)
+    }
+    r
+}
+
+pub fn World.joint_set_enabled(w: World, joint: BoilHandle, enabled: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
+    BoilC.joint_set_enabled(w.handle, move joint, enabled)
+}
+
+pub fn World.joint_is_enabled(w: World, joint: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { false } else { BoilC.joint_is_enabled(w.handle, move joint) }
+}
+
+pub fn World.joint_set_motor(w: World, joint: BoilHandle, mode: u8, target: f32, max_effort: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
+    BoilC.joint_set_motor(w.handle, move joint, mode, target, max_effort)
+}
+
+pub fn World.joint_set_limits(w: World, joint: BoilHandle, has_limits: bool, min_limit: f32, max_limit: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
+    BoilC.joint_set_limits(w.handle, move joint, has_limits, min_limit, max_limit)
+}
+
+pub fn World.joint_rebind(
+    w: World, joint: BoilHandle, new_a: BoilHandle, new_local_pos_a: BoilVec3f,
+    new_b: BoilHandle, new_local_pos_b: BoilVec3f, preserve_warm_start: bool,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
+    BoilC.joint_rebind(w.handle, move joint, move new_a, move new_local_pos_a, move new_b, move new_local_pos_b, preserve_warm_start)
+}
+
+pub fn World.soft_create_cable(
+    w: World, origin: BoilWorldPos, num_verts: u32, start_local: BoilVec3f, end_local: BoilVec3f,
+    total_mass: f32, stretch_compliance: f32, bend_compliance: f32, tension_only: bool,
+) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BoilHandle.invalid() }
+    let sb = BoilHandle.invalid()
+    if BoilC.soft_create_cable(
+        w.handle, move origin, num_verts, move start_local, move end_local,
+        total_mass, stretch_compliance, bend_compliance, tension_only, mut sb,
+    ) == .Ok { sb } else { BoilHandle.invalid() }
+}
+
+pub fn World.soft_detach_pins(w: World, sb: BoilHandle, body: BoilHandle) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { return 0u32 }
+    let removed = 0u32
+    if BoilC.soft_detach_pins(w.handle, move sb, move body, mut removed) == .Ok { removed } else { 0u32 }
+}
+
+pub fn World.soft_set_tether_length(w: World, sb: BoilHandle, pin_index: u32, new_rest_len: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { return .InvalidArgument }
+    BoilC.soft_set_tether_length(w.handle, move sb, pin_index, new_rest_len)
+}
+
+pub fn World.character_get_state_ex(w: World, ch: BoilHandle) -> BoilCharacterStateEx needs { BoilC } {
+    let s = BoilCharacterStateEx {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(ch) {
+        let _ = BoilC.character_get_state_ex(w.handle, move ch, mut s)
+    }
+    s
+}
+
+pub fn World.character_apply_impulse(w: World, ch: BoilHandle, impulse: BoilVec3d) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_apply_impulse(w.handle, move ch, move impulse)
+}
+
+pub fn World.character_set_up(w: World, ch: BoilHandle, up_unit: BoilVec3f, use_override: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_set_up(w.handle, move ch, move up_unit, use_override)
+}
+
+pub fn World.character_set_zero_g(w: World, ch: BoilHandle, zero_g: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_set_zero_g(w.handle, move ch, zero_g)
+}
+
+pub fn World.character_set_frame(w: World, ch: BoilHandle, ref_body: BoilHandle, seated: bool, preserve_world_pose: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_set_frame(w.handle, move ch, move ref_body, seated, preserve_world_pose)
+}
+
+pub fn World.character_detach_frame(w: World, ch: BoilHandle) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_detach_frame(w.handle, move ch)
+}
+
+pub fn World.character_set_shape(w: World, ch: BoilHandle, half_height: f32, radius: f32) -> (BoilStatus, bool) needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return (.InvalidArgument, false) }
+    let resized = false
+    let st = BoilC.character_set_shape(w.handle, move ch, half_height, radius, mut resized)
+    (st, resized)
+}
+
+pub fn World.character_solve_tether(
+    w: World, ch: BoilHandle, anchor_body: BoilHandle, local_anchor: BoilVec3f,
+    max_length: f32, compliance: f32, dt: f64,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(ch) { return .InvalidArgument }
+    BoilC.character_solve_tether(w.handle, move ch, move anchor_body, move local_anchor, max_length, compliance, dt)
+}
+
+pub fn World.vehicle_create_ex(
+    w: World, kind: u8, chassis: BoilHandle, wheels: [BoilWheelDesc],
+    contact_widths: Option<[f32]>, is_handbraked: Option<[bool]>, steer_scales: Option<[f32]>,
+    max_drive_torque: f32, enable_ackermann: bool, enable_abs: bool, bekker_compaction_resistance: f32,
+) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(chassis) || wheels.len == 0u64 { return BoilHandle.invalid() }
+    let vh = BoilHandle.invalid()
+    if BoilC.vehicle_create_ex(
+        w.handle, kind, move chassis, wheels, contact_widths, is_handbraked, steer_scales,
+        wheels.len.to_u32(), max_drive_torque, enable_ackermann, enable_abs, bekker_compaction_resistance, mut vh,
+    ) == .Ok { vh } else { BoilHandle.invalid() }
+}
+
+pub fn World.terrain_relax_talus(w: World, terrain: BoilHandle, center: BoilWorldPos, radius_m: f32, iterations: u32) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { return 0u32 }
+    let cells = 0u32
+    if BoilC.terrain_relax_talus(w.handle, move terrain, move center, radius_m, iterations, mut cells) == .Ok { cells } else { 0u32 }
+}
+
+pub fn World.terrain_apply_level_pad(
+    w: World, terrain: BoilHandle, center: BoilWorldPos, radius_m: f32,
+    blend_width_m: f32, target_height_m: f32, harden_pad: bool,
+) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { return 0u32 }
+    let cells = 0u32
+    if BoilC.terrain_apply_level_pad(
+        w.handle, move terrain, move center, radius_m, blend_width_m, target_height_m, harden_pad, mut cells,
+    ) == .Ok { cells } else { 0u32 }
+}
+
+pub fn World.terrain_carve_rut(w: World, terrain: BoilHandle, contact_world: BoilWorldPos, wheel_width_m: f32, sinkage_m: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { return .InvalidArgument }
+    BoilC.terrain_carve_rut(w.handle, move terrain, move contact_world, wheel_width_m, sinkage_m)
+}
+
+pub fn World.terrain_evaluate_plume_scour(
+    w: World, terrain: BoilHandle, nozzle_world: BoilWorldPos, plume_dir_unit: BoilVec3f,
+    thrust_n: f32, nozzle_exit_radius: f32, dt: f32, carve_terrain: bool,
+) -> BoilPlumeScourReport needs { BoilC } {
+    let rep = BoilPlumeScourReport {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(terrain) {
+        let _ = BoilC.terrain_evaluate_plume_scour(
+            w.handle, move terrain, move nozzle_world, move plume_dir_unit,
+            thrust_n, nozzle_exit_radius, dt, carve_terrain, mut rep,
+        )
+    }
+    rep
+}
+
+pub fn World.spherical_terrain_create(w: World, center: BoilWorldPos, radius_m: f64, face_res: u32, material_id: u32) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BoilHandle.invalid() }
+    let t = BoilHandle.invalid()
+    if BoilC.spherical_terrain_create(w.handle, move center, radius_m, face_res, material_id, mut t) == .Ok { t } else { BoilHandle.invalid() }
+}
+
+pub fn World.spherical_terrain_sample_altitude(w: World, terrain: BoilHandle, world_pos: BoilWorldPos) -> f64 needs { BoilC } {
+    let alt = 0.0
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(terrain) {
+        let _ = BoilC.spherical_terrain_sample_altitude(w.handle, move terrain, move world_pos, mut alt)
+    }
+    alt
+}
+
+pub fn World.spherical_terrain_apply_crater(
+    w: World, terrain: BoilHandle, world_point: BoilWorldPos, kinetic_energy_j: f32, footprint_radius: f32,
+) -> BoilCraterReport needs { BoilC } {
+    let rep = BoilCraterReport {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(terrain) {
+        let _ = BoilC.spherical_terrain_apply_crater(w.handle, move terrain, move world_point, kinetic_energy_j, footprint_radius, mut rep)
+    }
+    rep
+}
+
+pub fn World.aero_evaluate_wake_occlusion(w: World, target: BoilHandle, flow_dir_world: BoilVec3f) -> f32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(target) { 0.0 } else { BoilC.aero_evaluate_wake_occlusion(w.handle, move target, move flow_dir_world) }
+}
+
+pub fn World.orbital_freeze_to_rails(w: World, body: BoilHandle, primary_pos: BoilWorldPos, primary_vel: BoilVec3d) -> (BoilStatus, BoilFrozenCoastState) needs { BoilC } {
+    let state = BoilFrozenCoastState {}
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return (.InvalidArgument, state) }
+    let st = BoilC.orbital_freeze_to_rails(w.handle, move body, move primary_pos, move primary_vel, mut state)
+    (st, state)
+}
+
+pub fn World.orbital_thaw_from_rails(
+    w: World, body: BoilHandle, state: BoilFrozenCoastState, dt: f64, mu_gm: f64,
+    primary_pos_end: BoilWorldPos, primary_vel_end: BoilVec3d,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.orbital_thaw_from_rails(w.handle, move body, state, dt, mu_gm, move primary_pos_end, move primary_vel_end)
+}
+
+pub fn World.query_shape_cast_capsule(
+    w: World, origin: BoilWorldPos, rotation: BoilQuatd, half_height: f32, radius: f32,
+    displacement: BoilVec3d, ignore_body: BoilHandle,
+) -> BoilRayHit needs { BoilC } {
+    let hit = BoilRayHit {}
     if BoilWorld.is_valid(w.handle) {
-        let _ = BoilC.query_ray(w.handle, move origin, move direction, max_distance, mut hit)
+        let _ = BoilC.query_shape_cast_capsule(
+            w.handle, move origin, move rotation, half_height, radius, move displacement, move ignore_body, mut hit,
+        )
     }
     hit
+}
+
+pub fn World.query_closest_point(
+    w: World, probe: BoilWorldPos, max_radius: f64, ignore_body: BoilHandle,
+) -> (BoilOverlapHit, bool) needs { BoilC } {
+    let hit = BoilOverlapHit {}
+    let found = false
+    if BoilWorld.is_valid(w.handle) {
+        let _ = BoilC.query_closest_point(w.handle, move probe, max_radius, move ignore_body, mut hit, mut found)
+    }
+    (hit, found)
+}
+
+pub fn World.set_relativity(w: World, enabled: bool, speed_of_light_mps: f64) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.world_set_relativity(w.handle, enabled, speed_of_light_mps)
+}
+
+pub fn World.body_proper_time(w: World, body: BoilHandle) -> f64 needs { BoilC } {
+    let tau = 0.0
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(body) {
+        let _ = BoilC.body_get_proper_time(w.handle, move body, mut tau)
+    }
+    tau
+}
+
+pub fn World.gpu_status(w: World) -> (bool, bool) needs { BoilC } {
+    let metal_ok = false
+    let lib_ok = false
+    if BoilWorld.is_valid(w.handle) {
+        let _ = BoilC.world_get_gpu_status(w.handle, mut metal_ok, mut lib_ok)
+    }
+    (metal_ok, lib_ok)
+}
+
+// ---- Universal Physics ABI v2 Wrappers ----
+
+pub fn World.set_material_rolling_spin(w: World, mat_id: u32, rolling: f32, spin: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.material_set_rolling_spin(w.handle, mat_id, rolling, spin)
+}
+
+pub fn World.add_gravity_source_ex(
+    w: World, center: BoilWorldPos, mu_gm: f64, surface_r: f64, softening: f64,
+    j2: f64, eq_r: f64, spin_axis: BoilVec3d, owner_body: BoilHandle,
+) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BOIL_INVALID_INDEX }
+    let id = 0u32
+    if BoilC.gravity_add_source_ex(
+        w.handle, move center, mu_gm, surface_r, softening, j2, eq_r, move spin_axis, move owner_body, mut id,
+    ) == .Ok { id } else { BOIL_INVALID_INDEX }
+}
+
+pub fn World.add_aero_surface_ex(w: World, desc: BoilAeroSurfaceExDesc) -> (BoilStatus, u32) needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(desc.body) { return (.InvalidArgument, BOIL_INVALID_INDEX) }
+    let idx = BOIL_INVALID_INDEX
+    let st = BoilC.aero_add_surface_ex(w.handle, desc, mut idx)
+    (st, idx)
+}
+
+pub fn World.set_aero_surface_deflection(w: World, idx: u32, defl_rad: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.aero_set_surface_deflection(w.handle, idx, defl_rad)
+}
+
+pub fn World.get_aero_surface_diag(w: World, idx: u32) -> BoilAeroSurfaceDiag needs { BoilC } {
+    let diag = BoilAeroSurfaceDiag {}
+    if BoilWorld.is_valid(w.handle) {
+        let _ = BoilC.aero_get_surface_diag(w.handle, idx, mut diag)
+    }
+    diag
+}
+
+pub fn World.set_body_air_params(
+    w: World, body: BoilHandle, fuselage_scale: f32, magnus_coeff: f32, buoy_vol: f32, use_comp_drag: bool,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.aero_set_body_params(w.handle, move body, fuselage_scale, magnus_coeff, buoy_vol, use_comp_drag)
+}
+
+pub fn World.configure_air_physics(
+    w: World, model: u8, lapse_rate: f64, tropopause_m: f64, surface_g: f64,
+    wake_proj: bool, comp_drag: bool, two_way_wake: bool, air_buoyancy: bool,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return .InvalidArgument }
+    BoilC.air_configure_physics(w.handle, model, lapse_rate, tropopause_m, surface_g, wake_proj, comp_drag, two_way_wake, air_buoyancy)
+}
+
+pub fn World.measure_air_wake_divergence(w: World) -> (BoilStatus, f32, f32) needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return (.InvalidArgument, 0.0, 0.0) }
+    let pre_rms = 0.0
+    let post_rms = 0.0
+    let st = BoilC.air_measure_wake_divergence(w.handle, mut pre_rms, mut post_rms)
+    (st, pre_rms, post_rms)
+}
+
+pub fn World.set_water_auto_added_mass(w: World, water: BoilHandle, enabled: bool) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(water) { return .InvalidArgument }
+    BoilC.water_set_auto_added_mass(w.handle, move water, enabled)
+}
+
+pub fn World.set_body_added_inertia(
+    w: World, water: BoilHandle, body: BoilHandle, added_inertia: BoilVec3f, use_auto: bool,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(water) || !BoilHandle.is_valid(body) { return .InvalidArgument }
+    BoilC.water_set_body_added_inertia(w.handle, move water, move body, move added_inertia, use_auto)
+}
+
+pub fn World.soft_set_adiabatic_gas(
+    w: World, sb: BoilHandle, enabled: bool, gamma: f32, base_pressure_pa: f32, ambient_pa: f32,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { return .InvalidArgument }
+    BoilC.soft_set_adiabatic_gas(w.handle, move sb, enabled, gamma, base_pressure_pa, ambient_pa)
+}
+
+pub fn World.soft_set_tear_strain(w: World, sb: BoilHandle, break_strain: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { return .InvalidArgument }
+    BoilC.soft_set_tear_strain(w.handle, move sb, break_strain)
+}
+
+pub fn World.soft_torn_edge_count(w: World, sb: BoilHandle) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { 0u32 } else { BoilC.soft_get_torn_edge_count(w.handle, move sb) }
+}
+
+pub fn World.soft_set_water_buoyancy(w: World, sb: BoilHandle, vol_per_kg: f32, water_drag: f32) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(sb) { return .InvalidArgument }
+    BoilC.soft_set_water_buoyancy(w.handle, move sb, vol_per_kg, water_drag)
+}
+
+pub fn World.fem_create_box(
+    w: World, origin: BoilWorldPos, nx: u32, ny: u32, nz: u32, half_extents: BoilVec3f, desc: BoilFemSolidDesc,
+) -> BoilHandle needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BoilHandle.invalid() }
+    let fem = BoilHandle.invalid()
+    if BoilC.fem_create_box(w.handle, move origin, nx, ny, nz, move half_extents, desc, mut fem) == .Ok { fem } else { BoilHandle.invalid() }
+}
+
+pub fn World.fem_apply_impulse_sphere(
+    w: World, fem: BoilHandle, local_center: BoilVec3f, radius: f32, impulse: BoilVec3f,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(fem) { return .InvalidArgument }
+    BoilC.fem_apply_impulse_sphere(w.handle, move fem, move local_center, radius, move impulse)
+}
+
+pub fn World.fem_get_vertices(w: World, fem: BoilHandle, mut out_verts: [BoilVec3f]) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(fem) || out_verts.len == 0u64 { return 0u32 }
+    let count = 0u32
+    if BoilC.fem_get_vertices(w.handle, move fem, mut out_verts, out_verts.len.to_u32(), mut count) == .Ok { count } else { 0u32 }
+}
+
+pub fn World.fem_get_stats(w: World, fem: BoilHandle) -> BoilFemSolidStats needs { BoilC } {
+    let stats = BoilFemSolidStats {}
+    if BoilWorld.is_valid(w.handle) && BoilHandle.is_valid(fem) {
+        let _ = BoilC.fem_get_stats(w.handle, move fem, mut stats)
+    }
+    stats
+}
+
+pub fn World.fem_destroy(w: World, fem: BoilHandle) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(fem) { return false }
+    BoilC.fem_destroy(w.handle, move fem)
+}
+
+pub fn World.terrain_set_auto_ablation(
+    w: World, terrain: BoilHandle, enabled: bool, threshold_j: f32, efficiency: f32,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { return .InvalidArgument }
+    BoilC.terrain_set_auto_ablation(w.handle, move terrain, enabled, threshold_j, efficiency)
+}
+
+pub fn World.world_auto_ejecta_count(w: World) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { 0u32 } else { BoilC.world_get_auto_ejecta_count(w.handle) }
+}
+
+pub fn World.em_set_body(w: World, desc: BoilEmBodyDesc) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(desc.body) { return .InvalidArgument }
+    BoilC.em_set_body(w.handle, desc)
+}
+
+pub fn World.em_add_field_region(
+    w: World, center: BoilWorldPos, radius_m: f64, e_vec: BoilVec3d, b_vec: BoilVec3d,
+) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BOIL_INVALID_INDEX }
+    let id = 0u32
+    if BoilC.em_add_field_region(w.handle, move center, radius_m, move e_vec, move b_vec, true, mut id) == .Ok { id } else { BOIL_INVALID_INDEX }
+}
+
+pub fn World.em_sample_field(w: World, pos: BoilWorldPos) -> (BoilVec3d, BoilVec3d) needs { BoilC } {
+    let e_vec = vec3d(0.0, 0.0, 0.0)
+    let b_vec = vec3d(0.0, 0.0, 0.0)
+    if BoilWorld.is_valid(w.handle) {
+        let _ = BoilC.em_sample_field(w.handle, move pos, mut e_vec, mut b_vec)
+    }
+    (e_vec, b_vec)
+}
+
+pub fn World.thermal_set_body(w: World, desc: BoilThermalBodyDesc) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(desc.body) { return .InvalidArgument }
+    BoilC.thermal_set_body(w.handle, desc)
+}
+
+pub fn World.thermal_add_star(
+    w: World, pos: BoilWorldPos, lum_w: f64, is_dir: bool, dir_u: BoilVec3d, dir_irrad: f64,
+) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BOIL_INVALID_INDEX }
+    let id = 0u32
+    if BoilC.thermal_add_star(w.handle, move pos, lum_w, is_dir, move dir_u, dir_irrad, mut id) == .Ok { id } else { BOIL_INVALID_INDEX }
+}
+
+pub fn World.thermal_add_occluder(w: World, center: BoilWorldPos, radius_m: f64, owner: BoilHandle) -> u32 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { return BOIL_INVALID_INDEX }
+    let id = 0u32
+    if BoilC.thermal_add_occluder(w.handle, move center, radius_m, move owner, mut id) == .Ok { id } else { BOIL_INVALID_INDEX }
+}
+
+pub fn World.thermal_add_link(w: World, a: BoilHandle, b: BoilHandle, conductance_w_k: f64) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(a) || !BoilHandle.is_valid(b) { return .InvalidArgument }
+    BoilC.thermal_add_link(w.handle, move a, move b, conductance_w_k)
+}
+
+pub fn World.thermal_get_temperature(w: World, body: BoilHandle) -> f64 needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(body) { 0.0 } else { BoilC.thermal_get_temperature(w.handle, move body) }
+}
+
+pub fn World.thermal_is_in_eclipse(w: World, pos: BoilWorldPos) -> bool needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) { false } else { BoilC.thermal_is_in_eclipse(w.handle, move pos) }
 }

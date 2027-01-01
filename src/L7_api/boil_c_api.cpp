@@ -1,136 +1,54 @@
 // Boil Physics Engine — Layer 7 Stable C11 ABI Implementation
 // SPDX-License-Identifier: MIT
 
-#include <boil/boil_c.h>
-#include <boil/boil.hpp>
+#include "boil_c_internal.hpp"
 
-#include <cstddef>
-#include <new>
-#include <span>
+#include <cstring>
 #include <type_traits>
 
-struct BoilWorld {
-	boil::World *world = nullptr;
-};
+using namespace boil::c_api;
 
 namespace {
 
-static_assert(std::is_standard_layout_v<BoilVec3f>);
-static_assert(std::is_standard_layout_v<boil::Vec3f>);
-static_assert(sizeof(BoilVec3f) == sizeof(boil::Vec3f));
-static_assert(alignof(BoilVec3f) == alignof(boil::Vec3f));
-static_assert(offsetof(BoilVec3f, x) == offsetof(boil::Vec3f, x));
-static_assert(offsetof(BoilVec3f, y) == offsetof(boil::Vec3f, y));
-static_assert(offsetof(BoilVec3f, z) == offsetof(boil::Vec3f, z));
+constexpr size_t kMaxMeshVerts = 1u << 22u;
+constexpr size_t kMaxMeshIndices = 1u << 24u;
 
-constexpr BoilStatus to_status(boil::ErrorCode err) noexcept {
-	switch (err) {
-	case boil::ErrorCode::Ok: return BOIL_OK;
-	case boil::ErrorCode::InvalidArgument: return BOIL_ERR_INVALID_ARGUMENT;
-	case boil::ErrorCode::InvalidHandle: return BOIL_ERR_INVALID_HANDLE;
-	case boil::ErrorCode::OutOfCapacity: return BOIL_ERR_OUT_OF_CAPACITY;
-	case boil::ErrorCode::OutOfMemory: return BOIL_ERR_OUT_OF_MEMORY;
-	case boil::ErrorCode::DegenerateGeometry: return BOIL_ERR_DEGENERATE_GEOMETRY;
-	case boil::ErrorCode::UnsupportedOperation: return BOIL_ERR_UNSUPPORTED;
-	case boil::ErrorCode::MetalUnavailable: return BOIL_ERR_METAL_UNAVAILABLE;
-	case boil::ErrorCode::ShaderCompileFailed: return BOIL_ERR_SHADER_COMPILE;
-	case boil::ErrorCode::InvalidState: return BOIL_ERR_INVALID_STATE;
-	case boil::ErrorCode::NotFound: return BOIL_ERR_NOT_FOUND;
-	}
-	return BOIL_ERR_INVALID_STATE;
+template <typename EnumT, typename FieldT>
+[[nodiscard]] bool read_c_enum(const FieldT *src, uint32_t max_valid, EnumT &out) noexcept {
+	using RawT = std::conditional_t<sizeof(FieldT) == 1u, uint8_t,
+		std::conditional_t<sizeof(FieldT) == 2u, uint16_t,
+			std::conditional_t<sizeof(FieldT) == 4u, uint32_t, uint64_t>>>;
+	RawT raw = 0u;
+	std::memcpy(&raw, src, sizeof(raw));
+	if (static_cast<uint64_t>(raw) > max_valid) return false;
+	out = static_cast<EnumT>(static_cast<uint8_t>(raw));
+	return true;
 }
 
-constexpr BoilStatus to_status(boil::Result<void> res) noexcept {
-	return res.ok() ? BOIL_OK : to_status(res.error());
-}
-
-constexpr bool parse_power_profile(BoilPowerProfile profile, boil::PowerProfile &out) noexcept {
-	switch (profile) {
-	case BOIL_POWER_PERFORMANCE: out = boil::PowerProfile::Performance; return true;
-	case BOIL_POWER_BALANCED: out = boil::PowerProfile::Balanced; return true;
-	case BOIL_POWER_BATTERY_SAVER: out = boil::PowerProfile::BatterySaver; return true;
-	case BOIL_POWER_CPU_ONLY: out = boil::PowerProfile::CpuOnly; return true;
-	}
-	return false;
-}
-
-constexpr BoilPowerProfile to_c_power_profile(boil::PowerProfile profile) noexcept {
-	switch (profile) {
-	case boil::PowerProfile::Performance: return BOIL_POWER_PERFORMANCE;
-	case boil::PowerProfile::Balanced: return BOIL_POWER_BALANCED;
-	case boil::PowerProfile::BatterySaver: return BOIL_POWER_BATTERY_SAVER;
-	case boil::PowerProfile::CpuOnly: return BOIL_POWER_CPU_ONLY;
-	}
-	return BOIL_POWER_BALANCED;
-}
-
-constexpr bool parse_motion_type(BoilMotionType type, boil::MotionType &out) noexcept {
-	switch (type) {
-	case BOIL_MOTION_STATIC: out = boil::MotionType::Static; return true;
-	case BOIL_MOTION_KINEMATIC: out = boil::MotionType::Kinematic; return true;
-	case BOIL_MOTION_DYNAMIC: out = boil::MotionType::Dynamic; return true;
-	}
-	return false;
-}
-
-constexpr BoilMotionType to_c_motion_type(boil::MotionType type) noexcept {
-	switch (type) {
-	case boil::MotionType::Static: return BOIL_MOTION_STATIC;
-	case boil::MotionType::Kinematic: return BOIL_MOTION_KINEMATIC;
-	case boil::MotionType::Dynamic: return BOIL_MOTION_DYNAMIC;
-	}
-	return BOIL_MOTION_DYNAMIC;
-}
-
-constexpr bool parse_motion_quality(BoilMotionQuality quality, boil::MotionQuality &out) noexcept {
-	switch (quality) {
-	case BOIL_QUALITY_DISCRETE: out = boil::MotionQuality::Discrete; return true;
-	case BOIL_QUALITY_LINEAR_CAST: out = boil::MotionQuality::LinearCast; return true;
-	}
-	return false;
-}
-
-constexpr BoilMotionQuality to_c_motion_quality(boil::MotionQuality quality) noexcept {
-	switch (quality) {
-	case boil::MotionQuality::Discrete: return BOIL_QUALITY_DISCRETE;
-	case boil::MotionQuality::LinearCast: return BOIL_QUALITY_LINEAR_CAST;
-	}
-	return BOIL_QUALITY_DISCRETE;
-}
-
-template <typename Tag>
-constexpr BoilHandle to_c_handle(boil::Handle<Tag> h) noexcept {
-	return BoilHandle{h.index, h.generation};
-}
-
-template <typename Tag>
-constexpr boil::Handle<Tag> from_c_handle(BoilHandle h) noexcept {
-	return boil::Handle<Tag>::make(h.index, h.generation);
-}
-
-constexpr BoilHandle invalid_c_handle() noexcept {
-	return BoilHandle{boil::kInvalidIndex, 0u};
-}
-
-constexpr BoilVec3f to_c_vec3f(boil::Vec3f v) noexcept { return BoilVec3f{v.x, v.y, v.z}; }
-constexpr boil::Vec3f from_c_vec3f(BoilVec3f v) noexcept { return boil::Vec3f{v.x, v.y, v.z}; }
-
-constexpr BoilVec3d to_c_vec3d(boil::Vec3d v) noexcept { return BoilVec3d{v.x, v.y, v.z}; }
-constexpr boil::Vec3d from_c_vec3d(BoilVec3d v) noexcept { return boil::Vec3d{v.x, v.y, v.z}; }
-
-constexpr BoilQuatd to_c_quatd(boil::Quatd q) noexcept { return BoilQuatd{q.x, q.y, q.z, q.w}; }
-constexpr boil::Quatd from_c_quatd(BoilQuatd q) noexcept { return boil::Quatd{q.x, q.y, q.z, q.w}; }
-
-constexpr BoilWorldPos to_c_pos(boil::WorldPos p) noexcept {
-	return BoilWorldPos{p.cell_x, p.cell_y, p.cell_z, p.local_x, p.local_y, p.local_z};
-}
-
-constexpr boil::WorldPos from_c_pos(BoilWorldPos p) noexcept {
-	return boil::WorldPos{p.cell_x, p.cell_y, p.cell_z, p.local_x, p.local_y, p.local_z};
-}
-
-constexpr BoilWorldPose to_c_pose(boil::WorldPose p) noexcept {
-	return BoilWorldPose{to_c_pos(p.position), to_c_quatd(p.rotation)};
+[[nodiscard]] bool parse_body_desc_safe(const BoilBodyDesc &src, boil::BodyDesc &out) noexcept {
+	boil::MotionType mt = boil::MotionType::Dynamic;
+	boil::MotionQuality mq = boil::MotionQuality::Discrete;
+	if (!read_c_enum(&src.motion_type, static_cast<uint32_t>(boil::MotionType::Dynamic), mt)) return false;
+	if (!read_c_enum(&src.motion_quality, static_cast<uint32_t>(boil::MotionQuality::LinearCast), mq)) return false;
+	out.position = from_c_pos(src.position);
+	out.rotation = from_c_quatd(src.rotation);
+	out.linear_velocity = from_c_vec3d(src.linear_velocity);
+	out.angular_velocity = from_c_vec3d(src.angular_velocity);
+	out.shape = from_c_handle<boil::ShapeTag>(src.shape);
+	out.frame = from_c_handle<boil::FrameTag>(src.frame);
+	out.material = src.material_id;
+	out.layer = src.layer;
+	out.collision_mask = src.collision_mask;
+	out.motion_type = mt;
+	out.motion_quality = mq;
+	out.dof_mask = src.dof_mask;
+	out.mass = src.mass;
+	out.inertia_diag = from_c_vec3f(src.inertia_diag);
+	out.linear_damping = src.linear_damping;
+	out.angular_damping = src.angular_damping;
+	out.start_active = src.start_active;
+	out.user_data = src.user_data;
+	return true;
 }
 
 } // namespace
@@ -186,7 +104,7 @@ BoilStatus boil_world_create(const BoilWorldDesc *desc, BoilWorld **out_world) {
 	boil::WorldDesc cpp_desc{};
 	if (desc) {
 		boil::PowerProfile profile = boil::PowerProfile::Balanced;
-		if (!parse_power_profile(desc->power_profile, profile)) return BOIL_ERR_INVALID_ARGUMENT;
+		if (!read_c_enum(&desc->power_profile, static_cast<uint32_t>(boil::PowerProfile::CpuOnly), profile)) return BOIL_ERR_INVALID_ARGUMENT;
 		cpp_desc.max_bodies = desc->max_bodies;
 		cpp_desc.max_contacts = desc->max_contacts;
 		cpp_desc.worker_threads = desc->worker_threads;
@@ -223,7 +141,7 @@ BoilStatus boil_world_step(BoilWorld *world, double dt, uint32_t substeps) {
 void boil_world_set_power_profile(BoilWorld *world, BoilPowerProfile profile) {
 	if (!world || !world->world) return;
 	boil::PowerProfile cpp_profile = boil::PowerProfile::Balanced;
-	if (!parse_power_profile(profile, cpp_profile)) return;
+	if (!read_c_enum(&profile, static_cast<uint32_t>(boil::PowerProfile::CpuOnly), cpp_profile)) return;
 	world->world->set_power_profile(cpp_profile);
 }
 
@@ -292,7 +210,7 @@ BoilStatus boil_shape_create_mesh(
 	const uint32_t *indices, size_t index_count, uint32_t material_id, BoilHandle *out_shape) {
 	if (out_shape) *out_shape = invalid_c_handle();
 	if (!world || !world->world || !vertices || !indices || !out_shape) return BOIL_ERR_INVALID_ARGUMENT;
-	if (vertex_count == 0u || index_count == 0u) return BOIL_ERR_INVALID_ARGUMENT;
+	if (vertex_count == 0u || index_count == 0u || vertex_count > kMaxMeshVerts || index_count > kMaxMeshIndices || (index_count % 3u) != 0u) return BOIL_ERR_INVALID_ARGUMENT;
 
 	const auto *cpp_verts = reinterpret_cast<const boil::Vec3f *>(vertices);
 	const auto res = world->world->create_triangle_mesh_shape(
@@ -313,30 +231,8 @@ BoilStatus boil_body_create(BoilWorld *world, const BoilBodyDesc *desc, BoilHand
 	if (out_body) *out_body = invalid_c_handle();
 	if (!world || !world->world || !desc || !out_body) return BOIL_ERR_INVALID_ARGUMENT;
 
-	boil::MotionType motion_type = boil::MotionType::Dynamic;
-	boil::MotionQuality motion_quality = boil::MotionQuality::Discrete;
-	if (!parse_motion_type(desc->motion_type, motion_type)) return BOIL_ERR_INVALID_ARGUMENT;
-	if (!parse_motion_quality(desc->motion_quality, motion_quality)) return BOIL_ERR_INVALID_ARGUMENT;
-
 	boil::BodyDesc cpp_desc{};
-	cpp_desc.position = from_c_pos(desc->position);
-	cpp_desc.rotation = from_c_quatd(desc->rotation);
-	cpp_desc.linear_velocity = from_c_vec3d(desc->linear_velocity);
-	cpp_desc.angular_velocity = from_c_vec3d(desc->angular_velocity);
-	cpp_desc.shape = from_c_handle<boil::ShapeTag>(desc->shape);
-	cpp_desc.frame = from_c_handle<boil::FrameTag>(desc->frame);
-	cpp_desc.material = desc->material_id;
-	cpp_desc.layer = desc->layer;
-	cpp_desc.collision_mask = desc->collision_mask;
-	cpp_desc.motion_type = motion_type;
-	cpp_desc.motion_quality = motion_quality;
-	cpp_desc.dof_mask = desc->dof_mask;
-	cpp_desc.mass = desc->mass;
-	cpp_desc.inertia_diag = from_c_vec3f(desc->inertia_diag);
-	cpp_desc.linear_damping = desc->linear_damping;
-	cpp_desc.angular_damping = desc->angular_damping;
-	cpp_desc.start_active = desc->start_active;
-	cpp_desc.user_data = desc->user_data;
+	if (!parse_body_desc_safe(*desc, cpp_desc)) return BOIL_ERR_INVALID_ARGUMENT;
 
 	const auto res = world->world->create_body(cpp_desc);
 	if (!res.ok()) return to_status(res.error());
@@ -398,6 +294,11 @@ uint32_t boil_world_body_count(const BoilWorld *world) {
 uint32_t boil_world_active_body_count(const BoilWorld *world) {
 	if (!world || !world->world) return 0u;
 	return world->world->active_body_count();
+}
+
+uint64_t boil_world_state_hash(const BoilWorld *world) {
+	if (!world || !world->world) return 0u;
+	return world->world->state_hash();
 }
 
 BoilStatus boil_terrain_create(

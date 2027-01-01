@@ -282,13 +282,14 @@ struct alignas(BOIL_SIMD_ALIGN) DQuat {
 		return DQuat(vmulq_n_f64(u.lo, s), vsetq_lane_f64(c, vmulq_n_f64(u.hi, s), 1));
 	}
 
-	/// Exponential map `exp(0.5 * rot_vec)` with high-precision Taylor expansion for tiny angles.
+	/// Exponential map `exp(0.5 * rot_vec)` with full-FP64 Horner polynomial for `|theta| <= 0.25 rad`.
 	[[nodiscard]] BOIL_FORCE_INLINE static DQuat from_rotation_vector(const SimdDVec3 &rot_vec) noexcept {
 		const double theta_sq = rot_vec.length_sq();
-		if (theta_sq < 1e-16) {
-			const double c = 1.0 - theta_sq * (1.0 / 8.0) + (theta_sq * theta_sq) * (1.0 / 384.0);
-			const double k = 0.5 - theta_sq * (1.0 / 48.0);
-			return DQuat(vmulq_n_f64(rot_vec.lo, k), vsetq_lane_f64(c, vmulq_n_f64(rot_vec.hi, k), 1)).normalized();
+		if (theta_sq <= 0.0625) {
+			const double u2 = 0.25 * theta_sq;
+			const double c = 1.0 + u2 * (-0.5 + u2 * ((1.0 / 24.0) + u2 * ((-1.0 / 720.0) + u2 * (1.0 / 40320.0))));
+			const double k = 0.5 * (1.0 + u2 * ((-1.0 / 6.0) + u2 * ((1.0 / 120.0) + u2 * ((-1.0 / 5040.0) + u2 * (1.0 / 362880.0)))));
+			return DQuat(vmulq_n_f64(rot_vec.lo, k), vsetq_lane_f64(c, vmulq_n_f64(rot_vec.hi, k), 1));
 		}
 		const double theta = std::sqrt(theta_sq);
 		const double half = 0.5 * theta;
@@ -502,6 +503,9 @@ struct alignas(BOIL_SIMD_ALIGN) SimdMat44 {
 		const SimdVec3 r1 = SimdVec3::cross(col2, col0);
 		const SimdVec3 r2 = SimdVec3::cross(col0, col1);
 		const float det = SimdVec3::dot(col0, r0);
+		if (!std::isfinite(det) || std::abs(det) <= 1.0e-12f) {
+			return identity();
+		}
 		const float inv_det = 1.0f / det;
 		SimdVec4 o0 = (r0 * inv_det).to_vec4(0.0f);
 		SimdVec4 o1 = (r1 * inv_det).to_vec4(0.0f);
@@ -534,6 +538,9 @@ struct alignas(BOIL_SIMD_ALIGN) SimdMat44 {
 		const float t0 = vgetq_lane_f32(c2, 0) * vgetq_lane_f32(c3, 1) - vgetq_lane_f32(c3, 0) * vgetq_lane_f32(c2, 1);
 
 		const float det = s0 * t5 - s1 * t4 + s2 * t3 + s3 * t2 - s4 * t1 + s5 * t0;
+		if (!std::isfinite(det) || std::abs(det) <= 1.0e-12f) {
+			return identity();
+		}
 		const float inv_det = 1.0f / det;
 
 		// Transpose so r[row] = (c0[row], c1[row], c2[row], c3[row]), then shuffle to (c1, c0, c3, c2).

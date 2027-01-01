@@ -42,6 +42,7 @@ struct WheelConfig {
 	float damper_c = 3500.0f;          // Linear damper coefficient (N*s/m)
 	float bump_stop_k = 120000.0f;     // Compression-only bump stop stiffness (N/m, GRD-07)
 	float wheel_radius = 0.40f;        // Rolling radius (m, GRD-01)
+	float contact_width = 0.0f;        // Lateral tire patch width (m); <= 1e-4 uses single center ray
 	float wheel_inertia = 1.5f;        // Rotational inertia about axle (kg*m^2)
 	float max_steer_rad = units::deg_to_rad(30.0f);
 	float caster_trail = 0.03f;        // Self-aligning caster trail (m, GRD-16)
@@ -53,6 +54,8 @@ struct WheelConfig {
 	int8_t track_side = 0;             // Tracked: -1=left, +1=right, 0=infer from local_attach.x
 	bool is_driven = true;
 	bool is_steerable = false;
+	bool is_handbraked = true;          // Allows rear-only handbrake when front wheels set false
+	float steer_scale = 1.0f;          // Allows 4WS/6WS counter-steering (negative) or proportional steer
 	bool use_sphere_cast = false;
 };
 
@@ -86,6 +89,12 @@ struct VehicleConfig {
 	float lean_max_rad = units::deg_to_rad(35.0f);
 	float lean_kp = 6000.0f;           // Motorcycle lean-assist proportional gain (N*m/rad)
 	float lean_kd = 900.0f;            // Motorcycle lean-assist derivative gain (N*m*s/rad)
+	bool enable_ackermann = true;      // Exact Ackermann steering geometry & r_i/R differential drive ratio
+	float fixed_axle_z_ref = 0.0f;     // Explicit non-steering axle z coordinate (m) when auto_fixed_axle is false
+	bool auto_fixed_axle = true;       // Infer fixed axle z from average z of non-steerable wheels
+	bool enable_abs = false;           // ABS slip-release service brake modulation
+	float abs_slip_threshold = 0.22f;  // Target peak braking slip ratio for ABS modulation
+	float bekker_compaction_resistance = 0.0f; // Dimensionless Bekker soil compaction rolling resistance coeff
 	spatial::QueryFilter query_filter{};
 };
 
@@ -113,6 +122,8 @@ public:
 	void set_input(const VehicleInput &input) noexcept { m_input = input; }
 	[[nodiscard]] const VehicleInput &input() const noexcept { return m_input; }
 	[[nodiscard]] const VehicleConfig &config() const noexcept { return m_config; }
+	[[nodiscard]] BodyHandle chassis() const noexcept { return m_config.chassis; }
+	[[nodiscard]] VehicleKind kind() const noexcept { return m_config.kind; }
 	[[nodiscard]] std::span<const WheelConfig> wheel_configs() const noexcept { return m_wheel_configs.span(); }
 	[[nodiscard]] std::span<const WheelState> wheel_states() const noexcept { return m_wheel_states.span(); }
 	[[nodiscard]] std::span<WheelState> wheel_states_mut() noexcept { return m_wheel_states.span(); }

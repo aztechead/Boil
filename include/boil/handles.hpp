@@ -32,22 +32,26 @@ struct ShapeTag {};
 struct ConstraintTag {};
 struct FrameTag {};
 struct TerrainTag {};
+struct FemSolidTag {};
 struct FluidTag {};
 struct SoftBodyTag {};
 struct HairTag {};
 struct CharacterTag {};
 struct VehicleTag {};
+struct RagdollTag {};
 
 using BodyHandle = Handle<BodyTag>;
 using ShapeHandle = Handle<ShapeTag>;
 using ConstraintHandle = Handle<ConstraintTag>;
 using FrameHandle = Handle<FrameTag>;
 using TerrainHandle = Handle<TerrainTag>;
+using FemSolidHandle = Handle<FemSolidTag>;
 using FluidHandle = Handle<FluidTag>;
 using SoftBodyHandle = Handle<SoftBodyTag>;
 using HairHandle = Handle<HairTag>;
 using CharacterHandle = Handle<CharacterTag>;
 using VehicleHandle = Handle<VehicleTag>;
+using RagdollHandle = Handle<RagdollTag>;
 
 /// 64-bit hierarchical sub-shape path (eliminates Jolt's 32-bit SubShapeID ceiling).
 struct SubShapeId {

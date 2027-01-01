@@ -19,6 +19,7 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 option(BOIL_BUILD_TESTS "Build Boil unit and integration tests" ON)
 option(BOIL_BUILD_BENCHMARKS "Build Boil performance and scale benchmarks" ON)
 option(BOIL_ENABLE_LTO "Enable ThinLTO in Release builds" ON)
+option(BOIL_DETERMINISTIC_FP "Disable FP contraction (-ffp-contract=off) for cross-chip ARM64 replay parity" ON)
 set(BOIL_TARGET_CPU "apple-m4" CACHE STRING "Target Apple Silicon CPU baseline (apple-m4 or apple-m5)")
 
 # Apple Silicon compiler flags (ARMv8.7-A+ / NEON / FP16 / DotProd / LSE2 / FMA)
@@ -93,15 +94,20 @@ set(BOIL_L2_SOURCES
 	src/L2_geometry/primitives.cpp
 	src/L2_geometry/gjk_epa.cpp
 	src/L2_geometry/bvh4.cpp
+	src/L2_geometry/bvh4_incremental.cpp
 	src/L2_geometry/convex_hull.cpp
 	src/L2_geometry/triangle_mesh.cpp
 	src/L2_geometry/heightfield_tile.cpp
+	src/L2_geometry/spherical_terrain.cpp
 	src/L2_geometry/sdf_volume.cpp
+	src/L2_geometry/submerged_volume.cpp
 )
 set(BOIL_L3_SOURCES
 	src/L3_matter/reference_frame.cpp
 	src/L3_matter/gravity_field.cpp
 	src/L3_matter/body_store.cpp
+	src/L3_matter/body_store_ext.cpp
+	src/L3_matter/orbital_rails.cpp
 )
 set(BOIL_L4_SOURCES
 	src/L4_spatial/space_broadphase.cpp
@@ -116,19 +122,33 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
 	src/L5_domains/rigid/contact_solver.cpp
 	src/L5_domains/rigid/contact_solver_pos.cpp
+	src/L5_domains/rigid/relativistic_contact.cpp
 	src/L5_domains/rigid/rigid_metal4.cpp
 	src/L5_domains/rigid/constraint_solver.cpp
 	src/L5_domains/rigid/constraint_joints_ext.cpp
 	src/L5_domains/soft/soft_body.cpp
+	src/L5_domains/soft/soft_body_ext.cpp
 	src/L5_domains/soft/soft_body_gpu.cpp
+	src/L5_domains/soft/soft_collision.cpp
+	src/L5_domains/soft/fem_solid.cpp
 	src/L5_domains/soft/hair_sim.cpp
 	src/L5_domains/terrain/deformable_terrain.cpp
+	src/L5_domains/terrain/terrain_ablation.cpp
 	src/L5_domains/terrain/terrain_metal4.cpp
+	src/L5_domains/terrain/soil_and_scour.cpp
+	src/L5_domains/fluid/fluid_surface.cpp
+	src/L5_domains/fluid/fluid_added_mass.cpp
+	src/L5_domains/fluid/thermal_heating.cpp
+	src/L5_domains/fluid/compressible_aero.cpp
 	src/L5_domains/fluid/water_solver.cpp
+	src/L5_domains/fluid/air_wake_grid.cpp
 	src/L5_domains/fluid/air_solver.cpp
+	src/L5_domains/fields/em_solver.cpp
+	src/L5_domains/fields/thermal_radiation.cpp
 )
 set(BOIL_L5_ACTORS_SOURCES
 	src/L5_actors/character/character_controller.cpp
+	src/L5_actors/character/character_controller_ext.cpp
 	src/L5_actors/vehicle/vehicle_controller.cpp
 	src/L5_actors/ragdoll/ragdoll_rig.cpp
 )
@@ -136,12 +156,23 @@ set(BOIL_L6_SOURCES
 	src/L6_world/persistent_islands.cpp
 	src/L6_world/relative_frame_projector.cpp
 	src/L6_world/world_impl.cpp
+	src/L6_world/world_ext_ops.cpp
+	src/L6_world/world_ext_queries.cpp
+	src/L6_world/world_universal_ops.cpp
+	src/L6_world/world_checkpoint.cpp
+	src/L6_world/actor_world_ops.cpp
+	src/L6_world/frame_integration_stage.cpp
+	src/L6_world/domain_stage.cpp
 	src/L6_world/ccd_stage.cpp
 	src/L6_world/step_pipeline.cpp
 )
 set(BOIL_L7_SOURCES
 	src/L7_api/world_facade.cpp
+	src/L7_api/world_facade_ext.cpp
 	src/L7_api/boil_c_api.cpp
+	src/L7_api/boil_c_api_ext.cpp
+	src/L7_api/boil_c_api_v2.cpp
+	src/L7_api/boil_c_api_v3.cpp
 )
 
 set_source_files_properties(
@@ -187,6 +218,10 @@ target_compile_options(boil PRIVATE
 	$<$<CONFIG:RelWithDebInfo>:${BOIL_RELEASE_OPTIONS}>
 )
 
+if(BOIL_DETERMINISTIC_FP)
+	target_compile_options(boil PRIVATE -ffp-contract=off)
+endif()
+
 if(BOIL_ENABLE_LTO)
 	target_link_options(boil INTERFACE $<$<CONFIG:Release>:-flto=thin>)
 endif()
@@ -231,6 +266,14 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L5_air.cpp
 		tests/test_L6_world_e2e.cpp
 		tests/test_L7_c_api.cpp
+		tests/test_collision_matrix_proofs.cpp
+		tests/test_first_principles_e2e.cpp
+		tests/test_audit_regressions.cpp
+		tests/test_generational_primitives.cpp
+		tests/test_emergent_physics_litmus.cpp
+		tests/test_driftfall_parity_proofs.cpp
+		tests/test_driftfall_2x_representative.cpp
+		tests/test_universal_physics_proofs.cpp
 	)
 	add_dependencies(boil_tests boil_shaders)
 	target_compile_definitions(boil_tests PRIVATE
@@ -283,6 +326,23 @@ if(BOIL_BUILD_BENCHMARKS)
 		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
 	)
 	target_compile_options(boil_cruel_stress PRIVATE
+		${BOIL_COMPILE_OPTIONS}
+		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
+	)
+
+	add_executable(boil_driftfall_2x
+		benchmarks/boil_driftfall_2x.cpp
+	)
+	add_dependencies(boil_driftfall_2x boil_shaders)
+	target_link_libraries(boil_driftfall_2x PRIVATE boil)
+	target_include_directories(boil_driftfall_2x PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/shaders
+	)
+	target_compile_definitions(boil_driftfall_2x PRIVATE
+		BOIL_BENCH_METALLIB_PATH="${CMAKE_CURRENT_BINARY_DIR}/boil.metallib"
+	)
+	target_compile_options(boil_driftfall_2x PRIVATE
 		${BOIL_COMPILE_OPTIONS}
 		$<$<CONFIG:Release>:${BOIL_RELEASE_OPTIONS}>
 	)

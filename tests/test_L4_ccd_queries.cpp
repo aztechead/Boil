@@ -132,8 +132,10 @@ TEST_SUITE("L4_CcdAndQueries") {
 		const SpaceBounds rb = SweptCcd::compute_swept_bounds(
 			rod_pos, DQuat::identity(), rod_vel, rod_omega, dt, rod_lb);
 		const double r_max = std::sqrt(4.0 + 0.01 + 0.01);
-		// Start/end both lie along X after 180 deg turn, so Y extent comes purely from arc inflation.
-		CHECK(rb.half_extents.y() >= doctest::Approx(0.1 + r_max * omega * dt).epsilon(1e-6));
+		// Start/end both lie along X after 180 deg turn, so Y extent comes purely from arc inflation,
+		// bounded tightly by the body's rotating bounding sphere radius r_max (never unphysical r_max * omega * dt bloat).
+		CHECK(rb.half_extents.y() >= doctest::Approx(r_max).epsilon(1e-6));
+		CHECK(rb.half_extents.y() <= doctest::Approx(r_max * 1.05).epsilon(1e-6));
 		for (int i = 0; i <= 10; ++i) {
 			const double t = static_cast<double>(i) * 0.1;
 			const SpacePos pt = rod_pos.translated(rod_vel * t);
@@ -505,5 +507,47 @@ TEST_SUITE("L4_CcdAndQueries") {
 			DQuat::identity(), SimdDVec3(20.0, 0.0, 0.0), QueryFilter{}, bodies, shapes, c_far);
 		REQUIRE(sc_far.hit);
 		CHECK(sc_far.toi * 20.0 == doctest::Approx(9.25).epsilon(1e-4));
+	}
+
+	TEST_CASE("DynamicVsDynamicCcdConservesMomentumAndWakesTarget") {
+		ShapeStore shapes;
+		BodyStore bodies;
+		const ShapeHandle sph = shapes.add_primitive(ConvexPrimitive::make_sphere(0.5f)).value();
+		const ShapeHandle box = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3::splat(0.5f), 0.0f)).value();
+
+		BodyCreateDesc ball_desc{};
+		ball_desc.shape = sph;
+		ball_desc.motion_type = MotionType::Dynamic;
+		ball_desc.quality = MotionQuality::LinearCast;
+		ball_desc.mass = 25.0f;
+		ball_desc.inertia_diag = SimdVec3::splat(2.5f);
+		ball_desc.position = SpacePos::from_dvec3(SimdDVec3(-2.0, 0.0, 0.0));
+		ball_desc.linear_velocity = SimdDVec3(100.0, 0.0, 0.0);
+		ball_desc.start_active = true;
+		const BodyHandle h_ball = bodies.create(ball_desc).value();
+
+		BodyCreateDesc box_desc{};
+		box_desc.shape = box;
+		box_desc.motion_type = MotionType::Dynamic;
+		box_desc.mass = 2.0f;
+		box_desc.inertia_diag = SimdVec3::splat(0.333f);
+		box_desc.position = SpacePos::from_dvec3(SimdDVec3(0.0, 0.0, 0.0));
+		box_desc.start_active = false; // sleeping pyramid box!
+		const BodyHandle h_box = bodies.create(box_desc).value();
+
+		const uint32_t s_ball = bodies.slot_of(h_ball);
+		const uint32_t s_box = bodies.slot_of(h_box);
+		const double dt = 1.0 / 60.0;
+		const CcdHit hit = SweptCcd::sweep_body_pair(s_ball, s_box, bodies, shapes, dt);
+		REQUIRE(hit.hit);
+		REQUIRE(SweptCcd::resolve_ccd_time_steal(s_ball, hit, bodies, dt, 0.25f, 0.0f));
+
+		const double v_ball = bodies.linear_velocities()[s_ball].x();
+		const double v_box = bodies.linear_velocities()[s_box].x();
+		// Total momentum P = 25 * 100 = 2500 N*s must be conserved; heavy ball plows through, sleeping box wakes!
+		CHECK(bodies.active_flags()[s_box] != 0u);
+		CHECK(v_box > 90.0);
+		CHECK(v_ball > 90.0);
+		CHECK(25.0 * v_ball + 2.0 * v_box == doctest::Approx(2500.0).epsilon(1e-3));
 	}
 }

@@ -1,0 +1,1131 @@
+namespace blood_showcase
+
+// Scene 17: Universal Physics Lab (Relativity, Mutual Binary, J2, Roll/Spin, EM & Thermal)
+// Spatially isolated quadrants so no subsystem perturbs another:
+// - s.world (zero uniform gravity, relativity enabled with c = 100.0 m/s):
+//   * (0, 0, 0)    Relativistic 0.95c elastic scattering (gamma=3.2026, opening angle ~69.21 deg)
+//   * (1e6, 0, 0)     Dynamic equal-mass binary N-body mutual gravity (mu=64, R=4, vy=+-2.0 m/s)
+//   * (2e6, 0, 0)     Oblate J2 planet (mu=200, R=2, j2=0.08, eq_r=2.5) + 45 deg inclined satellite
+//   * (3e6, 0, 0)     Spherical J2=0 reference planet + identical inclined satellite
+//   * (4e6, 0, 0)     Uniform B=(0,0,2.0 T) sphere (r=40 m): Boris cyclotron & eddy-current brake
+//   * (4000052, 0, 0) Torque-free head-to-tail magnetic dipole pair outside B region (exact attraction)
+//   * (5e6, 0, 0)     Directional star (1e6 W/m^2, +X), planet occluder (r=12), eclipse cooling sat,
+//                  illuminated solar sail (y=+22), and isolated conduction pair (y=-25)
+// - s.aux_world (Earth gravity -9.80665, non-relativistic):
+//   * Static floor y=0 with rolling/spin friction comparison lanes (z=0,5,10,15)
+//   * High-friction frictional skid heating box (z=25, mu=0.8, v=15 m/s, C=500 J/K, T0=300 K)
+
+pub const U17_C: f64 = 100.0
+pub const U17_REL_V0: f64 = 95.0
+pub const U17_REL_IMPACT_B: f64 = 0.7071067811865475
+pub const U17_REL_START_X: f64 = -2.5
+
+pub const U17_BIN_CX: f64 = 1000000.0
+pub const U17_BIN_R: f64 = 4.0
+pub const U17_BIN_MU: f64 = 64.0
+pub const U17_BIN_MASS: f32 = 1.0e12
+
+pub const U17_J2_CX: f64 = 2000000.0
+pub const U17_J2_REF_CX: f64 = 3000000.0
+pub const U17_J2_MU: f64 = 200.0
+pub const U17_J2_R0: f64 = 6.0
+pub const U17_J2_COEFF: f64 = 0.08
+pub const U17_J2_EQ_R: f64 = 2.5
+
+pub const U17_EM_CX: f64 = 4000000.0
+pub const U17_EM_RADIUS: f64 = 40.0
+pub const U17_EM_BZ: f64 = 2.0
+pub const U17_CYC_R0: f64 = 5.0
+pub const U17_CYC_V0: f64 = 10.0
+pub const U17_DIP_MID_X: f64 = 4000052.0
+pub const U17_EDDY_X0: f64 = 3999988.0
+pub const U17_EDDY_Y0: f64 = -4.0
+pub const U17_EDDY_V0: f64 = 12.0
+
+pub const U17_TH_CX: f64 = 5000000.0
+pub const U17_OCC_R: f64 = 12.0
+pub const U17_TH_CA: f64 = 1000.0
+pub const U17_TH_CB: f64 = 2000.0
+pub const U17_TH_TA0: f64 = 600.0
+pub const U17_TH_TB0: f64 = 300.0
+pub const U17_TH_E0: f64 = 1200000.0
+pub const U17_ECL_T0: f64 = 800.0
+pub const U17_SKID_T0: f64 = 300.0
+
+pub const U17_RAD_TO_DEG: f64 = 57.29577951308232
+pub const U17_PI_D: f64 = 3.141592653589793
+pub const U17_TWO_PI_D: f64 = 6.283185307179586
+
+fn u17_clamp_d(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn u17_clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn u17_acos_d(cos_v: f64) -> f64 {
+    let c = u17_clamp_d(cos_v, -1.0, 1.0)
+    let rem = 1.0 - c * c
+    let s = std.f64.sqrt(if rem > 0.0 { rem } else { 0.0 })
+    std.f64.atan2(s, c)
+}
+
+fn u17_rel_gamma(vx: f64, vy: f64, vz: f64, c: f64) -> f64 {
+    let v2 = vx * vx + vy * vy + vz * vz
+    let one_minus_b2 = u17_clamp_d(1.0 - v2 / (c * c), 1.0e-12, 1.0)
+    1.0 / std.f64.sqrt(one_minus_b2)
+}
+
+fn u17_raan_rad(rx: f64, ry: f64, rz: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let hx = ry * vz - rz * vy
+    let hz = rx * vy - ry * vx
+    std.f64.atan2(-hx, hz)
+}
+
+fn u17_wrap_angle_diff(a: f64, b: f64) -> f64 {
+    let d = a - b
+    while d > U17_PI_D { d = d - U17_TWO_PI_D }
+    while d < -U17_PI_D { d = d + U17_TWO_PI_D }
+    d
+}
+
+fn u17_material(fs: f32, fk: f32, rest: f32) -> BoilMaterialDesc {
+    BoilMaterialDesc {
+        friction_static: fs,
+        friction_kinetic: fk,
+        restitution: rest,
+        density: 1000.0,
+        hardness: 100000.0,
+        compaction: 0.2,
+        angle_of_repose_rad: 0.55,
+        drag_coeff: 0.47,
+    }
+}
+
+fn u17_make_thermal_desc(
+    body: BoilHandle,
+    cap: f64,
+    eps: f64,
+    abs_c: f64,
+    refl: f64,
+    rad_area: f64,
+    sail_area: f64,
+    temp_k: f64,
+    skid_frac: f64,
+) -> BoilThermalBodyDesc needs { BoilC } {
+    let td = BoilC.thermal_body_desc_default()
+    td.body = body
+    td.heat_capacity_j_k = cap
+    td.emissivity = eps
+    td.absorptivity = abs_c
+    td.reflectivity = refl
+    td.radiative_area_m2 = rad_area
+    td.sail_area_m2 = sail_area
+    td.sail_normal_local = vec3f(1.0, 0.0, 0.0)
+    td.conductivity_w_k = 0.0
+    td.temperature_k = temp_k
+    td.skid_heating_fraction = skid_frac
+    td
+}
+
+fn u17_trim_append(pts: [OrbitPt], x: f32, y: f32, cap: u64) -> Vec<OrbitPt> {
+    let out: Vec<OrbitPt> = Vec.new()
+    let start: u64 = if pts.len >= cap { pts.len - cap + 1u64 } else { 0u64 }
+    let i: u64 = start
+    while i < pts.len {
+        out.push(pts[i])
+        i = i + 1u64
+    }
+    out.push(OrbitPt { x, y })
+    out
+}
+
+fn u17_reset_rel_pair(mut s: ShowcaseState) needs { BoilC } {
+    s.u17_rel_trail_a.clear()
+    s.u17_rel_trail_b.clear()
+    s.u17_rel_angle_deg = 0.0
+    s.u17_rel_collided = false
+    s.u17_rel_e_err = 0.0
+    if BoilHandle.is_valid(s.u17_rel_a) {
+        let _ = s.world.set_pose(
+            s.u17_rel_a,
+            BoilWorldPose { position: BoilWorldPos.local(U17_REL_START_X, U17_REL_IMPACT_B, 0.0), rotation: BoilQuatd {} },
+            true,
+        )
+        let _ = s.world.set_velocity(s.u17_rel_a, vec3d(U17_REL_V0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+    }
+    if BoilHandle.is_valid(s.u17_rel_b) {
+        let _ = s.world.set_pose(
+            s.u17_rel_b,
+            BoilWorldPose { position: BoilWorldPos.local(0.0, 0.0, 0.0), rotation: BoilQuatd {} },
+            true,
+        )
+        let _ = s.world.set_velocity(s.u17_rel_b, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+    }
+}
+
+pub fn ShowcaseState.setup_universal_lab(mut s: ShowcaseState) needs { BoilC } {
+    s.world.set_uniform_gravity(vec3d(0.0, 0.0, 0.0))
+    let _ = s.world.set_relativity(true, U17_C)
+
+    s.u17_rel_a = BoilHandle.invalid()
+    s.u17_rel_b = BoilHandle.invalid()
+    s.u17_rel_trail_a.clear()
+    s.u17_rel_trail_b.clear()
+    s.u17_rel_angle_deg = 0.0
+    s.u17_rel_collided = false
+    s.u17_rel_e_err = 0.0
+    s.u17_bin_a = BoilHandle.invalid()
+    s.u17_bin_b = BoilHandle.invalid()
+    s.u17_bin_trail_a.clear()
+    s.u17_bin_trail_b.clear()
+    s.u17_bary_err = 0.0
+    s.u17_j2_sat = BoilHandle.invalid()
+    s.u17_j2_ref = BoilHandle.invalid()
+    s.u17_j2_trail.clear()
+    s.u17_j2_prec_deg = 0.0
+    s.u17_roll_b = BoilHandle.invalid()
+    s.u17_roll_c = BoilHandle.invalid()
+    s.u17_spin_b = BoilHandle.invalid()
+    s.u17_spin_c = BoilHandle.invalid()
+    s.u17_roll_vx = 5.0
+    s.u17_roll_ctrl_vx = 5.0
+    s.u17_spin_wy = 20.0
+    s.u17_spin_ctrl_wy = 20.0
+    s.u17_cyc_body = BoilHandle.invalid()
+    s.u17_cyc_trail.clear()
+    s.u17_cyc_r = U17_CYC_R0
+    s.u17_cyc_v_err = 0.0
+    s.u17_dip_a = BoilHandle.invalid()
+    s.u17_dip_b = BoilHandle.invalid()
+    s.u17_dip_dist = 4.0
+    s.u17_eddy_body = BoilHandle.invalid()
+    s.u17_eddy_vx = U17_EDDY_V0
+    s.u17_th_a = BoilHandle.invalid()
+    s.u17_th_b = BoilHandle.invalid()
+    s.u17_th_ta = U17_TH_TA0
+    s.u17_th_tb = U17_TH_TB0
+    s.u17_th_cons_err = 0.0
+    s.u17_skid_body = BoilHandle.invalid()
+    s.u17_skid_temp = U17_SKID_T0
+    s.u17_skid_x = 0.0
+    s.u17_ecl_sat = BoilHandle.invalid()
+    s.u17_ecl_temp = U17_ECL_T0
+    s.u17_ecl_in_shadow = true
+    s.u17_sail_body = BoilHandle.invalid()
+    s.u17_sail_vx = 0.0
+    s.u17_sail_x = 0.0
+
+    // ---- 1. Quad 1: Relativistic 0.95c Elastic Scattering @ (0, 0, 0) ----
+    let mat_el = s.world.register_material(u17_material(0.0, 0.0, 1.0))
+    s.u17_rel_a = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(U17_REL_START_X, U17_REL_IMPACT_B, 0.0),
+        vec3d(U17_REL_V0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        mat_el,
+        .Dynamic,
+        .LinearCast,
+    )
+    s.u17_rel_b = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        mat_el,
+        .Dynamic,
+        .LinearCast,
+    )
+    if BoilHandle.is_valid(s.u17_rel_a) { let _ = s.world.body_set_can_sleep(s.u17_rel_a, false) }
+    if BoilHandle.is_valid(s.u17_rel_b) { let _ = s.world.body_set_can_sleep(s.u17_rel_b, false) }
+
+    // ---- 2. Quad 2A: Equal-Mass Binary Mutual Gravity @ (1e6, 0, 0) ----
+    let bin_v = std.f64.sqrt(U17_BIN_MU / (4.0 * U17_BIN_R))
+    s.u17_bin_a = s.world.create_sphere_ex(
+        0.6,
+        BoilWorldPos.local(U17_BIN_CX - U17_BIN_R, 0.0, 0.0),
+        vec3d(0.0, bin_v, 0.0),
+        U17_BIN_MASS,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    s.u17_bin_b = s.world.create_sphere_ex(
+        0.6,
+        BoilWorldPos.local(U17_BIN_CX + U17_BIN_R, 0.0, 0.0),
+        vec3d(0.0, -bin_v, 0.0),
+        U17_BIN_MASS,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_bin_a) {
+        let _ = s.world.body_set_can_sleep(s.u17_bin_a, false)
+        let _ = s.world.add_gravity_source_ex(
+            BoilWorldPos.local(0.0, 0.0, 0.0),
+            U17_BIN_MU,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            vec3d(0.0, 1.0, 0.0),
+            s.u17_bin_a,
+        )
+    }
+    if BoilHandle.is_valid(s.u17_bin_b) {
+        let _ = s.world.body_set_can_sleep(s.u17_bin_b, false)
+        let _ = s.world.add_gravity_source_ex(
+            BoilWorldPos.local(0.0, 0.0, 0.0),
+            U17_BIN_MU,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            vec3d(0.0, 1.0, 0.0),
+            s.u17_bin_b,
+        )
+    }
+
+    // ---- 3. Quad 2B: Oblate J2 Planet @ (2e6, 0, 0) vs Reference J2=0 @ (3e6, 0, 0) ----
+    let j2_vc = std.f64.sqrt(U17_J2_MU / U17_J2_R0)
+    let j2_vy = j2_vc * U17_REL_IMPACT_B
+    let j2_vz = j2_vc * U17_REL_IMPACT_B
+    let _ = s.world.add_gravity_source_ex(
+        BoilWorldPos.local(U17_J2_CX, 0.0, 0.0),
+        U17_J2_MU,
+        2.0,
+        0.0,
+        U17_J2_COEFF,
+        U17_J2_EQ_R,
+        vec3d(0.0, 1.0, 0.0),
+        BoilHandle.invalid(),
+    )
+    let _ = s.world.add_gravity_source_ex(
+        BoilWorldPos.local(U17_J2_REF_CX, 0.0, 0.0),
+        U17_J2_MU,
+        2.0,
+        0.0,
+        0.0,
+        U17_J2_EQ_R,
+        vec3d(0.0, 1.0, 0.0),
+        BoilHandle.invalid(),
+    )
+    s.u17_j2_sat = s.world.create_sphere_ex(
+        0.35,
+        BoilWorldPos.local(U17_J2_CX + U17_J2_R0, 0.0, 0.0),
+        vec3d(0.0, j2_vy, j2_vz),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    s.u17_j2_ref = s.world.create_sphere_ex(
+        0.35,
+        BoilWorldPos.local(U17_J2_REF_CX + U17_J2_R0, 0.0, 0.0),
+        vec3d(0.0, j2_vy, j2_vz),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_j2_sat) { let _ = s.world.body_set_can_sleep(s.u17_j2_sat, false) }
+    if BoilHandle.is_valid(s.u17_j2_ref) { let _ = s.world.body_set_can_sleep(s.u17_j2_ref, false) }
+
+    // ---- 4. Quad 3: Electromagnetism @ (4e6, 0, 0) + Torque-Free Dipoles @ (4000052, 0, 0) ----
+    let _ = s.world.em_add_field_region(
+        BoilWorldPos.local(U17_EM_CX, 0.0, 0.0),
+        U17_EM_RADIUS,
+        vec3d(0.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, U17_EM_BZ),
+    )
+    s.u17_cyc_body = s.world.create_sphere_ex(
+        0.25,
+        BoilWorldPos.local(U17_EM_CX, U17_CYC_R0, 0.0),
+        vec3d(U17_CYC_V0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_cyc_body) {
+        let _ = s.world.body_set_can_sleep(s.u17_cyc_body, false)
+        let _ = s.world.em_set_body(BoilEmBodyDesc {
+            body: s.u17_cyc_body,
+            charge_c: 1.0,
+            magnetic_dipole_local: vec3f(0.0, 0.0, 0.0),
+            eddy_conductivity: 0.0,
+        })
+    }
+
+    // Head-to-tail dipoles placed cleanly outside the 40 m uniform B-field sphere so m x B torque = 0
+    // and exact Newton-3rd-law dipole-dipole attraction draws them smoothly together.
+    s.u17_dip_a = s.world.create_sphere_ex(
+        0.35,
+        BoilWorldPos.local(U17_DIP_MID_X - 2.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    s.u17_dip_b = s.world.create_sphere_ex(
+        0.35,
+        BoilWorldPos.local(U17_DIP_MID_X + 2.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_dip_a) {
+        let _ = s.world.body_set_can_sleep(s.u17_dip_a, false)
+        let _ = s.world.em_set_body(BoilEmBodyDesc {
+            body: s.u17_dip_a,
+            charge_c: 0.0,
+            magnetic_dipole_local: vec3f(12000.0, 0.0, 0.0),
+            eddy_conductivity: 0.0,
+        })
+    }
+    if BoilHandle.is_valid(s.u17_dip_b) {
+        let _ = s.world.body_set_can_sleep(s.u17_dip_b, false)
+        let _ = s.world.em_set_body(BoilEmBodyDesc {
+            body: s.u17_dip_b,
+            charge_c: 0.0,
+            magnetic_dipole_local: vec3f(12000.0, 0.0, 0.0),
+            eddy_conductivity: 0.0,
+        })
+    }
+
+    s.u17_eddy_body = s.world.create_box(
+        vec3f(0.5, 0.5, 0.08),
+        BoilWorldPos.local(U17_EDDY_X0, U17_EDDY_Y0, 0.0),
+        1.0,
+        .Dynamic,
+        0.0,
+        0.0,
+    )
+    if BoilHandle.is_valid(s.u17_eddy_body) {
+        let _ = s.world.body_set_can_sleep(s.u17_eddy_body, false)
+        let _ = s.world.set_velocity(s.u17_eddy_body, vec3d(U17_EDDY_V0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+        let _ = s.world.em_set_body(BoilEmBodyDesc {
+            body: s.u17_eddy_body,
+            charge_c: 0.0,
+            magnetic_dipole_local: vec3f(0.0, 0.0, 0.0),
+            eddy_conductivity: 1.2,
+        })
+    }
+
+    // ---- 5. Quad 4A: Thermal Conduction, Eclipse Umbra Cooling & Solar Sail @ (5e6, 0, 0) ----
+    let _ = s.world.thermal_add_star(
+        BoilWorldPos.local(U17_TH_CX - 1000.0, 0.0, 0.0),
+        3.828e26,
+        true,
+        vec3d(1.0, 0.0, 0.0),
+        1.0e6,
+    )
+    let _ = s.world.thermal_add_occluder(
+        BoilWorldPos.local(U17_TH_CX, 0.0, 0.0),
+        U17_OCC_R,
+        BoilHandle.invalid(),
+    )
+
+    // Linked conduction pair (zero radiative coupling so C_a*T_a + C_b*T_b stays exact)
+    s.u17_th_a = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(U17_TH_CX - 4.0, -25.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    s.u17_th_b = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(U17_TH_CX + 4.0, -25.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_th_a) && BoilHandle.is_valid(s.u17_th_b) {
+        let _ = s.world.body_set_can_sleep(s.u17_th_a, false)
+        let _ = s.world.body_set_can_sleep(s.u17_th_b, false)
+        let _ = s.world.thermal_set_body(u17_make_thermal_desc(s.u17_th_a, U17_TH_CA, 0.0, 0.0, 0.0, 1.0, 0.0, U17_TH_TA0, 0.0))
+        let _ = s.world.thermal_set_body(u17_make_thermal_desc(s.u17_th_b, U17_TH_CB, 0.0, 0.0, 0.0, 1.0, 0.0, U17_TH_TB0, 0.0))
+        let _ = s.world.thermal_add_link(s.u17_th_a, s.u17_th_b, 500.0)
+    }
+
+    // Eclipse cooling satellite inside planet umbra at (5000025, 0, 0)
+    s.u17_ecl_sat = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(U17_TH_CX + 25.0, 0.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        10.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_ecl_sat) {
+        let _ = s.world.body_set_can_sleep(s.u17_ecl_sat, false)
+        let _ = s.world.thermal_set_body(u17_make_thermal_desc(s.u17_ecl_sat, 100.0, 0.9, 0.9, 0.0, 2.0, 0.0, U17_ECL_T0, 0.0))
+    }
+
+    // Illuminated solar sail above planet occluder at (5e6, 22, 0)
+    s.u17_sail_body = s.world.create_sphere_ex(
+        0.5,
+        BoilWorldPos.local(U17_TH_CX, 22.0, 0.0),
+        vec3d(0.0, 0.0, 0.0),
+        10.0,
+        0.0,
+        0.0,
+        0u32,
+        .Dynamic,
+        .Discrete,
+    )
+    if BoilHandle.is_valid(s.u17_sail_body) {
+        let _ = s.world.body_set_can_sleep(s.u17_sail_body, false)
+        let _ = s.world.thermal_set_body(u17_make_thermal_desc(s.u17_sail_body, 5000.0, 0.5, 0.0, 1.0, 2.0, 1000.0, 293.15, 0.0))
+    }
+    s.world.optimize_broadphase()
+
+    // ---- 6. aux_world (Earth gravity -9.80665): Rolling/Spin Friction & Frictional Skid Heating ----
+    match World.create_ex(s.profile, vec3d(0.0, -9.80665, 0.0), false, 64u32) {
+        .Some(aw) => s.aux_world = aw,
+        .None => s.aux_world = World.empty(),
+    }
+    if s.aux_world.is_valid() {
+        let mat_floor = s.aux_world.register_material(u17_material(0.6, 0.5, 0.0))
+        let mat_ctrl = s.aux_world.register_material(u17_material(0.6, 0.5, 0.0))
+        let mat_roll = s.aux_world.register_material(u17_material(0.6, 0.5, 0.0))
+        let mat_spin = s.aux_world.register_material(u17_material(0.6, 0.5, 0.0))
+        let mat_skid = s.aux_world.register_material(u17_material(0.8, 0.8, 0.0))
+        let _ = s.aux_world.set_material_rolling_spin(mat_roll, 0.04, 0.0)
+        let _ = s.aux_world.set_material_rolling_spin(mat_spin, 0.0, 0.08)
+
+        let fl_sh = BoilHandle.invalid()
+        if BoilC.shape_create_plane(s.aux_world.handle, move vec3f(0.0, 1.0, 0.0), 0.0, mut fl_sh) == .Ok {
+            let _ = s.aux_world.create_body_from_shape(
+                fl_sh,
+                BoilWorldPos.local(0.0, 0.0, 0.0),
+                BoilQuatd {},
+                vec3d(0.0, 0.0, 0.0),
+                0.0,
+                .Static,
+                .Discrete,
+                0.0,
+                0.0,
+                mat_floor,
+            )
+        }
+
+        s.u17_roll_b = s.aux_world.create_sphere_ex(0.5, BoilWorldPos.local(0.0, 0.5, 0.0), vec3d(5.0, 0.0, 0.0), 2.0, 0.0, 0.0, mat_roll, .Dynamic, .Discrete)
+        s.u17_roll_c = s.aux_world.create_sphere_ex(0.5, BoilWorldPos.local(0.0, 0.5, 5.0), vec3d(5.0, 0.0, 0.0), 2.0, 0.0, 0.0, mat_ctrl, .Dynamic, .Discrete)
+        s.u17_spin_b = s.aux_world.create_sphere_ex(0.5, BoilWorldPos.local(0.0, 0.5, 10.0), vec3d(0.0, 0.0, 0.0), 2.0, 0.0, 0.0, mat_spin, .Dynamic, .Discrete)
+        s.u17_spin_c = s.aux_world.create_sphere_ex(0.5, BoilWorldPos.local(0.0, 0.5, 15.0), vec3d(0.0, 0.0, 0.0), 2.0, 0.0, 0.0, mat_ctrl, .Dynamic, .Discrete)
+        if BoilHandle.is_valid(s.u17_roll_b) {
+            let _ = s.aux_world.body_set_can_sleep(s.u17_roll_b, false)
+            let _ = s.aux_world.set_velocity(s.u17_roll_b, vec3d(5.0, 0.0, 0.0), vec3d(0.0, 0.0, -10.0))
+        }
+        if BoilHandle.is_valid(s.u17_roll_c) {
+            let _ = s.aux_world.body_set_can_sleep(s.u17_roll_c, false)
+            let _ = s.aux_world.set_velocity(s.u17_roll_c, vec3d(5.0, 0.0, 0.0), vec3d(0.0, 0.0, -10.0))
+        }
+        if BoilHandle.is_valid(s.u17_spin_b) {
+            let _ = s.aux_world.body_set_can_sleep(s.u17_spin_b, false)
+            let _ = s.aux_world.set_velocity(s.u17_spin_b, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 20.0, 0.0))
+        }
+        if BoilHandle.is_valid(s.u17_spin_c) {
+            let _ = s.aux_world.body_set_can_sleep(s.u17_spin_c, false)
+            let _ = s.aux_world.set_velocity(s.u17_spin_c, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 20.0, 0.0))
+        }
+
+        s.u17_skid_body = s.aux_world.create_box_rot(
+            vec3f(0.5, 0.5, 0.5),
+            BoilWorldPos.local(0.0, 0.5, 25.0),
+            BoilQuatd {},
+            10.0,
+            .Dynamic,
+            0.0,
+            0.0,
+            mat_skid,
+        )
+        if BoilHandle.is_valid(s.u17_skid_body) {
+            let _ = s.aux_world.body_set_can_sleep(s.u17_skid_body, false)
+            let _ = s.aux_world.set_velocity(s.u17_skid_body, vec3d(15.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+            let _ = s.aux_world.thermal_set_body(u17_make_thermal_desc(s.u17_skid_body, 500.0, 0.0, 0.0, 0.0, 1.0, 0.0, U17_SKID_T0, 0.5))
+        }
+        s.aux_world.optimize_broadphase()
+    }
+
+    s.sync_universal_lab()
+}
+
+pub fn ShowcaseState.step_universal_lab(mut s: ShowcaseState) needs { BoilC } {
+    // Subsystems evolve directly inside s.world (stepped at 4 substeps) and s.aux_world (stepped at 1 substep).
+    let _ = s.world.is_valid()
+}
+
+pub fn ShowcaseState.sync_universal_lab(mut s: ShowcaseState) needs { BoilC } {
+    let all_ok = true
+    // 1. Relativistic scattering trails, opening angle & 4-momentum energy conservation
+    if BoilHandle.is_valid(s.u17_rel_a) && BoilHandle.is_valid(s.u17_rel_b) {
+        let p_a = s.world.pose(s.u17_rel_a)
+        let p_b = s.world.pose(s.u17_rel_b)
+        if !is_finite_pose(p_a) || !is_finite_pose(p_b) { all_ok = false }
+        let ax = world_pos_x(p_a.position)
+        let ay = world_pos_y(p_a.position)
+        let bx = world_pos_x(p_b.position)
+        let by = world_pos_y(p_b.position)
+        if std.f64.is_finite(ax) && std.f64.is_finite(ay) && (ax * ax + ay * ay) <= 400.0 {
+            s.u17_rel_trail_a = u17_trim_append(s.u17_rel_trail_a.view_of(), ax.to_f32(), ay.to_f32(), 96u64)
+        }
+        if std.f64.is_finite(bx) && std.f64.is_finite(by) && (bx * bx + by * by) <= 400.0 {
+            s.u17_rel_trail_b = u17_trim_append(s.u17_rel_trail_b.view_of(), bx.to_f32(), by.to_f32(), 96u64)
+        }
+        let va = s.world.velocity(s.u17_rel_a)
+        let vb = s.world.velocity(s.u17_rel_b)
+        let va_len = std.f64.sqrt(va.x * va.x + va.y * va.y + va.z * va.z)
+        let vb_len = std.f64.sqrt(vb.x * vb.x + vb.y * vb.y + vb.z * vb.z)
+        if !std.f64.is_finite(va_len) || !std.f64.is_finite(vb_len) { all_ok = false }
+        let g0 = u17_rel_gamma(U17_REL_V0, 0.0, 0.0, U17_C)
+        let e_init = (g0 + 1.0) * U17_C * U17_C
+        let ga = u17_rel_gamma(va.x, va.y, va.z, U17_C)
+        let gb = u17_rel_gamma(vb.x, vb.y, vb.z, U17_C)
+        let e_cur = (ga + gb) * U17_C * U17_C
+        let e_err = std.f64.abs(e_cur - e_init) / e_init
+        s.u17_rel_e_err = e_err
+        if !std.f64.is_finite(e_err) { all_ok = false }
+        if vb_len > 1.0 && va_len > 1.0 {
+            s.u17_rel_collided = true
+            let dot_ab = va.x * vb.x + va.y * vb.y + va.z * vb.z
+            let ang = u17_acos_d(dot_ab / (va_len * vb_len)) * U17_RAD_TO_DEG
+            s.u17_rel_angle_deg = ang
+            if !std.f64.is_finite(ang) { all_ok = false }
+        }
+    }
+
+    // 2. Binary mutual gravity trails & barycenter drift
+    if BoilHandle.is_valid(s.u17_bin_a) && BoilHandle.is_valid(s.u17_bin_b) {
+        let p_a = s.world.pose(s.u17_bin_a)
+        let p_b = s.world.pose(s.u17_bin_b)
+        if !is_finite_pose(p_a) || !is_finite_pose(p_b) { all_ok = false }
+        let ax = world_pos_x(p_a.position) - U17_BIN_CX
+        let ay = world_pos_y(p_a.position)
+        let az = world_pos_z(p_a.position)
+        let bx = world_pos_x(p_b.position) - U17_BIN_CX
+        let by = world_pos_y(p_b.position)
+        let bz = world_pos_z(p_b.position)
+        let mx = 0.5 * (ax + bx)
+        let my = 0.5 * (ay + by)
+        let mz = 0.5 * (az + bz)
+        s.u17_bary_err = std.f64.sqrt(mx * mx + my * my + mz * mz)
+        if std.f64.is_finite(s.u17_bary_err) {
+            s.u17_bin_trail_a = u17_trim_append(s.u17_bin_trail_a.view_of(), ax.to_f32(), ay.to_f32(), 120u64)
+            s.u17_bin_trail_b = u17_trim_append(s.u17_bin_trail_b.view_of(), bx.to_f32(), by.to_f32(), 120u64)
+        } else {
+            all_ok = false
+        }
+    }
+
+    // 3. Oblate J2 nodal precession relative to spherical J2=0 reference
+    if BoilHandle.is_valid(s.u17_j2_sat) && BoilHandle.is_valid(s.u17_j2_ref) {
+        let p_s = s.world.pose(s.u17_j2_sat)
+        let p_r = s.world.pose(s.u17_j2_ref)
+        if !is_finite_pose(p_s) || !is_finite_pose(p_r) { all_ok = false }
+        let vs = s.world.velocity(s.u17_j2_sat)
+        let vr = s.world.velocity(s.u17_j2_ref)
+        let sx = world_pos_x(p_s.position) - U17_J2_CX
+        let sy = world_pos_y(p_s.position)
+        let sz = world_pos_z(p_s.position)
+        let rx = world_pos_x(p_r.position) - U17_J2_REF_CX
+        let ry = world_pos_y(p_r.position)
+        let rz = world_pos_z(p_r.position)
+        let raan_s = u17_raan_rad(sx, sy, sz, vs.x, vs.y, vs.z)
+        let raan_r = u17_raan_rad(rx, ry, rz, vr.x, vr.y, vr.z)
+        let d_deg = std.f64.abs(u17_wrap_angle_diff(raan_s, raan_r)) * U17_RAD_TO_DEG
+        s.u17_j2_prec_deg = d_deg
+        if std.f64.is_finite(sx) && std.f64.is_finite(sz) && std.f64.is_finite(d_deg) {
+            s.u17_j2_trail = u17_trim_append(s.u17_j2_trail.view_of(), sx.to_f32(), sz.to_f32(), 180u64)
+        } else {
+            all_ok = false
+        }
+    }
+
+    // 4. Electromagnetism: Boris cyclotron, dipole attraction & eddy-current brake
+    if BoilHandle.is_valid(s.u17_cyc_body) {
+        let p_c = s.world.pose(s.u17_cyc_body)
+        if !is_finite_pose(p_c) { all_ok = false }
+        let cv = s.world.velocity(s.u17_cyc_body)
+        let lx = world_pos_x(p_c.position) - U17_EM_CX
+        let ly = world_pos_y(p_c.position)
+        let r_cur = std.f64.sqrt(lx * lx + ly * ly)
+        let spd = std.f64.sqrt(cv.x * cv.x + cv.y * cv.y + cv.z * cv.z)
+        s.u17_cyc_r = r_cur
+        s.u17_cyc_v_err = std.f64.abs(spd - U17_CYC_V0)
+        if std.f64.is_finite(r_cur) && std.f64.is_finite(spd) {
+            s.u17_cyc_trail = u17_trim_append(s.u17_cyc_trail.view_of(), lx.to_f32(), ly.to_f32(), 120u64)
+        } else {
+            all_ok = false
+        }
+    }
+    if BoilHandle.is_valid(s.u17_dip_a) && BoilHandle.is_valid(s.u17_dip_b) {
+        let p_da = s.world.pose(s.u17_dip_a)
+        let p_db = s.world.pose(s.u17_dip_b)
+        if !is_finite_pose(p_da) || !is_finite_pose(p_db) { all_ok = false }
+        let dx = world_pos_x(p_db.position) - world_pos_x(p_da.position)
+        let dy = world_pos_y(p_db.position) - world_pos_y(p_da.position)
+        let dz = world_pos_z(p_db.position) - world_pos_z(p_da.position)
+        let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        s.u17_dip_dist = d
+        if !std.f64.is_finite(d) { all_ok = false }
+    }
+    if BoilHandle.is_valid(s.u17_eddy_body) {
+        let p_e = s.world.pose(s.u17_eddy_body)
+        if !is_finite_pose(p_e) { all_ok = false }
+        let ev = s.world.velocity(s.u17_eddy_body)
+        s.u17_eddy_vx = ev.x
+        if !std.f64.is_finite(ev.x) { all_ok = false }
+    }
+
+    // 5. Thermal conduction, eclipse umbra cooling & solar sail thrust
+    if BoilHandle.is_valid(s.u17_th_a) && BoilHandle.is_valid(s.u17_th_b) {
+        let ta = s.world.thermal_get_temperature(s.u17_th_a)
+        let tb = s.world.thermal_get_temperature(s.u17_th_b)
+        s.u17_th_ta = ta
+        s.u17_th_tb = tb
+        let e_cur = U17_TH_CA * ta + U17_TH_CB * tb
+        s.u17_th_cons_err = std.f64.abs(e_cur - U17_TH_E0) / U17_TH_E0
+        if !std.f64.is_finite(ta) || !std.f64.is_finite(tb) || !std.f64.is_finite(s.u17_th_cons_err) { all_ok = false }
+    }
+    if BoilHandle.is_valid(s.u17_ecl_sat) {
+        let p_es = s.world.pose(s.u17_ecl_sat)
+        if !is_finite_pose(p_es) { all_ok = false }
+        let et = s.world.thermal_get_temperature(s.u17_ecl_sat)
+        s.u17_ecl_temp = et
+        if !std.f64.is_finite(et) { all_ok = false }
+        s.u17_ecl_in_shadow = s.world.thermal_is_in_eclipse(p_es.position)
+    }
+    if BoilHandle.is_valid(s.u17_sail_body) {
+        let p_sl = s.world.pose(s.u17_sail_body)
+        if !is_finite_pose(p_sl) { all_ok = false }
+        let sv = s.world.velocity(s.u17_sail_body)
+        s.u17_sail_vx = sv.x
+        s.u17_sail_x = world_pos_x(p_sl.position) - U17_TH_CX
+        if !std.f64.is_finite(sv.x) || !std.f64.is_finite(s.u17_sail_x) { all_ok = false }
+    }
+
+    // 6. aux_world: Rolling/spin friction decay & frictional skid heating
+    if s.aux_world.is_valid() {
+        if BoilHandle.is_valid(s.u17_roll_b) { s.u17_roll_vx = s.aux_world.velocity(s.u17_roll_b).x }
+        if BoilHandle.is_valid(s.u17_roll_c) { s.u17_roll_ctrl_vx = s.aux_world.velocity(s.u17_roll_c).x }
+        if BoilHandle.is_valid(s.u17_spin_b) { s.u17_spin_wy = std.f64.abs(s.aux_world.angular_velocity(s.u17_spin_b).y) }
+        if BoilHandle.is_valid(s.u17_spin_c) { s.u17_spin_ctrl_wy = std.f64.abs(s.aux_world.angular_velocity(s.u17_spin_c).y) }
+        if !std.f64.is_finite(s.u17_roll_vx) || !std.f64.is_finite(s.u17_roll_ctrl_vx) ||
+            !std.f64.is_finite(s.u17_spin_wy) || !std.f64.is_finite(s.u17_spin_ctrl_wy) {
+            all_ok = false
+        }
+        if BoilHandle.is_valid(s.u17_skid_body) {
+            let p_sk = s.aux_world.pose(s.u17_skid_body)
+            if !is_finite_pose(p_sk) { all_ok = false }
+            let st = s.aux_world.thermal_get_temperature(s.u17_skid_body)
+            s.u17_skid_temp = st
+            s.u17_skid_x = world_pos_x(p_sk.position)
+            if !std.f64.is_finite(st) || !std.f64.is_finite(s.u17_skid_x) { all_ok = false }
+        }
+    }
+    s.stress_finite_ok = all_ok
+}
+
+pub fn ShowcaseState.trigger_universal_lab_action(mut s: ShowcaseState) needs { BoilC } {
+    u17_reset_rel_pair(mut s)
+    if BoilHandle.is_valid(s.u17_eddy_body) {
+        let _ = s.world.set_pose(
+            s.u17_eddy_body,
+            BoilWorldPose { position: BoilWorldPos.local(U17_EDDY_X0, U17_EDDY_Y0, 0.0), rotation: BoilQuatd {} },
+            true,
+        )
+        let _ = s.world.set_velocity(s.u17_eddy_body, vec3d(U17_EDDY_V0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+    }
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.u17_skid_body) {
+        let _ = s.aux_world.set_pose(
+            s.u17_skid_body,
+            BoilWorldPose { position: BoilWorldPos.local(0.0, 0.5, 25.0), rotation: BoilQuatd {} },
+            true,
+        )
+        let _ = s.aux_world.set_velocity(s.u17_skid_body, vec3d(15.0, 0.0, 0.0), vec3d(0.0, 0.0, 0.0))
+        let _ = s.aux_world.thermal_set_body(u17_make_thermal_desc(s.u17_skid_body, 500.0, 0.0, 0.0, 0.0, 1.0, 0.0, U17_SKID_T0, 0.5))
+    }
+}
+
+// ---- 4-Quadrant Live Visualization ----
+
+fn u17_panel(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, accent: ui.Color, lamp: ui.Color) {
+    tri_quad(mut out, x0, y0, x1, y1, ui.Color.srgb(9u8, 14u8, 24u8, 0.92))
+    tri_quad(mut out, x0, y0, x1, y0 + 18.0, ui.Color.srgb(18u8, 28u8, 46u8, 0.95))
+    tri_line(mut out, x0, y0 + 18.0, x1, y0 + 18.0, 1.0, accent)
+    tri_rect_outline(mut out, x0, y0, x1, y1, 1.4, accent)
+    tri_disc(mut out, x0 + 11.0, y0 + 9.0, 4.0, lamp, 10i64)
+}
+
+fn u17_bar(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, bw: f32, bh: f32, frac: f32, fill: ui.Color) {
+    let t = u17_clamp_f(frac, 0.0, 1.0)
+    tri_quad(mut out, x0, y0, x0 + bw, y0 + bh, ui.Color.srgb(20u8, 28u8, 42u8, 0.95))
+    if t > 0.005 {
+        tri_quad(mut out, x0 + 1.0, y0 + 1.0, x0 + 1.0 + (bw - 2.0) * t, y0 + bh - 1.0, fill)
+    }
+    tri_rect_outline(mut out, x0, y0, x0 + bw, y0 + bh, 1.0, ui.Color.srgb(68u8, 96u8, 134u8, 0.9))
+}
+
+fn u17_dash_line(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ink: ui.Color, dashes: i64) {
+    let i: i64 = 0i64
+    let n = dashes.to_f32()
+    while i < dashes {
+        let t0 = i.to_f32() / n
+        let t1 = (i.to_f32() + 0.55) / n
+        tri_line(mut out, x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1, w, ink)
+        i = i + 1i64
+    }
+}
+
+fn u17_heat_color_a(temp_k: f64, alpha: f32) -> ui.Color {
+    let t = u17_clamp_f(((temp_k - 280.0) / 520.0).to_f32(), 0.0, 1.0)
+    let r = (58.0 + t * 197.0).to_u8()
+    let g = (148.0 + (if t < 0.5 { t * 112.0 } else { (1.0 - t) * 180.0 })).to_u8()
+    let b = (242.0 - t * 190.0).to_u8()
+    ui.Color.srgb(r, g, b, alpha)
+}
+
+fn u17_heat_color(temp_k: f64) -> ui.Color {
+    u17_heat_color_a(temp_k, 1.0)
+}
+
+fn draw_u17_trail(mut out: Vec<ui.engine.TriInst>, pts: [OrbitPt], cx: f32, cy: f32, sc: f32, w: f32, col: ui.Color) {
+    let i: u64 = 0u64
+    while i + 1u64 < pts.len {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        tri_line(mut out, cx + a.x * sc, cy - a.y * sc, cx + b.x * sc, cy - b.y * sc, w, col)
+        i = i + 1u64
+    }
+}
+
+fn draw_u17_rel_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.u17_rel_collided && s.u17_rel_angle_deg > 45.0 && s.u17_rel_angle_deg < 80.0 && s.u17_rel_e_err < 1.0e-3
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(78u8, 212u8, 255u8, 0.88), lamp)
+
+    let cx = (x0 + x1) * 0.5 - 24.0
+    let cy = (y0 + 18.0 + y1 - 24.0) * 0.5 + 8.0
+    let sc = std.f32.min((x1 - x0) / 22.0, (y1 - y0 - 52.0) / 14.0)
+
+    // Axes & 90 deg Newtonian scattering reference rays from contact midpoint (-0.3536, +0.3536)
+    tri_line(mut out, x0 + 14.0, cy, x1 - 14.0, cy, 0.9, ui.Color.srgb(42u8, 62u8, 92u8, 0.55))
+    tri_line(mut out, cx, y0 + 26.0, cx, y1 - 30.0, 0.9, ui.Color.srgb(42u8, 62u8, 92u8, 0.55))
+
+    let col_sx = cx - (0.5 * U17_REL_IMPACT_B).to_f32() * sc
+    let col_sy = cy - (0.5 * U17_REL_IMPACT_B).to_f32() * sc
+    let ref_len = 6.2 * sc
+    let d45 = 0.70710678 * ref_len
+    let newt_c = ui.Color.srgb(156u8, 174u8, 206u8, 0.52)
+    u17_dash_line(mut out, col_sx, col_sy, col_sx + d45, col_sy - d45, 1.4, newt_c, 8i64)
+    u17_dash_line(mut out, col_sx, col_sy, col_sx + d45, col_sy + d45, 1.4, newt_c, 8i64)
+    tri_ring(mut out, col_sx, col_sy, 1.8 * sc, 0.9, ui.Color.srgb(148u8, 168u8, 202u8, 0.35), 24i64)
+
+    // Live relativistic trajectories (cyan = projectile a, coral = target b)
+    draw_u17_trail(mut out, s.u17_rel_trail_a.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(84u8, 232u8, 255u8, 0.95))
+    draw_u17_trail(mut out, s.u17_rel_trail_b.view_of(), cx, cy, sc, 2.4, ui.Color.srgb(255u8, 134u8, 86u8, 0.95))
+
+    // Impact flash marker & live sphere endpoints (clamped into panel view if past horizon)
+    if s.u17_rel_collided {
+        tri_disc(mut out, col_sx, col_sy, 4.5, ui.Color.srgb(255u8, 238u8, 148u8, 0.95), 12i64)
+        tri_ring(mut out, col_sx, col_sy, 8.5, 1.3, ui.Color.srgb(255u8, 198u8, 82u8, 0.65), 16i64)
+        let n_a = s.u17_rel_trail_a.len()
+        if n_a >= 2u64 {
+            let last_a = s.u17_rel_trail_a[n_a - 1u64]
+            let prev_a = s.u17_rel_trail_a[n_a - 2u64]
+            let dx = last_a.x - prev_a.x
+            let dy = last_a.y - prev_a.y
+            let dl = std.f32.sqrt(dx * dx + dy * dy)
+            if dl > 0.01 {
+                let ux = dx / dl
+                let uy = dy / dl
+                tri_line(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(84u8, 232u8, 255u8, 0.45))
+            }
+        }
+        let n_b = s.u17_rel_trail_b.len()
+        if n_b >= 2u64 {
+            let last_b = s.u17_rel_trail_b[n_b - 1u64]
+            let prev_b = s.u17_rel_trail_b[n_b - 2u64]
+            let dx = last_b.x - prev_b.x
+            let dy = last_b.y - prev_b.y
+            let dl = std.f32.sqrt(dx * dx + dy * dy)
+            if dl > 0.01 {
+                let ux = dx / dl
+                let uy = dy / dl
+                tri_line(mut out, col_sx, col_sy, col_sx + ux * ref_len, col_sy - uy * ref_len, 1.5, ui.Color.srgb(255u8, 134u8, 86u8, 0.45))
+            }
+        }
+    }
+    if s.u17_rel_trail_a.len() > 0u64 {
+        let pa = s.u17_rel_trail_a[s.u17_rel_trail_a.len() - 1u64]
+        let sx = u17_clamp_f(cx + pa.x * sc, x0 + 16.0, x1 - 16.0)
+        let sy = u17_clamp_f(cy - pa.y * sc, y0 + 28.0, y1 - 30.0)
+        tri_disc(mut out, sx, sy, std.f32.max(4.5, 0.5 * sc), ui.Color.srgb(84u8, 232u8, 255u8, 1.0), 14i64)
+        tri_ring(mut out, sx, sy, std.f32.max(4.5, 0.5 * sc), 1.2, ui.Color.srgb(220u8, 252u8, 255u8, 0.9), 14i64)
+    }
+    if s.u17_rel_trail_b.len() > 0u64 {
+        let pb = s.u17_rel_trail_b[s.u17_rel_trail_b.len() - 1u64]
+        let sx = u17_clamp_f(cx + pb.x * sc, x0 + 16.0, x1 - 16.0)
+        let sy = u17_clamp_f(cy - pb.y * sc, y0 + 28.0, y1 - 30.0)
+        tri_disc(mut out, sx, sy, std.f32.max(4.5, 0.5 * sc), ui.Color.srgb(255u8, 134u8, 86u8, 1.0), 14i64)
+        tri_ring(mut out, sx, sy, std.f32.max(4.5, 0.5 * sc), 1.2, ui.Color.srgb(255u8, 224u8, 200u8, 0.9), 14i64)
+    }
+
+    // Bottom bars: opening angle (relative to 90 deg Newtonian) & 4-momentum energy conservation
+    let bw = (x1 - x0 - 38.0) * 0.5
+    let by = y1 - 19.0
+    u17_bar(mut out, x0 + 14.0, by, bw, 10.0, (s.u17_rel_angle_deg / 90.0).to_f32(), ui.Color.srgb(84u8, 232u8, 255u8, 0.95))
+    let e_qual = 1.0 - std.f32.min(1.0, (s.u17_rel_e_err * 1000.0).to_f32())
+    u17_bar(mut out, x0 + 24.0 + bw, by, bw, 10.0, e_qual,
+        if s.u17_rel_e_err < 1.0e-3 { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 188u8, 62u8, 0.95) })
+}
+
+fn draw_u17_grav_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.u17_bary_err < 1.0e-3 && s.u17_j2_prec_deg > 0.5 && s.u17_roll_vx < s.u17_roll_ctrl_vx - 0.3 && s.u17_spin_wy < s.u17_spin_ctrl_wy - 2.0
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(168u8, 146u8, 255u8, 0.85), lamp)
+
+    let inner_w = x1 - x0
+    let split_x = x0 + inner_w * 0.50
+    let strip_y = y1 - 52.0
+    tri_line(mut out, split_x, y0 + 24.0, split_x, strip_y - 6.0, 1.0, ui.Color.srgb(52u8, 72u8, 104u8, 0.55))
+    tri_line(mut out, x0 + 12.0, strip_y - 4.0, x1 - 12.0, strip_y - 4.0, 1.0, ui.Color.srgb(52u8, 72u8, 104u8, 0.55))
+
+    // Left: Equal-mass Binary N-body mutual orbits + fixed barycenter crosshair
+    let bcx = (x0 + split_x) * 0.5
+    let bcy = (y0 + 18.0 + strip_y - 4.0) * 0.5
+    let bsc = std.f32.min((split_x - x0 - 20.0) / 11.5, (strip_y - y0 - 30.0) / 11.5)
+    tri_ring(mut out, bcx, bcy, U17_BIN_R.to_f32() * bsc, 1.0, ui.Color.srgb(68u8, 86u8, 124u8, 0.48), 32i64)
+    tri_line(mut out, bcx - 7.0, bcy, bcx + 7.0, bcy, 1.2, ui.Color.srgb(255u8, 224u8, 132u8, 0.85))
+    tri_line(mut out, bcx, bcy - 7.0, bcx, bcy + 7.0, 1.2, ui.Color.srgb(255u8, 224u8, 132u8, 0.85))
+    draw_u17_trail(mut out, s.u17_bin_trail_a.view_of(), bcx, bcy, bsc, 2.0, ui.Color.srgb(88u8, 228u8, 255u8, 0.88))
+    draw_u17_trail(mut out, s.u17_bin_trail_b.view_of(), bcx, bcy, bsc, 2.0, ui.Color.srgb(255u8, 198u8, 86u8, 0.88))
+    if s.u17_bin_trail_a.len() > 0u64 {
+        let a = s.u17_bin_trail_a[s.u17_bin_trail_a.len() - 1u64]
+        tri_disc(mut out, bcx + a.x * bsc, bcy - a.y * bsc, 5.2, ui.Color.srgb(88u8, 228u8, 255u8, 1.0), 12i64)
+    }
+    if s.u17_bin_trail_b.len() > 0u64 {
+        let b = s.u17_bin_trail_b[s.u17_bin_trail_b.len() - 1u64]
+        tri_disc(mut out, bcx + b.x * bsc, bcy - b.y * bsc, 5.2, ui.Color.srgb(255u8, 198u8, 86u8, 1.0), 12i64)
+    }
+
+    // Right: Oblate J2 planet (equatorial bulge) + precessing satellite equatorial XZ trace
+    let jcx = (split_x + x1) * 0.5
+    let jcy = bcy
+    let jsc = std.f32.min((x1 - split_x - 20.0) / 15.5, (strip_y - y0 - 30.0) / 15.5)
+    tri_ring(mut out, jcx, jcy, U17_J2_R0.to_f32() * jsc, 0.9, ui.Color.srgb(92u8, 76u8, 144u8, 0.45), 32i64)
+    tri_disc(mut out, jcx, jcy, U17_J2_EQ_R.to_f32() * jsc, ui.Color.srgb(122u8, 92u8, 204u8, 0.35), 24i64)
+    tri_disc(mut out, jcx, jcy, 2.0 * jsc, ui.Color.srgb(138u8, 108u8, 224u8, 0.95), 20i64)
+    tri_ring(mut out, jcx, jcy, U17_J2_EQ_R.to_f32() * jsc, 1.2, ui.Color.srgb(198u8, 178u8, 255u8, 0.8), 24i64)
+    draw_u17_trail(mut out, s.u17_j2_trail.view_of(), jcx, jcy, jsc, 1.9, ui.Color.srgb(255u8, 152u8, 232u8, 0.92))
+    if s.u17_j2_trail.len() > 0u64 {
+        let p = s.u17_j2_trail[s.u17_j2_trail.len() - 1u64]
+        tri_disc(mut out, jcx + p.x * jsc, jcy - p.y * jsc, 4.4, ui.Color.srgb(255u8, 236u8, 148u8, 1.0), 10i64)
+    }
+
+    // Bottom strip: Rolling friction (left pair) & Spin friction (right pair) live decay bars
+    let bw = (inner_w - 40.0) * 0.5
+    u17_bar(mut out, x0 + 14.0, strip_y + 4.0, bw, 11.0, (s.u17_roll_vx / 5.0).to_f32(), ui.Color.srgb(255u8, 146u8, 72u8, 0.95))
+    u17_bar(mut out, x0 + 14.0, strip_y + 20.0, bw, 11.0, (s.u17_roll_ctrl_vx / 5.0).to_f32(), ui.Color.srgb(138u8, 168u8, 212u8, 0.90))
+    u17_bar(mut out, x0 + 26.0 + bw, strip_y + 4.0, bw, 11.0, (s.u17_spin_wy / 20.0).to_f32(), ui.Color.srgb(255u8, 118u8, 178u8, 0.95))
+    u17_bar(mut out, x0 + 26.0 + bw, strip_y + 20.0, bw, 11.0, (s.u17_spin_ctrl_wy / 20.0).to_f32(), ui.Color.srgb(138u8, 168u8, 212u8, 0.90))
+}
+
+fn draw_u17_em_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.u17_cyc_v_err < 1.0e-3 && s.u17_dip_dist > 0.0 && s.u17_dip_dist < 4.0 && s.u17_eddy_vx >= 0.0 && s.u17_eddy_vx < 6.0
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(72u8, 232u8, 184u8, 0.85), lamp)
+
+    let split_x = x0 + (x1 - x0) * 0.56
+    let split_y = y0 + 18.0 + (y1 - y0 - 18.0) * 0.58
+    tri_line(mut out, split_x, y0 + 24.0, split_x, y1 - 12.0, 1.0, ui.Color.srgb(46u8, 82u8, 84u8, 0.6))
+    tri_line(mut out, split_x + 8.0, split_y, x1 - 12.0, split_y, 1.0, ui.Color.srgb(46u8, 82u8, 84u8, 0.6))
+
+    // Left: Boris cyclotron inside uniform B = (0, 0, +2 T) field
+    let ccx = (x0 + split_x) * 0.5
+    let ccy = (y0 + 18.0 + y1) * 0.5
+    let csc = std.f32.min((split_x - x0 - 24.0) / 13.0, (y1 - y0 - 42.0) / 13.0)
+    // Subtle B-field dots across cyclotron grid
+    let gx: i64 = -2i64
+    while gx <= 2i64 {
+        let gy: i64 = -2i64
+        while gy <= 2i64 {
+            tri_disc(mut out, ccx + gx.to_f32() * 2.4 * csc, ccy + gy.to_f32() * 2.4 * csc, 1.6, ui.Color.srgb(68u8, 198u8, 168u8, 0.28), 6i64)
+            gy = gy + 1i64
+        }
+        gx = gx + 1i64
+    }
+    tri_ring(mut out, ccx, ccy, U17_CYC_R0.to_f32() * csc, 1.0, ui.Color.srgb(72u8, 224u8, 184u8, 0.40), 36i64)
+    tri_disc(mut out, ccx, ccy, 2.5, ui.Color.srgb(122u8, 240u8, 208u8, 0.7), 8i64)
+    draw_u17_trail(mut out, s.u17_cyc_trail.view_of(), ccx, ccy, csc, 2.2, ui.Color.srgb(88u8, 255u8, 196u8, 0.94))
+    if s.u17_cyc_trail.len() > 0u64 {
+        let p = s.u17_cyc_trail[s.u17_cyc_trail.len() - 1u64]
+        tri_disc(mut out, ccx + p.x * csc, ccy - p.y * csc, 5.2, ui.Color.srgb(255u8, 224u8, 86u8, 1.0), 12i64)
+        tri_ring(mut out, ccx + p.x * csc, ccy - p.y * csc, 8.2, 1.2, ui.Color.srgb(88u8, 255u8, 196u8, 0.72), 12i64)
+    }
+
+    // Right-top: Attracting head-to-tail magnetic dipole pair (drawn around midpoint)
+    let dcx = (split_x + x1) * 0.5
+    let dcy = (y0 + 18.0 + split_y) * 0.5
+    let half_d = u17_clamp_f((s.u17_dip_dist * 0.5).to_f32(), 0.45, 2.2)
+    let dsc = (x1 - split_x - 36.0) / 5.4
+    let ax = dcx - half_d * dsc
+    let bx = dcx + half_d * dsc
+    tri_ring(mut out, dcx, dcy, half_d * dsc, 0.9, ui.Color.srgb(120u8, 168u8, 255u8, 0.25), 24i64)
+    tri_line(mut out, ax + 10.0, dcy, bx - 10.0, dcy, 1.5, ui.Color.srgb(255u8, 212u8, 112u8, 0.72))
+    tri_rot_box(mut out, ax - 5.0, dcy, 5.5, 6.0, 0.0, ui.Color.srgb(82u8, 152u8, 255u8, 0.96), ui.Color.srgb(218u8, 236u8, 255u8, 0.8))
+    tri_rot_box(mut out, ax + 5.0, dcy, 5.5, 6.0, 0.0, ui.Color.srgb(255u8, 96u8, 96u8, 0.96), ui.Color.srgb(255u8, 224u8, 224u8, 0.8))
+    tri_rot_box(mut out, bx - 5.0, dcy, 5.5, 6.0, 0.0, ui.Color.srgb(82u8, 152u8, 255u8, 0.96), ui.Color.srgb(218u8, 236u8, 255u8, 0.8))
+    tri_rot_box(mut out, bx + 5.0, dcy, 5.5, 6.0, 0.0, ui.Color.srgb(255u8, 96u8, 96u8, 0.96), ui.Color.srgb(255u8, 224u8, 224u8, 0.8))
+    u17_bar(mut out, split_x + 12.0, split_y - 18.0, x1 - split_x - 24.0, 9.0, (s.u17_dip_dist / 4.0).to_f32(), ui.Color.srgb(126u8, 188u8, 255u8, 0.95))
+
+    // Right-bottom: Eddy-current brake velocity decay bar inside B-field gate
+    let ex = split_x + 12.0
+    let ew = x1 - split_x - 24.0
+    let ey = split_y + 18.0
+    let v_frac = (std.f64.abs(s.u17_eddy_vx) / U17_EDDY_V0).to_f32()
+    tri_quad(mut out, ex, ey, ex + ew, ey + 24.0, ui.Color.srgb(18u8, 42u8, 44u8, 0.65))
+    tri_rect_outline(mut out, ex, ey, ex + ew, ey + 24.0, 1.0, ui.Color.srgb(72u8, 204u8, 168u8, 0.55))
+    let plate_x = ex + 10.0 + (1.0 - u17_clamp_f(v_frac, 0.0, 1.0)) * (ew - 20.0)
+    tri_rot_box(mut out, plate_x, ey + 12.0, 6.0, 9.0, 0.0, ui.Color.srgb(255u8, 166u8, 72u8, 0.98), ui.Color.srgb(255u8, 232u8, 188u8, 0.9))
+    u17_bar(mut out, ex, ey + 34.0, ew, 11.0, v_frac, ui.Color.srgb(255u8, 166u8, 72u8, 0.95))
+}
+
+fn draw_u17_thermal_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok = s.u17_ecl_in_shadow && s.u17_ecl_temp < U17_ECL_T0 && s.u17_sail_vx > 0.05 && s.u17_th_cons_err < 1.0e-3 && s.u17_skid_temp > 300.3
+    let lamp = if ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    u17_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(255u8, 168u8, 78u8, 0.88), lamp)
+
+    let split_y = y0 + 18.0 + (y1 - y0 - 18.0) * 0.58
+    let mid_x = (x0 + x1) * 0.5
+    tri_line(mut out, x0 + 12.0, split_y, x1 - 12.0, split_y, 1.0, ui.Color.srgb(92u8, 68u8, 46u8, 0.55))
+    tri_line(mut out, mid_x, split_y + 6.0, mid_x, y1 - 10.0, 1.0, ui.Color.srgb(92u8, 68u8, 46u8, 0.55))
+
+    // Upper: Star photon rays (+X), planetary occluder umbra cone, cooling eclipse sat & Solar Sail
+    let pcx = x0 + (x1 - x0) * 0.42
+    let pcy = (y0 + 18.0 + split_y) * 0.5 + 10.0
+    let pr = std.f32.min((split_y - y0 - 30.0) * 0.24, 24.0)
+
+    // Golden photon rays streaming left -> right
+    let ri: i64 = 0i64
+    while ri < 6i64 {
+        let ry = y0 + 28.0 + ri.to_f32() * ((split_y - y0 - 40.0) / 5.0)
+        let stop_x = if ry >= pcy - pr && ry <= pcy + pr { pcx - pr * 0.3 } else { x1 - 14.0 }
+        tri_line(mut out, x0 + 14.0, ry, stop_x, ry, 1.3, ui.Color.srgb(255u8, 214u8, 92u8, 0.40))
+        ri = ri + 1i64
+    }
+
+    // Dark umbra shadow cylinder behind planetary occluder
+    tri_quad(mut out, pcx, pcy - pr, x1 - 14.0, pcy + pr, ui.Color.srgb(4u8, 7u8, 14u8, 0.90))
+    tri_line(mut out, pcx, pcy - pr, x1 - 14.0, pcy - pr, 0.9, ui.Color.srgb(255u8, 198u8, 92u8, 0.32))
+    tri_line(mut out, pcx, pcy + pr, x1 - 14.0, pcy + pr, 0.9, ui.Color.srgb(255u8, 198u8, 92u8, 0.32))
+    tri_disc(mut out, pcx, pcy, pr, ui.Color.srgb(68u8, 96u8, 142u8, 1.0), 24i64)
+    tri_ring(mut out, pcx, pcy, pr, 1.5, ui.Color.srgb(148u8, 192u8, 245u8, 0.78), 24i64)
+
+    // Eclipse cooling satellite inside umbra
+    let esx = pcx + (x1 - pcx) * 0.45
+    let ec = u17_heat_color(s.u17_ecl_temp)
+    tri_disc(mut out, esx, pcy, 9.5, u17_heat_color_a(s.u17_ecl_temp, 0.25), 14i64)
+    tri_disc(mut out, esx, pcy, 5.5, ec, 12i64)
+    tri_ring(mut out, esx, pcy, 5.5, 1.2, ui.Color.srgb(228u8, 242u8, 255u8, 0.8), 12i64)
+
+    // Illuminated Solar Sail rendered from live world position delta above the planet
+    let sail_y = y0 + 36.0
+    let sail_dx = u17_clamp_f((s.u17_sail_x * 20.0).to_f32(), 0.0, x1 - pcx - 44.0)
+    let sail_x = pcx + sail_dx
+    tri_line(mut out, sail_x - 3.0, sail_y - 12.0, sail_x - 3.0, sail_y + 12.0, 3.0, ui.Color.srgb(255u8, 232u8, 152u8, 0.98))
+    tri_disc(mut out, sail_x + 4.0, sail_y, 3.8, ui.Color.srgb(218u8, 236u8, 255u8, 1.0), 10i64)
+    if s.u17_sail_vx > 0.02 {
+        tri_line(mut out, sail_x + 8.0, sail_y, sail_x + 12.0 + u17_clamp_f((s.u17_sail_vx * 24.0).to_f32(), 4.0, 38.0), sail_y, 2.0, ui.Color.srgb(255u8, 224u8, 96u8, 0.95))
+    }
+
+    // Lower-left: Linked conduction blocks equilibrating (600 K <-> 300 K -> 400 K)
+    let ca = u17_heat_color(s.u17_th_ta)
+    let cb = u17_heat_color(s.u17_th_tb)
+    let b_top = split_y + 14.0
+    let blk_w = (mid_x - x0 - 46.0) * 0.5
+    let blk_h = std.f32.max(18.0, y1 - b_top - 28.0)
+    tri_line(mut out, x0 + 16.0 + blk_w, b_top + blk_h * 0.5, x0 + 30.0 + blk_w, b_top + blk_h * 0.5, 4.0, ui.Color.srgb(255u8, 206u8, 128u8, 0.78))
+    tri_quad(mut out, x0 + 14.0, b_top, x0 + 14.0 + blk_w, b_top + blk_h, ca)
+    tri_rect_outline(mut out, x0 + 14.0, b_top, x0 + 14.0 + blk_w, b_top + blk_h, 1.2, ui.Color.srgb(240u8, 246u8, 255u8, 0.7))
+    tri_quad(mut out, x0 + 32.0 + blk_w, b_top, x0 + 32.0 + blk_w * 2.0, b_top + blk_h, cb)
+    tri_rect_outline(mut out, x0 + 32.0 + blk_w, b_top, x0 + 32.0 + blk_w * 2.0, b_top + blk_h, 1.2, ui.Color.srgb(240u8, 246u8, 255u8, 0.7))
+    let eq_qual = 1.0 - std.f32.min(1.0, (s.u17_th_cons_err * 10000.0).to_f32())
+    u17_bar(mut out, x0 + 14.0, y1 - 19.0, mid_x - x0 - 28.0, 9.0, eq_qual,
+        if s.u17_th_cons_err < 1.0e-3 { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 188u8, 62u8, 0.95) })
+
+    // Lower-right: Frictional skid heating slab rendered from live body position & temperature
+    let sx0 = mid_x + 14.0
+    let sw = x1 - sx0 - 14.0
+    let floor_y = y1 - 30.0
+    let skid_t = u17_clamp_f(((s.u17_skid_temp - 300.0) / 12.0).to_f32(), 0.0, 1.0)
+    let skid_pos_frac = u17_clamp_f((s.u17_skid_x / 35.0).to_f32(), 0.0, 1.0)
+    let skid_c = u17_heat_color(300.0 + skid_t.to_f64() * 480.0)
+    tri_line(mut out, sx0, floor_y, sx0 + sw, floor_y, 2.2, ui.Color.srgb(148u8, 166u8, 198u8, 0.9))
+    tri_quad(mut out, sx0 + 6.0, floor_y - 4.0, sx0 + 6.0 + (sw - 26.0) * skid_pos_frac, floor_y, ui.Color.srgb(255u8, 126u8, 52u8, 0.85))
+    let box_x = sx0 + 14.0 + skid_pos_frac * (sw - 34.0)
+    tri_rot_box(mut out, box_x, floor_y - 11.0, 11.0, 11.0, 0.0, skid_c, ui.Color.srgb(255u8, 242u8, 212u8, 0.9))
+    u17_bar(mut out, sx0, y1 - 19.0, sw, 9.0, skid_t, skid_c)
+}
+
+pub fn draw_universal_lab(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
+    tri_quad_vgrad(
+        mut out, 0.0, 0.0, w, h,
+        ui.Color.srgb(6u8, 10u8, 20u8, 1.0),
+        ui.Color.srgb(12u8, 18u8, 32u8, 1.0),
+    )
+
+    // Deterministic background stars
+    let si: u32 = 0u32
+    while si < 38u32 {
+        let sx = (((si * 211u32 + 43u32) % 991u32).to_f32() / 991.0) * w
+        let sy = (((si * 331u32 + 67u32) % 617u32).to_f32() / 617.0) * h
+        let r: f32 = if (si % 5u32) == 0u32 { 1.5 } else { 1.0 }
+        tri_disc(mut out, sx, sy, r, ui.Color.srgb(198u8, 222u8, 255u8, 0.30), 6i64)
+        si = si + 1u32
+    }
+
+    let pad: f32 = 12.0
+    let mid_x = w * 0.50
+    let mid_y = h * 0.52
+    draw_u17_rel_quad(s, pad, pad, mid_x - pad * 0.5, mid_y - pad * 0.5, mut out)
+    draw_u17_grav_quad(s, mid_x + pad * 0.5, pad, w - pad, mid_y - pad * 0.5, mut out)
+    draw_u17_em_quad(s, pad, mid_y + pad * 0.5, mid_x - pad * 0.5, h - pad, mut out)
+    draw_u17_thermal_quad(s, mid_x + pad * 0.5, mid_y + pad * 0.5, w - pad, h - pad, mut out)
+}

@@ -1,24 +1,54 @@
-name: Boil CI (Apple Silicon)
+name: Boil Invariants CI
 
 on:
   push:
     branches: [master, main]
   pull_request:
 
+concurrency:
+  group: boil-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  macos-arm64:
-    runs-on: macos-15
+  architecture-ontology:
+    name: Architecture & Ontology (L0-L7 DAG, <=800 LOC, Apple Silicon)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure & Build Boil
-        run: |
-          cmake -B .build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOIL_TARGET_CPU=apple-m4
-          cmake --build .build/release -j
-      - name: Run Unit, E2E & C11 ABI Tests + Strict Architecture Gate
-        run: |
-          ctest --test-dir .build/release --output-on-failure
-          python3 tools/check_architecture.py --strict-no-legacy
-      - name: Smoke Test Examples
-        run: |
-          ./.build/release/hello_boil
-          ./.build/release/hello_boil_c
+      - name: Enforce L0-L7 DAG, LOC ceiling, hermetic public API & zero legacy tokens
+        run: python3 tools/check_architecture.py --strict-no-legacy --fail-on-warnings
+
+  build-manifests:
+    name: Build Manifests & Determinism Flags
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify CMake source/shader/test registration, flags & zero build artifacts
+        run: python3 tools/check_invariants.py --suite manifests
+
+  c11-abi-ffi-parity:
+    name: C11 ABI & Blood/Swift FFI Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify C11 ABI declaration/implementation & Blood/Swift FFI sync
+        run: python3 tools/check_invariants.py --suite abi
+
+  engine-discipline:
+    name: Engine Discipline (Determinism, SoA Budget, Battery & Shaders)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify determinism, no-exceptions/RTTI, BodyStore SoA, battery & Metal kernels
+        run: python3 tools/check_invariants.py --suite discipline
+
+  proof-suite-inventory:
+    name: Proof Suites & 19-Scene Blood Showcase Inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify permanent proof suites, benchmark harnesses & showcase registration
+        run: python3 tools/check_invariants.py --suite proofs

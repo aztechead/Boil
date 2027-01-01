@@ -144,7 +144,7 @@ AdaptiveBudget ThermalGovernor::evaluate_budget(
 		low_power = query_system_low_power_mode();
 	}
 
-	return compute_adaptive_budget(level, low_power, mode, gpu_render_active);
+	return compute_adaptive_budget(level, low_power, mode, gpu_render_active, scale_solver_iters_thermally);
 }
 
 void ThermalGovernor::set_override_for_testing(ThermalLevel level, bool low_power_mode) noexcept {

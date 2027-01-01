@@ -44,12 +44,30 @@ bool evaluate_swing_cone(
 		out_world_axis = q_ref_world.rotate(s_axis); out_error = s_angle; return true;
 	}
 	if (hy <= kLenEps) {
-		if (std::abs(sy) <= kLenEps) return false;
-		out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f)); out_error = std::abs(sy); return true;
+		if (std::abs(sy) > kLenEps) {
+			out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sy);
+			return true;
+		}
+		if (std::abs(sz) > hz) {
+			out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sz) - hz;
+			return true;
+		}
+		return false;
 	}
 	if (hz <= kLenEps) {
-		if (std::abs(sz) <= kLenEps) return false;
-		out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f)); out_error = std::abs(sz); return true;
+		if (std::abs(sz) > kLenEps) {
+			out_world_axis = q_ref_world.rotate(ref_z * ((sz >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sz);
+			return true;
+		}
+		if (std::abs(sy) > hy) {
+			out_world_axis = q_ref_world.rotate(ref_y * ((sy >= 0.0f) ? 1.0f : -1.0f));
+			out_error = std::abs(sy) - hy;
+			return true;
+		}
+		return false;
 	}
 	const float e_sq = (sy / hy) * (sy / hy) + (sz / hz) * (sz / hz);
 	if (e_sq < 1.0f) return false;
@@ -73,36 +91,66 @@ void compute_sixdof_angles(const LocalSolverBody &a, const LocalSolverBody &b, c
 
 void setup_swing_twist(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept {
 	e.point.calculate_constraint_properties(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b));
+	// q_ref = a.rot * ref_rel_rot is B's rest orientation, so q_ref^-1 * b.rot lives in B's rest frame
+	// where the twist axis is local_axis_b (which maps to local_axis_a via ref_rel_rot).
 	SimdVec3 ref_x, ref_y, ref_z;
-	detail::build_basis(e.desc.local_axis_a, e.desc.local_normal_a, ref_x, ref_y, ref_z);
+	detail::build_basis(e.desc.local_axis_b, e.desc.local_normal_b, ref_x, ref_y, ref_z);
 	const SimdQuat q_ref = (a.rot * e.desc.ref_rel_rot).normalized();
 	SimdQuat q_swing, q_twist;
 	swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 	const float twist_angle = 2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), ref_x), q_twist.w());
 	const SimdVec3 w_twist = b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x));
-	e.angular[0].deactivate(); e.angular[1].deactivate();
 	if (e.desc.enable_limits) {
 		const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
-		if (hy <= kLenEps) { e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda; }
-		if (hz <= kLenEps) { e.angular[1].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[1].min_lambda = -kInfLambda; e.angular[1].max_lambda = kInfLambda; }
-		if (hy > kLenEps && hz > kLenEps) {
+		SimdVec3 s_axis;
+		float s_angle = 0.0f;
+		q_swing.to_axis_angle(s_axis, s_angle);
+		const SimdVec3 s_vec = s_axis * s_angle;
+		const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
+		if (hy <= kLenEps && hz <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			e.angular[1].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[1].min_lambda = -kInfLambda; e.angular[1].max_lambda = kInfLambda;
+		} else if (hy <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_y)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			detail::setup_limit_angle(e.angular[1], a, b, q_ref.rotate(ref_z), sz, -hz, hz);
+		} else if (hz <= kLenEps) {
+			e.angular[0].calculate_constraint_properties(a, b, q_ref.rotate(ref_z)); e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = kInfLambda;
+			detail::setup_limit_angle(e.angular[1], a, b, q_ref.rotate(ref_y), sy, -hy, hy);
+		} else {
+			e.angular[1].deactivate();
 			SimdVec3 swing_axis;
 			float swing_err = 0.0f;
 			if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err)) {
 				e.angular[0].calculate_constraint_properties(a, b, swing_axis);
 				e.angular[0].min_lambda = -kInfLambda; e.angular[0].max_lambda = 0.0f;
+			} else {
+				e.angular[0].deactivate();
 			}
 		}
 		detail::setup_limit_angle(e.angular[2], a, b, w_twist, twist_angle, e.desc.twist_min, e.desc.twist_max);
-	} else e.angular[2].deactivate();
+	} else { e.angular[0].deactivate(); e.angular[1].deactivate(); e.angular[2].deactivate(); }
 	if (e.desc.motor.is_active()) e.motor_angular.calculate_motor_properties(a, b, w_twist, dt, detail::wrap_angle(twist_angle - e.desc.motor.target_position), e.desc.motor);
 	else e.motor_angular.deactivate();
 	if (e.desc.secondary_motor.is_active()) {
 		SimdVec3 s_axis;
 		float s_angle = 0.0f;
 		q_swing.to_axis_angle(s_axis, s_angle);
-		e.secondary_motor_angular.calculate_motor_properties(a, b, q_ref.rotate(s_axis), dt, s_angle - e.desc.secondary_motor.target_position, e.desc.secondary_motor);
-	} else e.secondary_motor_angular.deactivate();
+		const SimdVec3 s_vec = s_axis * s_angle;
+		const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
+		const SimdVec3 wy = q_ref.rotate(ref_y), wz = q_ref.rotate(ref_z);
+		MotorSettings m_z = e.desc.secondary_motor;
+		m_z.target_velocity = 0.0f;
+		if (e.desc.secondary_motor.mode == MotorMode::Velocity) {
+			e.secondary_motor_angular.calculate_motor_properties(a, b, wy, dt, 0.0f, e.desc.secondary_motor);
+			e.secondary_motor_angular_z.calculate_motor_properties(a, b, wz, dt, 0.0f, m_z);
+		} else {
+			e.secondary_motor_angular.calculate_motor_properties(a, b, wy, dt, sy - e.desc.secondary_motor.target_position, e.desc.secondary_motor);
+			e.secondary_motor_angular_z.calculate_motor_properties(a, b, wz, dt, sz, m_z);
+		}
+	} else {
+		e.secondary_motor_angular.deactivate();
+		e.secondary_motor_angular_z.deactivate();
+	}
 }
 
 void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept {
@@ -199,11 +247,15 @@ void setup_path(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEn
 	e.linear[0].min_lambda = -kInfLambda; e.linear[0].max_lambda = kInfLambda;
 	e.linear[1].calculate_constraint_properties(a, r1u, b, r2, r_dir);
 	e.linear[1].min_lambda = -kInfLambda; e.linear[1].max_lambda = kInfLambda;
-	const float theta = detail::signed_angle(ref_dir, r_dir, plane_n);
+	const float raw_theta = detail::signed_angle(ref_dir, r_dir, plane_n);
+	const float theta = detail::unwrap_angle(e, raw_theta, e.desc.enable_limits, e.desc.min_limit, e.desc.max_limit);
 	if (e.desc.enable_limits) detail::setup_limit_axis(e.linear[2], a, r1u, b, r2, tangent, theta, e.desc.min_limit, e.desc.max_limit);
 	else e.linear[2].deactivate();
-	if (e.desc.motor.is_active()) e.motor_linear.calculate_motor_properties(a, r1u, b, r2, tangent, dt, detail::wrap_angle(theta - e.desc.motor.target_position) * radius, e.desc.motor);
-	else e.motor_linear.deactivate();
+	if (e.desc.motor.is_active()) {
+		const bool bounded = e.desc.enable_limits && e.desc.min_limit < e.desc.max_limit;
+		const float err = bounded ? (theta - e.desc.motor.target_position) : detail::wrap_angle(theta - e.desc.motor.target_position);
+		e.motor_linear.calculate_motor_properties(a, r1u, b, r2, tangent, dt, err * radius, e.desc.motor);
+	} else e.motor_linear.deactivate();
 }
 
 void solve_pulley_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e, float baumgarte) noexcept {
@@ -225,8 +277,8 @@ void solve_pulley_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEnt
 	tmp.calculate_constraint_properties(a, da, SimdVec3::cross(r1, da), b, db * e.desc.ratio, SimdVec3::cross(r2, db) * e.desc.ratio);
 	if (!tmp.is_active()) return;
 	const float lambda = -baumgarte * c_err * tmp.inv_effective_mass;
-	detail::apply_body_pos_delta(a, tmp.j_lin_a * (a.inv_mass * lambda), tmp.inv_i1_j * lambda);
-	detail::apply_body_pos_delta(b, tmp.j_lin_b * (b.inv_mass * lambda), tmp.inv_i2_j * lambda);
+	detail::apply_body_pos_delta(a, detail::mask_lin_dof(a, tmp.j_lin_a) * (a.inv_mass * lambda), tmp.inv_i1_j * lambda);
+	detail::apply_body_pos_delta(b, detail::mask_lin_dof(b, tmp.j_lin_b) * (b.inv_mass * lambda), tmp.inv_i2_j * lambda);
 }
 
 } // namespace
@@ -236,18 +288,18 @@ void DualAxisConstraintPart::calculate_constraint_properties(
 	const LocalSolverBody &b, const SimdVec3 &lb, const SimdVec3 &ab) noexcept {
 	j_lin_a = la; j_ang_a = aa; j_lin_b = lb; j_ang_b = ab;
 	float k = 0.0f;
-	inv_i1_j = a.is_dynamic() ? a.world_inv_inertia.transform_dir(aa) : SimdVec3::zero();
-	inv_i2_j = b.is_dynamic() ? b.world_inv_inertia.transform_dir(ab) : SimdVec3::zero();
-	if (a.is_dynamic()) k += a.inv_mass * la.length_sq() + SimdVec3::dot(aa, inv_i1_j);
-	if (b.is_dynamic()) k += b.inv_mass * lb.length_sq() + SimdVec3::dot(ab, inv_i2_j);
+	inv_i1_j = a.is_dynamic() ? detail::effective_inv_inertia(a).transform_dir(aa) : SimdVec3::zero();
+	inv_i2_j = b.is_dynamic() ? detail::effective_inv_inertia(b).transform_dir(ab) : SimdVec3::zero();
+	if (a.is_dynamic()) k += detail::effective_inv_mass_axis(a, la) + SimdVec3::dot(aa, inv_i1_j);
+	if (b.is_dynamic()) k += detail::effective_inv_mass_axis(b, lb) + SimdVec3::dot(ab, inv_i2_j);
 	inv_effective_mass = (k > kMassEps) ? (1.0f / k) : 0.0f;
 }
 
 void DualAxisConstraintPart::warm_start(LocalSolverBody &a, LocalSolverBody &b, float scale) noexcept {
 	total_lambda = std::clamp(total_lambda * scale, min_lambda, max_lambda);
 	if (total_lambda == 0.0f) return;
-	if (a.is_dynamic()) { a.vel += j_lin_a * (a.inv_mass * total_lambda); a.omega += inv_i1_j * total_lambda; }
-	if (b.is_dynamic()) { b.vel += j_lin_b * (b.inv_mass * total_lambda); b.omega += inv_i2_j * total_lambda; }
+	if (a.is_dynamic()) { a.vel += detail::mask_lin_dof(a, j_lin_a) * (a.inv_mass * total_lambda); a.omega += inv_i1_j * total_lambda; }
+	if (b.is_dynamic()) { b.vel += detail::mask_lin_dof(b, j_lin_b) * (b.inv_mass * total_lambda); b.omega += inv_i2_j * total_lambda; }
 }
 
 bool DualAxisConstraintPart::solve_velocity(LocalSolverBody &a, LocalSolverBody &b) noexcept {
@@ -256,8 +308,8 @@ bool DualAxisConstraintPart::solve_velocity(LocalSolverBody &a, LocalSolverBody 
 	total_lambda = std::clamp(old_l - inv_effective_mass * jv, min_lambda, max_lambda);
 	const float applied = total_lambda - old_l;
 	if (applied == 0.0f) return false;
-	if (a.is_dynamic()) { a.vel += j_lin_a * (a.inv_mass * applied); a.omega += inv_i1_j * applied; }
-	if (b.is_dynamic()) { b.vel += j_lin_b * (b.inv_mass * applied); b.omega += inv_i2_j * applied; }
+	if (a.is_dynamic()) { a.vel += detail::mask_lin_dof(a, j_lin_a) * (a.inv_mass * applied); a.omega += inv_i1_j * applied; }
+	if (b.is_dynamic()) { b.vel += detail::mask_lin_dof(b, j_lin_b) * (b.inv_mass * applied); b.omega += inv_i2_j * applied; }
 	return true;
 }
 
@@ -288,17 +340,31 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 		case ConstraintKind::SwingTwist: {
 			PointConstraintPart::solve_position(a, a.rot.rotate(e.desc.local_pos_a), b, b.rot.rotate(e.desc.local_pos_b), baumgarte);
 			if (!e.desc.enable_limits) break;
+			constexpr float kAngleSlop = 0.004f;
 			SimdVec3 ref_x, ref_y, ref_z, swing_axis;
-			build_basis(e.desc.local_axis_a, e.desc.local_normal_a, ref_x, ref_y, ref_z);
+			build_basis(e.desc.local_axis_b, e.desc.local_normal_b, ref_x, ref_y, ref_z);
 			SimdQuat q_ref = (a.rot * e.desc.ref_rel_rot).normalized(), q_swing, q_twist;
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
-			float swing_err = 0.0f;
-			if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, e.desc.min_limit, e.desc.max_limit, swing_axis, swing_err))
-				AngleConstraintPart::solve_position(a, b, swing_axis, swing_err, baumgarte);
+			const float hy = std::max(0.0f, e.desc.min_limit), hz = std::max(0.0f, e.desc.max_limit);
+			if (hy <= kLenEps || hz <= kLenEps) {
+				SimdVec3 s_axis;
+				float s_angle = 0.0f;
+				q_swing.to_axis_angle(s_axis, s_angle);
+				const SimdVec3 s_vec = s_axis * s_angle;
+				const float sy = SimdVec3::dot(s_vec, ref_y), sz = SimdVec3::dot(s_vec, ref_z);
+				const float eff_hy = (hy <= kLenEps) ? 0.0f : (hy + kAngleSlop);
+				const float eff_hz = (hz <= kLenEps) ? 0.0f : (hz + kAngleSlop);
+				solve_limit_angle_pos(a, b, q_ref.rotate(ref_y), sy, -eff_hy, eff_hy, baumgarte, false);
+				solve_limit_angle_pos(a, b, q_ref.rotate(ref_z), sz, -eff_hz, eff_hz, baumgarte, false);
+			} else {
+				float swing_err = 0.0f;
+				if (evaluate_swing_cone(q_swing, q_ref, ref_y, ref_z, hy, hz, swing_axis, swing_err) && swing_err > kAngleSlop)
+					AngleConstraintPart::solve_position(a, b, swing_axis, swing_err - kAngleSlop, baumgarte);
+			}
 			q_ref = (a.rot * e.desc.ref_rel_rot).normalized();
 			swing_twist_decompose(q_ref.conjugate() * b.rot, ref_x, q_swing, q_twist);
 			const float twist_ang = 2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), ref_x), q_twist.w());
-			solve_limit_angle_pos(a, b, b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x)), twist_ang, e.desc.twist_min, e.desc.twist_max, baumgarte, true);
+			solve_limit_angle_pos(a, b, b.rot.rotate(e.desc.local_axis_b).normalized_or(q_ref.rotate(ref_x)), twist_ang, e.desc.twist_min - kAngleSlop, e.desc.twist_max + kAngleSlop, baumgarte, true);
 			break;
 		}
 		case ConstraintKind::SixDof: {
@@ -354,7 +420,8 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 				AxisConstraintPart::solve_position(a, pb - a.pos, b, r2, r_dir, cur_r - radius, baumgarte);
 				if (e.desc.enable_limits) {
 					const SimdVec3 tangent = SimdVec3::cross(plane_n, r_dir).normalized_or(ref_dir);
-					const float theta = signed_angle(ref_dir, r_dir, plane_n);
+					const float raw_theta = signed_angle(ref_dir, r_dir, plane_n);
+					const float theta = unwrap_angle(e, raw_theta, true, e.desc.min_limit, e.desc.max_limit);
 					if (e.desc.min_limit == e.desc.max_limit) AxisConstraintPart::solve_position(a, pb - a.pos, b, r2, tangent, wrap_angle(theta - e.desc.min_limit) * radius, baumgarte);
 					else if (theta < e.desc.min_limit) AxisConstraintPart::solve_position(a, pb - a.pos, b, r2, tangent, (theta - e.desc.min_limit) * radius, baumgarte);
 					else if (theta > e.desc.max_limit) AxisConstraintPart::solve_position(a, pb - a.pos, b, r2, tangent, (theta - e.desc.max_limit) * radius, baumgarte);
@@ -366,6 +433,227 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 	}
 }
 
+void update_reaction(ConstraintEntry &e) noexcept {
+	SimdVec3 lin = e.point.is_active() ? e.point.total_lambda : SimdVec3::zero();
+	SimdVec3 ang = e.rotation.is_active() ? e.rotation.total_lambda : SimdVec3::zero();
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (e.linear[i].is_active()) lin += e.linear[i].axis * e.linear[i].total_lambda;
+		if (e.angular[i].is_active()) ang += e.angular[i].axis * e.angular[i].total_lambda;
+	}
+	if (e.motor_linear.is_active()) lin += e.motor_linear.axis * e.motor_linear.total_lambda;
+	if (e.motor_angular.is_active()) ang += e.motor_angular.axis * e.motor_angular.total_lambda;
+	if (e.secondary_motor_angular.is_active()) ang += e.secondary_motor_angular.axis * e.secondary_motor_angular.total_lambda;
+	if (e.secondary_motor_angular_z.is_active()) ang += e.secondary_motor_angular_z.axis * e.secondary_motor_angular_z.total_lambda;
+	float lin_mag = lin.length();
+	float ang_mag = ang.length();
+	if (e.dual.is_active()) {
+		const float l = e.dual.total_lambda;
+		const float dl = std::abs(l);
+		lin += (e.dual.j_lin_b.length_sq() >= e.dual.j_lin_a.length_sq()) ? (e.dual.j_lin_b * l) : (e.dual.j_lin_a * l);
+		ang += (e.dual.j_ang_b.length_sq() >= e.dual.j_ang_a.length_sq()) ? (e.dual.j_ang_b * l) : (e.dual.j_ang_a * l);
+		lin_mag += dl * std::max(e.dual.j_lin_a.length(), e.dual.j_lin_b.length());
+		ang_mag += dl * std::max(e.dual.j_ang_a.length(), e.dual.j_ang_b.length());
+	}
+	e.reaction.linear_impulse_vec = lin;
+	e.reaction.angular_impulse_vec = ang;
+	e.reaction.linear_impulse = lin_mag;
+	e.reaction.angular_impulse = ang_mag;
+	e.reaction.motor_work_joules = e.motor_work_base + e.substep_motor_work;
+	e.reaction.positive_motor_work_joules = e.pos_motor_work_base + std::max(0.0f, e.substep_motor_work);
+	e.reaction.peak_substep_impulse = std::max(e.reaction.peak_substep_impulse, lin_mag);
+	e.reaction.solved = true;
+}
+
+void apply_yield_setup(ConstraintEntry &e, float dt) noexcept {
+	if (e.desc.yield_force_n <= 0.0f || dt <= 0.0f) return;
+	const float max_imp = e.desc.yield_force_n * dt;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (!e.linear[i].is_active()) continue;
+		e.linear[i].min_lambda = std::max(e.linear[i].min_lambda, -max_imp);
+		e.linear[i].max_lambda = std::min(e.linear[i].max_lambda, max_imp);
+	}
+}
+
+bool solve_point_yield(PointConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float max_imp, bool &out_yielded) noexcept {
+	const SimdVec3 v_rel = (b.vel + SimdVec3::cross(b.omega, p.r2)) - (a.vel + SimdVec3::cross(a.omega, p.r1));
+	const SimdVec3 old_l = p.total_lambda;
+	SimdVec3 new_l = old_l + p.solver.solve(-v_rel);
+	const float len_sq = new_l.length_sq();
+	if (len_sq > max_imp * max_imp) {
+		const float len = std::sqrt(len_sq);
+		new_l = (len > 1.0e-12f) ? (new_l * (max_imp / len)) : SimdVec3::zero();
+		out_yielded = true;
+	}
+	const SimdVec3 dl = new_l - old_l;
+	if (dl.is_near_zero(1.0e-20f)) return false;
+	p.total_lambda = new_l;
+	apply_body_impulse(a, -dl, -SimdVec3::cross(p.r1, dl));
+	apply_body_impulse(b, dl, SimdVec3::cross(p.r2, dl));
+	return true;
+}
+
+void update_yield_work(const LocalSolverBody &a, const LocalSolverBody &b, ConstraintEntry &e) noexcept {
+	if (e.desc.yield_force_n <= 0.0f || e.last_dt <= 0.0f) return;
+	const float max_imp = e.desc.yield_force_n * e.last_dt;
+	const float cap_thresh = max_imp * 0.999f;
+	float substep_work = 0.0f;
+	if (e.point.is_active() && (e.yielded || e.point.total_lambda.length_sq() >= cap_thresh * cap_thresh)) {
+		const SimdVec3 v_rel = (b.vel + SimdVec3::cross(b.omega, e.point.r2)) - (a.vel + SimdVec3::cross(a.omega, e.point.r1));
+		substep_work += std::max(0.0f, -SimdVec3::dot(e.point.total_lambda, v_rel));
+		e.yielded = true;
+	}
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		const AxisConstraintPart &p = e.linear[i];
+		if (!p.is_active() || std::abs(p.total_lambda) < cap_thresh) continue;
+		const float jv = SimdVec3::dot(p.axis, b.vel - a.vel) + SimdVec3::dot(p.r2_x_axis, b.omega) - SimdVec3::dot(p.r1_x_axis, a.omega);
+		substep_work += std::max(0.0f, -p.total_lambda * jv);
+		e.yielded = true;
+	}
+	e.reaction.yield_work_joules = e.yield_work_base + substep_work;
+}
+
+bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
+	if (!e.desc.enabled || e.reaction.broken || dt <= 0.0f) return false;
+	update_reaction(e);
+	const float inv_dt = 1.0f / dt;
+	const float peak_force = std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_dt;
+	const float inst_torque = e.reaction.angular_impulse * inv_dt;
+	if (e.desc.fatigue_threshold_n > 0.0f) {
+		const float excess = (peak_force - e.desc.fatigue_threshold_n) / e.desc.fatigue_threshold_n;
+		if (excess > 0.0f) e.reaction.overload_fraction = std::min(1.0f, e.reaction.overload_fraction + excess * dt);
+		else e.reaction.overload_fraction = std::max(0.0f, e.reaction.overload_fraction - std::max(0.0f, e.desc.fatigue_decay_rate) * dt);
+	}
+	const bool instant_break = (peak_force > e.desc.break_force) || (inst_torque > e.desc.break_torque);
+	const bool fatigue_break = (e.desc.fatigue_threshold_n > 0.0f) && (e.reaction.overload_fraction >= 1.0f);
+	if (!instant_break && !fatigue_break) return false;
+	const ConstraintReaction saved = e.reaction;
+	e.desc.enabled = false;
+	e.reset_impulses();
+	e.reaction = saved;
+	e.reaction.broken = true;
+	return true;
+}
+
 } // namespace detail
+
+void ConstraintSolver::begin_step_reactions(std::span<ConstraintEntry> entries) noexcept {
+	for (ConstraintEntry &e : entries) {
+		if (e.reaction.broken) continue;
+		e.reaction_accumulating = true;
+		e.motor_work_base = 0.0f;
+		e.pos_motor_work_base = 0.0f;
+		e.substep_motor_work = 0.0f;
+		e.yield_work_base = 0.0f;
+		e.yielded = false;
+		e.reaction.linear_impulse_vec = SimdVec3::zero();
+		e.reaction.angular_impulse_vec = SimdVec3::zero();
+		e.reaction.linear_impulse = 0.0f;
+		e.reaction.angular_impulse = 0.0f;
+		e.reaction.motor_work_joules = 0.0f;
+		e.reaction.positive_motor_work_joules = 0.0f;
+		e.reaction.peak_substep_impulse = 0.0f;
+		e.reaction.yield_work_joules = 0.0f;
+		e.reaction.solved = false;
+	}
+}
+
+void ConstraintBank::begin_step_reactions() noexcept {
+	ConstraintSolver::begin_step_reactions(m_entries.dense_span());
+}
+
+bool ConstraintBank::set_enabled(ConstraintHandle h, bool enabled) noexcept {
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr) return false;
+	if (enabled && e->reaction.broken) return false;
+	e->desc.enabled = enabled;
+	if (!enabled) e->reset_impulses();
+	return true;
+}
+
+bool ConstraintBank::is_enabled(ConstraintHandle h) const noexcept {
+	const ConstraintEntry *e = m_entries.find(h);
+	return e != nullptr && e->desc.enabled && !e->reaction.broken;
+}
+
+bool ConstraintBank::set_motor(ConstraintHandle h, MotorMode mode, float target, float max_effort) noexcept {
+	if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(MotorMode::Position)) return false;
+	if (!std::isfinite(target) || !std::isfinite(max_effort)) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr || e->reaction.broken) return false;
+	const MotorMode prev_mode = e->desc.motor.mode;
+	const float prev_target = (prev_mode == MotorMode::Position) ? e->desc.motor.target_position : e->desc.motor.target_velocity;
+	e->desc.motor.mode = mode;
+	e->desc.motor.target_velocity = (mode == MotorMode::Velocity) ? target : 0.0f;
+	e->desc.motor.target_position = (mode == MotorMode::Position) ? target : 0.0f;
+	e->desc.motor.max_force_torque = std::max(0.0f, max_effort);
+	if (mode == MotorMode::Off) {
+		e->motor_linear.deactivate();
+		e->motor_angular.deactivate();
+	} else if (prev_mode != mode || (target * prev_target) < 0.0f || (target == 0.0f && prev_target != 0.0f)) {
+		e->motor_linear.total_lambda = 0.0f;
+		e->motor_angular.total_lambda = 0.0f;
+	}
+	return true;
+}
+
+bool ConstraintBank::set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept {
+	if (!std::isfinite(min_limit) || !std::isfinite(max_limit)) return false;
+	if (has_limits && min_limit > max_limit) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr || e->reaction.broken) return false;
+	e->desc.enable_limits = has_limits;
+	e->desc.min_limit = min_limit;
+	e->desc.max_limit = max_limit;
+	if (e->desc.kind == ConstraintKind::SixDof && has_limits && e->desc.dof_limited_mask == 0u) {
+		e->desc.dof_limited_mask = static_cast<uint8_t>((~e->desc.dof_locked_mask) & 0x3Fu);
+		for (int i = 0; i < 6; ++i) {
+			e->desc.dof_min[i] = min_limit;
+			e->desc.dof_max[i] = max_limit;
+		}
+	}
+	return true;
+}
+
+bool ConstraintBank::rebind(
+	ConstraintHandle h, uint32_t new_a, SimdVec3 new_local_pos_a,
+	uint32_t new_b, SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept {
+	if (new_a == kInvalidIndex && new_b == kInvalidIndex) return false;
+	if (new_a != kInvalidIndex && new_a == new_b) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr) return false;
+	e->desc.body_a = new_a;
+	e->desc.body_b = new_b;
+	e->desc.local_pos_a = new_local_pos_a;
+	e->desc.local_pos_b = new_local_pos_b;
+	if (!preserve_warm_start) {
+		e->reset_impulses();
+		e->reaction.overload_fraction = 0.0f;
+		e->reaction.yield_work_joules = 0.0f;
+		e->reaction.broken = false;
+		e->initialized = false;
+		e->has_unwrapped_angle = false;
+		e->unwrapped_angle = 0.0f;
+		e->cached_length = 0.0f;
+		e->yield_work_base = 0.0f;
+		e->motor_work_base = 0.0f;
+		e->pos_motor_work_base = 0.0f;
+		e->substep_motor_work = 0.0f;
+		e->last_dt = 0.0f;
+		e->yielded = false;
+	}
+	return true;
+}
+
+bool ConstraintBank::has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept {
+	if (slot_a == kInvalidIndex || slot_b == kInvalidIndex || slot_a == slot_b) return false;
+	for (const ConstraintEntry &e : m_entries.dense_span()) {
+		if (!e.desc.enabled || e.reaction.broken || e.desc.collide_connected) continue;
+		if ((e.desc.body_a == slot_a && e.desc.body_b == slot_b) ||
+		    (e.desc.body_a == slot_b && e.desc.body_b == slot_a)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 } // namespace boil::rigid

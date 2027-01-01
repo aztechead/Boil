@@ -6,6 +6,7 @@
 #include "L2_geometry/primitives.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace boil::actors {
@@ -21,18 +22,33 @@ using matter::BodyStore;
 using matter::MotionType;
 using matter::SpacePos;
 
+[[nodiscard]] uint32_t allocate_ragdoll_collision_group() noexcept {
+	static std::atomic<uint32_t> s_next_ragdoll_group{1u};
+	uint32_t group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
+	while (group == 0u) {
+		group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
+	}
+	return group;
+}
+
 [[nodiscard]] SimdVec3 compute_capsule_inertia(float half_height, float radius, float mass) noexcept {
 	const ConvexPrimitive prim = ConvexPrimitive::make_capsule(half_height, radius);
 	const geom::MassProperties mp = geom::mass_properties(prim, 1.0f);
+	float ix = 0.02f, iy = 0.02f, iz = 0.02f;
 	if (mp.mass > 1.0e-6f) {
 		const float scale = mass / mp.mass;
-		const float ix = std::max(1.0e-4f, mp.inertia.c[0].x() * scale);
-		const float iy = std::max(1.0e-4f, mp.inertia.c[1].y() * scale);
-		const float iz = std::max(1.0e-4f, mp.inertia.c[2].z() * scale);
-		return SimdVec3(ix, iy, iz);
+		ix = mp.inertia.c[0].x() * scale;
+		iy = mp.inertia.c[1].y() * scale;
+		iz = mp.inertia.c[2].z() * scale;
+	} else {
+		const float rough = 0.4f * mass * radius * radius;
+		ix = iy = iz = rough;
 	}
-	const float rough = std::max(1.0e-3f, 0.4f * mass * radius * radius);
-	return SimdVec3(rough, rough, rough);
+	// Stabilize ragdoll chain inertia (matching Jolt's RagdollSettings::Stabilize):
+	// avoid extreme 300:1 inertia ratios on light end-effectors (hands/feet) that cause PGS buzz.
+	const float max_i = std::max(0.025f, std::max(ix, std::max(iy, iz)));
+	const float floor_i = std::max(0.015f, 0.5f * max_i);
+	return SimdVec3(std::max(ix, floor_i), std::max(iy, floor_i), std::max(iz, floor_i));
 }
 
 [[nodiscard]] SimdDVec3 quat_error_rotvec(const DQuat &current, const DQuat &target) noexcept {
@@ -107,8 +123,8 @@ void RagdollRig::build_humanoid_16_specs(core::AlignedBuffer<BoneSpec> &out_spec
 	(void)out_specs.try_reserve(16u);
 	using math::SimdQuat;
 	const SimdQuat id = SimdQuat::identity();
-	const SimdQuat arm_l = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(-90.0f));
-	const SimdQuat arm_r = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(90.0f));
+	const SimdQuat arm_l = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(90.0f));
+	const SimdQuat arm_r = SimdQuat::from_axis_angle(SimdVec3::unit_z(), units::deg_to_rad(-90.0f));
 	const SimdQuat foot = SimdQuat::from_axis_angle(SimdVec3::unit_x(), units::deg_to_rad(90.0f));
 
 	// 0..3: Pelvis -> Spine -> Chest -> Head
@@ -145,7 +161,8 @@ Result<RagdollRig> RagdollRig::create(
 	BodyStore &bodies,
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
-	CollisionMask mask) noexcept {
+	CollisionMask mask,
+	bool self_collide) noexcept {
 	if (const Result<void> v = validate_specs(specs); !v.ok()) {
 		return v.error();
 	}
@@ -153,8 +170,15 @@ Result<RagdollRig> RagdollRig::create(
 		return ErrorCode::InvalidArgument;
 	}
 
+	// Preserve caller layer/mask untouched; use a unique per-rig non-zero collision group so
+	// bones within one ragdoll skip self-collision while distinct ragdolls always collide.
+	const uint32_t collision_group = self_collide ? 0u : allocate_ragdoll_collision_group();
+
 	RagdollRig rig;
+	rig.m_collision_group = collision_group;
 	if (const ErrorCode e = rig.m_bones.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = rig.m_bone_bodies.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
+	if (const ErrorCode e = rig.m_bone_shapes.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_specs.try_reserve(specs.size()); e != ErrorCode::Ok) return e;
 	if (const ErrorCode e = rig.m_joints.try_reserve(specs.size() - 1u); e != ErrorCode::Ok) return e;
 
@@ -194,11 +218,12 @@ Result<RagdollRig> RagdollRig::create(
 		bd.shape = shape_res.value();
 		bd.layer = layer;
 		bd.mask = mask;
+		bd.collision_group = collision_group;
 		bd.motion_type = MotionType::Dynamic;
 		bd.mass = s.mass;
 		bd.inertia_diag = compute_capsule_inertia(half_height, s.bone_radius, s.mass);
-		bd.linear_damping = 0.05f;
-		bd.angular_damping = 0.10f;
+		bd.linear_damping = 0.12f;
+		bd.angular_damping = 0.35f;
 		bd.user_data = s.user_tag;
 
 		const Result<BodyHandle> body_res = bodies.create(bd);
@@ -210,7 +235,9 @@ Result<RagdollRig> RagdollRig::create(
 
 		(void)world_pos.try_push_back(bone_p);
 		(void)world_rot.try_push_back(bone_q);
-		(void)rig.m_bones.try_push_back(RagdollBoneState{body_res.value(), shape_res.value(), s.parent_index});
+		(void)rig.m_bones.try_push_back(RagdollBoneState{body_res.value(), shape_res.value(), s.parent_index, collision_group});
+		(void)rig.m_bone_bodies.try_push_back(body_res.value());
+		(void)rig.m_bone_shapes.try_push_back(shape_res.value());
 		(void)rig.m_specs.try_push_back(s);
 
 		if (i > 0u) {
@@ -243,10 +270,11 @@ Result<RagdollRig> RagdollRig::create_humanoid_16(
 	BodyStore &bodies,
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
-	CollisionMask mask) noexcept {
+	CollisionMask mask,
+	bool self_collide) noexcept {
 	core::AlignedBuffer<BoneSpec> specs;
 	build_humanoid_16_specs(specs);
-	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask);
+	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask, self_collide);
 }
 
 void RagdollRig::drive_to_pose(
@@ -316,8 +344,11 @@ void RagdollRig::destroy_ragdoll(BodyStore &bodies, geom::ShapeStore &shapes) no
 		}
 	}
 	m_bones.clear();
+	m_bone_bodies.clear();
+	m_bone_shapes.clear();
 	m_specs.clear();
 	m_joints.clear();
+	m_collision_group = 0u;
 }
 
 } // namespace boil::actors

@@ -27,10 +27,10 @@ namespace bp_detail {
 
 inline constexpr float kBvhLocalMinPad = 0.02f;
 inline constexpr float kBvhLocalRelPad = 1.0e-5f;
-inline constexpr float kDynamicSahBloatThreshold = 1.5f;
+inline constexpr float kDynamicSahBloatThreshold = 2.0f;
 inline constexpr double kMaxLocalQueryRange = 1.0e5;
-inline constexpr double kMaxRayShiftDistance = 1.0e9;
-inline constexpr uint32_t kParallelGrainSize = 64u;
+inline constexpr double kUnboundedHalfExtent = 1.0e15;
+inline constexpr uint32_t kParallelGrainSize = 32u;
 inline constexpr uint32_t kTlasMaxStack = 128u;
 
 [[nodiscard]] inline CollisionMask layer_bit(CollisionLayer layer) noexcept {
@@ -39,6 +39,13 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 
 [[nodiscard]] inline bool is_valid_finite_bounds(const SpaceBounds &b) noexcept {
 	return b.is_valid() && b.center.is_finite() && b.half_extents.is_finite();
+}
+
+[[nodiscard]] inline bool is_unbounded_bounds(const SpaceBounds &b) noexcept {
+	if (!b.is_valid() || !b.center.is_finite()) return false;
+	const math::SimdDVec3 &h = b.half_extents;
+	if (std::isnan(h.x()) || std::isnan(h.y()) || std::isnan(h.z())) return false;
+	return h.x() >= kUnboundedHalfExtent || h.y() >= kUnboundedHalfExtent || h.z() >= kUnboundedHalfExtent;
 }
 
 [[nodiscard]] inline double max_abs3(const math::SimdDVec3 &v) noexcept {
@@ -58,6 +65,11 @@ inline constexpr uint32_t kTlasMaxStack = 128u;
 [[nodiscard]] inline geom::LocalBounds to_padded_local_bounds(
 	const SpaceBounds &b, const matter::SpacePos &origin_ref) noexcept {
 	const math::SimdDVec3 rel = b.center - origin_ref;
+	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
+}
+
+[[nodiscard]] inline geom::LocalBounds to_padded_local_bounds_same_cell(const SpaceBounds &b) noexcept {
+	const math::SimdDVec3 rel(b.center.lx, b.center.ly, b.center.lz);
 	return pad_local_box((rel - b.half_extents).to_vec3f(), (rel + b.half_extents).to_vec3f());
 }
 
@@ -94,9 +106,12 @@ struct ItemEntry {
 	SpaceBounds bounds = SpaceBounds::empty();
 	CollisionMask mask = 0ull;
 	uint32_t slot = kInvalidIndex;
+	uint32_t handle_index = kInvalidIndex;
 	uint32_t handle_generation = 0u;
+	uint32_t collision_group = 0u;
 	CollisionLayer layer = 0u;
 	uint8_t is_kinematic = 0u;
+	uint8_t is_unbounded = 0u;
 };
 
 struct Sector {
@@ -167,14 +182,20 @@ public:
 	void reserve(std::size_t body_capacity) noexcept;
 
 	/// Inserts or incrementally updates a body slot in the static or dynamic tree layer.
-	/// Passing invalid bounds removes the slot. Unchanged state is a no-op so static trees stay clean.
+	/// Passing invalid bounds removes the slot unless `is_unbounded` is true (or half-extents >= 1e15).
+	/// Unchanged state is a no-op so static trees stay clean.
+	/// When `handle_index == kInvalidIndex` on a new slot, it defaults to `slot`; on an existing slot,
+	/// defaulted `handle_index` / `collision_group` preserve the stored handle metadata and group.
 	void update_body(
 		uint32_t slot,
 		const SpaceBounds &bounds,
 		bool is_static,
 		CollisionLayer layer,
 		CollisionMask mask,
-		bool is_kinematic = false) noexcept;
+		bool is_kinematic = false,
+		bool is_unbounded = false,
+		uint32_t handle_index = kInvalidIndex,
+		uint32_t collision_group = 0u) noexcept;
 
 	/// Removes a body slot if present.
 	void remove_body(uint32_t slot) noexcept;
@@ -184,6 +205,22 @@ public:
 	void sync_from_body_store(
 		const matter::BodyStore &bodies,
 		std::span<const SpaceBounds> bounds) noexcept;
+
+	/// Returns a reusable scratch buffer of size `count` for parallel callers caching unbounded flags.
+	[[nodiscard]] std::span<uint8_t> acquire_unbounded_scratch(std::size_t count) noexcept;
+
+	/// Batch-updates active body slots from a precomputed bounds array and optional unbounded flags.
+	/// Parallel dispatch requires `slots` to contain unique slot indices; callers must pass
+	/// `slots_guaranteed_unique = true` to opt in. When false, updates execute serially to
+	/// preserve exact last-write semantics even if `slots` contains duplicates.
+	void update_active_bounds_batch(
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> slots,
+		std::span<const SpaceBounds> bounds,
+		std::span<const uint8_t> unbounded = {},
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance,
+		bool slots_guaranteed_unique = false) noexcept;
 
 	/// Flushes dirty dynamic sectors/TLAS (refit or rebuild) and dirty static sectors/TLAS (if any).
 	/// Calling `optimize()` when nothing is dirty performs zero rebuilds.
@@ -195,7 +232,8 @@ public:
 	void find_overlapping_pairs(
 		const matter::BodyStore &bodies,
 		core::AlignedBuffer<BroadPhasePair> &out_pairs,
-		substrate::JobScheduler *scheduler = nullptr) noexcept;
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
 
 	void query_aabb(
 		const SpaceBounds &box,
@@ -276,6 +314,7 @@ public:
 	[[nodiscard]] uint32_t static_sector_count() const noexcept;
 	[[nodiscard]] uint32_t overflow_body_count() const noexcept;
 	[[nodiscard]] uint32_t body_count() const noexcept { return m_body_count; }
+	[[nodiscard]] uint32_t dynamic_body_count() const noexcept { return m_dynamic_body_count; }
 
 private:
 	struct SectorKey {
@@ -291,12 +330,15 @@ private:
 		SectorKey sector_key{};
 		CollisionMask mask = 0ull;
 		uint32_t local_index = kInvalidIndex;
+		uint32_t handle_index = kInvalidIndex;
 		uint32_t handle_generation = 0u;
+		uint32_t collision_group = 0u;
 		CollisionLayer layer = 0u;
 		uint8_t in_use = 0u;
 		uint8_t is_static = 0u;
 		uint8_t is_kinematic = 0u;
 		uint8_t in_overflow = 0u;
+		uint8_t is_unbounded = 0u;
 	};
 
 	struct TreeLayer {
@@ -308,6 +350,7 @@ private:
 		geom::Bvh4BuildScratch build_scratch;
 		SpaceBounds overflow_bounds = SpaceBounds::empty();
 		CollisionMask overflow_layer_bits_or = 0ull;
+		bool overflow_has_unbounded = false;
 		bool tlas_needs_rebuild = false, tlas_needs_refit = false, overflow_dirty = false;
 
 		explicit TreeLayer(bool static_layer) noexcept : is_static(static_layer) {}
@@ -332,7 +375,10 @@ private:
 		CollisionLayer layer,
 		CollisionMask mask,
 		bool is_kinematic,
-		uint32_t handle_generation) noexcept;
+		uint32_t handle_index,
+		uint32_t handle_generation,
+		uint32_t collision_group,
+		bool is_unbounded) noexcept;
 
 	void collect_pairs_for_slot(
 		uint32_t slot_a,
@@ -345,8 +391,11 @@ private:
 	TreeLayer *m_dynamic = nullptr;
 	core::AlignedBuffer<BodyRecord, BOIL_SIMD_ALIGN> m_records;
 	core::AlignedBuffer<core::AlignedBuffer<BroadPhasePair>, BOIL_SIMD_ALIGN> m_pair_chunks;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_unbounded_scratch;
+	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_slow_flags_scratch;
 	uint64_t m_static_rebuild_count = 0u;
 	uint32_t m_body_count = 0u;
+	uint32_t m_dynamic_body_count = 0u;
 };
 
 } // namespace boil::spatial

@@ -32,7 +32,8 @@ public:
 		uint32_t body_slot,
 		const matter::BodyStore &bodies,
 		const matter::SpacePos &origin_pos,
-		const math::SimdDVec3 &origin_vel) noexcept;
+		const math::SimdDVec3 &origin_vel,
+		const math::SimdDVec3 &grav_delta_v = math::SimdDVec3::zero()) noexcept;
 
 	/// Re-anchors a contact manifold's `local_a`/`local_b` points from `manifold.base_origin`
 	/// into `target_origin` using exact `SpacePos` cell-first subtraction.
@@ -42,13 +43,16 @@ public:
 
 	/// Projects all bodies in `island` into `out_bodies` and re-anchors all island contact manifolds
 	/// into `island.origin_pos`. `out_bodies` must contain at least `island.body_count` entries.
+	/// When `grav_accels` is non-empty and `dt > 0`, populates each dynamic body's `grav_delta_v`.
 	[[nodiscard]] static Result<void> project_island_to_local(
 		const matter::IslandSlice &island,
 		std::span<const uint32_t> all_body_slots,
 		const matter::BodyStore &bodies,
 		std::span<const uint32_t> all_contact_indices,
 		std::span<spatial::ContactManifold> manifolds,
-		std::span<matter::LocalSolverBody> out_bodies) noexcept;
+		std::span<matter::LocalSolverBody> out_bodies,
+		std::span<const math::SimdDVec3> grav_accels = {},
+		double dt = 0.0) noexcept;
 
 	/// Integrates solved FP32 local velocities and optional local position deltas back into `BodyStore`
 	/// FP64 state:

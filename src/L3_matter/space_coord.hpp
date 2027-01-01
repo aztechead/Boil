@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace boil::matter {
 
@@ -18,6 +19,20 @@ namespace boil::matter {
 inline constexpr double kSpaceCellSize = 4096.0;
 inline constexpr double kSpaceHalfCell = 2048.0;
 inline constexpr double kSpaceInvCellSize = 1.0 / 4096.0;
+
+/// Overflow-safe signed 64-bit addition (returns false on overflow without signed UB).
+[[nodiscard]] inline bool checked_add_i64(int64_t a, int64_t b, int64_t &out) noexcept {
+	return !__builtin_add_overflow(a, b, &out);
+}
+
+/// Saturating signed 64-bit addition (clamps to [INT64_MIN, INT64_MAX] without signed UB).
+[[nodiscard]] inline int64_t saturating_add_i64(int64_t a, int64_t b) noexcept {
+	int64_t out = 0;
+	if (__builtin_add_overflow(a, b, &out)) {
+		return (b >= 0) ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min();
+	}
+	return out;
+}
 
 struct alignas(16) SpacePos {
 	int64_t cx = 0;
@@ -48,10 +63,20 @@ struct alignas(16) SpacePos {
 
 	void canonicalize() noexcept {
 		auto norm_axis = [](int64_t &c, double &l) noexcept {
+			if (!std::isfinite(l)) {
+				return;
+			}
 			if (l >= kSpaceHalfCell || l < -kSpaceHalfCell) {
 				const double shift = std::floor((l + kSpaceHalfCell) * kSpaceInvCellSize);
+				if (!std::isfinite(shift) || std::abs(shift) >= 9.0e18) {
+					return;
+				}
 				const int64_t dc = static_cast<int64_t>(shift);
-				c += dc;
+				int64_t next_c = 0;
+				if (!checked_add_i64(c, dc, next_c)) {
+					return;
+				}
+				c = next_c;
 				l -= static_cast<double>(dc) * kSpaceCellSize;
 			}
 		};
@@ -73,12 +98,21 @@ struct alignas(16) SpacePos {
 		return copy;
 	}
 
+	/// Overflow-safe widened cell difference converted to double (avoids signed int64_t UB at extreme coordinates).
+	[[nodiscard]] static constexpr double diff_cells_to_double(int64_t a, int64_t b) noexcept {
+		if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+		    (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+			return static_cast<double>(a) - static_cast<double>(b);
+		}
+		return static_cast<double>(a - b);
+	}
+
 	/// Exact relative vector (this - other): subtracts integer cells BEFORE multiplying by 4096 m,
 	/// preserving sub-millimeter precision even at 10^15 m from the global origin (NUM-11).
 	[[nodiscard]] math::SimdDVec3 operator-(const SpacePos &other) const noexcept {
-		const double dx = static_cast<double>(cx - other.cx) * kSpaceCellSize + (lx - other.lx);
-		const double dy = static_cast<double>(cy - other.cy) * kSpaceCellSize + (ly - other.ly);
-		const double dz = static_cast<double>(cz - other.cz) * kSpaceCellSize + (lz - other.lz);
+		const double dx = diff_cells_to_double(cx, other.cx) * kSpaceCellSize + (lx - other.lx);
+		const double dy = diff_cells_to_double(cy, other.cy) * kSpaceCellSize + (ly - other.ly);
+		const double dz = diff_cells_to_double(cz, other.cz) * kSpaceCellSize + (lz - other.lz);
 		return math::SimdDVec3(dx, dy, dz);
 	}
 

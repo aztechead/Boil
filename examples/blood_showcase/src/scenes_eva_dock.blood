@@ -1,0 +1,848 @@
+namespace blood_showcase
+
+// Scene 16: Orbital Kepler Rails, Docking Rebind, Rotating Cabin & Zero-G EVA + Spherical Moon
+// - s.world (zero uniform gravity):
+//   * Rotating hollow compound spacecraft station (eva_station, kinematic omega=(0,0,0.45))
+//     with floor deck, high left ceiling, low right bulkhead (1.25 m clearance) and end walls.
+//   * Cabin character (eva_cabin_ch) verified for crouch resize & low-ceiling headroom block,
+//     then attached to eva_station's non-inertial rotating frame (Coriolis + centrifugal).
+//   * 400 kg docking capsule (eva_dock_module) linked via JOINT_FIXED soft-capture offset (5.30 m)
+//     and smoothly reeled in at frame 45 (or [Space]) to hard-dock (2.85 m) via joint_rebind.
+//   * Zero-G EVA astronaut (eva_astronaut) with jetpack impulse, 1D XPBD umbilical cable pinned
+//     at both ends (eva_station airlock <-> eva_backpack_anchor), and taut 4.5 m unilateral tether.
+// - s.aux_world (zero uniform gravity + point gravity sources):
+//   * Planet at origin (mu=1000.0) with circular-orbit probe (r0=10.0) performing analytic
+//     universal-variable Kepler rail warps (orbital_freeze_to_rails / orbital_thaw_from_rails).
+//   * Spherical Moon terrain at (20000, 0, 0) (R=500 m, mu=405000 -> 1.62 m/s^2) with carved
+//     asteroid crater and tilted 30 deg latitude lunar jumper using radial character_set_up.
+
+pub const EVA_MU_PLANET: f64 = 1000.0
+pub const EVA_RAIL_R0: f64 = 10.0
+pub const EVA_QUARTER_ORBIT_DT: f64 = 1.57079632679
+pub const EVA_STATION_OMEGA_Z: f64 = 0.45
+pub const EVA_AIRLOCK_LOCAL_X: f32 = -2.4
+pub const EVA_DOCK_HARD_X: f32 = 2.85
+pub const EVA_DOCK_SOFT_X: f32 = 5.30
+pub const EVA_TETHER_MAX_LEN: f32 = 4.5
+pub const EVA_CABLE_VERTS: u32 = 12u32
+pub const EVA_MOON_CX: f64 = 20000.0
+pub const EVA_MOON_R: f64 = 500.0
+pub const EVA_MOON_MU: f64 = 405000.0
+pub const EVA_SIN30: f64 = 0.5
+pub const EVA_COS30: f64 = 0.86602540378
+
+fn eva_rebind_dock(mut s: ShowcaseState, lock_dock: bool) needs { BoilC } {
+    if !BoilHandle.is_valid(s.eva_dock_joint) || !BoilHandle.is_valid(s.eva_station) || !BoilHandle.is_valid(s.eva_dock_module) {
+        return
+    }
+    s.eva_dock_locked = lock_dock
+}
+
+fn eva_kepler_warp(mut s: ShowcaseState) needs { BoilC } {
+    if !s.aux_world.is_valid() || !BoilHandle.is_valid(s.eva_rail_ship) {
+        return
+    }
+    let origin = BoilWorldPos.local(0.0, 0.0, 0.0)
+    let zero_v = vec3d(0.0, 0.0, 0.0)
+    let (st_f, coast) = s.aux_world.orbital_freeze_to_rails(s.eva_rail_ship, origin, zero_v)
+    if st_f != .Ok {
+        return
+    }
+    let st_t = s.aux_world.orbital_thaw_from_rails(
+        s.eva_rail_ship,
+        coast,
+        EVA_QUARTER_ORBIT_DT,
+        EVA_MU_PLANET,
+        origin,
+        zero_v,
+    )
+    if st_t == .Ok {
+        s.eva_rail_warps = s.eva_rail_warps + 1u32
+    }
+}
+
+pub fn ShowcaseState.setup_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC } {
+    s.world.set_uniform_gravity(vec3d(0.0, 0.0, 0.0))
+
+    s.eva_station = BoilHandle.invalid()
+    s.eva_dock_module = BoilHandle.invalid()
+    s.eva_dock_joint = BoilHandle.invalid()
+    s.eva_dock_locked = false
+    s.eva_dock_anchor_x = EVA_DOCK_SOFT_X
+    s.eva_backpack_anchor = BoilHandle.invalid()
+    s.eva_rail_ship = BoilHandle.invalid()
+    s.eva_rail_warps = 0u32
+    s.eva_rail_r0 = EVA_RAIL_R0
+    s.eva_rail_r_cur = EVA_RAIL_R0
+    s.eva_rail_r_err = 0.0
+    s.eva_rail_trail.clear()
+    s.eva_cabin_ch = BoilHandle.invalid()
+    s.eva_cabin_state = BoilCharacterStateEx {}
+    s.eva_cabin_seated = false
+    s.eva_crouch_ok = false
+    s.eva_headroom_blocked = false
+    s.eva_astronaut = BoilHandle.invalid()
+    s.eva_astro_state = BoilCharacterStateEx {}
+    s.eva_tether_cable = BoilHandle.invalid()
+    s.eva_cable_verts.clear()
+    s.eva_tether_max_dist = 0.0
+    s.eva_moon_terrain = BoilHandle.invalid()
+    s.eva_moon_ch = BoilHandle.invalid()
+    s.eva_moon_probe = BoilHandle.invalid()
+    s.eva_moon_alt0 = 0.0
+    s.eva_moon_alt_crater = 0.0
+    s.eva_moon_jump_cur = 0.0
+    s.eva_moon_jump_peak = 0.0
+    s.eva_station_angle = 0.0
+
+    // 1. Rotating hollow compound spacecraft station (floor, high left ceiling, low right bulkhead, end walls)
+    let sh_floor = BoilHandle.invalid()
+    let sh_ceil_hi = BoilHandle.invalid()
+    let sh_ceil_lo = BoilHandle.invalid()
+    let sh_wall_l = BoilHandle.invalid()
+    let sh_wall_r = BoilHandle.invalid()
+    let sh_step = BoilHandle.invalid()
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(2.60, 0.20, 1.80), 0.02, mut sh_floor)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.30, 0.15, 1.80), 0.02, mut sh_ceil_hi)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(1.30, 0.15, 1.80), 0.02, mut sh_ceil_lo)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.15, 1.35, 1.80), 0.02, mut sh_wall_l)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.15, 0.95, 1.80), 0.02, mut sh_wall_r)
+    let _ = BoilC.shape_create_box(s.world.handle, move vec3f(0.12, 0.25, 1.80), 0.02, mut sh_step)
+
+    let children: Vec<BoilCompoundChildDesc> = Vec.new()
+    if BoilHandle.is_valid(sh_floor) {
+        children.push(BoilCompoundChildDesc { shape: sh_floor, local_pos: vec3f(0.0, -1.25, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_ceil_hi) {
+        children.push(BoilCompoundChildDesc { shape: sh_ceil_hi, local_pos: vec3f(-1.30, 1.15, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_ceil_lo) {
+        children.push(BoilCompoundChildDesc { shape: sh_ceil_lo, local_pos: vec3f(1.30, 0.35, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_wall_l) {
+        children.push(BoilCompoundChildDesc { shape: sh_wall_l, local_pos: vec3f(-2.45, -0.05, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_wall_r) {
+        children.push(BoilCompoundChildDesc { shape: sh_wall_r, local_pos: vec3f(2.45, -0.45, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    if BoilHandle.is_valid(sh_step) {
+        children.push(BoilCompoundChildDesc { shape: sh_step, local_pos: vec3f(0.0, 0.75, 0.0), local_rot: BoilQuatf {}, local_scale: vec3f(1.0, 1.0, 1.0) })
+    }
+    let st_shape = s.world.shape_create_compound(children.view_of())
+    s.eva_station = s.world.create_body_from_shape(
+        st_shape,
+        BoilWorldPos.local(0.0, 0.0, 0.0),
+        BoilQuatd {},
+        vec3d(0.0, 0.0, 0.0),
+        0.0,
+        .Kinematic,
+        .Discrete,
+        0.0,
+        0.0,
+        0u32,
+    )
+    if BoilHandle.is_valid(s.eva_station) {
+        let _ = s.world.body_set_can_sleep(s.eva_station, false)
+        let _ = s.world.body_set_active(s.eva_station, true)
+        s.bodies.push(SceneBody {
+            handle: s.eva_station, kind: .StationHull,
+            half_w: 2.60, half_h: 1.35,
+            x: 0.0, y: 0.0, z: 0.0, angle_z: 0.0,
+            init_x: 0.0, init_y: 0.0,
+        })
+    }
+    s.world.optimize_broadphase()
+
+    // Interior cabin character under the low-ceiling bulkhead (clearance = 1.25 m: y in [-1.05, +0.20])
+    let cab_desc = BoilC.character_desc_default()
+    cab_desc.position = BoilWorldPos.local(1.10, -0.47, 0.0)
+    cab_desc.half_height = 0.28
+    cab_desc.radius = 0.28
+    cab_desc.mass = 75.0
+    cab_desc.up = vec3f(0.0, 1.0, 0.0)
+    cab_desc.apply_gravity = false
+    cab_desc.collision_mask = 1u64
+    s.eva_cabin_ch = s.world.create_character(cab_desc)
+    if BoilHandle.is_valid(s.eva_cabin_ch) {
+        // Verify real crouch shrink succeeds, then verify stand-up sweep is blocked by low ceiling.
+        let (st_c, resized_c) = s.world.character_set_shape(s.eva_cabin_ch, 0.24, 0.28)
+        s.eva_crouch_ok = st_c == .Ok && resized_c
+        let (st_u, resized_u) = s.world.character_set_shape(s.eva_cabin_ch, 0.75, 0.28)
+        s.eva_headroom_blocked = st_u == .Ok && !resized_u
+        let _ = s.world.character_set_frame(s.eva_cabin_ch, s.eva_station, false, true)
+    }
+
+    // Start station spin after frame-0 upright crouch/headroom verification.
+    if BoilHandle.is_valid(s.eva_station) {
+        let _ = s.world.set_velocity(s.eva_station, vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, EVA_STATION_OMEGA_Z))
+    }
+
+    // 2. 400 kg docking capsule linked via soft-capture JOINT_FIXED offset (smooth reel-in at frame 45)
+    s.eva_dock_module = s.world.create_box(
+        vec3f(1.20, 0.82, 0.90),
+        BoilWorldPos.local(EVA_DOCK_SOFT_X.to_f64() + 1.20, 0.0, 0.0),
+        400.0,
+        .Dynamic,
+        0.15,
+        0.15,
+    )
+    if BoilHandle.is_valid(s.eva_dock_module) {
+        let _ = s.world.body_set_can_sleep(s.eva_dock_module, false)
+        s.bodies.push(SceneBody {
+            handle: s.eva_dock_module, kind: .DockModule,
+            half_w: 1.20, half_h: 0.82,
+            x: EVA_DOCK_SOFT_X.to_f64() + 1.20, y: 0.0, z: 0.0, angle_z: 0.0,
+            init_x: EVA_DOCK_SOFT_X.to_f64() + 1.20, init_y: 0.0,
+        })
+        let jd = BoilC.joint_desc_default()
+        jd.kind = JOINT_FIXED
+        jd.body_a = s.eva_station
+        jd.body_b = s.eva_dock_module
+        jd.local_pos_a = vec3f(EVA_DOCK_SOFT_X, 0.0, 0.0)
+        jd.local_pos_b = vec3f(-1.20, 0.0, 0.0)
+        jd.break_force = 1.0e30
+        jd.break_torque = 1.0e30
+        s.eva_dock_joint = s.world.create_joint(jd)
+    }
+
+    // 3. Zero-G EVA astronaut + jetpack impulse + kinematic zero-collision backpack anchor
+    let astro_desc = BoilC.character_desc_default()
+    astro_desc.position = BoilWorldPos.local(-4.0, 1.5, 0.0)
+    astro_desc.half_height = 0.55
+    astro_desc.radius = 0.30
+    astro_desc.mass = 80.0
+    astro_desc.up = vec3f(0.0, 1.0, 0.0)
+    astro_desc.apply_gravity = false
+    astro_desc.collision_mask = 1u64
+    s.eva_astronaut = s.world.create_character(astro_desc)
+    if BoilHandle.is_valid(s.eva_astronaut) {
+        let _ = s.world.character_set_zero_g(s.eva_astronaut, true)
+        let _ = s.world.character_apply_impulse(s.eva_astronaut, vec3d(-160.0, 80.0, 0.0))
+    }
+
+    let bp_sh = BoilHandle.invalid()
+    if BoilC.shape_create_sphere(s.world.handle, 0.05, mut bp_sh) == .Ok {
+        let bp_desc = BoilC.body_desc_default()
+        bp_desc.shape = bp_sh
+        bp_desc.position = BoilWorldPos.local(-4.0, 1.5, 0.0)
+        bp_desc.rotation = BoilQuatd {}
+        bp_desc.motion_type = .Kinematic
+        bp_desc.motion_quality = .Discrete
+        bp_desc.layer = 2u16
+        bp_desc.collision_mask = 0u64
+        bp_desc.mass = 0.0
+        bp_desc.linear_damping = 0.0
+        bp_desc.angular_damping = 0.0
+        bp_desc.start_active = true
+        let bp_body = BoilHandle.invalid()
+        if BoilC.body_create(s.world.handle, bp_desc, mut bp_body) == .Ok {
+            s.eva_backpack_anchor = bp_body
+            let _ = s.world.body_set_can_sleep(s.eva_backpack_anchor, false)
+            let _ = s.world.body_set_active(s.eva_backpack_anchor, true)
+        }
+    }
+
+    // 1D XPBD umbilical cable pinned at both ends: vertex 0 to station airlock, vertex 11 to EVA backpack anchor.
+    let airlock_pos = BoilWorldPos.local(EVA_AIRLOCK_LOCAL_X.to_f64(), 0.0, 0.0)
+    s.eva_tether_cable = s.world.soft_create_cable(
+        airlock_pos,
+        EVA_CABLE_VERTS,
+        vec3f(0.0, 0.0, 0.0),
+        vec3f(-1.60, 1.50, 0.0),
+        4.0,
+        1.0e-4,
+        0.05,
+        true,
+    )
+    if BoilHandle.is_valid(s.eva_tether_cable) && BoilHandle.is_valid(s.eva_station) {
+        let _ = s.world.soft_pin_vertex(
+            s.eva_tether_cable,
+            0u32,
+            s.eva_station,
+            vec3f(EVA_AIRLOCK_LOCAL_X, 0.0, 0.0),
+            1.0e-6,
+        )
+    }
+    if BoilHandle.is_valid(s.eva_tether_cable) && BoilHandle.is_valid(s.eva_backpack_anchor) {
+        let _ = s.world.soft_pin_vertex(
+            s.eva_tether_cable,
+            EVA_CABLE_VERTS - 1u32,
+            s.eva_backpack_anchor,
+            vec3f(0.0, 0.0, 0.0),
+            1.0e-5,
+        )
+    }
+    let k: u32 = 0u32
+    while k < EVA_CABLE_VERTS {
+        s.eva_cable_verts.push(BoilVec3f {})
+        k = k + 1u32
+    }
+
+    // 4. Sibling aux_world: Kepler rails planet at origin + spherical Moon terrain at (20000, 0, 0)
+    match World.create_ex(s.profile, vec3d(0.0, 0.0, 0.0), false, 64u32) {
+        .Some(aw) => s.aux_world = aw,
+        .None => s.aux_world = World.empty(),
+    }
+    if s.aux_world.is_valid() {
+        let _ = s.aux_world.add_gravity_source(BoilWorldPos.local(0.0, 0.0, 0.0), EVA_MU_PLANET, 2.0, 0.0)
+        let _ = s.aux_world.add_gravity_source(BoilWorldPos.local(EVA_MOON_CX, 0.0, 0.0), EVA_MOON_MU, EVA_MOON_R, 0.0)
+
+        // Zero-damping circular orbit ship (v_circ = sqrt(1000 / 10) = 10.0 m/s)
+        let ship_sh = BoilHandle.invalid()
+        if BoilC.shape_create_sphere(s.aux_world.handle, 0.50, mut ship_sh) == .Ok {
+            s.eva_rail_ship = s.aux_world.create_body_from_shape(
+                ship_sh,
+                BoilWorldPos.local(EVA_RAIL_R0, 0.0, 0.0),
+                BoilQuatd {},
+                vec3d(0.0, 10.0, 0.0),
+                50.0,
+                .Dynamic,
+                .Discrete,
+                0.0,
+                0.0,
+                0u32,
+            )
+            if BoilHandle.is_valid(s.eva_rail_ship) {
+                let _ = s.aux_world.body_set_can_sleep(s.eva_rail_ship, false)
+            }
+        }
+
+        // Spherical Moon terrain + asteroid crater carved at North Pole (20000, 500, 0)
+        let moon_center = BoilWorldPos.local(EVA_MOON_CX, 0.0, 0.0)
+        let north_pole = BoilWorldPos.local(EVA_MOON_CX, EVA_MOON_R, 0.0)
+        s.eva_moon_terrain = s.aux_world.spherical_terrain_create(moon_center, EVA_MOON_R, 17u32, 0u32)
+        if BoilHandle.is_valid(s.eva_moon_terrain) {
+            s.eva_moon_alt0 = s.aux_world.spherical_terrain_sample_altitude(s.eva_moon_terrain, north_pole)
+            let _rep = s.aux_world.spherical_terrain_apply_crater(s.eva_moon_terrain, north_pole, 5.0e9, 40.0)
+            s.eva_moon_alt_crater = s.aux_world.spherical_terrain_sample_altitude(s.eva_moon_terrain, north_pole)
+        }
+
+        // Character stands & jumps DIRECTLY on the real curved 3D SphericalHeightField Moon terrain (zero fake box pad!)
+        let moon_ch_desc = BoilC.character_desc_default()
+        moon_ch_desc.position = BoilWorldPos.local(
+            EVA_MOON_CX + (EVA_MOON_R + 0.97) * EVA_SIN30,
+            (EVA_MOON_R + 0.97) * EVA_COS30,
+            0.0,
+        )
+        moon_ch_desc.half_height = 0.60
+        moon_ch_desc.radius = 0.35
+        moon_ch_desc.mass = 75.0
+        moon_ch_desc.up = vec3f(EVA_SIN30.to_f32(), EVA_COS30.to_f32(), 0.0)
+        moon_ch_desc.apply_gravity = true
+        s.eva_moon_ch = s.aux_world.create_character(moon_ch_desc)
+        if BoilHandle.is_valid(s.eva_moon_ch) {
+            let _ = s.aux_world.character_set_up(s.eva_moon_ch, vec3f(EVA_SIN30.to_f32(), EVA_COS30.to_f32(), 0.0), true)
+        }
+        // Dynamic rigid probe dropped straight into the carved North Pole crater to prove rigid-vs-SphericalTerrain!
+        s.eva_moon_probe = s.aux_world.create_sphere(
+            1.2,
+            BoilWorldPos.local(EVA_MOON_CX, EVA_MOON_R + 2.0, 0.0),
+            vec3d(0.0, -3.5, 0.0),
+            80.0,
+            .Dynamic,
+            .Discrete,
+        )
+        s.eva_moon_probe_r = EVA_MOON_R + 2.0
+    }
+
+    s.sync_orbital_eva_dock()
+}
+
+pub fn ShowcaseState.step_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC } {
+    // Periodic gentle cabin impulse along live station orientation (Coriolis / centrifugal transport).
+    if BoilHandle.is_valid(s.eva_cabin_ch) && !s.eva_cabin_seated && s.frame > 0u64 && (s.frame % 120u64) == 60u64 {
+        let dir: f64 = if ((s.frame / 120u64) % 2u64) == 0u64 { -1.0 } else { 1.0 }
+        let st_ang = if BoilHandle.is_valid(s.eva_station) {
+            quat_z_angle(s.world.pose(s.eva_station).rotation).to_f64()
+        } else {
+            s.eva_station_angle.to_f64()
+        }
+        let ca = std.f64.cos(st_ang)
+        let sa = std.f64.sin(st_ang)
+        let _ = s.world.character_apply_impulse(s.eva_cabin_ch, vec3d(dir * 14.0 * ca, dir * 14.0 * sa, 0.0))
+    }
+
+    // Automatic milestone triggers: Moon jump (f=12, then every 270 frames), Kepler rail warp (f=30), hard-dock rebind (f=45).
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_moon_ch) && (s.frame % 270u64) == 12u64 {
+        let _ = s.aux_world.character_jump(s.eva_moon_ch, 3.2)
+    }
+    if s.frame == 30u64 {
+        eva_kepler_warp(mut s)
+    }
+    if s.frame == 45u64 && !s.eva_dock_locked {
+        eva_rebind_dock(mut s, true)
+    }
+
+    // Smooth docking reel-in / extend via joint_rebind (0.10 m/frame between 5.30 m and 2.85 m).
+    let target_x: f32 = if s.eva_dock_locked { EVA_DOCK_HARD_X } else { EVA_DOCK_SOFT_X }
+    let dx_dock = target_x - s.eva_dock_anchor_x
+    if (dx_dock > 0.001 || dx_dock < -0.001) &&
+        BoilHandle.is_valid(s.eva_dock_joint) &&
+        BoilHandle.is_valid(s.eva_station) &&
+        BoilHandle.is_valid(s.eva_dock_module) {
+        let step_x: f32 = if dx_dock > 0.10 { 0.10 } else if dx_dock < -0.10 { -0.10 } else { dx_dock }
+        let next_x = s.eva_dock_anchor_x + step_x
+        let st = s.world.joint_rebind(
+            s.eva_dock_joint,
+            s.eva_station,
+            vec3f(next_x, 0.0, 0.0),
+            s.eva_dock_module,
+            vec3f(-1.20, 0.0, 0.0),
+            false,
+        )
+        if st == .Ok {
+            s.eva_dock_anchor_x = next_x
+        }
+    }
+
+    // Enforce taut 4.5 m unilateral bilateral-recoil tether on zero-G EVA astronaut every step.
+    if BoilHandle.is_valid(s.eva_astronaut) && BoilHandle.is_valid(s.eva_station) {
+        let _ = s.world.character_solve_tether(
+            s.eva_astronaut,
+            s.eva_station,
+            vec3f(EVA_AIRLOCK_LOCAL_X, 0.0, 0.0),
+            EVA_TETHER_MAX_LEN,
+            1.0e-4,
+            1.0 / 60.0,
+        )
+    }
+
+    // Sync kinematic zero-collision backpack anchor pose & velocity to EVA astronaut state.
+    if BoilHandle.is_valid(s.eva_backpack_anchor) && BoilHandle.is_valid(s.eva_astronaut) {
+        let bp_pose = BoilWorldPose {
+            position: s.eva_astro_state.position,
+            rotation: BoilQuatd {},
+        }
+        let _ = s.world.set_pose(s.eva_backpack_anchor, bp_pose, true)
+        let _ = s.world.set_velocity(s.eva_backpack_anchor, s.eva_astro_state.velocity, vec3d(0.0, 0.0, 0.0))
+    }
+}
+
+pub fn ShowcaseState.sync_orbital_eva_dock(mut s: ShowcaseState) needs { BoilC } {
+    let st_pos = BoilWorldPos.local(0.0, 0.0, 0.0)
+    let st_rot = BoilQuatd {}
+    if BoilHandle.is_valid(s.eva_station) {
+        let sp = s.world.pose(s.eva_station)
+        st_pos = sp.position
+        st_rot = sp.rotation
+        s.eva_station_angle = quat_z_angle(sp.rotation)
+    }
+
+    if BoilHandle.is_valid(s.eva_cabin_ch) {
+        s.eva_cabin_state = s.world.character_get_state_ex(s.eva_cabin_ch)
+        s.eva_cabin_seated = s.eva_cabin_state.seated
+    }
+
+    if BoilHandle.is_valid(s.eva_astronaut) {
+        s.eva_astro_state = s.world.character_get_state_ex(s.eva_astronaut)
+        let r_air = quat_rotate_vec3d(st_rot, EVA_AIRLOCK_LOCAL_X.to_f64(), 0.0, 0.0)
+        let ax = world_pos_x(st_pos) + r_air.x
+        let ay = world_pos_y(st_pos) + r_air.y
+        let az = world_pos_z(st_pos) + r_air.z
+        let dx = world_pos_x(s.eva_astro_state.position) - ax
+        let dy = world_pos_y(s.eva_astro_state.position) - ay
+        let dz = world_pos_z(s.eva_astro_state.position) - az
+        let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if std.f64.is_finite(dist) && dist > s.eva_tether_max_dist {
+            s.eva_tether_max_dist = dist
+        }
+    }
+
+    if BoilHandle.is_valid(s.eva_tether_cable) && s.eva_cable_verts.len() == EVA_CABLE_VERTS.to_u64() {
+        let ox: f32 = EVA_AIRLOCK_LOCAL_X
+        let oy: f32 = 0.0
+        let oz: f32 = 0.0
+        match s.world.soft_get_origin(s.eva_tether_cable) {
+            .Some(op) => {
+                ox = world_pos_x(op).to_f32()
+                oy = world_pos_y(op).to_f32()
+                oz = world_pos_z(op).to_f32()
+            },
+            .None => (),
+        }
+        let n = s.world.soft_get_vertices(s.eva_tether_cable, mut s.eva_cable_verts.view_of_mut())
+        let vi: u32 = 0u32
+        while vi < n {
+            let lv = s.eva_cable_verts[vi.to_u64()]
+            s.eva_cable_verts[vi.to_u64()] = vec3f(ox + lv.x, oy + lv.y, oz + lv.z)
+            vi = vi + 1u32
+        }
+    }
+
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_rail_ship) {
+        let rp = s.aux_world.pose(s.eva_rail_ship)
+        let rx = world_pos_x(rp.position)
+        let ry = world_pos_y(rp.position)
+        let r_cur = std.f64.sqrt(rx * rx + ry * ry)
+        if std.f64.is_finite(r_cur) {
+            s.eva_rail_r_cur = r_cur
+            let r_err = std.f64.abs(r_cur - s.eva_rail_r0)
+            if r_err > s.eva_rail_r_err {
+                s.eva_rail_r_err = r_err
+            }
+            s.eva_rail_trail.push(OrbitPt { x: rx.to_f32(), y: ry.to_f32() })
+            if s.eva_rail_trail.len() > 140u64 {
+                let trimmed: Vec<OrbitPt> = Vec.new()
+                let ti: u64 = 1u64
+                while ti < s.eva_rail_trail.len() {
+                    trimmed.push(s.eva_rail_trail[ti])
+                    ti = ti + 1u64
+                }
+                s.eva_rail_trail = move trimmed
+            }
+        }
+    }
+
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_moon_ch) {
+        let ms = s.aux_world.character_get_state_ex(s.eva_moon_ch)
+        let dx = world_pos_x(ms.position) - EVA_MOON_CX
+        let dy = world_pos_y(ms.position)
+        let dz = world_pos_z(ms.position)
+        let h_pad = std.f64.sqrt(dx * dx + dy * dy + dz * dz) - (EVA_MOON_R + 0.95)
+        if std.f64.is_finite(h_pad) {
+            s.eva_moon_jump_cur = if h_pad > 0.0 { h_pad } else { 0.0 }
+            if h_pad > s.eva_moon_jump_peak {
+                s.eva_moon_jump_peak = h_pad
+            }
+        }
+    }
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_moon_probe) {
+        let pp = s.aux_world.pose(s.eva_moon_probe)
+        let pdx = world_pos_x(pp.position) - EVA_MOON_CX
+        let pdy = world_pos_y(pp.position)
+        let pdz = world_pos_z(pp.position)
+        let pr = std.f64.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
+        if std.f64.is_finite(pr) {
+            s.eva_moon_probe_r = pr
+        }
+    }
+}
+
+pub fn ShowcaseState.trigger_eva_dock_action(mut s: ShowcaseState) needs { BoilC } {
+    eva_rebind_dock(mut s, !s.eva_dock_locked)
+    eva_kepler_warp(mut s)
+    if BoilHandle.is_valid(s.eva_astronaut) {
+        let _ = s.world.character_apply_impulse(s.eva_astronaut, vec3d(-140.0, 60.0, 0.0))
+    }
+    if s.aux_world.is_valid() && BoilHandle.is_valid(s.eva_moon_ch) {
+        let _ = s.aux_world.character_jump(s.eva_moon_ch, 3.2)
+    }
+}
+
+// ---- 4-Quadrant Visualization ----
+
+fn eva_rot_pt(cx: f32, cy: f32, lx: f32, ly: f32, ang: f32, sc: f32) -> (f32, f32) {
+    let c = std.f32.cos(ang)
+    let s = std.f32.sin(ang)
+    let wx = lx * c - ly * s
+    let wy = lx * s + ly * c
+    (cx + wx * sc, cy - wy * sc)
+}
+
+fn eva_panel(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, accent: ui.Color, lamp: ui.Color) {
+    tri_quad(mut out, x0, y0, x1, y1, ui.Color.srgb(9u8, 14u8, 24u8, 0.90))
+    tri_quad(mut out, x0, y0, x1, y0 + 18.0, ui.Color.srgb(18u8, 28u8, 46u8, 0.94))
+    tri_line(mut out, x0, y0 + 18.0, x1, y0 + 18.0, 1.0, accent)
+    tri_rect_outline(mut out, x0, y0, x1, y1, 1.4, accent)
+    tri_disc(mut out, x0 + 11.0, y0 + 9.0, 4.0, lamp, 10i64)
+}
+
+fn eva_bar(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, bw: f32, bh: f32, frac: f32, fill: ui.Color) {
+    let t = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    tri_quad(mut out, x0, y0, x0 + bw, y0 + bh, ui.Color.srgb(20u8, 28u8, 42u8, 0.95))
+    if t > 0.005 {
+        tri_quad(mut out, x0 + 1.0, y0 + 1.0, x0 + 1.0 + (bw - 2.0) * t, y0 + bh - 1.0, fill)
+    }
+    tri_rect_outline(mut out, x0, y0, x0 + bw, y0 + bh, 1.0, ui.Color.srgb(68u8, 96u8, 134u8, 0.9))
+}
+
+fn draw_eva_station_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let dock_col = if s.eva_dock_locked { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    eva_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(68u8, 178u8, 242u8, 0.85), dock_col)
+
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + 18.0 + y1) * 0.5
+    let sc = std.f32.min((x1 - x0) / 18.5, (y1 - y0 - 26.0) / 17.0)
+    let ang = s.eva_station_angle
+
+    // Artificial-gravity spin rings
+    tri_ring(mut out, cx, cy, 4.5 * sc, 1.0, ui.Color.srgb(42u8, 68u8, 102u8, 0.45), 32i64)
+    tri_ring(mut out, cx, cy, 2.6 * sc, 0.9, ui.Color.srgb(42u8, 68u8, 102u8, 0.30), 28i64)
+
+    // Station hull interior fill + low-ceiling headroom clearance zone
+    let (h0x, h0y) = eva_rot_pt(cx, cy, -2.30, -1.05, ang, sc)
+    let (h1x, h1y) = eva_rot_pt(cx, cy, 2.30, -1.05, ang, sc)
+    let (h2x, h2y) = eva_rot_pt(cx, cy, 2.30, 0.20, ang, sc)
+    let (h3x, h3y) = eva_rot_pt(cx, cy, 0.0, 0.20, ang, sc)
+    let (h4x, h4y) = eva_rot_pt(cx, cy, 0.0, 1.00, ang, sc)
+    let (h5x, h5y) = eva_rot_pt(cx, cy, -2.30, 1.00, ang, sc)
+    tri_solid(mut out, h0x, h0y, h3x, h3y, h4x, h4y, ui.Color.srgb(22u8, 34u8, 52u8, 0.85))
+    tri_solid(mut out, h0x, h0y, h4x, h4y, h5x, h5y, ui.Color.srgb(22u8, 34u8, 52u8, 0.85))
+    tri_solid(mut out, h0x, h0y, h1x, h1y, h2x, h2y, ui.Color.srgb(52u8, 38u8, 22u8, 0.65))
+    tri_solid(mut out, h0x, h0y, h2x, h2y, h3x, h3y, ui.Color.srgb(52u8, 38u8, 22u8, 0.65))
+
+    // 6 compound station walls (matching all 6 physics boxes 1:1)
+    let wall_fill = ui.Color.srgb(144u8, 166u8, 194u8, 0.96)
+    let wall_edge = ui.Color.srgb(218u8, 236u8, 255u8, 0.92)
+    let (flx, fly) = eva_rot_pt(cx, cy, 0.0, -1.25, ang, sc)
+    tri_rot_box(mut out, flx, fly, 2.60 * sc, 0.20 * sc, ang, wall_fill, wall_edge)
+    let (chx, chy) = eva_rot_pt(cx, cy, -1.30, 1.15, ang, sc)
+    tri_rot_box(mut out, chx, chy, 1.30 * sc, 0.15 * sc, ang, wall_fill, wall_edge)
+    let (clx, cly) = eva_rot_pt(cx, cy, 1.30, 0.35, ang, sc)
+    tri_rot_box(mut out, clx, cly, 1.30 * sc, 0.15 * sc, ang, ui.Color.srgb(232u8, 164u8, 72u8, 0.95), wall_edge)
+    let (wlx, wly) = eva_rot_pt(cx, cy, -2.45, -0.05, ang, sc)
+    tri_rot_box(mut out, wlx, wly, 0.15 * sc, 1.35 * sc, ang, wall_fill, wall_edge)
+    let (wrx, wry) = eva_rot_pt(cx, cy, 2.45, -0.45, ang, sc)
+    tri_rot_box(mut out, wrx, wry, 0.15 * sc, 0.95 * sc, ang, wall_fill, wall_edge)
+    let (stpx, stpy) = eva_rot_pt(cx, cy, 0.0, 0.75, ang, sc)
+    tri_rot_box(mut out, stpx, stpy, 0.12 * sc, 0.25 * sc, ang, wall_fill, wall_edge)
+
+    // Airlock anchor (-2.4, 0.0) & docking collar (+2.6, 0.0)
+    let (alx, aly) = eva_rot_pt(cx, cy, EVA_AIRLOCK_LOCAL_X, 0.0, ang, sc)
+    let (dcx, dcy) = eva_rot_pt(cx, cy, 2.60, 0.0, ang, sc)
+    tri_disc(mut out, alx, aly, 4.2, ui.Color.srgb(72u8, 224u8, 255u8, 1.0), 10i64)
+    tri_disc(mut out, dcx, dcy, 4.2, dock_col, 10i64)
+
+    // Rotating cabin character (eva_cabin_ch) oriented cleanly with station floor normal!
+    let cab_wx = world_pos_x(s.eva_cabin_state.position).to_f32()
+    let cab_wy = world_pos_y(s.eva_cabin_state.position).to_f32()
+    let cab_sx = cx + cab_wx * sc
+    let cab_sy = cy - cab_wy * sc
+    tri_capsule(mut out, cab_sx, cab_sy, 0.24 * sc, 0.28 * sc, -ang,
+        ui.Color.srgb(92u8, 232u8, 198u8, 1.0), ui.Color.srgb(228u8, 255u8, 248u8, 0.95))
+
+    // Docking module from live s.bodies (.DockModule)
+    let mod_x: f32 = EVA_DOCK_SOFT_X + 1.20
+    let mod_y: f32 = 0.0
+    let mod_a: f32 = 0.0
+    let bi: u64 = 0u64
+    while bi < s.bodies.len() {
+        if s.bodies[bi].kind == .DockModule {
+            mod_x = s.bodies[bi].x.to_f32()
+            mod_y = s.bodies[bi].y.to_f32()
+            mod_a = s.bodies[bi].angle_z
+        }
+        bi = bi + 1u64
+    }
+    let msx = cx + mod_x * sc
+    let msy = cy - mod_y * sc
+    let (mpx, mpy) = eva_rot_pt(msx, msy, -1.20, 0.0, mod_a, sc)
+    // Solid metallic docking-collar tunnel between station outer face (2.60, 0) and module port
+    let col_dx = mpx - dcx
+    let col_dy = mpy - dcy
+    let col_len = std.f32.sqrt(col_dx * col_dx + col_dy * col_dy)
+    if col_len > 0.5 {
+        let col_ang = std.f64.atan2((-col_dy).to_f64(), col_dx.to_f64()).to_f32()
+        let col_mx = (dcx + mpx) * 0.5
+        let col_my = (dcy + mpy) * 0.5
+        let col_hh = (if s.eva_dock_locked { 0.34 } else { 0.22 }) * sc
+        tri_rot_box(mut out, col_mx, col_my, col_len * 0.5, col_hh, col_ang,
+            ui.Color.srgb(122u8, 138u8, 160u8, 0.96), dock_col)
+        tri_line(mut out, dcx, dcy, mpx, mpy, 1.8, dock_col)
+    }
+    tri_rot_box(mut out, msx, msy, 1.20 * sc, 0.82 * sc, mod_a,
+        ui.Color.srgb(198u8, 208u8, 224u8, 0.98), ui.Color.srgb(255u8, 142u8, 62u8, 0.96))
+    let (stx0, sty0) = eva_rot_pt(msx, msy, 0.0, -0.82, mod_a, sc)
+    let (stx1, sty1) = eva_rot_pt(msx, msy, 0.0, 0.82, mod_a, sc)
+    tri_line(mut out, stx0, sty0, stx1, sty1, 4.0, ui.Color.srgb(244u8, 118u8, 48u8, 0.95))
+
+    // Zero-G EVA astronaut coords & real 1D XPBD umbilical cable (cyan when slack, coral-red when taut near 4.5 m)
+    let ax = world_pos_x(s.eva_astro_state.position).to_f32()
+    let ay = world_pos_y(s.eva_astro_state.position).to_f32()
+    let asx = cx + ax * sc
+    let asy = cy - ay * sc
+    let tdx = asx - alx
+    let tdy = asy - aly
+    let t_dist_m = std.f32.sqrt(tdx * tdx + tdy * tdy) / sc
+    let is_taut = t_dist_m >= EVA_TETHER_MAX_LEN - 0.15
+    let cable_col = if is_taut {
+        ui.Color.srgb(255u8, 108u8, 86u8, 0.96)
+    } else {
+        ui.Color.srgb(96u8, 218u8, 255u8, 0.88)
+    }
+    let cable_w: f32 = if is_taut { 2.6 } else { 2.2 }
+    let cn = s.eva_cable_verts.len()
+    let ci: u64 = 0u64
+    while ci + 1u64 < cn {
+        let p0 = s.eva_cable_verts[ci]
+        let p1 = s.eva_cable_verts[ci + 1u64]
+        tri_line(mut out, cx + p0.x * sc, cy - p0.y * sc, cx + p1.x * sc, cy - p1.y * sc, cable_w, cable_col)
+        ci = ci + 1u64
+    }
+    tri_rot_box(mut out, asx + 4.5, asy, 4.0, 6.5, 0.0,
+        ui.Color.srgb(218u8, 224u8, 232u8, 0.95), ui.Color.srgb(120u8, 140u8, 168u8, 0.9))
+    tri_capsule(mut out, asx, asy, 0.55 * sc, 0.30 * sc, 0.0,
+        ui.Color.srgb(242u8, 246u8, 252u8, 1.0), ui.Color.srgb(112u8, 198u8, 255u8, 0.95))
+    tri_disc(mut out, asx, asy - 0.45 * sc, 0.25 * sc, ui.Color.srgb(255u8, 198u8, 62u8, 1.0), 10i64)
+}
+
+fn draw_eva_kepler_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let ok_c = if s.eva_rail_r_err < 0.05 { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    eva_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(88u8, 224u8, 184u8, 0.85), ok_c)
+
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + 18.0 + y1) * 0.5
+    let rs = std.f32.min(x1 - x0, y1 - y0 - 22.0) * 0.036
+
+    // Reference orbit ring & central planet
+    tri_ring(mut out, cx, cy, EVA_RAIL_R0.to_f32() * rs, 1.0, ui.Color.srgb(58u8, 86u8, 128u8, 0.55), 40i64)
+    tri_disc(mut out, cx, cy, 2.5 * rs, ui.Color.srgb(42u8, 118u8, 212u8, 0.28), 20i64)
+    tri_disc(mut out, cx, cy, 1.9 * rs, ui.Color.srgb(52u8, 134u8, 228u8, 1.0), 20i64)
+    tri_ring(mut out, cx, cy, 1.9 * rs, 1.5, ui.Color.srgb(138u8, 218u8, 255u8, 0.9), 20i64)
+
+    // Trail: solid cyan-emerald orbital arc, amber dashed chord on analytic Kepler warp jumps
+    let tn = s.eva_rail_trail.len()
+    let i: u64 = 0u64
+    while i + 1u64 < tn {
+        let a = s.eva_rail_trail[i]
+        let b = s.eva_rail_trail[i + 1u64]
+        let jdx = b.x - a.x
+        let jdy = b.y - a.y
+        let jump = std.f32.sqrt(jdx * jdx + jdy * jdy)
+        let ax = cx + a.x * rs
+        let ay = cy - a.y * rs
+        let bx = cx + b.x * rs
+        let by = cy - b.y * rs
+        if jump > 3.5 {
+            let k: i64 = 0i64
+            while k < 6i64 {
+                let t0 = k.to_f32() / 6.0
+                let t1 = (k.to_f32() + 0.55) / 6.0
+                tri_line(mut out, ax + (bx - ax) * t0, ay + (by - ay) * t0, ax + (bx - ax) * t1, ay + (by - ay) * t1, 2.0,
+                    ui.Color.srgb(255u8, 194u8, 68u8, 0.92))
+                k = k + 1i64
+            }
+            tri_ring(mut out, bx, by, 6.0, 1.5, ui.Color.srgb(255u8, 194u8, 68u8, 0.92), 10i64)
+        } else {
+            tri_line(mut out, ax, ay, bx, by, 2.0, ui.Color.srgb(96u8, 252u8, 178u8, 0.85))
+        }
+        i = i + 1u64
+    }
+    if tn > 0u64 {
+        let last = s.eva_rail_trail[tn - 1u64]
+        let sx = cx + last.x * rs
+        let sy = cy - last.y * rs
+        tri_line(mut out, cx, cy, sx, sy, 1.0, ui.Color.srgb(255u8, 224u8, 132u8, 0.35))
+        tri_disc(mut out, sx, sy, 6.0, ui.Color.srgb(255u8, 214u8, 86u8, 1.0), 12i64)
+        tri_ring(mut out, sx, sy, 9.0, 1.2, ui.Color.srgb(255u8, 240u8, 180u8, 0.8), 12i64)
+    }
+}
+
+fn draw_eva_moon_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let crater_depth = s.eva_moon_alt_crater - s.eva_moon_alt0
+    let ok_c = if crater_depth > 0.1 { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    eva_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(174u8, 188u8, 212u8, 0.85), ok_c)
+
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + 18.0 + y1) * 0.5 + 24.0
+    let mr = std.f32.min(x1 - x0, y1 - y0 - 44.0) * 0.33
+
+    // Spherical Moon globe & subtle latitude lines
+    tri_disc(mut out, cx, cy, mr, ui.Color.srgb(104u8, 114u8, 132u8, 1.0), 36i64)
+    tri_disc(mut out, cx - mr * 0.16, cy - mr * 0.16, mr * 0.78, ui.Color.srgb(142u8, 152u8, 170u8, 0.85), 32i64)
+    tri_ring(mut out, cx, cy, mr, 1.8, ui.Color.srgb(206u8, 218u8, 236u8, 0.8), 36i64)
+    tri_line(mut out, cx - mr, cy, cx + mr, cy, 0.9, ui.Color.srgb(72u8, 82u8, 102u8, 0.45))
+
+    // Carved asteroid crater notch at North Pole + live dynamic rigid lander probe resting inside crater!
+    let notch_w = mr * 0.24
+    let notch_d = std.f32.min(mr * 0.22, 6.0 + crater_depth.to_f32() * 1.4)
+    let npy = cy - mr
+    tri_solid(mut out, cx - notch_w, npy - 2.0, cx + notch_w, npy - 2.0, cx, npy + notch_d, ui.Color.srgb(18u8, 24u8, 36u8, 1.0))
+    tri_line(mut out, cx - notch_w, npy - 2.0, cx, npy + notch_d, 2.0, ui.Color.srgb(255u8, 168u8, 72u8, 0.95))
+    tri_line(mut out, cx, npy + notch_d, cx + notch_w, npy - 2.0, 2.0, ui.Color.srgb(255u8, 168u8, 72u8, 0.95))
+    let probe_alt_m = (s.eva_moon_probe_r - EVA_MOON_R).to_f32()
+    let probe_sy = npy - probe_alt_m * (notch_d / std.f32.max(crater_depth.to_f32(), 1.0))
+    tri_disc(mut out, cx, probe_sy, 4.5, ui.Color.srgb(255u8, 212u8, 84u8, 1.0), 12i64)
+    tri_ring(mut out, cx, probe_sy, 4.5, 1.4, ui.Color.srgb(255u8, 246u8, 198u8, 0.95), 12i64)
+
+    // 30 deg latitude curved spherical-terrain landing marker + radial jumper (NO fake flat box pad!)
+    let dx = EVA_SIN30.to_f32()
+    let dy = -EVA_COS30.to_f32()
+    let px = cx + dx * mr
+    let py = cy + dy * mr
+    tri_disc(mut out, px, py, 3.2, ui.Color.srgb(96u8, 238u8, 255u8, 0.95), 8i64)
+
+    let jump_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_peak.to_f32() * 11.0)
+    let cur_px = std.f32.min(mr * 0.52, 10.0 + s.eva_moon_jump_cur.to_f32() * 11.0)
+    let ax_top = px + dx * jump_px
+    let ay_top = py + dy * jump_px
+    tri_line(mut out, px, py, ax_top, ay_top, 1.4, ui.Color.srgb(96u8, 238u8, 255u8, 0.48))
+    tri_disc(mut out, ax_top, ay_top, 3.0, ui.Color.srgb(255u8, 214u8, 86u8, 0.85), 8i64)
+    let jx = px + dx * cur_px
+    let jy = py + dy * cur_px
+    tri_capsule(mut out, jx, jy, 4.8, 2.8, 0.5235988,
+        ui.Color.srgb(242u8, 246u8, 252u8, 1.0), ui.Color.srgb(112u8, 212u8, 255u8, 0.95))
+}
+
+fn draw_eva_status_quad(s: ShowcaseState, x0: f32, y0: f32, x1: f32, y1: f32, mut out: Vec<ui.engine.TriInst>) {
+    let all_ok = s.eva_crouch_ok && s.eva_headroom_blocked && s.eva_rail_r_err < 0.05
+    let lamp = if all_ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) }
+    eva_panel(mut out, x0, y0, x1, y1, ui.Color.srgb(108u8, 164u8, 242u8, 0.85), lamp)
+
+    let pad: f32 = 16.0
+    let bx = x0 + pad
+    let bw = (x1 - x0) - pad * 2.0
+    let row_y = y0 + 30.0
+    let bh: f32 = 13.0
+
+    // 1. Kepler rail precision (1.0 when err == 0, drops to 0 at 0.1 m)
+    let r_qual = 1.0 - std.f32.min(1.0, (s.eva_rail_r_err / 0.10).to_f32())
+    eva_bar(mut out, bx, row_y, bw - 56.0, bh, r_qual,
+        if s.eva_rail_r_err < 0.05 { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 188u8, 62u8, 0.95) })
+    let wp_cap: u32 = if s.eva_rail_warps > 5u32 { 5u32 } else { s.eva_rail_warps }
+    let wp: u32 = 0u32
+    while wp < wp_cap {
+        tri_disc(mut out, bx + bw - 44.0 + wp.to_f32() * 9.5, row_y + bh * 0.5, 3.3, ui.Color.srgb(255u8, 194u8, 68u8, 1.0), 8i64)
+        wp = wp + 1u32
+    }
+
+    // 2. Docking hard-lock bar
+    eva_bar(mut out, bx, row_y + 22.0, bw, bh, if s.eva_dock_locked { 1.0 } else { 0.42 },
+        if s.eva_dock_locked { ui.Color.srgb(76u8, 240u8, 152u8, 0.95) } else { ui.Color.srgb(255u8, 194u8, 68u8, 0.95) })
+
+    // 3. EVA tether arrest ratio (max_dist / 4.5 m)
+    let t_frac = (s.eva_tether_max_dist / EVA_TETHER_MAX_LEN.to_f64()).to_f32()
+    eva_bar(mut out, bx, row_y + 44.0, bw, bh, std.f32.min(1.0, t_frac),
+        if s.eva_tether_max_dist <= 4.75 { ui.Color.srgb(86u8, 212u8, 255u8, 0.95) } else { ui.Color.srgb(255u8, 98u8, 86u8, 0.95) })
+
+    // 4. Headroom, crouch & rotating-frame lamps
+    let l_y = row_y + 72.0
+    tri_disc(mut out, bx + 8.0, l_y, 5.5, if s.eva_crouch_ok { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 86u8, 86u8, 1.0) }, 10i64)
+    tri_disc(mut out, bx + 28.0, l_y, 5.5, if s.eva_headroom_blocked { ui.Color.srgb(76u8, 240u8, 152u8, 1.0) } else { ui.Color.srgb(255u8, 86u8, 86u8, 1.0) }, 10i64)
+    tri_disc(mut out, bx + 48.0, l_y, 5.5, if s.eva_cabin_seated { ui.Color.srgb(255u8, 194u8, 68u8, 1.0) } else { ui.Color.srgb(86u8, 212u8, 255u8, 1.0) }, 10i64)
+    let c_depth = (s.eva_moon_alt_crater - s.eva_moon_alt0).to_f32()
+    eva_bar(mut out, bx + 68.0, l_y - 6.0, bw - 68.0, 12.0, std.f32.min(1.0, c_depth / 12.0), ui.Color.srgb(255u8, 164u8, 72u8, 0.95))
+
+    // 5. Step timing sparkline across bottom half
+    let sp_y = row_y + 92.0
+    let sp_h = y1 - sp_y - 12.0
+    if sp_h > 28.0 {
+        tri_sparkline(mut out, bx, sp_y, bw, sp_h, s.step_history.view_of())
+    }
+}
+
+pub fn draw_orbital_eva_dock(s: ShowcaseState, w: f32, h: f32, mut out: Vec<ui.engine.TriInst>) {
+    tri_quad_vgrad(
+        mut out, 0.0, 0.0, w, h,
+        ui.Color.srgb(6u8, 10u8, 20u8, 1.0),
+        ui.Color.srgb(12u8, 18u8, 32u8, 1.0),
+    )
+
+    // Deterministic background stars
+    let si: u32 = 0u32
+    while si < 42u32 {
+        let sx = (((si * 197u32 + 31u32) % 997u32).to_f32() / 997.0) * w
+        let sy = (((si * 313u32 + 73u32) % 619u32).to_f32() / 619.0) * h
+        let r: f32 = if (si % 5u32) == 0u32 { 1.6 } else { 1.0 }
+        tri_disc(mut out, sx, sy, r, ui.Color.srgb(198u8, 222u8, 255u8, 0.35), 6i64)
+        si = si + 1u32
+    }
+
+    let pad: f32 = 12.0
+    let mid_x = w * 0.50
+    let mid_y = h * 0.54
+    draw_eva_station_quad(s, pad, pad, mid_x - pad * 0.5, mid_y - pad * 0.5, mut out)
+    draw_eva_kepler_quad(s, mid_x + pad * 0.5, pad, w - pad, mid_y - pad * 0.5, mut out)
+    draw_eva_moon_quad(s, pad, mid_y + pad * 0.5, mid_x - pad * 0.5, h - pad, mut out)
+    draw_eva_status_quad(s, mid_x + pad * 0.5, mid_y + pad * 0.5, w - pad, h - pad, mut out)
+}

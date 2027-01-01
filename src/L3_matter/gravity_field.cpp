@@ -3,6 +3,8 @@
 
 #include "L3_matter/gravity_field.hpp"
 
+#include "L3_matter/body_store.hpp"
+
 #include <cmath>
 #include <limits>
 
@@ -12,10 +14,17 @@ bool GravityField::validate_source(const GravitySource &source) noexcept {
 	if (!source.center.is_finite()) {
 		return false;
 	}
-	if (!std::isfinite(source.mu_gm) || !std::isfinite(source.surface_radius) || !std::isfinite(source.softening)) {
+	if (!std::isfinite(source.mu_gm) || !std::isfinite(source.surface_radius) ||
+	    !std::isfinite(source.softening) || !std::isfinite(source.j2) || !std::isfinite(source.equatorial_radius)) {
 		return false;
 	}
-	return source.surface_radius >= 0.0 && source.softening >= 0.0;
+	if (source.surface_radius < 0.0 || source.softening < 0.0) {
+		return false;
+	}
+	if (source.j2 != 0.0 && ((source.equatorial_radius <= 0.0 && source.surface_radius <= 0.0) || !source.spin_axis.is_finite())) {
+		return false;
+	}
+	return true;
 }
 
 ErrorCode GravityField::try_reserve_sources(std::size_t capacity) noexcept {
@@ -35,6 +44,9 @@ Result<uint32_t> GravityField::add_source(const GravitySource &source) noexcept 
 	if (const ErrorCode err = m_sources.try_push_back(copy); err != ErrorCode::Ok) {
 		return err;
 	}
+	if (copy.owner_body.is_valid()) {
+		++m_owned_source_count;
+	}
 	return index;
 }
 
@@ -47,7 +59,27 @@ Result<void> GravityField::set_source(uint32_t index, const GravitySource &sourc
 	}
 	GravitySource copy = source;
 	copy.center.canonicalize();
+	const bool was_owned = m_sources[index].owner_body.is_valid();
+	const bool is_owned = copy.owner_body.is_valid();
 	m_sources[index] = copy;
+	if (was_owned && !is_owned && m_owned_source_count > 0u) {
+		--m_owned_source_count;
+	} else if (!was_owned && is_owned) {
+		++m_owned_source_count;
+	}
+	return Result<void>::success();
+}
+
+Result<void> GravityField::set_source_center(uint32_t id, const SpacePos &center) noexcept {
+	if (id >= m_sources.size()) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!center.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	GravitySource &src = m_sources[id];
+	src.center = center;
+	src.center.canonicalize();
 	return Result<void>::success();
 }
 
@@ -64,6 +96,27 @@ Result<GravitySource> GravityField::source(uint32_t index) const noexcept {
 		return ErrorCode::InvalidHandle;
 	}
 	return m_sources[index];
+}
+
+math::SimdDVec3 GravityField::source_j2_acceleration(
+	const GravitySource &src, const math::SimdDVec3 &r_vec, double r) noexcept {
+	const double r_min = (src.surface_radius > src.softening) ? src.surface_radius : src.softening;
+	const double r_e = (src.equatorial_radius > 0.0) ? src.equatorial_radius : src.surface_radius;
+	if (r_e <= 0.0 || r <= r_min || r <= 0.0) {
+		return math::SimdDVec3::zero();
+	}
+	const double inv_r = 1.0 / r;
+	const double inv_r2 = inv_r * inv_r;
+	const math::SimdDVec3 s_hat = src.spin_axis.normalized_or(math::SimdDVec3::unit_y());
+	const double s = math::SimdDVec3::dot(r_vec, s_hat) * inv_r;
+	const double re_over_r = r_e * inv_r;
+	const double coeff = 1.5 * src.mu_gm * src.j2 * (re_over_r * re_over_r) * inv_r2;
+	if (!std::isfinite(coeff)) {
+		return math::SimdDVec3::zero();
+	}
+	const math::SimdDVec3 r_hat = r_vec * inv_r;
+	const math::SimdDVec3 out = (r_hat * (5.0 * s * s - 1.0) - s_hat * (2.0 * s)) * coeff;
+	return out.is_finite() ? out : math::SimdDVec3::zero();
 }
 
 math::SimdDVec3 GravityField::source_acceleration(const GravitySource &src, const SpacePos &pos) noexcept {
@@ -93,7 +146,12 @@ math::SimdDVec3 GravityField::source_acceleration(const GravitySource &src, cons
 	const double inv_denom = 1.0 / denom;
 	const double inv_denom3 = inv_denom * inv_denom * inv_denom;
 	const double factor = -src.mu_gm * inv_denom3;
-	return std::isfinite(factor) ? (r_vec * factor) : math::SimdDVec3::zero();
+	math::SimdDVec3 acc = std::isfinite(factor) ? (r_vec * factor) : math::SimdDVec3::zero();
+	if (src.j2 != 0.0) {
+		const double r = (eps2 == 0.0) ? denom : std::sqrt(r2);
+		acc += source_j2_acceleration(src, r_vec, r);
+	}
+	return acc;
 }
 
 double GravityField::source_potential(const GravitySource &src, const SpacePos &pos) noexcept {
@@ -115,8 +173,25 @@ double GravityField::source_potential(const GravitySource &src, const SpacePos &
 	if (denom2 <= 0.0) {
 		return 0.0;
 	}
-	const double phi = -src.mu_gm / std::sqrt(denom2);
-	return std::isfinite(phi) ? phi : 0.0;
+	const double denom = std::sqrt(denom2);
+	const double base_phi = -src.mu_gm / denom;
+	double phi = std::isfinite(base_phi) ? base_phi : 0.0;
+	if (src.j2 != 0.0 && r2 > 0.0) {
+		const double r = (eps2 == 0.0) ? denom : std::sqrt(r2);
+		const double r_min = (src.surface_radius > src.softening) ? src.surface_radius : src.softening;
+		const double r_e = (src.equatorial_radius > 0.0) ? src.equatorial_radius : src.surface_radius;
+		if (r_e > 0.0 && r > r_min) {
+			const double inv_r = 1.0 / r;
+			const math::SimdDVec3 s_hat = src.spin_axis.normalized_or(math::SimdDVec3::unit_y());
+			const double s = math::SimdDVec3::dot(r_vec, s_hat) * inv_r;
+			const double re_over_r = r_e * inv_r;
+			const double phi_j2 = 0.5 * src.mu_gm * src.j2 * (re_over_r * re_over_r) * inv_r * (3.0 * s * s - 1.0);
+			if (std::isfinite(phi_j2)) {
+				phi += phi_j2;
+			}
+		}
+	}
+	return phi;
 }
 
 math::SimdDVec3 GravityField::source_tidal_diff(
@@ -169,20 +244,90 @@ math::SimdDVec3 GravityField::source_tidal_diff(
 
 	const math::SimdDVec3 term_d = d * (inv_r2_sq * inv_r2);
 	const math::SimdDVec3 term_r = r_a * inv_r3_diff;
-	const math::SimdDVec3 out = (term_d + term_r) * (-src.mu_gm);
-	return out.is_finite() ? out : (source_acceleration(src, pos_b) - source_acceleration(src, pos_a));
+	const math::SimdDVec3 mono_out = (term_d + term_r) * (-src.mu_gm);
+	if (!mono_out.is_finite()) {
+		return source_acceleration(src, pos_b) - source_acceleration(src, pos_a);
+	}
+	if (src.j2 != 0.0) {
+		const double r_a_raw = (eps2 == 0.0) ? r1 : std::sqrt(r_a_sq);
+		const double r_b_raw = (eps2 == 0.0) ? r2 : std::sqrt(r_b_sq);
+		return mono_out + source_j2_acceleration(src, r_b, r_b_raw) - source_j2_acceleration(src, r_a, r_a_raw);
+	}
+	return mono_out;
 }
 
-math::SimdDVec3 GravityField::acceleration_at(const SpacePos &pos) const noexcept {
+void GravityField::sync_owned_sources(const BodyStore &bodies) noexcept {
+	if (m_owned_source_count == 0u) {
+		return;
+	}
+	const std::span<const SpacePos> positions = bodies.positions();
+	for (GravitySource &src : m_sources.span()) {
+		if (!src.active || !src.owner_body.is_valid()) {
+			continue;
+		}
+		const uint32_t slot = bodies.is_alive(src.owner_body) ? bodies.slot_of(src.owner_body) : kInvalidIndex;
+		if (slot < positions.size()) {
+			src.center = positions[slot];
+			src.center.canonicalize();
+		} else {
+			src.active = false;
+		}
+	}
+}
+
+void GravityField::accumulate_mutual_body_gravity(
+	const BodyStore &bodies,
+	std::span<math::SimdDVec3> out_accel) const noexcept {
+	if (m_sources.empty() || out_accel.empty()) {
+		return;
+	}
+	const std::span<const SpacePos> positions = bodies.positions();
+	const std::span<const uint8_t> motion_types = bodies.motion_types();
+	const std::span<const float> inv_masses = bodies.inv_masses();
+	for (const uint32_t slot : bodies.active_slots()) {
+		if (slot >= out_accel.size() || slot >= positions.size() || slot >= motion_types.size() || slot >= inv_masses.size()) {
+			continue;
+		}
+		if (motion_types[slot] != static_cast<uint8_t>(MotionType::Dynamic) || inv_masses[slot] <= 0.0f) {
+			continue;
+		}
+		const BodyHandle self = bodies.handle_at_slot(slot);
+		math::SimdDVec3 acc = math::SimdDVec3::zero();
+		for (const GravitySource &src : m_sources.span()) {
+			if (!src.active || src.mu_gm == 0.0 || (src.owner_body.is_valid() && src.owner_body == self)) {
+				continue;
+			}
+			acc += source_acceleration(src, positions[slot]);
+		}
+		out_accel[slot] += acc;
+	}
+}
+
+math::SimdDVec3 GravityField::acceleration_at_for_body(
+	const SpacePos &pos, BodyHandle self_body) const noexcept {
 	math::SimdDVec3 acc = m_uniform_gravity;
+	const bool check_self = self_body.is_valid();
 	for (const GravitySource &src : m_sources.span()) {
+		if (check_self && src.owner_body.is_valid() && src.owner_body == self_body) {
+			continue;
+		}
 		acc += source_acceleration(src, pos);
 	}
 	return acc;
 }
 
+math::SimdDVec3 GravityField::acceleration_at(const SpacePos &pos) const noexcept {
+	return acceleration_at_for_body(pos, BodyHandle::invalid());
+}
+
 double GravityField::potential_at(const SpacePos &pos) const noexcept {
-	double phi = -math::SimdDVec3::dot(m_uniform_gravity, pos.to_dvec3());
+	double phi = 0.0;
+	if (m_uniform_gravity.x() != 0.0 || m_uniform_gravity.y() != 0.0 || m_uniform_gravity.z() != 0.0) {
+		const double uni = -math::SimdDVec3::dot(m_uniform_gravity, pos.to_dvec3());
+		if (std::isfinite(uni)) {
+			phi = uni;
+		}
+	}
 	for (const GravitySource &src : m_sources.span()) {
 		phi += source_potential(src, pos);
 	}
@@ -239,7 +384,8 @@ math::SimdDVec3 GravityField::gravity_gradient_torque(
 			continue;
 		}
 		const double eps2 = (src.softening > 0.0) ? (src.softening * src.softening) : 0.0;
-		const double r_eff = std::sqrt(r2 + eps2);
+		const double r_eff_sq = r2 + eps2;
+		const double r_eff = std::sqrt(r_eff_sq);
 		const double r_raw = std::sqrt(r2);
 		if (r_eff <= 0.0 || r_raw <= 0.0) {
 			continue;
@@ -248,7 +394,9 @@ math::SimdDVec3 GravityField::gravity_gradient_torque(
 		const math::SimdDVec3 r_hat_local = body_orientation.inv_rotate(r_hat);
 		const math::SimdDVec3 i_r_local = inertia_diag_local * r_hat_local;
 		const double inv_r_eff = 1.0 / r_eff;
-		const double scale = 3.0 * src.mu_gm * inv_r_eff * inv_r_eff * inv_r_eff;
+		const double inv_r_eff3 = inv_r_eff * inv_r_eff * inv_r_eff;
+		// Exact Plummer-softened Hessian factor: 3 * mu * r^2 / (r^2 + eps^2)^(5/2) so torque vanishes smoothly as r -> 0.
+		const double scale = 3.0 * src.mu_gm * inv_r_eff3 * (r2 / r_eff_sq);
 		if (!std::isfinite(scale)) {
 			continue;
 		}

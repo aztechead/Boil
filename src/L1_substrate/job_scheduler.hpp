@@ -19,6 +19,7 @@ namespace boil::substrate {
 enum class JobTier : uint8_t {
 	Performance = 0, ///< P/Super cores (QOS_CLASS_USER_INTERACTIVE)
 	Efficiency = 1,  ///< E/Perf cores (QOS_CLASS_UTILITY)
+	All = 2,         ///< Fan out across Performance + Efficiency pools (caller joins as worker 0)
 };
 
 /// Configuration for JobScheduler worker pools.
@@ -195,6 +196,10 @@ public:
 		return enqueue_async(std::move(task), tier);
 	}
 
+	/// Dynamically enables or disables all-core burst mode (150 us spin window and,
+	/// on wide desktop Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
+	void set_all_core_burst(bool enabled) noexcept;
+
 	/// Waits until all async tasks submitted to the specified tier complete (caller helps drain).
 	void wait_tier(JobTier tier) noexcept;
 
@@ -203,6 +208,7 @@ public:
 
 	[[nodiscard]] uint32_t perf_worker_count() const noexcept;
 	[[nodiscard]] uint32_t eff_worker_count() const noexcept;
+	[[nodiscard]] uint32_t active_worker_count(JobTier tier) const noexcept;
 	[[nodiscard]] const HardwareTopology &topology() const noexcept { return m_topology; }
 
 private:

@@ -5,8 +5,11 @@
 
 #include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/math_simd.hpp"
+#include "L2_geometry/shape_store.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/exchange_buffers.hpp"
+#include "L3_matter/reference_frame.hpp"
+#include "L4_spatial/space_broadphase.hpp"
 #include "L4_spatial/spatial_types.hpp"
 
 #include <boil/platform.hpp>
@@ -48,10 +51,13 @@ public:
 
 	/// Evaluates relative linear + angular speeds for every awake island and deactivates islands
 	/// that remain below sleep thresholds for `config.time_before_sleep`. Returns islands slept.
+	/// When `frames` is non-null, bodies attached to a moving reference frame are evaluated relative
+	/// to that frame's world velocity and angular velocity.
 	[[nodiscard]] uint32_t update_island_sleep(
 		matter::BodyStore &bodies,
 		float dt,
-		const IslandBuildConfig &config = {}) noexcept;
+		const IslandBuildConfig &config = {},
+		const matter::ReferenceFrameTree *frames = nullptr) noexcept;
 
 	[[nodiscard]] std::span<const matter::IslandSlice> islands() const noexcept { return m_islands.span(); }
 	[[nodiscard]] std::span<const uint32_t> body_slots() const noexcept { return m_body_slots.span(); }
@@ -127,5 +133,16 @@ private:
 	core::AlignedBuffer<uint32_t, 64u> m_constraint_indices;
 	core::AlignedBuffer<uint32_t, 64u> m_woken_slots;
 };
+
+/// Flood-fills wakefulness across touching sleeping dynamic bodies via padded broadphase AABB
+/// overlaps starting from awake dynamic slots in `seed_slots`. Static and kinematic bodies never
+/// bridge wakefulness across stacks.
+uint32_t propagate_wake_flood_fill(
+	matter::BodyStore &bodies,
+	const geom::ShapeStore &shapes,
+	const spatial::SpaceBroadphase &broadphase,
+	core::AlignedBuffer<uint32_t> &wake_queue,
+	std::span<const uint32_t> seed_slots,
+	double pad = 0.05) noexcept;
 
 } // namespace boil::world

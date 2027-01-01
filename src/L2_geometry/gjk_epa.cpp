@@ -15,12 +15,15 @@ constexpr uint32_t kEpaMaxVerts = 96u;
 constexpr uint32_t kEpaMaxFaces = 192u;
 constexpr uint32_t kEpaMaxEdges = 192u;
 
+using math::SimdDVec3;
 using math::SimdMat44;
 using math::SimdVec3;
 
 [[nodiscard]] BOIL_FORCE_INLINE float clampf(float v, float lo, float hi) noexcept { return std::max(lo, std::min(v, hi)); }
+[[nodiscard]] BOIL_FORCE_INLINE double clampd(double v, double lo, double hi) noexcept { return std::max(lo, std::min(v, hi)); }
 
 struct SimplexVert { SimdVec3 y = SimdVec3::zero(), a = SimdVec3::zero(), b = SimdVec3::zero(); };
+struct SimplexVertD { SimdDVec3 y = SimdDVec3::zero(), a = SimdDVec3::zero(), b = SimdDVec3::zero(); };
 
 SimdVec3 solve_simplex(SimplexVert s[4], uint32_t &io_count, float out_bary[4], SimdVec3 target) noexcept {
 	auto set1 = [&](uint32_t i) noexcept { s[0] = s[i]; io_count = 1u; out_bary[0] = 1.0f; return s[0].y; };
@@ -69,24 +72,119 @@ SimdVec3 solve_simplex(SimplexVert s[4], uint32_t &io_count, float out_bary[4], 
 		return set3(0u, 1u, 2u, 1.0f - v - w, v, w);
 	}
 	static constexpr uint32_t kFaces[4][4] = {{0u, 1u, 2u, 3u}, {0u, 2u, 3u, 1u}, {0u, 3u, 1u, 2u}, {1u, 3u, 2u, 0u}};
-	bool found = false; float best_d2 = 1.0e30f; SimdVec3 best_pt = target;
+	bool found = false; bool any_degen = false; float best_d2 = 1.0e30f; SimdVec3 best_pt = target;
 	SimplexVert best_s[4]; uint32_t best_n = 4u; float best_bary[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+	auto eval_face = [&](int f) noexcept {
+		const uint32_t i0 = kFaces[f][0], i1 = kFaces[f][1], i2 = kFaces[f][2];
+		SimplexVert tri[4] = {s[i0], s[i1], s[i2], {}}; uint32_t tri_n = 3u; float tri_b[4] = {};
+		const SimdVec3 pt = solve_simplex(tri, tri_n, tri_b, target);
+		const float d2 = (target - pt).length_sq();
+		if (!found || d2 < best_d2) {
+			found = true; best_d2 = d2; best_pt = pt; best_n = tri_n;
+			for (uint32_t k = 0; k < tri_n; ++k) { best_s[k] = tri[k]; best_bary[k] = tri_b[k]; }
+		}
+	};
 	for (int f = 0; f < 4; ++f) {
 		const uint32_t i0 = kFaces[f][0], i1 = kFaces[f][1], i2 = kFaces[f][2], opp = kFaces[f][3];
-		SimdVec3 n = SimdVec3::cross(s[i1].y - s[i0].y, s[i2].y - s[i0].y);
-		const float d_opp = SimdVec3::dot(n, s[opp].y - s[i0].y);
+		const SimdVec3 e1 = s[i1].y - s[i0].y, e2 = s[i2].y - s[i0].y, e3 = s[opp].y - s[i0].y;
+		SimdVec3 n = SimdVec3::cross(e1, e2);
+		const float d_opp = SimdVec3::dot(n, e3);
 		if (d_opp > 0.0f) n = -n;
-		if (SimdVec3::dot(n, target - s[i0].y) > 0.0f || (std::abs(d_opp) <= kEpsSq && n.length_sq() > kEpsSq)) {
-			SimplexVert tri[4] = {s[i0], s[i1], s[i2], {}}; uint32_t tri_n = 3u; float tri_b[4] = {};
-			const SimdVec3 pt = solve_simplex(tri, tri_n, tri_b, target);
-			const float d2 = (target - pt).length_sq();
-			if (!found || d2 < best_d2) {
-				found = true; best_d2 = d2; best_pt = pt; best_n = tri_n;
-				for (uint32_t k = 0; k < tri_n; ++k) { best_s[k] = tri[k]; best_bary[k] = tri_b[k]; }
-			}
-		}
+		const float n_len = n.length();
+		const float e1_len = e1.length(), e2_len = e2.length(), e3_len = e3.length();
+		const bool valid_face = n_len > 1.0e-6f * e1_len * e2_len && n_len > kEpsSq;
+		if (!valid_face) any_degen = true;
+		const float max_edge = std::max({e1_len, e2_len, e3_len, 1.0f});
+		const bool coplanar = valid_face && std::abs(d_opp) <= 1.0e-5f * n_len * max_edge;
+		if (SimdVec3::dot(n, target - s[i0].y) > 0.0f || coplanar) eval_face(f);
+	}
+	if (!found && any_degen) {
+		for (int f = 0; f < 4; ++f) eval_face(f);
 	}
 	if (!found) { out_bary[0] = out_bary[1] = out_bary[2] = out_bary[3] = 0.25f; return target; }
+	io_count = best_n;
+	for (uint32_t k = 0; k < best_n; ++k) { s[k] = best_s[k]; out_bary[k] = best_bary[k]; }
+	return best_pt;
+}
+
+// Double-precision Voronoi simplex solver prevents transverse FP32 cancellation on huge (>100 m) faces.
+SimdDVec3 solve_simplex_d(SimplexVertD s[4], uint32_t &io_count, double out_bary[4], SimdDVec3 target) noexcept {
+	constexpr double kEpsSqD = 1.0e-24;
+	auto set1 = [&](uint32_t i) noexcept { s[0] = s[i]; io_count = 1u; out_bary[0] = 1.0; return s[0].y; };
+	auto set2 = [&](uint32_t i0, uint32_t i1, double w0, double w1) noexcept {
+		const SimplexVertD v0 = s[i0], v1 = s[i1]; s[0] = v0; s[1] = v1; io_count = 2u; out_bary[0] = w0; out_bary[1] = w1;
+		return v0.y * w0 + v1.y * w1;
+	};
+	auto set3 = [&](uint32_t i0, uint32_t i1, uint32_t i2, double w0, double w1, double w2) noexcept {
+		const SimplexVertD v0 = s[i0], v1 = s[i1], v2 = s[i2]; s[0] = v0; s[1] = v1; s[2] = v2;
+		io_count = 3u; out_bary[0] = w0; out_bary[1] = w1; out_bary[2] = w2;
+		return v0.y * w0 + v1.y * w1 + v2.y * w2;
+	};
+	if (io_count == 1u) { out_bary[0] = 1.0; return s[0].y; }
+	if (io_count == 2u) {
+		const SimdDVec3 ab = s[1].y - s[0].y; const double ab_sq = ab.length_sq();
+		if (ab_sq <= kEpsSqD) return set1(1u);
+		const double t = clampd(SimdDVec3::dot(target - s[0].y, ab) / ab_sq, 0.0, 1.0);
+		return (t <= 0.0) ? set1(0u) : ((t >= 1.0) ? set1(1u) : set2(0u, 1u, 1.0 - t, t));
+	}
+	if (io_count == 3u) {
+		const SimdDVec3 a = s[0].y, b = s[1].y, c = s[2].y, ab = b - a, ac = c - a, ap = target - a;
+		const double d1 = SimdDVec3::dot(ab, ap), d2 = SimdDVec3::dot(ac, ap);
+		if (d1 <= 0.0 && d2 <= 0.0) return set1(0u);
+		const SimdDVec3 bp = target - b; const double d3 = SimdDVec3::dot(ab, bp), d4 = SimdDVec3::dot(ac, bp);
+		if (d3 >= 0.0 && d4 <= d3) return set1(1u);
+		const double vc = d1 * d4 - d3 * d2;
+		if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+			const double v = (d1 - d3 > kEpsSqD) ? (d1 / (d1 - d3)) : 0.0;
+			return set2(0u, 1u, 1.0 - v, v);
+		}
+		const SimdDVec3 cp = target - c; const double d5 = SimdDVec3::dot(ab, cp), d6 = SimdDVec3::dot(ac, cp);
+		if (d6 >= 0.0 && d5 <= d6) return set1(2u);
+		const double vb = d5 * d2 - d1 * d6;
+		if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+			const double w = (d2 - d6 > kEpsSqD) ? (d2 / (d2 - d6)) : 0.0;
+			return set2(0u, 2u, 1.0 - w, w);
+		}
+		const double va = d3 * d6 - d5 * d4;
+		if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+			const double denom = (d4 - d3) + (d5 - d6), w = (denom > kEpsSqD) ? ((d4 - d3) / denom) : 0.0;
+			return set2(1u, 2u, 1.0 - w, w);
+		}
+		const double sum = va + vb + vc;
+		if (sum <= kEpsSqD) return set1(2u);
+		const double inv = 1.0 / sum, v = vb * inv, w = vc * inv;
+		return set3(0u, 1u, 2u, 1.0 - v - w, v, w);
+	}
+	static constexpr uint32_t kFaces[4][4] = {{0u, 1u, 2u, 3u}, {0u, 2u, 3u, 1u}, {0u, 3u, 1u, 2u}, {1u, 3u, 2u, 0u}};
+	bool found = false; bool any_degen = false; double best_d2 = 1.0e300; SimdDVec3 best_pt = target;
+	SimplexVertD best_s[4]; uint32_t best_n = 4u; double best_bary[4] = {0.25, 0.25, 0.25, 0.25};
+	auto eval_face = [&](int f) noexcept {
+		SimplexVertD tri[4] = {s[kFaces[f][0]], s[kFaces[f][1]], s[kFaces[f][2]], {}}; uint32_t tri_n = 3u; double tri_b[4] = {};
+		const SimdDVec3 pt = solve_simplex_d(tri, tri_n, tri_b, target);
+		const double d2 = (target - pt).length_sq();
+		if (!found || d2 < best_d2) {
+			found = true; best_d2 = d2; best_pt = pt; best_n = tri_n;
+			for (uint32_t k = 0; k < tri_n; ++k) { best_s[k] = tri[k]; best_bary[k] = tri_b[k]; }
+		}
+	};
+	for (int f = 0; f < 4; ++f) {
+		const uint32_t i0 = kFaces[f][0], i1 = kFaces[f][1], i2 = kFaces[f][2], opp = kFaces[f][3];
+		const SimdDVec3 e1 = s[i1].y - s[i0].y, e2 = s[i2].y - s[i0].y, e3 = s[opp].y - s[i0].y;
+		SimdDVec3 n = SimdDVec3::cross(e1, e2);
+		const double d_opp = SimdDVec3::dot(n, e3);
+		if (d_opp > 0.0) n = -n;
+		const double n_len = n.length();
+		const double e1_len = e1.length(), e2_len = e2.length(), e3_len = e3.length();
+		const bool valid_face = n_len > 1.0e-6 * e1_len * e2_len && n_len > 1.0e-12;
+		if (!valid_face) any_degen = true;
+		const double max_edge = std::max({e1_len, e2_len, e3_len, 1.0});
+		const bool coplanar = valid_face && std::abs(d_opp) <= 1.0e-5 * n_len * max_edge;
+		if (SimdDVec3::dot(n, target - s[i0].y) > 0.0 || coplanar) eval_face(f);
+	}
+	if (!found && any_degen) {
+		for (int f = 0; f < 4; ++f) eval_face(f);
+	}
+	if (!found) { out_bary[0] = out_bary[1] = out_bary[2] = out_bary[3] = 0.25; return target; }
 	io_count = best_n;
 	for (uint32_t k = 0; k < best_n; ++k) { s[k] = best_s[k]; out_bary[k] = best_bary[k]; }
 	return best_pt;
@@ -310,39 +408,61 @@ EpaResult epa_penetration(SupportFn a, SupportFn b, const GjkResult &gjk, float 
 ShapeCastResult gjk_cast_shape(SupportFn a, SupportFn b, SimdVec3 sweep_a_rel_b, float tolerance, uint32_t max_iterations) noexcept {
 	ShapeCastResult res;
 	const SimdVec3 r = sweep_a_rel_b;
-	const float tol_sq = tolerance * tolerance;
-	float lambda = 0.0f; SimdVec3 x = SimdVec3::zero(), n = SimdVec3::zero();
-	SimplexVert simplex[4]; uint32_t count = 0u; float bary[4] = {};
+	const SimdDVec3 rd = SimdDVec3::from_vec3f(r);
+	const double tol_sq = static_cast<double>(tolerance) * static_cast<double>(tolerance);
+	double lambda = 0.0; SimdDVec3 x = SimdDVec3::zero(), n = SimdDVec3::zero();
+	SimplexVertD simplex[4]; uint32_t count = 0u; double bary[4] = {};
 	const SimdVec3 init_dir = r.is_near_zero() ? SimdVec3::unit_x() : -r;
-	SimdVec3 v = x - (a(init_dir) - b(-init_dir));
-	if (v.length_sq() <= tol_sq) v = init_dir;
+	const SimdDVec3 init_dir_d = SimdDVec3::from_vec3f(init_dir);
+	SimdDVec3 v = x - SimdDVec3::from_vec3f(a(init_dir) - b(-init_dir));
+	if (v.length_sq() <= tol_sq) v = init_dir_d;
 
 	for (uint32_t iter = 0; iter < max_iterations; ++iter) {
-		const SimdVec3 sa = a(v), sb = b(-v), w = sa - sb;
-		const float v_dot_xw = SimdVec3::dot(v, x - w);
-		if (v_dot_xw > 0.0f) {
-			const float v_dot_r = SimdVec3::dot(v, r);
-			if (v_dot_r <= 0.0f) return res;
+		const SimdVec3 vf = v.normalized_or(init_dir_d, 1.0e-24).to_vec3f();
+		const SimdDVec3 sa = SimdDVec3::from_vec3f(a(vf));
+		const SimdDVec3 sb = SimdDVec3::from_vec3f(b(-vf));
+		const SimdDVec3 w = sa - sb;
+		const double v_dot_xw = SimdDVec3::dot(v, x - w);
+		if (v_dot_xw > 0.0) {
+			const double v_dot_r = SimdDVec3::dot(v, rd);
+			if (v_dot_r <= 0.0) return res;
 			lambda += v_dot_xw / v_dot_r;
-			if (lambda > 1.0f) return res;
-			x = -r * lambda; n = v; count = 0u;
+			if (lambda > 1.0) return res;
+			x = -rd * lambda; n = v; count = 0u;
 		}
-		const float v_sq_before = v.length_sq();
+		const double v_sq_before = v.length_sq();
 		if (count >= 4u) break;
-		if (v_dot_xw <= 0.0f) {
+		if (v_dot_xw <= 0.0) {
 			bool dup = false;
-			for (uint32_t i = 0; i < count; ++i) if ((simplex[i].y - w).length_sq() <= kEpsSq) { dup = true; break; }
-			if (dup || (v_sq_before - v_dot_xw) <= std::max(tol_sq, 1.0e-6f * v_sq_before)) break;
+			for (uint32_t i = 0; i < count; ++i) if ((simplex[i].y - w).length_sq() <= 1.0e-12) { dup = true; break; }
+			if (dup || (v_sq_before - v_dot_xw) <= std::max(tol_sq, 1.0e-6 * v_sq_before)) break;
 		}
-		simplex[count++] = SimplexVert{w, sa, sb};
-		v = x - solve_simplex(simplex, count, bary, x);
+		simplex[count++] = SimplexVertD{w, sa, sb};
+		v = x - solve_simplex_d(simplex, count, bary, x);
 		if (count == 4u || v.length_sq() <= tol_sq) break;
 	}
-	res.hit = true; res.t = clampf(lambda, 0.0f, 1.0f);
-	res.normal = n.normalized_or(r.normalized_or(SimdVec3::unit_y()));
+	if (lambda <= 0.0 && n.length_sq() <= 1.0e-24) {
+		const float r_len = r.length();
+		const GjkResult gjk = gjk_closest_points(a, b, r.is_near_zero() ? SimdVec3::unit_x() : r, tolerance, max_iterations);
+		if (gjk.intersecting) {
+			const EpaResult epa = epa_penetration(a, b, gjk, tolerance, max_iterations);
+			const SimdVec3 cn = epa.valid ? epa.normal.normalized_or(SimdVec3::zero()) : SimdVec3::zero();
+			if (cn.is_near_zero() || r_len <= kEps || SimdVec3::dot(r, cn) <= 1.0e-4f * r_len) return res;
+			return ShapeCastResult{true, 0.0f, epa.point_a, epa.point_b, cn};
+		}
+		const SimdVec3 cn = gjk.separating_axis.normalized_or(SimdVec3::zero());
+		if (gjk.distance > tolerance * 4.0f || cn.is_near_zero() || r_len <= kEps || SimdVec3::dot(r, cn) <= 1.0e-4f * r_len) return res;
+		return ShapeCastResult{true, 0.0f, gjk.point_a, gjk.point_b, cn};
+	}
+	const SimdVec3 hit_n = n.normalized_or(SimdDVec3::zero(), 1.0e-24).to_vec3f();
+	if (hit_n.is_near_zero()) return res;
+	const double lam_clamped = clampd(lambda, 0.0, 1.0);
+	res.hit = true; res.t = static_cast<float>(lam_clamped);
+	res.normal = hit_n;
 	if (count > 0u) {
-		SimdVec3 pa, pb; eval_witness(simplex, count, x, pa, pb);
-		res.point_a = pa + r * res.t; res.point_b = pb;
+		SimdDVec3 pa = SimdDVec3::zero(), pb = SimdDVec3::zero();
+		for (uint32_t i = 0; i < count; ++i) { pa += simplex[i].a * bary[i]; pb += simplex[i].b * bary[i]; }
+		res.point_a = (pa + rd * lam_clamped).to_vec3f(); res.point_b = pb.to_vec3f();
 	}
 	return res;
 }

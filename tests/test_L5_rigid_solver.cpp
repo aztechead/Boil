@@ -10,6 +10,7 @@
 #include "L5_domains/rigid/rigid_metal4.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -458,6 +459,66 @@ TEST_SUITE("L5_RigidSolver") {
 		CHECK(bound_bad == 0u);
 		CHECK(max_pen < 0.05f);
 		CHECK(avg_gpu_ms > 0.0);
+		gpu.release();
+		MetalRuntime::destroy(rt);
+	}
+
+	TEST_CASE("GpuRigidBatchSymmetricMomentumConservation") {
+		constexpr uint32_t kCount = 7u;
+		constexpr float kR = 0.5f, kDt = 1.0f / 60.0f;
+		// 1 projectile hits body 1 (oblique, unequal mass), while body 1 simultaneously overlaps bodies 2..6 (unequal degrees: 1 vs 6).
+		const std::vector<BoilVec4f> init_pos = {
+			BoilVec4f{-0.90f, 0.0f, 0.0f, kR},
+			BoilVec4f{ 0.00f, 0.0f, 0.0f, kR},
+			BoilVec4f{ 0.85f, 0.0f, 0.0f, kR},
+			BoilVec4f{ 0.00f, 0.85f, 0.0f, kR},
+			BoilVec4f{ 0.00f, -0.85f, 0.0f, kR},
+			BoilVec4f{ 0.00f, 0.0f, 0.85f, kR},
+			BoilVec4f{ 0.00f, 0.0f, -0.85f, kR},
+		};
+		const std::vector<BoilVec4f> init_vel = {
+			BoilVec4f{ 6.0f, 1.5f, -0.8f, 0.5f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 1.0f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 0.75f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 1.25f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 0.8f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 1.1f},
+			BoilVec4f{ 0.0f, 0.0f,  0.0f, 0.9f},
+		};
+		auto total_momentum = [](std::span<const BoilVec4f> vel) {
+			double px = 0.0, py = 0.0, pz = 0.0;
+			for (uint32_t i = 0u; i < kCount; ++i) {
+				const double m = 1.0 / double(vel[i].w);
+				px += m * double(vel[i].x);
+				py += m * double(vel[i].y);
+				pz += m * double(vel[i].z);
+			}
+			return std::array<double, 3>{px, py, pz};
+		};
+		const auto p_before = total_momentum(init_vel);
+
+		auto rt_res = MetalRuntime::create();
+		REQUIRE(rt_res.ok());
+		MetalRuntime *rt = rt_res.value();
+		const std::string shader_path = resolve_repo_path("shaders/boil_rigid_batch.metal");
+		RigidBatchConfig cfg{};
+		cfg.max_bodies = 64u; cfg.hash_table_size = 256u; cfg.cell_size = 1.2f;
+		cfg.bound_xz = 100.0f; cfg.restitution = 0.4f; cfg.friction = 0.35f;
+		cfg.damping = 0.0f; cfg.jacobi_iters = 4u; cfg.msl_source_path = shader_path.c_str();
+
+		MetalRigidBatchSolver gpu;
+		REQUIRE_MESSAGE(gpu.init(rt, cfg).ok(), gpu.last_error());
+		REQUIRE(gpu.upload_bodies(init_pos, init_vel).ok());
+		for (uint32_t s = 0u; s < 5u; ++s) {
+			REQUIRE_MESSAGE(gpu.step_gpu(kCount, kDt, 0.0f, -100.0f, 2u).ok(), gpu.last_error());
+		}
+		const auto p_after = total_momentum(gpu.velocities());
+		const double dp = std::sqrt(
+			(p_after[0] - p_before[0]) * (p_after[0] - p_before[0])
+			+ (p_after[1] - p_before[1]) * (p_after[1] - p_before[1])
+			+ (p_after[2] - p_before[2]) * (p_after[2] - p_before[2]));
+		CHECK(gpu.velocities()[0].x < init_vel[0].x - 0.1f);
+		CHECK(dp < 1e-2);
 		gpu.release();
 		MetalRuntime::destroy(rt);
 	}

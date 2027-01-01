@@ -52,6 +52,7 @@ struct RagdollBoneState {
 	BodyHandle body = BodyHandle::invalid();
 	ShapeHandle shape = ShapeHandle::invalid();
 	int32_t parent_index = -1;
+	uint32_t collision_group = 0u;
 };
 
 enum class RagdollDriveMode : uint8_t {
@@ -63,6 +64,10 @@ enum class RagdollDriveMode : uint8_t {
 /// and emitting clean RagdollJointSpec records for L6_world constraint wiring.
 class BOIL_EXPORT RagdollRig {
 public:
+	/// Legacy default layer constant kept for source compatibility; `create()` no longer
+	/// overrides caller layers and instead assigns a unique per-ragdoll `collision_group`.
+	static constexpr CollisionLayer kDefaultRagdollLayer = 62u;
+
 	RagdollRig() noexcept = default;
 
 	/// Validates bone hierarchy (single root at index 0, parent_index < self, positive mass/radius).
@@ -78,7 +83,8 @@ public:
 		matter::BodyStore &bodies,
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
-		CollisionMask mask = kAllLayersMask) noexcept;
+		CollisionMask mask = kAllLayersMask,
+		bool self_collide = false) noexcept;
 
 	[[nodiscard]] static Result<RagdollRig> create_humanoid_16(
 		const matter::SpacePos &root_pos,
@@ -86,7 +92,8 @@ public:
 		matter::BodyStore &bodies,
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
-		CollisionMask mask = kAllLayersMask) noexcept;
+		CollisionMask mask = kAllLayersMask,
+		bool self_collide = false) noexcept;
 
 	/// Drives bones toward target world-space rotations and positions using implicit velocity PD
 	/// (`SoftPD`) or direct kinematic pose assignment (`HardKinematic`).
@@ -104,6 +111,7 @@ public:
 
 	[[nodiscard]] uint32_t bone_count() const noexcept { return static_cast<uint32_t>(m_bones.size()); }
 	[[nodiscard]] uint32_t joint_count() const noexcept { return static_cast<uint32_t>(m_joints.size()); }
+	[[nodiscard]] uint32_t collision_group() const noexcept { return m_collision_group; }
 	[[nodiscard]] bool empty() const noexcept { return m_bones.empty(); }
 	[[nodiscard]] BodyHandle root_body() const noexcept {
 		return m_bones.empty() ? BodyHandle::invalid() : m_bones[0].body;
@@ -112,13 +120,18 @@ public:
 		return (index < m_bones.size()) ? m_bones[index].body : BodyHandle::invalid();
 	}
 	[[nodiscard]] std::span<const RagdollBoneState> bones() const noexcept { return m_bones.span(); }
+	[[nodiscard]] std::span<const BodyHandle> bone_bodies() const noexcept { return m_bone_bodies.span(); }
+	[[nodiscard]] std::span<const ShapeHandle> bone_shapes() const noexcept { return m_bone_shapes.span(); }
 	[[nodiscard]] std::span<const BoneSpec> specs() const noexcept { return m_specs.span(); }
 	[[nodiscard]] std::span<const RagdollJointSpec> joint_specs() const noexcept { return m_joints.span(); }
 
 private:
 	core::AlignedBuffer<RagdollBoneState> m_bones;
+	core::AlignedBuffer<BodyHandle> m_bone_bodies;
+	core::AlignedBuffer<ShapeHandle> m_bone_shapes;
 	core::AlignedBuffer<BoneSpec> m_specs;
 	core::AlignedBuffer<RagdollJointSpec> m_joints;
+	uint32_t m_collision_group = 0u;
 };
 
 } // namespace boil::actors

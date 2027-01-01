@@ -12,7 +12,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <string>
+#include <unistd.h>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace {
 
@@ -67,6 +74,53 @@ void seed_rolling_hills(HeightFieldGrid &grid) {
 	(void)grid.commit_dirty_tiles();
 }
 
+[[nodiscard]] std::string resolve_boil_metallib_path() {
+#ifdef BOIL_TEST_METALLIB_PATH
+	if (::access(BOIL_TEST_METALLIB_PATH, R_OK) == 0) {
+		return BOIL_TEST_METALLIB_PATH;
+	}
+#endif
+#ifdef BOIL_METALLIB_PATH
+	if (::access(BOIL_METALLIB_PATH, R_OK) == 0) {
+		return BOIL_METALLIB_PATH;
+	}
+#endif
+#if defined(__APPLE__)
+	uint32_t exe_size = 0u;
+	(void)_NSGetExecutablePath(nullptr, &exe_size);
+	if (exe_size > 0u) {
+		std::string exe_path(exe_size, '\0');
+		if (_NSGetExecutablePath(exe_path.data(), &exe_size) == 0) {
+			exe_path.resize(std::strlen(exe_path.c_str()));
+			const std::size_t slash = exe_path.find_last_of('/');
+			if (slash != std::string::npos) {
+				const std::string beside_exe = exe_path.substr(0u, slash + 1u) + "boil.metallib";
+				if (::access(beside_exe.c_str(), R_OK) == 0) {
+					return beside_exe;
+				}
+			}
+		}
+	}
+#endif
+	for (const char *cand : {"./boil.metallib", ".build/release/boil.metallib"}) {
+		if (::access(cand, R_OK) == 0) {
+			return cand;
+		}
+	}
+	return {};
+}
+
+[[nodiscard]] MetalRuntime *create_terrain_metal_runtime() {
+	auto rt_res = MetalRuntime::create();
+	REQUIRE(rt_res.ok());
+	MetalRuntime *rt = rt_res.value();
+	REQUIRE(rt != nullptr);
+	const std::string metallib_path = resolve_boil_metallib_path();
+	REQUIRE_MESSAGE(!metallib_path.empty(), "Could not locate boil.metallib");
+	REQUIRE_MESSAGE(rt->load_library_from_file(metallib_path.c_str()).ok(), rt->last_error());
+	return rt;
+}
+
 } // namespace
 
 TEST_SUITE("L5_TerrainMetal4") {
@@ -88,9 +142,7 @@ TEST_SUITE("L5_TerrainMetal4") {
 		const uint64_t rev_before = gpu_grid.revision();
 		const auto craters = make_crater_batch(kCraters, kDim, kDim);
 
-		auto rt_res = MetalRuntime::create();
-		REQUIRE(rt_res.ok());
-		MetalRuntime *rt = rt_res.value();
+		MetalRuntime *rt = create_terrain_metal_runtime();
 
 		const AdaptiveBudget perf_budget = compute_adaptive_budget(ThermalLevel::Nominal, false, PowerMode::Performance);
 		double gpu_ms = 0.0;
@@ -176,9 +228,7 @@ TEST_SUITE("L5_TerrainMetal4") {
 		(void)grid.commit_dirty_tiles();
 		const float peak_before = grid.height_at(64u, 64u);
 
-		auto rt_res = MetalRuntime::create();
-		REQUIRE(rt_res.ok());
-		MetalRuntime *rt = rt_res.value();
+		MetalRuntime *rt = create_terrain_metal_runtime();
 
 		const auto res = MetalTerrainAccelerator::apply_shockwave_batch(
 			grid, {}, kErosionIters, kTalusSlope, rt, nullptr, nullptr);
@@ -212,9 +262,7 @@ TEST_SUITE("L5_TerrainMetal4") {
 		HeightFieldGrid cpu_grid = std::move(c_res.value());
 		const auto craters = make_crater_batch(kCraters, kDim, kDim);
 
-		auto rt_res = MetalRuntime::create();
-		REQUIRE(rt_res.ok());
-		MetalRuntime *rt = rt_res.value();
+		MetalRuntime *rt = create_terrain_metal_runtime();
 
 		// BatterySaver serious thermal budget caps erosion iterations and disables offload when requested.
 		AdaptiveBudget cpu_only = compute_adaptive_budget(ThermalLevel::Critical, true, PowerMode::CpuOnly);
@@ -279,9 +327,7 @@ TEST_SUITE("L5_TerrainMetal4") {
 			spheres.emplace_back(x, y, z, r);
 		}
 
-		auto rt_res = MetalRuntime::create();
-		REQUIRE(rt_res.ok());
-		MetalRuntime *rt = rt_res.value();
+		MetalRuntime *rt = create_terrain_metal_runtime();
 
 		double gpu_ms = 0.0;
 		const auto gpu_res = MetalTerrainAccelerator::carve_sdf_spheres_gpu(

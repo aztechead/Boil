@@ -706,35 +706,22 @@ Result<void> Bvh4Tree::build_fast_dynamic(
 		}
 
 		Range ranges[4] = {};
-		ranges[0] = Range{work.start, work.start + work.count};
-		uint32_t range_count = 1u;
-
-		while (range_count < 4u) {
-			uint32_t best_slot = kInvalidIndex;
-			uint64_t best_score = 0u;
-			for (uint32_t s = 0u; s < range_count; ++s) {
-				const uint32_t cnt = ranges[s].end - ranges[s].begin;
-				if (cnt <= max_leaf_items) {
-					continue;
-				}
-				const uint32_t first = codes[ranges[s].begin];
-				const uint32_t last = codes[ranges[s].end - 1u];
-				const uint32_t diff_bits = (first != last)
-					? static_cast<uint32_t>(std::bit_width(first ^ last))
-					: 0u;
-				const uint64_t score = (static_cast<uint64_t>(diff_bits) << 32u) | static_cast<uint64_t>(cnt);
-				if (score > best_score) {
-					best_score = score;
-					best_slot = s;
-				}
-			}
-			if (best_slot == kInvalidIndex) {
-				break;
-			}
-			const Range chosen = ranges[best_slot];
-			const uint32_t mid = split_morton_range(codes, chosen.begin, chosen.end);
-			ranges[best_slot] = Range{chosen.begin, mid};
-			ranges[range_count++] = Range{mid, chosen.end};
+		const uint32_t w_end = work.start + work.count;
+		const uint32_t m0 = split_morton_range(codes, work.start, w_end);
+		uint32_t range_count = 0u;
+		if (m0 - work.start > max_leaf_items) {
+			const uint32_t ml = split_morton_range(codes, work.start, m0);
+			ranges[range_count++] = Range{work.start, ml};
+			ranges[range_count++] = Range{ml, m0};
+		} else {
+			ranges[range_count++] = Range{work.start, m0};
+		}
+		if (w_end - m0 > max_leaf_items) {
+			const uint32_t mr = split_morton_range(codes, m0, w_end);
+			ranges[range_count++] = Range{m0, mr};
+			ranges[range_count++] = Range{mr, w_end};
+		} else {
+			ranges[range_count++] = Range{m0, w_end};
 		}
 
 		reset_node_empty(m_nodes[work.node_idx]);

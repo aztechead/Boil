@@ -25,7 +25,7 @@ struct HairSphereCollider {
 };
 
 struct HairConfig {
-	uint32_t gpu_vertex_threshold = 4096u;
+	uint32_t gpu_vertex_threshold = 2048u;
 	uint32_t substeps = 2u;
 	uint32_t iterations = 4u;
 	float linear_damping = 0.08f;
@@ -58,6 +58,7 @@ public:
 	void clear() noexcept;
 	void set_config(const HairConfig &cfg) noexcept { m_config = cfg; }
 	[[nodiscard]] const HairConfig &config() const noexcept { return m_config; }
+	void set_wind(math::SimdVec3 wind_vel, float air_density) noexcept;
 
 	void set_origin(const matter::SpacePos &origin) noexcept { m_origin = origin; }
 	[[nodiscard]] const matter::SpacePos &origin() const noexcept { return m_origin; }
@@ -71,8 +72,11 @@ public:
 	[[nodiscard]] Result<void> add_sphere_collider(math::SimdVec3 center, float radius) noexcept;
 	bool set_sphere_collider(uint32_t index, math::SimdVec3 center, float radius) noexcept;
 	void clear_sphere_colliders() noexcept;
+	void clear_head_colliders() noexcept;
+	[[nodiscard]] Result<void> set_single_head_collider(math::SimdVec3 local_center, float radius) noexcept;
 
 	void set_vertex_position(uint32_t v, math::SimdVec3 local_pos) noexcept;
+	void sync_from_gpu() const noexcept { if (m_gpu.dirty_cpu_from_gpu) sync_from_gpu_slow(); }
 	void detach_metal() noexcept;
 
 	[[nodiscard]] Result<void> step(
@@ -89,9 +93,11 @@ public:
 		return m_strand_offsets[s + 1u] - m_strand_offsets[s];
 	}
 	[[nodiscard]] math::SimdVec3 vertex_pos(uint32_t v) const noexcept {
+		sync_from_gpu();
 		return math::SimdVec3(m_pos_x[v], m_pos_y[v], m_pos_z[v]);
 	}
 	[[nodiscard]] math::SimdVec3 vertex_vel(uint32_t v) const noexcept {
+		sync_from_gpu();
 		return math::SimdVec3(m_vel_x[v], m_vel_y[v], m_vel_z[v]);
 	}
 	[[nodiscard]] float lra_rest_length(uint32_t v) const noexcept { return m_lra_rest_len[v]; }
@@ -113,23 +119,27 @@ private:
 		gpu::BufferHandle skip_rest_len{};
 		gpu::BufferHandle lra_rest_len{};
 		gpu::BufferHandle spheres{};
+		core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
 		uint32_t vert_cap = 0u;
 		uint32_t strand_cap = 0u;
 		uint32_t sphere_cap = 0u;
 		bool dirty_verts = true;
 		bool dirty_topology = true;
 		bool dirty_spheres = true;
+		bool dirty_gpu_from_cpu = true;
+		mutable bool dirty_cpu_from_gpu = false;
 	};
 
 	void step_strand_cpu(uint32_t strand_idx, float dt, float inv_dt, float damping, math::SimdVec3 accel) noexcept;
 	[[nodiscard]] Result<void> step_cpu(float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler) noexcept;
 	[[nodiscard]] Result<void> step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept;
 	[[nodiscard]] bool ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept;
+	void sync_from_gpu_slow() const noexcept;
 	void release_gpu_buffers() noexcept;
 
-	core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
-	core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
-	core::AlignedBuffer<float, 64> m_vel_x, m_vel_y, m_vel_z;
+	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
+	mutable core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
+	mutable core::AlignedBuffer<float, 64> m_vel_x, m_vel_y, m_vel_z;
 	core::AlignedBuffer<float, 64> m_inv_mass;
 	core::AlignedBuffer<uint32_t, 64> m_strand_offsets;
 	core::AlignedBuffer<float, 64> m_seg_rest_len;

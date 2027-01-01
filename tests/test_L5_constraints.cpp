@@ -197,7 +197,8 @@ TEST_SUITE("L5_Constraints") {
 			ConstraintDesc desc{};
 			desc.kind = ConstraintKind::Cone; desc.body_a = kInvalidIndex; desc.body_b = 0u;
 			desc.local_pos_b = SimdVec3(0.0f, -1.0f, 0.0f);
-			desc.local_axis_a = SimdVec3::unit_y(); desc.local_axis_b = SimdVec3::unit_y(); desc.max_limit = 0.4f;
+			desc.local_axis_a = SimdVec3::unit_y(); desc.local_axis_b = SimdVec3::unit_y();
+			desc.enable_limits = true; desc.max_limit = 0.4f;
 			ConstraintBank bank; REQUIRE(bank.create(desc).ok());
 			for (int step = 0; step < 60; ++step) step_constraints(bodies, bank.dense_span(), 1.0f / 120.0f, 20u, 8u);
 			CHECK(std::acos(std::clamp(SimdVec3::dot(SimdVec3::unit_y(), bodies[0].rot.rotate(SimdVec3::unit_y())), -1.0f, 1.0f)) <= 0.415f);

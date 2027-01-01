@@ -44,7 +44,8 @@ matter::LocalSolverBody RelativeFrameProjector::project_body(
 	uint32_t body_slot,
 	const matter::BodyStore &bodies,
 	const matter::SpacePos &origin_pos,
-	const math::SimdDVec3 &origin_vel) noexcept {
+	const math::SimdDVec3 &origin_vel,
+	const math::SimdDVec3 &grav_delta_v) noexcept {
 	matter::LocalSolverBody out{};
 	if (body_slot >= bodies.size()) {
 		return out;
@@ -68,10 +69,18 @@ matter::LocalSolverBody RelativeFrameProjector::project_body(
 
 	if (mtype == static_cast<uint8_t>(matter::MotionType::Dynamic)) {
 		const math::SimdVec3 inv_i = bodies.inv_inertia_diags()[body_slot];
+		const math::SimdQuat i_rot = bodies.inertia_rots()[body_slot];
+		const math::SimdQuat q_eff = (i_rot.x() == 0.0f && i_rot.y() == 0.0f && i_rot.z() == 0.0f)
+			? rot_f32
+			: (rot_f32 * i_rot).normalized();
+		out.grav_delta_v = mask_linear_dof(grav_delta_v, dof).to_vec3f();
+		out.inertia_rot = i_rot;
 		out.inv_inertia_diag = inv_i;
 		out.inv_mass = bodies.inv_masses()[body_slot];
-		out.world_inv_inertia = compute_world_inv_inertia(rot_f32, inv_i);
+		out.world_inv_inertia = compute_world_inv_inertia(q_eff, inv_i);
 	} else {
+		out.grav_delta_v = math::SimdVec3::zero();
+		out.inertia_rot = math::SimdQuat::identity();
 		out.inv_inertia_diag = math::SimdVec3::zero();
 		out.inv_mass = 0.0f;
 		out.world_inv_inertia = math::SimdMat44::zero();
@@ -100,7 +109,9 @@ Result<void> RelativeFrameProjector::project_island_to_local(
 	const matter::BodyStore &bodies,
 	std::span<const uint32_t> all_contact_indices,
 	std::span<spatial::ContactManifold> manifolds,
-	std::span<matter::LocalSolverBody> out_bodies) noexcept {
+	std::span<matter::LocalSolverBody> out_bodies,
+	std::span<const math::SimdDVec3> grav_accels,
+	double dt) noexcept {
 	if (island.body_offset > all_body_slots.size() ||
 	    island.body_count > all_body_slots.size() - island.body_offset) {
 		return ErrorCode::InvalidArgument;
@@ -113,13 +124,17 @@ Result<void> RelativeFrameProjector::project_island_to_local(
 		return ErrorCode::InvalidArgument;
 	}
 
+	const bool use_grav = (!grav_accels.empty() && dt > 0.0);
 	const std::size_t body_count = bodies.size();
 	for (uint32_t i = 0u; i < island.body_count; ++i) {
 		const uint32_t slot = all_body_slots[island.body_offset + i];
 		if (slot >= body_count) {
 			return ErrorCode::InvalidHandle;
 		}
-		out_bodies[i] = project_body(slot, bodies, island.origin_pos, island.origin_vel);
+		const math::SimdDVec3 g_dv = (use_grav && slot < grav_accels.size())
+			? (grav_accels[slot] * dt)
+			: math::SimdDVec3::zero();
+		out_bodies[i] = project_body(slot, bodies, island.origin_pos, island.origin_vel, g_dv);
 	}
 
 	for (uint32_t i = 0u; i < island.contact_count; ++i) {

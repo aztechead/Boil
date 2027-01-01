@@ -21,7 +21,7 @@ inline constexpr uint32_t kEmptyCell = 0xFFFFFFFFu;
 inline constexpr uint32_t kMinAutoHashTableSize = 4096u;
 
 struct alignas(16) BoilRigidBatchParams {
-	uint32_t body_count = 0u, table_size = 0u, block_count = 0u, _pad0 = 0u;
+	uint32_t body_count = 0u, table_size = 0u, block_count = 0u, mode = 0u;
 	float dt = 0.0f, gravity = -9.80665f, floor_y = 0.0f, cell_size = 0.75f;
 	float bound_xz = 24.0f, restitution = 0.15f, friction = 0.4f, max_corr = 0.25f;
 	float relax = 0.85f, damping = 0.05f, inv_cell_size = 1.0f / 0.75f, _pad2 = 0.0f;
@@ -58,6 +58,12 @@ static_assert(sizeof(BoilRigidBatchParams) == 64u && alignof(BoilRigidBatchParam
 	return ((static_cast<uint32_t>(cx) * 73856093u)
 		^ (static_cast<uint32_t>(cy) * 19349663u)
 		^ (static_cast<uint32_t>(cz) * 83492791u)) & mask;
+}
+
+[[nodiscard]] uint32_t pack_cell_key_cpu(int32_t cx, int32_t cy, int32_t cz) noexcept {
+	return ((static_cast<uint32_t>(cx) & 0x3FFu) << 20u)
+		| ((static_cast<uint32_t>(cy) & 0x3FFu) << 10u)
+		| (static_cast<uint32_t>(cz) & 0x3FFu);
 }
 
 void apply_bounds_cpu(BoilVec4f &p, BoilVec4f &v, const BoilRigidBatchParams &params) noexcept {
@@ -113,17 +119,21 @@ MetalRigidBatchSolver::MetalRigidBatchSolver(MetalRigidBatchSolver &&other) noex
 	  m_grid_cell(other.m_grid_cell), m_cell_slot(other.m_cell_slot), m_cell_key(other.m_cell_key),
 	  m_cell_count(other.m_cell_count), m_cell_range(other.m_cell_range), m_block_sums(other.m_block_sums),
 	  m_sorted_bodies(other.m_sorted_bodies), m_max_radius_bits(other.m_max_radius_bits),
+	  m_contact_counts(other.m_contact_counts),
 	  m_pso_clear(other.m_pso_clear), m_pso_integrate_hash(other.m_pso_integrate_hash),
 	  m_pso_scan_local(other.m_pso_scan_local), m_pso_scan_blocks(other.m_pso_scan_blocks),
 	  m_pso_scan_add(other.m_pso_scan_add), m_pso_scatter(other.m_pso_scatter),
-	  m_pso_jacobi(other.m_pso_jacobi), m_pso_unsort(other.m_pso_unsort),
+	  m_pso_count_contacts(other.m_pso_count_contacts), m_pso_jacobi(other.m_pso_jacobi),
+	  m_pso_unsort(other.m_pso_unsort),
 	  m_dispatch_scratch(std::move(other.m_dispatch_scratch)),
 	  m_binding_scratch(std::move(other.m_binding_scratch)),
 	  m_cpu_pos{std::move(other.m_cpu_pos[0]), std::move(other.m_cpu_pos[1])},
 	  m_cpu_vel{std::move(other.m_cpu_vel[0]), std::move(other.m_cpu_vel[1])},
-	  m_cpu_cell(std::move(other.m_cpu_cell)), m_cpu_slot(std::move(other.m_cpu_slot)),
+	  m_cpu_cell(std::move(other.m_cpu_cell)), m_cpu_cell_key(std::move(other.m_cpu_cell_key)),
+	  m_cpu_slot(std::move(other.m_cpu_slot)),
 	  m_cpu_count(std::move(other.m_cpu_count)), m_cpu_start(std::move(other.m_cpu_start)),
-	  m_cpu_end(std::move(other.m_cpu_end)), m_cpu_sorted(std::move(other.m_cpu_sorted))
+	  m_cpu_end(std::move(other.m_cpu_end)), m_cpu_sorted(std::move(other.m_cpu_sorted)),
+	  m_cpu_contact_count(std::move(other.m_cpu_contact_count))
 {
 	other.m_runtime = nullptr;
 	other.m_initialized = false;
@@ -132,7 +142,7 @@ MetalRigidBatchSolver::MetalRigidBatchSolver(MetalRigidBatchSolver &&other) noex
 	other.m_pos_sorted[0] = other.m_pos_sorted[1] = {};
 	other.m_vel_sorted[0] = other.m_vel_sorted[1] = {};
 	other.m_grid_cell = other.m_cell_slot = other.m_cell_key = other.m_cell_count = {};
-	other.m_cell_range = other.m_block_sums = other.m_sorted_bodies = other.m_max_radius_bits = {};
+	other.m_cell_range = other.m_block_sums = other.m_sorted_bodies = other.m_max_radius_bits = other.m_contact_counts = {};
 }
 
 MetalRigidBatchSolver &MetalRigidBatchSolver::operator=(MetalRigidBatchSolver &&other) noexcept {
@@ -149,7 +159,7 @@ void MetalRigidBatchSolver::release() noexcept {
 			&m_pos_radius, &m_vel_invmass,
 			&m_pos_sorted[0], &m_pos_sorted[1], &m_vel_sorted[0], &m_vel_sorted[1],
 			&m_grid_cell, &m_cell_slot, &m_cell_key, &m_cell_count, &m_cell_range,
-			&m_block_sums, &m_sorted_bodies, &m_max_radius_bits,
+			&m_block_sums, &m_sorted_bodies, &m_max_radius_bits, &m_contact_counts,
 		};
 		for (gpu::BufferHandle *h : handles) {
 			if (h->is_valid()) { m_runtime->destroy_buffer(*h); *h = {}; }
@@ -161,13 +171,13 @@ void MetalRigidBatchSolver::release() noexcept {
 	m_front_index = 0u;
 	m_block_count = 0u;
 	m_pso_clear = m_pso_integrate_hash = m_pso_scan_local = m_pso_scan_blocks = {};
-	m_pso_scan_add = m_pso_scatter = m_pso_jacobi = m_pso_unsort = {};
+	m_pso_scan_add = m_pso_scatter = m_pso_count_contacts = m_pso_jacobi = m_pso_unsort = {};
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
 	m_cpu_pos[0].clear(); m_cpu_pos[1].clear();
 	m_cpu_vel[0].clear(); m_cpu_vel[1].clear();
-	m_cpu_cell.clear(); m_cpu_slot.clear(); m_cpu_count.clear();
-	m_cpu_start.clear(); m_cpu_end.clear(); m_cpu_sorted.clear();
+	m_cpu_cell.clear(); m_cpu_cell_key.clear(); m_cpu_slot.clear(); m_cpu_count.clear();
+	m_cpu_start.clear(); m_cpu_end.clear(); m_cpu_sorted.clear(); m_cpu_contact_count.clear();
 }
 
 Result<void> MetalRigidBatchSolver::init_gpu_pipelines() noexcept {
@@ -189,6 +199,7 @@ Result<void> MetalRigidBatchSolver::init_gpu_pipelines() noexcept {
 		{"boil_rigid_scan_blocks", &m_pso_scan_blocks},
 		{"boil_rigid_scan_add", &m_pso_scan_add},
 		{"boil_rigid_scatter", &m_pso_scatter},
+		{"boil_rigid_count_contacts", &m_pso_count_contacts},
 		{"boil_rigid_jacobi_collide", &m_pso_jacobi},
 		{"boil_rigid_unsort", &m_pso_unsort},
 	};
@@ -217,8 +228,10 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 		m_cpu_vel[0].assign(m_config.max_bodies, BoilVec4f{0.0f, 0.0f, 0.0f, 1.0f});
 		m_cpu_vel[1].assign(m_config.max_bodies, BoilVec4f{0.0f, 0.0f, 0.0f, 1.0f});
 		m_cpu_cell.assign(m_config.max_bodies, 0u);
+		m_cpu_cell_key.assign(m_config.max_bodies, 0u);
 		m_cpu_slot.assign(m_config.max_bodies, 0u);
 		m_cpu_sorted.assign(m_config.max_bodies, 0u);
+		m_cpu_contact_count.assign(m_config.max_bodies, 0u);
 		m_cpu_count.assign(m_config.hash_table_size, 0u);
 		m_cpu_start.assign(m_config.hash_table_size, kEmptyCell);
 		m_cpu_end.assign(m_config.hash_table_size, 0u);
@@ -240,7 +253,7 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 		{bv, &m_pos_radius}, {bv, &m_vel_invmass},
 		{bv, &m_pos_sorted[0]}, {bv, &m_pos_sorted[1]},
 		{bv, &m_vel_sorted[0]}, {bv, &m_vel_sorted[1]},
-		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bu, &m_cell_key}, {bu, &m_sorted_bodies},
+		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bu, &m_cell_key}, {bu, &m_sorted_bodies}, {bu, &m_contact_counts},
 		{tu, &m_cell_count}, {tr, &m_cell_range},
 		{ku, &m_block_sums}, {16u, &m_max_radius_bits},
 	};
@@ -278,58 +291,114 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 	if (!m_using_gpu) { return step_cpu_fallback(count, dt, gravity, floor_y, substeps, out_gpu_ms); }
 
 	const uint32_t jacobi_iters = m_config.jacobi_iters;
-	const BoilRigidBatchParams params = make_params(count, m_block_count, dt, gravity, floor_y, substeps, m_config);
+	const uint32_t pos_passes = (jacobi_iters >= 2u) ? 2u : (jacobi_iters > 0u ? 1u : 0u);
+	BoilRigidBatchParams params_vel = make_params(count, m_block_count, dt, gravity, floor_y, substeps, m_config);
+	params_vel.mode = 0u;
+	BoilRigidBatchParams params_pos = params_vel;
+	params_pos.mode = 1u;
+	BoilRigidBatchParams params_rehash = params_vel;
+	params_rehash.dt = 0.0f; params_rehash.gravity = 0.0f; params_rehash.damping = 0.0f;
 
+	const size_t max_dispatches = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 2u : (18u + jacobi_iters));
+	const size_t max_bindings = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 8u : (84u + jacobi_iters * 8u));
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
-	m_dispatch_scratch.reserve(substeps * (7u + jacobi_iters));
-	m_binding_scratch.reserve(substeps * (30u + jacobi_iters * 7u));
+	m_dispatch_scratch.reserve(max_dispatches);
+	m_binding_scratch.reserve(max_bindings);
+	std::vector<size_t> binding_offsets;
+	binding_offsets.reserve(max_dispatches);
 
 	const uint32_t table_vec_grid = round_up_group(m_config.hash_table_size / kScanElemsPerThread);
 	const uint32_t body_grid = round_up_group(count);
 
-	auto add_pass = [&](gpu::PipelineHandle pso, uint32_t grid, std::initializer_list<gpu::BufferBinding> list) {
-		const size_t offset = m_binding_scratch.size();
+	auto add_pass = [&](gpu::PipelineHandle pso, uint32_t grid, const BoilRigidBatchParams *p, std::initializer_list<gpu::BufferBinding> list) {
+		binding_offsets.push_back(m_binding_scratch.size());
 		for (const auto &b : list) { m_binding_scratch.push_back(b); }
 		const uint32_t nb = static_cast<uint32_t>(list.size());
 		m_dispatch_scratch.push_back({
 			pso, grid, 1u, 1u, kGroupSize, 1u, 1u,
-			m_binding_scratch.data() + offset, nb, &params, sizeof(params), nb,
+			nullptr, nb, p, sizeof(*p), nb,
 		});
 	};
 
-	for (uint32_t s = 0u; s < substeps; ++s) {
-		add_pass(m_pso_clear, table_vec_grid, {{0u, m_cell_count, 0u}, {1u, m_max_radius_bits, 0u}});
-		add_pass(m_pso_integrate_hash, body_grid, {
+	auto emit_hash_and_count = [&](const BoilRigidBatchParams *hash_params) {
+		add_pass(m_pso_clear, table_vec_grid, hash_params, {{0u, m_cell_count, 0u}, {1u, m_max_radius_bits, 0u}});
+		add_pass(m_pso_integrate_hash, body_grid, hash_params, {
 			{0u, m_pos_radius, 0u}, {1u, m_vel_invmass, 0u},
 			{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u},
 			{4u, m_cell_count, 0u}, {5u, m_max_radius_bits, 0u},
 		});
-		add_pass(m_pso_scan_local, table_vec_grid, {
+		add_pass(m_pso_scan_local, table_vec_grid, hash_params, {
 			{0u, m_cell_count, 0u}, {1u, m_cell_range, 0u}, {2u, m_block_sums, 0u},
 		});
-		add_pass(m_pso_scan_blocks, kGroupSize, {{0u, m_block_sums, 0u}});
-		add_pass(m_pso_scan_add, table_vec_grid, {{0u, m_cell_range, 0u}, {1u, m_block_sums, 0u}});
-		add_pass(m_pso_scatter, body_grid, {
+		add_pass(m_pso_scan_blocks, kGroupSize, hash_params, {{0u, m_block_sums, 0u}});
+		add_pass(m_pso_scan_add, table_vec_grid, hash_params, {{0u, m_cell_range, 0u}, {1u, m_block_sums, 0u}});
+		add_pass(m_pso_scatter, body_grid, hash_params, {
 			{0u, m_pos_radius, 0u}, {1u, m_vel_invmass, 0u},
 			{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u}, {4u, m_cell_range, 0u},
 			{5u, m_pos_sorted[0], 0u}, {6u, m_vel_sorted[0], 0u},
 			{7u, m_cell_key, 0u}, {8u, m_sorted_bodies, 0u},
 		});
-		uint32_t sfront = 0u;
-		for (uint32_t it = 0u; it < jacobi_iters; ++it) {
-			const uint32_t sback = sfront ^ 1u;
-			add_pass(m_pso_jacobi, body_grid, {
-				{0u, m_pos_sorted[sfront], 0u}, {1u, m_vel_sorted[sfront], 0u},
-				{2u, m_pos_sorted[sback], 0u}, {3u, m_vel_sorted[sback], 0u},
-				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u}, {6u, m_max_radius_bits, 0u},
+		add_pass(m_pso_count_contacts, body_grid, hash_params, {
+			{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[0], 0u},
+			{2u, m_cell_range, 0u}, {3u, m_cell_key, 0u},
+			{4u, m_max_radius_bits, 0u}, {5u, m_contact_counts, 0u},
+		});
+	};
+
+	for (uint32_t s = 0u; s < substeps; ++s) {
+		if (jacobi_iters == 0u) {
+			add_pass(m_pso_clear, table_vec_grid, &params_vel, {{0u, m_cell_count, 0u}, {1u, m_max_radius_bits, 0u}});
+			add_pass(m_pso_integrate_hash, body_grid, &params_vel, {
+				{0u, m_pos_radius, 0u}, {1u, m_vel_invmass, 0u},
+				{2u, m_grid_cell, 0u}, {3u, m_cell_slot, 0u},
+				{4u, m_cell_count, 0u}, {5u, m_max_radius_bits, 0u},
 			});
-			sfront = sback;
+			continue;
 		}
-		add_pass(m_pso_unsort, body_grid, {
-			{0u, m_pos_sorted[sfront], 0u}, {1u, m_vel_sorted[sfront], 0u},
+		emit_hash_and_count(&params_vel);
+		// Run all velocity Jacobi iterations against immutable hashed pos_sorted[0] so pair sets and
+		// contact counts remain 100% symmetric (ΔP == 0, KE_after <= KE_before).
+		uint32_t vfront = 0u;
+		for (uint32_t it = 0u; it < jacobi_iters; ++it) {
+			const uint32_t vback = vfront ^ 1u;
+			add_pass(m_pso_jacobi, body_grid, &params_vel, {
+				{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[vfront], 0u},
+				{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[vback], 0u},
+				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
+				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+			});
+			vfront = vback;
+		}
+		const uint32_t vpos_out = vfront ^ 1u;
+		add_pass(m_pso_jacobi, body_grid, &params_pos, {
+			{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[vfront], 0u},
+			{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[vpos_out], 0u},
+			{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
+			{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+		});
+		add_pass(m_pso_unsort, body_grid, &params_pos, {
+			{0u, m_pos_sorted[1], 0u}, {1u, m_vel_sorted[vpos_out], 0u},
 			{2u, m_sorted_bodies, 0u}, {3u, m_pos_radius, 0u}, {4u, m_vel_invmass, 0u},
 		});
+		for (uint32_t pp = 1u; pp < pos_passes; ++pp) {
+			emit_hash_and_count(&params_rehash);
+			add_pass(m_pso_jacobi, body_grid, &params_pos, {
+				{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[0], 0u},
+				{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[1], 0u},
+				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
+				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+			});
+			add_pass(m_pso_unsort, body_grid, &params_pos, {
+				{0u, m_pos_sorted[1], 0u}, {1u, m_vel_sorted[1], 0u},
+				{2u, m_sorted_bodies, 0u}, {3u, m_pos_radius, 0u}, {4u, m_vel_invmass, 0u},
+			});
+		}
+	}
+
+	// Resolve binding pointers after building all passes so reallocation can never dangle buffers.
+	for (size_t i = 0u; i < m_dispatch_scratch.size(); ++i) {
+		m_dispatch_scratch[i].buffers = m_binding_scratch.data() + binding_offsets[i];
 	}
 
 	return m_runtime->dispatch_batch_sync(
@@ -344,14 +413,64 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 	const BoilRigidBatchParams params = make_params(count, m_block_count, dt, gravity, floor_y, substeps, m_config);
 	const float inv_cell = params.inv_cell_size;
 
-	for (uint32_t s = 0u; s < substeps; ++s) {
+	const uint32_t pos_passes = (m_config.jacobi_iters >= 2u) ? 2u : (m_config.jacobi_iters > 0u ? 1u : 0u);
+
+	auto build_cpu_grid = [&](const std::vector<BoilVec4f> &pos, const std::vector<BoilVec4f> &vel) -> float {
 		std::fill(m_cpu_count.begin(), m_cpu_count.end(), 0u);
 		std::fill(m_cpu_start.begin(), m_cpu_start.end(), kEmptyCell);
 		std::fill(m_cpu_end.begin(), m_cpu_end.end(), 0u);
+		float max_r = 0.0f;
+		for (uint32_t i = 0u; i < count; ++i) {
+			max_r = std::max(max_r, pos[i].w);
+			const int32_t cx = static_cast<int32_t>(std::floor(pos[i].x * inv_cell));
+			const int32_t cy = static_cast<int32_t>(std::floor(pos[i].y * inv_cell));
+			const int32_t cz = static_cast<int32_t>(std::floor(pos[i].z * inv_cell));
+			const uint32_t h = hash_cell_cpu(cx, cy, cz, mask);
+			m_cpu_cell[i] = h;
+			m_cpu_cell_key[i] = pack_cell_key_cpu(cx, cy, cz);
+			m_cpu_slot[i] = m_cpu_count[h]++;
+		}
+		uint32_t prefix = 0u;
+		for (uint32_t h = 0u; h < m_config.hash_table_size; ++h) {
+			if (m_cpu_count[h] > 0u) { m_cpu_start[h] = prefix; m_cpu_end[h] = prefix + m_cpu_count[h]; prefix += m_cpu_count[h]; }
+		}
+		for (uint32_t i = 0u; i < count; ++i) { m_cpu_sorted[m_cpu_start[m_cpu_cell[i]] + m_cpu_slot[i]] = i; }
+		for (uint32_t i = 0u; i < count; ++i) {
+			const BoilVec4f &pi = pos[i], &vi = vel[i];
+			if (vi.w <= 0.0f) { m_cpu_contact_count[i] = 0u; continue; }
+			const float reach = std::max(pi.w, 1e-4f) + max_r + 1e-4f;
+			const int32_t x0 = static_cast<int32_t>(std::floor((pi.x - reach) * inv_cell));
+			const int32_t y0 = static_cast<int32_t>(std::floor((pi.y - reach) * inv_cell));
+			const int32_t z0 = static_cast<int32_t>(std::floor((pi.z - reach) * inv_cell));
+			const int32_t x1 = static_cast<int32_t>(std::floor((pi.x + reach) * inv_cell));
+			const int32_t y1 = static_cast<int32_t>(std::floor((pi.y + reach) * inv_cell));
+			const int32_t z1 = static_cast<int32_t>(std::floor((pi.z + reach) * inv_cell));
+			uint32_t hits = 0u;
+			for (int32_t cz_i = z0; cz_i <= z1; ++cz_i) {
+				for (int32_t cy_i = y0; cy_i <= y1; ++cy_i) {
+					for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
+						const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
+						if (m_cpu_start[h] == kEmptyCell) { continue; }
+						const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
+						for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
+							const uint32_t j = m_cpu_sorted[k];
+							if (j == i || m_cpu_cell_key[j] != target_key || vi.w + vel[j].w <= 0.0f) { continue; }
+							const BoilVec4f &pj = pos[j];
+							const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+							const float min_d = std::max(pi.w, 1e-4f) + std::max(pj.w, 1e-4f);
+							if (rx * rx + ry * ry + rz * rz < min_d * min_d) { ++hits; }
+						}
+					}
+				}
+			}
+			m_cpu_contact_count[i] = hits;
+		}
+		return max_r;
+	};
 
+	for (uint32_t s = 0u; s < substeps; ++s) {
 		auto &pos = m_cpu_pos[m_front_index];
 		auto &vel = m_cpu_vel[m_front_index];
-		float max_r = 0.0f;
 		for (uint32_t i = 0u; i < count; ++i) {
 			if (vel[i].w > 0.0f) {
 				vel[i].y += params.gravity * params.dt;
@@ -361,93 +480,138 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 				apply_bounds_cpu(pos[i], vel[i], params);
 			}
 			sanitize_cpu(pos[i], vel[i], floor_y);
-			max_r = std::max(max_r, pos[i].w);
-			const uint32_t h = hash_cell_cpu(
-				static_cast<int32_t>(std::floor(pos[i].x * inv_cell)),
-				static_cast<int32_t>(std::floor(pos[i].y * inv_cell)),
-				static_cast<int32_t>(std::floor(pos[i].z * inv_cell)), mask);
-			m_cpu_cell[i] = h;
-			m_cpu_slot[i] = m_cpu_count[h]++;
 		}
-		uint32_t prefix = 0u;
-		for (uint32_t h = 0u; h < m_config.hash_table_size; ++h) {
-			if (m_cpu_count[h] > 0u) { m_cpu_start[h] = prefix; m_cpu_end[h] = prefix + m_cpu_count[h]; prefix += m_cpu_count[h]; }
-		}
-		for (uint32_t i = 0u; i < count; ++i) { m_cpu_sorted[m_cpu_start[m_cpu_cell[i]] + m_cpu_slot[i]] = i; }
+		if (m_config.jacobi_iters == 0u) { continue; }
 
+		const uint32_t pfront0 = m_front_index;
+		float max_r = build_cpu_grid(m_cpu_pos[pfront0], m_cpu_vel[pfront0]);
+		uint32_t vfront = m_front_index;
 		for (uint32_t it = 0u; it < m_config.jacobi_iters; ++it) {
-			const uint32_t back = m_front_index ^ 1u;
-			const auto &pin = m_cpu_pos[m_front_index];
-			const auto &vin = m_cpu_vel[m_front_index];
-			auto &pout = m_cpu_pos[back];
-			auto &vout = m_cpu_vel[back];
+			const uint32_t vback = vfront ^ 1u;
+			const auto &pin = m_cpu_pos[pfront0];
+			const auto &vin = m_cpu_vel[vfront];
+			auto &vout = m_cpu_vel[vback];
 			for (uint32_t i = 0u; i < count; ++i) {
-				BoilVec4f pi = pin[i], vi = vin[i];
-				if (vi.w <= 0.0f) { pout[i] = pi; vout[i] = vi; continue; }
-				const float reach = std::max(pi.w, 1e-4f) + max_r + 1e-4f;
-				const int32_t x0 = static_cast<int32_t>(std::floor((pi.x - reach) * inv_cell));
-				const int32_t y0 = static_cast<int32_t>(std::floor((pi.y - reach) * inv_cell));
-				const int32_t z0 = static_cast<int32_t>(std::floor((pi.z - reach) * inv_cell));
-				const int32_t x1 = static_cast<int32_t>(std::floor((pi.x + reach) * inv_cell));
-				const int32_t y1 = static_cast<int32_t>(std::floor((pi.y + reach) * inv_cell));
-				const int32_t z1 = static_cast<int32_t>(std::floor((pi.z + reach) * inv_cell));
-				float cx = 0.0f, cy = 0.0f, cz = 0.0f, dvx = 0.0f, dvy = 0.0f, dvz = 0.0f;
-				uint32_t hits = 0u, seen[27]{}, seen_count = 0u;
-				for (int32_t cz_i = z0; cz_i <= z1; ++cz_i) {
-					for (int32_t cy_i = y0; cy_i <= y1; ++cy_i) {
-						for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
-							const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
-							bool dup = false;
-							for (uint32_t k = 0u; k < seen_count; ++k) { if (seen[k] == h) { dup = true; break; } }
-							if (dup || m_cpu_start[h] == kEmptyCell) { continue; }
-							if (seen_count < 27u) { seen[seen_count++] = h; }
-							for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
-								const uint32_t j = m_cpu_sorted[k];
-								if (j == i) { continue; }
-								const BoilVec4f &pj = pin[j], &vj = vin[j];
-								const float inv_sum = vi.w + vj.w;
-								if (inv_sum <= 0.0f) { continue; }
-								const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
-								const float min_d = std::max(pi.w, 1e-4f) + std::max(pj.w, 1e-4f);
-								const float d2 = rx * rx + ry * ry + rz * rz;
-								if (d2 >= min_d * min_d) { continue; }
-								const float dist = (d2 > 1e-10f) ? std::sqrt(d2) : 0.0f;
-								const float nx = (d2 > 1e-10f) ? (rx / dist) : 0.0f;
-								const float ny = (d2 > 1e-10f) ? (ry / dist) : ((i < j) ? 1.0f : -1.0f);
-								const float nz = (d2 > 1e-10f) ? (rz / dist) : 0.0f;
-								const float w = vi.w / inv_sum, pen = (min_d - dist) * w * params.relax;
-								cx += nx * pen; cy += ny * pen; cz += nz * pen;
-								const float rvx = vi.x - vj.x, rvy = vi.y - vj.y, rvz = vi.z - vj.z;
-								const float vn = rvx * nx + rvy * ny + rvz * nz;
-								if (vn < 0.0f) {
-									const float jn = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w;
-									dvx += nx * jn; dvy += ny * jn; dvz += nz * jn;
-									const float tx = rvx - nx * vn, ty = rvy - ny * vn, tz = rvz - nz * vn;
-									const float tl = std::sqrt(tx * tx + ty * ty + tz * tz);
-									if (tl > 1e-6f && params.friction > 0.0f) {
-										const float jt = std::min(tl * w, params.friction * jn) / tl;
-										dvx -= tx * jt; dvy -= ty * jt; dvz -= tz * jt;
+				const BoilVec4f &pi = pin[i];
+				BoilVec4f vi = vin[i];
+				const uint32_t my_count = m_cpu_contact_count[i];
+				if (vi.w > 0.0f && my_count > 0u) {
+					const float reach = std::max(pi.w, 1e-4f) + max_r + 1e-4f;
+					const int32_t x0 = static_cast<int32_t>(std::floor((pi.x - reach) * inv_cell));
+					const int32_t y0 = static_cast<int32_t>(std::floor((pi.y - reach) * inv_cell));
+					const int32_t z0 = static_cast<int32_t>(std::floor((pi.z - reach) * inv_cell));
+					const int32_t x1 = static_cast<int32_t>(std::floor((pi.x + reach) * inv_cell));
+					const int32_t y1 = static_cast<int32_t>(std::floor((pi.y + reach) * inv_cell));
+					const int32_t z1 = static_cast<int32_t>(std::floor((pi.z + reach) * inv_cell));
+					float dvx = 0.0f, dvy = 0.0f, dvz = 0.0f;
+					for (int32_t cz_i = z0; cz_i <= z1; ++cz_i) {
+						for (int32_t cy_i = y0; cy_i <= y1; ++cy_i) {
+							for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
+								const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
+								if (m_cpu_start[h] == kEmptyCell) { continue; }
+								const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
+								for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
+									const uint32_t j = m_cpu_sorted[k];
+									if (j == i || m_cpu_cell_key[j] != target_key) { continue; }
+									const BoilVec4f &pj = pin[j], &vj = vin[j];
+									const float inv_sum = vi.w + vj.w;
+									if (inv_sum <= 0.0f) { continue; }
+									const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+									const float min_d = std::max(pi.w, 1e-4f) + std::max(pj.w, 1e-4f);
+									const float d2 = rx * rx + ry * ry + rz * rz;
+									if (d2 >= min_d * min_d) { continue; }
+									const uint32_t pair_deg = std::max(my_count, m_cpu_contact_count[j]);
+									const float pair_scale = 1.0f / static_cast<float>(std::max(pair_deg, 1u));
+									const float dist = (d2 > 1e-10f) ? std::sqrt(d2) : 0.0f;
+									const float nx = (d2 > 1e-10f) ? (rx / dist) : 0.0f;
+									const float ny = (d2 > 1e-10f) ? (ry / dist) : ((i < j) ? 1.0f : -1.0f);
+									const float nz = (d2 > 1e-10f) ? (rz / dist) : 0.0f;
+									const float w = vi.w / inv_sum;
+									const float rvx = vi.x - vj.x, rvy = vi.y - vj.y, rvz = vi.z - vj.z;
+									const float vn = rvx * nx + rvy * ny + rvz * nz;
+									if (vn < 0.0f) {
+										const float jn = -(1.0f + ((vn < -0.75f) ? params.restitution : 0.0f)) * vn * w * pair_scale;
+										dvx += nx * jn; dvy += ny * jn; dvz += nz * jn;
+										const float tx = rvx - nx * vn, ty = rvy - ny * vn, tz = rvz - nz * vn;
+										const float tl = std::sqrt(tx * tx + ty * ty + tz * tz);
+										if (tl > 1e-6f && params.friction > 0.0f) {
+											const float jt = std::min(tl * w * pair_scale, params.friction * jn) / tl;
+											dvx -= tx * jt; dvy -= ty * jt; dvz -= tz * jt;
+										}
 									}
 								}
-								++hits;
 							}
 						}
 					}
+					vi.x += dvx; vi.y += dvy; vi.z += dvz;
 				}
-				if (hits > 0u) {
-					const float s_inv = 1.0f / std::max(1.0f, static_cast<float>(hits) * 0.5f);
-					cx *= s_inv; cy *= s_inv; cz *= s_inv;
+				vout[i] = vi;
+			}
+			vfront = vback;
+		}
+		uint32_t pfront = pfront0;
+		for (uint32_t pp = 0u; pp < pos_passes; ++pp) {
+			if (pp > 0u) { max_r = build_cpu_grid(m_cpu_pos[pfront], m_cpu_vel[vfront]); }
+			const uint32_t pback = pfront ^ 1u;
+			const uint32_t vback = vfront ^ 1u;
+			const auto &pin = m_cpu_pos[pfront];
+			const auto &vin = m_cpu_vel[vfront];
+			auto &pout = m_cpu_pos[pback];
+			auto &vout = m_cpu_vel[vback];
+			for (uint32_t i = 0u; i < count; ++i) {
+				BoilVec4f pi = pin[i], vi = vin[i];
+				const uint32_t my_count = m_cpu_contact_count[i];
+				if (vi.w > 0.0f && my_count > 0u) {
+					const float reach = std::max(pi.w, 1e-4f) + max_r + 1e-4f;
+					const int32_t x0 = static_cast<int32_t>(std::floor((pi.x - reach) * inv_cell));
+					const int32_t y0 = static_cast<int32_t>(std::floor((pi.y - reach) * inv_cell));
+					const int32_t z0 = static_cast<int32_t>(std::floor((pi.z - reach) * inv_cell));
+					const int32_t x1 = static_cast<int32_t>(std::floor((pi.x + reach) * inv_cell));
+					const int32_t y1 = static_cast<int32_t>(std::floor((pi.y + reach) * inv_cell));
+					const int32_t z1 = static_cast<int32_t>(std::floor((pi.z + reach) * inv_cell));
+					float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+					for (int32_t cz_i = z0; cz_i <= z1; ++cz_i) {
+						for (int32_t cy_i = y0; cy_i <= y1; ++cy_i) {
+							for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
+								const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
+								if (m_cpu_start[h] == kEmptyCell) { continue; }
+								const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
+								for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
+									const uint32_t j = m_cpu_sorted[k];
+									if (j == i || m_cpu_cell_key[j] != target_key) { continue; }
+									const BoilVec4f &pj = pin[j], &vj = vin[j];
+									const float inv_sum = vi.w + vj.w;
+									if (inv_sum <= 0.0f) { continue; }
+									const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+									const float min_d = std::max(pi.w, 1e-4f) + std::max(pj.w, 1e-4f);
+									const float d2 = rx * rx + ry * ry + rz * rz;
+									if (d2 >= min_d * min_d) { continue; }
+									const uint32_t pair_deg = std::max(my_count, m_cpu_contact_count[j]);
+									const float pair_scale = 1.0f / static_cast<float>(std::max(pair_deg, 1u));
+									const float dist = (d2 > 1e-10f) ? std::sqrt(d2) : 0.0f;
+									const float nx = (d2 > 1e-10f) ? (rx / dist) : 0.0f;
+									const float ny = (d2 > 1e-10f) ? (ry / dist) : ((i < j) ? 1.0f : -1.0f);
+									const float nz = (d2 > 1e-10f) ? (rz / dist) : 0.0f;
+									const float pen = (min_d - dist) * (vi.w / inv_sum) * params.relax * pair_scale;
+									cx += nx * pen; cy += ny * pen; cz += nz * pen;
+								}
+							}
+						}
+					}
 					const float cl = std::sqrt(cx * cx + cy * cy + cz * cz);
 					if (cl > params.max_corr) { const float sc = params.max_corr / cl; cx *= sc; cy *= sc; cz *= sc; }
 					pi.x += cx; pi.y += cy; pi.z += cz;
-					vi.x += dvx * s_inv; vi.y += dvy * s_inv; vi.z += dvz * s_inv;
 				}
 				apply_bounds_cpu(pi, vi, params);
 				sanitize_cpu(pi, vi, floor_y);
 				pout[i] = pi; vout[i] = vi;
 			}
-			m_front_index = back;
+			pfront = pback; vfront = vback;
 		}
+		if (vfront != pfront) {
+			std::copy_n(m_cpu_vel[vfront].data(), count, m_cpu_vel[pfront].data());
+		}
+		m_front_index = pfront;
 	}
 	if (out_ms != nullptr) {
 		*out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -6,6 +6,7 @@
 #include <boil/handles.hpp>
 #include <boil/platform.hpp>
 
+#include "L0_core/soa_buffer.hpp"
 #include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/math_simd.hpp"
 #include "L3_matter/exchange_buffers.hpp"
@@ -26,12 +27,12 @@ struct ContactSolverConfig {
 	uint32_t parallel_threshold = 128u;          ///< Minimum compiled manifold count before graph-coloring dispatch
 	float twist_friction_scale = 1.0f;           ///< Multiplier for optional manifold twist friction (0 disables)
 	float penetration_slop = 0.01f;              ///< Allowed overlap (m) before position correction activates
-	float position_baumgarte = 0.25f;            ///< Fraction of excess overlap resolved per position iteration
-	float max_position_correction = 0.2f;        ///< Clamp (m) on single-point overlap correction per iteration
+	float position_baumgarte = 0.35f;            ///< Fraction of excess overlap resolved per position iteration
+	float max_position_correction = 0.35f;       ///< Clamp (m) on single-point overlap correction per iteration
 };
 
 /// Cold per-manifold data used exclusively during position projection and impulse/impact writeback.
-/// Stored separately on ContactSolver so the hot velocity loop streams only 288 B per manifold.
+/// Stored separately on ContactSolver so the hot velocity loop streams only 320 B per manifold.
 struct alignas(16) CompiledContactCold {
 	static constexpr uint32_t kMaxPoints = spatial::ContactManifold::kMaxPoints;
 
@@ -47,7 +48,8 @@ struct alignas(16) CompiledContactCold {
 	uint32_t point_count = 0u;
 	uint8_t a_dynamic = 0u;
 	uint8_t b_dynamic = 0u;
-	uint16_t _pad = 0u;
+	uint8_t is_new_mask = 0u; // bit i == 1 when point i started with zero warm-start impulse
+	uint8_t _pad = 0u;
 
 	float initial_vn[kMaxPoints] = {};
 
@@ -61,7 +63,7 @@ struct alignas(16) CompiledContactCold {
 };
 static_assert(sizeof(CompiledContactCold) == 192u);
 
-/// Hot velocity-only compiled manifold (288 B, packed 16 B rows for single-cycle NEON loads).
+/// Hot velocity-only compiled manifold (320 B, packed 16 B rows for single-cycle NEON loads).
 /// Exploits the exact orthonormal basis (n, t1, t2) with t2 = n x t1:
 ///   r_a_i x n = alpha1[i] * t1 + alpha2[i] * t2   (alpha1 = dot(r_a_i, t2), alpha2 = -dot(r_a_i, t1))
 ///   r_b_i x n = beta1[i]  * t1 + beta2[i]  * t2   (beta1  = dot(r_b_i, t2), beta2  = -dot(r_b_i, t1))
@@ -74,7 +76,8 @@ struct alignas(16) CompiledContactConstraint {
 	uint32_t point_count = 0u;
 	uint8_t a_dynamic = 0u;
 	uint8_t b_dynamic = 0u;
-	uint16_t _pad = 0u;
+	uint8_t is_new_mask = 0u; // bit i == 1 when point i started with zero warm-start impulse
+	uint8_t _pad = 0u;
 
 	float normal[3] = {0.0f, 1.0f, 0.0f};
 	float k_t_inv_00 = 0.0f;
@@ -108,8 +111,35 @@ struct alignas(16) CompiledContactConstraint {
 	float inv_k_n[kMaxPoints] = {};
 	float restitution_bias[kMaxPoints] = {};
 	float normal_impulse[kMaxPoints] = {};
+
+	float friction_rolling = 0.0f;
+	float friction_spin = 0.0f;
+	float spin_mass = 0.0f;
+	float roll_mass_1 = 0.0f;
+	float roll_mass_2 = 0.0f;
+	float lambda_spin = 0.0f;
+	float lambda_roll_1 = 0.0f;
+	float lambda_roll_2 = 0.0f;
 };
-static_assert(sizeof(CompiledContactConstraint) == 288u);
+static_assert(sizeof(CompiledContactConstraint) == 320u);
+
+/// Per-contact-point solved telemetry emitted when an output buffer is supplied to write_back_impulses_and_impacts().
+struct SolvedContactRecord {
+	uint32_t slot_a = kInvalidIndex;
+	uint32_t slot_b = kInvalidIndex;
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kDefaultMaterialId;
+	MaterialId material_b = kDefaultMaterialId;
+	matter::SpacePos world_point = matter::SpacePos::origin();
+	math::SimdVec3 world_normal = math::SimdVec3::unit_y();
+	float normal_impulse = 0.0f;
+	float tangent_impulse = 0.0f;
+	float dissipated_energy_j = 0.0f;
+	float penetration_depth = 0.0f;
+	float closing_speed = 0.0f;
+	bool is_new = false;
+};
 
 /// Flat SoA warm-started PGS/TGS contact solver operating directly on LocalSolverBody and ContactManifold spans.
 /// Uses cached world_inv_inertia with zero virtual/function-pointer dispatch tables.
@@ -161,8 +191,8 @@ public:
 		std::span<const CompiledContactConstraint> compiled,
 		uint32_t iterations,
 		float penetration_slop = 0.01f,
-		float baumgarte = 0.25f,
-		float max_corr = 0.2f) const noexcept;
+		float baumgarte = 0.35f,
+		float max_corr = 0.35f) const noexcept;
 
 	/// Parallel overload of solve_position(); reuses color batches built in solve_velocity when valid.
 	void solve_position(
@@ -176,15 +206,17 @@ public:
 		substrate::JobScheduler *scheduler,
 		uint32_t parallel_threshold = 128u) noexcept;
 
-	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting) and emits
-	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`.
+	/// Copies solved impulses back into `manifolds` (for ManifoldCache warm starting), emits
+	/// ImpactEvents whenever impact kinetic energy exceeds `impact_energy_threshold`, and optionally
+	/// appends one SolvedContactRecord per active contact point (with exact dissipated energy).
 	void write_back_impulses_and_impacts(
 		std::span<const matter::LocalSolverBody> bodies,
 		std::span<spatial::ContactManifold> manifolds,
 		std::span<const CompiledContactConstraint> compiled,
 		float impact_energy_threshold,
 		std::vector<matter::ImpactEvent> &out_impacts,
-		const matter::SpacePos &island_origin = matter::SpacePos::origin()) const noexcept;
+		const matter::SpacePos &island_origin = matter::SpacePos::origin(),
+		core::AlignedBuffer<SolvedContactRecord> *out_contacts = nullptr) const noexcept;
 
 	/// Read-only view of the cold per-manifold array populated by the most recent compile().
 	[[nodiscard]] std::span<const CompiledContactCold> cold_contacts() const noexcept {
@@ -201,7 +233,19 @@ private:
 		const CompiledContactCold &cold,
 		float slop,
 		float gain,
-		float max_corr) noexcept;
+		float max_corr,
+		std::span<const uint8_t> supported,
+		bool has_gravity,
+		const math::SimdVec3 &up) noexcept;
+
+	void sort_contacts_bottom_up(std::vector<CompiledContactConstraint> &hot) const noexcept;
+	void compute_supported(
+		std::span<const matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled) const noexcept;
+	void undo_shock_propagation(std::span<matter::LocalSolverBody> bodies) const noexcept;
+	void apply_shock_propagation(
+		std::span<matter::LocalSolverBody> bodies,
+		std::span<const CompiledContactConstraint> compiled) const noexcept;
 
 	void ensure_color_split(
 		std::span<const matter::LocalSolverBody> bodies,
@@ -220,6 +264,20 @@ private:
 
 	mutable std::vector<CompiledContactCold> m_cold_contacts;
 	mutable std::vector<uint8_t> m_valid_flags;
+	mutable std::vector<uint32_t> m_sort_order;
+	mutable std::vector<float> m_sort_heights;
+	mutable std::vector<CompiledContactConstraint> m_sort_hot;
+	mutable std::vector<CompiledContactCold> m_sort_cold;
+	mutable std::vector<uint8_t> m_supported;
+	mutable std::vector<uint8_t> m_sp_eligible;
+	mutable std::vector<float> m_sp_impulses;
+	mutable std::vector<math::SimdVec3> m_sp_dv;
+	mutable std::vector<math::SimdVec3> m_sp_dw;
+	mutable math::SimdVec3 m_up = math::SimdVec3::unit_y();
+	mutable bool m_has_gravity = false;
+	mutable bool m_sp_active = false;
+	mutable const matter::LocalSolverBody *m_sp_bodies_ptr = nullptr;
+	mutable std::size_t m_sp_body_count = 0u;
 
 	std::vector<CompiledContactConstraint> m_ordered_hot;
 	std::vector<CompiledContactCold> m_ordered_cold;

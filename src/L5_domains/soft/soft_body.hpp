@@ -24,6 +24,8 @@ struct EdgeConstraint {
 	uint32_t v0 = 0u, v1 = 0u;
 	float rest_len = 0.0f, compliance = 0.0f;
 	bool tension_only = false; // slack cable / parachute cord: zero compression force (FLX-03)
+	float break_strain = 0.0f; // 0 = unbreakable; e.g. 0.35 tears when len > rest_len * 1.35
+	bool torn = false;
 };
 
 struct BendConstraint {
@@ -40,6 +42,9 @@ struct PinConstraint {
 	uint32_t vertex = 0u, body_slot = kInvalidIndex;
 	math::SimdVec3 local_anchor = math::SimdVec3::zero();
 	float compliance = 0.0f;
+	BodyHandle body_handle = BodyHandle::invalid();
+	float rest_length = 0.0f;   // 0 = exact point weld; > 0 = riser/tether cord of length L
+	bool tension_only = false;  // true = unilateral cable (zero compression when d <= rest_length)
 };
 
 struct TriangleFace { uint32_t v0 = 0u, v1 = 0u, v2 = 0u; };
@@ -55,14 +60,33 @@ struct SoftBodyConfig {
 	float floor_restitution = 0.0f;
 	float floor_friction = 0.5f;
 	float pressure_pa = 0.0f; // closed-mesh / membrane pressure (FLX-14, FLX-21)
+	bool adiabatic_gas = false;
+	float gas_gamma = 1.4f;
+	float gas_rest_volume = 0.0f; // <= 0 auto-captures initial closed-mesh signed volume
+	float gas_ambient_pressure_pa = 101325.0f;
 	math::SimdVec3 wind_vel = math::SimdVec3::zero();
 	float air_density = 0.0f; // kg/m^3; 0 disables aerodynamic drag/wind pressure
 	float drag_coeff = 1.0f;
+	bool has_water_surface = false;
+	float water_surface_y_local = 0.0f; // soft-body local Y, shifted on recenter_origin_if_far
+	float water_density = 1000.0f;
+	float water_drag = 6.0f;
+	float buoyancy_volume_per_kg = 0.0018f; // m^3/kg (~555 kg/m^3 floats; denser sinks slowly)
 };
 
 struct SoftStepParams {
 	float dt = 1.0f / 60.0f;
 	math::SimdVec3 gravity = math::SimdVec3(0.0f, -9.80665f, 0.0f);
+};
+
+struct PinBodyImpulse {
+	uint32_t slot = kInvalidIndex;
+	math::SimdDVec3 dp = math::SimdDVec3::zero();
+	math::SimdDVec3 dv = math::SimdDVec3::zero();
+	math::SimdDVec3 dw = math::SimdDVec3::zero();
+	math::SimdDVec3 dtheta = math::SimdDVec3::zero();
+	uint8_t dof = 0u;
+	bool changed = false;
 };
 
 struct ClothGridDesc {
@@ -72,6 +96,7 @@ struct ClothGridDesc {
 	float vertex_mass = 0.05f;
 	float stretch_compliance = 0.0f, bend_compliance = 1e-4f;
 	bool pin_top_corners = true, add_shear_edges = true, add_dihedral_bends = true;
+	bool horizontal_xz = false;
 };
 
 /// Compact SoA XPBD soft-body & cloth solver (40 B/vertex core SoA state; 52 B with face forces).
@@ -90,10 +115,13 @@ public:
 	void clear() noexcept;
 	void set_config(const SoftBodyConfig &cfg) noexcept { m_config = cfg; }
 	[[nodiscard]] const SoftBodyConfig &config() const noexcept { return m_config; }
+	void set_wind(math::SimdVec3 wind_vel, float air_density) noexcept;
+	void set_floor(bool enabled, float floor_y) noexcept;
 	void set_origin(const matter::SpacePos &origin) noexcept { m_origin = origin; }
 	[[nodiscard]] const matter::SpacePos &origin() const noexcept { return m_origin; }
 	void set_origin_velocity(math::SimdDVec3 vel) noexcept { m_origin_vel = vel; }
 	[[nodiscard]] math::SimdDVec3 origin_velocity() const noexcept { return m_origin_vel; }
+	void recenter_origin_if_far(float threshold = 256.0f) noexcept;
 
 	[[nodiscard]] Result<void> reserve_vertices(std::size_t count) noexcept;
 	[[nodiscard]] Result<uint32_t> add_vertex(
@@ -108,6 +136,8 @@ public:
 	[[nodiscard]] Result<void> add_volume_auto_rest(
 		uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3, float compliance = 0.0f) noexcept;
 	[[nodiscard]] Result<void> add_pin(const PinConstraint &pin) noexcept;
+	void refresh_pin_slots(const matter::BodyStore &bodies) noexcept;
+	uint32_t prune_dead_pins(const matter::BodyStore &bodies) noexcept;
 	[[nodiscard]] Result<void> add_triangle(uint32_t v0, uint32_t v1, uint32_t v2) noexcept;
 	[[nodiscard]] Result<void> add_sphere_collider(math::SimdVec3 center, float radius) noexcept;
 	void clear_sphere_colliders() noexcept;
@@ -117,17 +147,62 @@ public:
 	void set_vertex_position(uint32_t vertex, math::SimdVec3 local_pos) noexcept;
 	void set_vertex_velocity(uint32_t vertex, math::SimdVec3 local_vel) noexcept;
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
+	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
+	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
+	void set_edge_tear_strain(float strain) noexcept;
+	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
+	void enforce_floor_cpu() noexcept;
+	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
 	[[nodiscard]] Result<void> build_bend_colors() noexcept;
 	void sync_from_gpu() const noexcept { if (m_gpu_dirty_cpu) sync_from_gpu_slow(); }
 	void detach_metal() noexcept;
 
+	[[nodiscard]] Result<void> prepare_cpu_step() noexcept;
+	[[nodiscard]] Result<void> step_cpu_deferred_pins(
+		float dt,
+		math::SimdVec3 gravity,
+		substrate::JobScheduler *scheduler,
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> pin_share_counts,
+		std::span<PinBodyImpulse> out_impulses,
+		uint32_t &out_impulse_count) noexcept;
+	void reconcile_shared_pins(
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> pin_share_counts,
+		float dt) noexcept;
+
 	[[nodiscard]] Result<void> step(
 		const SoftStepParams &params,
 		substrate::JobScheduler *scheduler = nullptr,
 		gpu::MetalRuntime *metal = nullptr,
 		matter::BodyStore *bodies = nullptr) noexcept;
+
+	void set_sleeping(bool sleeping) noexcept { m_sleeping = sleeping; }
+	[[nodiscard]] bool is_sleeping() const noexcept { return m_sleeping; }
+	[[nodiscard]] Result<void> step_if_awake(
+		const SoftStepParams &params,
+		substrate::JobScheduler *scheduler = nullptr,
+		gpu::MetalRuntime *metal = nullptr,
+		matter::BodyStore *bodies = nullptr) noexcept {
+		if (m_sleeping) { m_last_used_gpu = false; m_last_gpu_ms = 0.0; return Result<void>::success(); }
+		return step(params, scheduler, metal, bodies);
+	}
+	[[nodiscard]] Result<void> add_ignored_body(BodyHandle body) noexcept;
+	void clear_ignored_bodies() noexcept;
+	[[nodiscard]] bool is_ignored_body(BodyHandle body) const noexcept;
+	[[nodiscard]] std::span<const BodyHandle> ignored_bodies() const noexcept { return m_ignored_bodies.span(); }
+	uint32_t detach_pins_for_body(BodyHandle body) noexcept;
+	[[nodiscard]] Result<void> set_tether_rest_length(uint32_t pin_idx, float new_rest_len) noexcept;
+	[[nodiscard]] Result<void> build_cable_1d(
+		uint32_t num_verts,
+		math::SimdVec3 start_local,
+		math::SimdVec3 end_local,
+		float total_mass,
+		float stretch_compliance,
+		float bend_compliance,
+		bool tension_only = true) noexcept;
 
 	[[nodiscard]] uint32_t vertex_count() const noexcept { return static_cast<uint32_t>(m_pos_x.size()); }
 	[[nodiscard]] uint32_t edge_count() const noexcept { return static_cast<uint32_t>(m_edges_raw.size()); }
@@ -157,6 +232,14 @@ public:
 	[[nodiscard]] std::span<const float> vel_x() const noexcept { sync_from_gpu(); return m_vel_x.span(); }
 	[[nodiscard]] std::span<const float> vel_y() const noexcept { sync_from_gpu(); return m_vel_y.span(); }
 	[[nodiscard]] std::span<const float> vel_z() const noexcept { sync_from_gpu(); return m_vel_z.span(); }
+	[[nodiscard]] std::span<const float> inv_masses() const noexcept { return m_inv_mass.span(); }
+	[[nodiscard]] std::span<float> pos_x_mut() noexcept { sync_from_gpu(); return m_pos_x.span(); }
+	[[nodiscard]] std::span<float> pos_y_mut() noexcept { sync_from_gpu(); return m_pos_y.span(); }
+	[[nodiscard]] std::span<float> pos_z_mut() noexcept { sync_from_gpu(); return m_pos_z.span(); }
+	[[nodiscard]] std::span<float> vel_x_mut() noexcept { sync_from_gpu(); return m_vel_x.span(); }
+	[[nodiscard]] std::span<float> vel_y_mut() noexcept { sync_from_gpu(); return m_vel_y.span(); }
+	[[nodiscard]] std::span<float> vel_z_mut() noexcept { sync_from_gpu(); return m_vel_z.span(); }
+	void mark_dirty_for_gpu() noexcept { m_gpu.dirty_verts = true; m_gpu_dirty_cpu = false; }
 
 private:
 	struct ColorRange { uint32_t offset = 0u, count = 0u; };
@@ -169,11 +252,17 @@ private:
 		gpu::BufferHandle edges{}, edge_lambda{}, bends{}, bend_lambda{}, spheres{};
 		core::AlignedBuffer<GpuConstraintParams, 16> edge_params, bend_params;
 		core::AlignedBuffer<gpu::DispatchDesc, 16> descs;
-		bool dirty_verts = true, dirty_edges = true, dirty_bends = true, dirty_spheres = true;
+		float avg_vert_area = 0.02f;
+		bool dirty_verts = true, dirty_edges = true, dirty_bends = true, dirty_spheres = true, dirty_tris = true;
 	};
 
 	[[nodiscard]] Result<void> step_cpu(
 		float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler, matter::BodyStore *bodies) noexcept;
+	[[nodiscard]] Result<void> step_cpu_impl(
+		float dt, math::SimdVec3 gravity, substrate::JobScheduler *scheduler,
+		const matter::BodyStore *bodies_ro, matter::BodyStore *bodies_rw,
+		std::span<const uint32_t> pin_share_counts,
+		std::span<PinBodyImpulse> out_impulses, uint32_t *out_impulse_count) noexcept;
 	[[nodiscard]] Result<void> step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept;
 	[[nodiscard]] bool ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept;
 	void sync_from_gpu_slow() const noexcept;
@@ -182,7 +271,10 @@ private:
 	void solve_edge_range_cpu(uint32_t begin, uint32_t end, float inv_dt_sq, bool first_iter) noexcept;
 	void solve_bends_cpu(float inv_dt_sq) noexcept;
 	void solve_volumes_cpu(float inv_dt_sq) noexcept;
-	void accumulate_face_forces_cpu() noexcept;
+	void sync_torn_bends_cpu() noexcept;
+	void apply_water_buoyancy_cpu(float dt_sub, math::SimdVec3 gravity) noexcept;
+	[[nodiscard]] float compute_adiabatic_overpressure_cpu(float dt_sub) noexcept;
+	[[nodiscard]] ErrorCode accumulate_face_forces_cpu(float dt_sub) noexcept;
 
 	mutable core::AlignedBuffer<float, 64> m_pos_x, m_pos_y, m_pos_z;
 	core::AlignedBuffer<float, 64> m_prev_x, m_prev_y, m_prev_z;
@@ -200,11 +292,18 @@ private:
 	core::AlignedBuffer<PinConstraint, 16> m_pins;
 	core::AlignedBuffer<TriangleFace, 16> m_tris;
 	core::AlignedBuffer<SphereCollider, 16> m_spheres;
+	core::AlignedBuffer<BodyHandle, 16> m_ignored_bodies;
+	core::AlignedBuffer<uint64_t, 16> m_torn_edge_keys;
+	core::AlignedBuffer<uint8_t, 16> m_bend_disabled;
 
 	SoftBodyConfig m_config{};
 	matter::SpacePos m_origin = matter::SpacePos::origin();
 	math::SimdDVec3 m_origin_vel = math::SimdDVec3::zero();
+	float m_gas_rest_vol = 0.0f;
+	uint32_t m_torn_edges = 0u;
+	bool m_has_breakable_edges = false, m_bend_torn_dirty = false;
 	bool m_colors_dirty = false, m_bend_colors_dirty = false, m_last_used_gpu = false;
+	bool m_sleeping = false;
 	mutable bool m_gpu_dirty_cpu = false;
 	double m_last_gpu_ms = 0.0;
 	GpuState m_gpu{};

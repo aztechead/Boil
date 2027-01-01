@@ -133,6 +133,7 @@ HeightFieldGrid &HeightFieldGrid::operator=(HeightFieldGrid &&other) noexcept {
 		m_heights = std::move(other.m_heights);
 		m_materials = std::move(other.m_materials);
 		m_tiles = std::move(other.m_tiles);
+		m_has_sdf_layer = std::exchange(other.m_has_sdf_layer, false);
 		m_revision.store(other.m_revision.exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
 	}
 	return *this;
@@ -189,6 +190,7 @@ void HeightFieldGrid::release() noexcept {
 	m_heights.release();
 	m_materials.release();
 	m_tiles.release();
+	m_has_sdf_layer = false;
 	m_revision.store(0u, std::memory_order_release);
 }
 
