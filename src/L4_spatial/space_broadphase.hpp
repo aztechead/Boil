@@ -222,6 +222,17 @@ public:
 		substrate::JobTier tier = substrate::JobTier::Performance,
 		bool slots_guaranteed_unique = false) noexcept;
 
+	/// Fused single-pass parallel bounds computation + broadphase update for unique active slots.
+	/// Eliminates the second barrier and intermediate SpaceBounds/unbounded buffer round-trip.
+	using ComputeBoundsFn = SpaceBounds (*)(void *ctx, uint32_t slot, uint8_t &out_unbounded) noexcept;
+	void sync_active_bounds_fused(
+		const matter::BodyStore &bodies,
+		std::span<const uint32_t> unique_slots,
+		ComputeBoundsFn compute_fn,
+		void *ctx,
+		substrate::JobScheduler *scheduler = nullptr,
+		substrate::JobTier tier = substrate::JobTier::Performance) noexcept;
+
 	/// Flushes dirty dynamic sectors/TLAS (refit or rebuild) and dirty static sectors/TLAS (if any).
 	/// Calling `optimize()` when nothing is dirty performs zero rebuilds.
 	void optimize() noexcept;

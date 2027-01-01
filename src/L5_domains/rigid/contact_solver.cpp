@@ -347,11 +347,11 @@ void ContactSolver::compile(
 		return;
 	}
 
-	const bool use_parallel = (scheduler != nullptr && manifold_count >= parallel_threshold &&
-		scheduler->perf_worker_count() > 0u);
+	const bool use_color_first = (scheduler != nullptr && manifold_count >= parallel_threshold);
+	const bool use_parallel = (use_color_first && scheduler->perf_worker_count() > 0u);
 	LargeIslandSplitter &active_splitter = (splitter != nullptr) ? *splitter : m_internal_splitter;
 	const ColorFirstPlan plan = build_color_first_plan(
-		bodies, manifolds, m_has_gravity, m_up, use_parallel, active_splitter, m_sort_color);
+		bodies, manifolds, m_has_gravity, m_up, use_color_first, active_splitter, m_sort_color);
 	const uint32_t valid_count = plan.valid_count;
 	if (valid_count == 0u) {
 		return;

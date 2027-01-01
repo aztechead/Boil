@@ -488,22 +488,23 @@ void sync_active_body_bounds(WorldCore &core) noexcept {
 	const auto active_slots = core.bodies.active_slots();
 	if (active_slots.empty()) return;
 	const std::size_t n = core.bodies.size(); const uint32_t ac = static_cast<uint32_t>(active_slots.size());
-	const std::span<uint8_t> unb = (ac >= 512u) ? core.broadphase.acquire_unbounded_scratch(ac) : std::span<uint8_t>{};
-	if (ac >= 512u && unb.size() == static_cast<std::size_t>(ac) && core.scratch_bounds.try_resize(ac) == ErrorCode::Ok) {
+	if (ac >= 512u) {
 		const auto pos = core.bodies.positions(); const auto rots = core.bodies.rotations(); const auto shs = core.bodies.shapes();
-		const auto tier = (core.step_allow_all_cores && ac >= 1024u) ? substrate::JobTier::All : substrate::JobTier::Performance;
-		core.scheduler.parallel_for(ac, 128u, [&](uint32_t b, uint32_t e) noexcept {
-			for (uint32_t i = b; i < e; ++i) {
-				const uint32_t s = active_slots[i]; const geom::ShapeRecord *r = (s < n) ? core.shapes.find(shs[s]) : nullptr;
-				core.scratch_bounds[i] = (r && r->kind != geom::ShapeKind::Empty)
-					? spatial::SpaceBounds::from_local_bounds(pos[s], rots[s], r->local_bounds) : spatial::SpaceBounds::empty();
-				unb[i] = static_cast<uint8_t>(r && (r->kind == geom::ShapeKind::Plane ||
+		struct BoundsCtx { const WorldCore *core; decltype(pos) p; decltype(rots) r; decltype(shs) s; std::size_t n; };
+		BoundsCtx bctx{&core, pos, rots, shs, n};
+		const auto tier = (core.step_allow_all_cores && core.scheduler.should_use_all_cores(ac, 128u))
+			? substrate::JobTier::All : substrate::JobTier::Performance;
+		core.broadphase.sync_active_bounds_fused(core.bodies, active_slots,
+			[](void *raw, uint32_t s, uint8_t &out_unb) noexcept -> spatial::SpaceBounds {
+				const auto *c = static_cast<const BoundsCtx *>(raw);
+				const geom::ShapeRecord *r = (s < c->n) ? c->core->shapes.find(c->s[s]) : nullptr;
+				out_unb = static_cast<uint8_t>(r && (r->kind == geom::ShapeKind::Plane ||
 					((r->kind == geom::ShapeKind::SdfVolume || r->kind == geom::ShapeKind::Compound ||
 					  r->kind == geom::ShapeKind::Scaled || r->kind == geom::ShapeKind::Transformed ||
-					  r->kind == geom::ShapeKind::OffsetCom) && is_shape_unbounded_impl(core.shapes, shs[s], 0u))));
-			}
-		}, tier);
-		core.broadphase.update_active_bounds_batch(core.bodies, active_slots, core.scratch_bounds.span(), unb, &core.scheduler, tier, true);
+					  r->kind == geom::ShapeKind::OffsetCom) && is_shape_unbounded_impl(c->core->shapes, c->s[s], 0u))));
+				return (r && r->kind != geom::ShapeKind::Empty)
+					? spatial::SpaceBounds::from_local_bounds(c->p[s], c->r[s], r->local_bounds) : spatial::SpaceBounds::empty();
+			}, &bctx, &core.scheduler, tier);
 		core.broadphase.optimize(); return;
 	}
 	for (const uint32_t s : active_slots) if (s < n) sync_single_body_bounds(core, s);

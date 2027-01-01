@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L4_spatial/narrowphase.hpp"
+#include "L4_spatial/narrowphase_batch.hpp"
 
 #include "L2_geometry/convex_hull.hpp"
 #include "L2_geometry/gjk_epa.hpp"
@@ -50,14 +51,8 @@ constexpr float kEpsSq = 1.0e-12f;
 	return {c - he, c + he};
 }
 
-[[nodiscard]] uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, SimdVec3 la, SimdVec3 lb) noexcept {
-	auto q = [](float v) noexcept -> uint64_t { return static_cast<uint64_t>(std::llround(std::clamp(static_cast<double>(v) * 100.0, -1.0e9, 1.0e9))); };
-	uint64_t h = sub_a.bits ^ (sub_b.bits * 0x9E3779B97F4A7C15ull);
-	h ^= (q(la.x()) * 0xBF58476D1CE4E5B9ull) ^ (q(la.y()) * 0x94D049BB133111EBull) ^ (q(la.z()) * 0xD6E8FEB86659FD93ull);
-	h ^= (q(lb.x()) * 0xA0761D6478BD642Full) ^ (q(lb.y()) * 0xE7037ED1A0B428DBull) ^ (q(lb.z()) * 0x8EBC6AF09C88C6E3ull);
-	h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull; h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
-	const uint32_t res = static_cast<uint32_t>(h ^ (h >> 31u));
-	return res ? res : 1u;
+[[nodiscard]] BOIL_FORCE_INLINE uint32_t hash_feature(SubShapeId sub_a, SubShapeId sub_b, SimdVec3 la, SimdVec3 lb) noexcept {
+	return np_batch::hash_feature_fast(sub_a, sub_b, la, lb);
 }
 
 [[nodiscard]] SubShapeId encode_sub_path(const geom::CompoundLayout *const *layouts, const uint32_t *children, uint32_t depth, SubShapeId leaf) noexcept {

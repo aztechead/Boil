@@ -74,9 +74,10 @@ void ccd_commit_staged_positions(WorldCore &core, std::span<const uint8_t> skip_
 	const auto active_slots = core.bodies.active_slots(); const auto mtypes = core.bodies.motion_types();
 	const auto has_delta = core.scratch_has_pos_delta.span(); const auto pos_deltas = core.scratch_pos_deltas.span();
 	auto positions = core.bodies.positions(); const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	const uint8_t pd_gen = core.pos_delta_gen_cur;
 	for (const uint32_t slot : active_slots) {
 		if (slot < skip_flags.size() && skip_flags[slot] != 0u) continue;
-		if (slot < has_delta.size() && has_delta[slot] != 0u && mtypes[slot] == kDynamic) positions[slot].advance(pos_deltas[slot]);
+		if (slot < has_delta.size() && has_delta[slot] == pd_gen && mtypes[slot] == kDynamic) positions[slot].advance(pos_deltas[slot]);
 	}
 }
 

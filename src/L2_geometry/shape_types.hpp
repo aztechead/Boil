@@ -119,6 +119,7 @@ struct alignas(16) ContactPatch {
 	uint32_t count = 0u;
 	math::SimdVec3 points_a[kMaxPoints] = {};
 	math::SimdVec3 points_b[kMaxPoints] = {};
+	uint32_t feature_ids[kMaxPoints] = {}; // 0 = unset (fallback to quantized hash)
 };
 
 /// 64-bit hierarchical SubShapeId encoder/decoder (LSB-first path encoding).

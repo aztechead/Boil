@@ -6,7 +6,9 @@
 #include "L1_substrate/job_scheduler.hpp"
 #include "L1_substrate/math_mat_quat.hpp"
 #include "L1_substrate/math_simd.hpp"
+#include "L2_geometry/box_box_sat_neon.hpp"
 #include "L2_geometry/convex_hull.hpp"
+#include "L2_geometry/gjk_epa.hpp"
 #include "L2_geometry/heightfield_tile.hpp"
 #include "L2_geometry/primitives.hpp"
 #include "L2_geometry/sdf_volume.hpp"
@@ -14,7 +16,9 @@
 #include "L2_geometry/triangle_mesh.hpp"
 #include "L3_matter/body_store.hpp"
 #include "L3_matter/material_table.hpp"
+#include "L4_spatial/manifold_cache.hpp"
 #include "L4_spatial/narrowphase.hpp"
+#include "L4_spatial/narrowphase_batch.hpp"
 
 #include <boil/units.hpp>
 
@@ -495,9 +499,338 @@ TEST_CASE("ParallelVsSerialDeterminism500Pairs") {
 		CHECK(a.point_count == b.point_count);
 		CHECK(std::memcmp(&a.normal, &b.normal, sizeof(SimdVec3)) == 0);
 		for (uint32_t k = 0u; k < a.point_count; ++k) {
+			CHECK(a.points[k].feature_id == b.points[k].feature_id);
 			CHECK(std::memcmp(&a.points[k].penetration, &b.points[k].penetration, sizeof(float)) == 0);
 			CHECK(std::memcmp(&a.points[k].local_a, &b.points[k].local_a, sizeof(SimdVec3)) == 0);
 			CHECK(std::memcmp(&a.points[k].local_b, &b.points[k].local_b, sizeof(SimdVec3)) == 0);
+		}
+	}
+}
+
+namespace {
+
+void ref_build_box_face(
+	SimdVec3 center, const SimdVec3 axes[3], const float half[3], int axis, float sign, SimdVec3 out[4]) noexcept {
+	const int i1 = (axis + 1) % 3, i2 = (axis + 2) % 3;
+	const SimdVec3 t1 = (sign > 0.0f) ? axes[i1] : -axes[i1];
+	const SimdVec3 fc = center + axes[axis] * (sign * half[axis]);
+	const SimdVec3 e1 = t1 * half[i1], e2 = axes[i2] * half[i2];
+	out[0] = fc - e1 - e2; out[1] = fc + e1 - e2; out[2] = fc + e1 + e2; out[3] = fc - e1 + e2;
+}
+
+ContactPatch legacy_box_box_sat_ref(
+	const BoxDesc &a, const SimdMat44 &tf_a, const BoxDesc &b, const SimdMat44 &tf_b, float contact_slop) noexcept {
+	ContactPatch patch;
+	const float slop = std::max(1.0e-6f, contact_slop);
+	const SimdVec3 ua[3] = {
+		SimdVec3(tf_a.c[0]).normalized_or(SimdVec3::unit_x()),
+		SimdVec3(tf_a.c[1]).normalized_or(SimdVec3::unit_y()),
+		SimdVec3(tf_a.c[2]).normalized_or(SimdVec3::unit_z()),
+	};
+	const SimdVec3 ub[3] = {
+		SimdVec3(tf_b.c[0]).normalized_or(SimdVec3::unit_x()),
+		SimdVec3(tf_b.c[1]).normalized_or(SimdVec3::unit_y()),
+		SimdVec3(tf_b.c[2]).normalized_or(SimdVec3::unit_z()),
+	};
+	const float ha[3] = {a.half_extents.x(), a.half_extents.y(), a.half_extents.z()};
+	const float hb[3] = {b.half_extents.x(), b.half_extents.y(), b.half_extents.z()};
+	const SimdVec3 ca = tf_a.translation(), cb = tf_b.translation(), d = cb - ca;
+	float abs_r[3][3];
+	for (int i = 0; i < 3; ++i)
+		for (int j = 0; j < 3; ++j)
+			abs_r[i][j] = std::abs(SimdVec3::dot(ua[i], ub[j]));
+
+	float best_face_pen = 1.0e30f; int best_face_axis = -1; SimdVec3 best_face_n = SimdVec3::unit_y();
+	for (int i = 0; i < 3; ++i) {
+		const float rb = hb[0] * abs_r[i][0] + hb[1] * abs_r[i][1] + hb[2] * abs_r[i][2];
+		const float dist = SimdVec3::dot(d, ua[i]), pen = ha[i] + rb - std::abs(dist);
+		if (pen < -slop) return patch;
+		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = i; best_face_n = (dist >= 0.0f) ? ua[i] : -ua[i]; }
+	}
+	for (int j = 0; j < 3; ++j) {
+		const float ra = ha[0] * abs_r[0][j] + ha[1] * abs_r[1][j] + ha[2] * abs_r[2][j];
+		const float dist = SimdVec3::dot(d, ub[j]), pen = ra + hb[j] - std::abs(dist);
+		if (pen < -slop) return patch;
+		if (pen < best_face_pen) { best_face_pen = pen; best_face_axis = 3 + j; best_face_n = (dist >= 0.0f) ? ub[j] : -ub[j]; }
+	}
+	float best_edge_pen = 1.0e30f; int best_ei = -1, best_ej = -1; SimdVec3 best_edge_n = SimdVec3::unit_y();
+	for (int i = 0; i < 3; ++i) {
+		for (int j = 0; j < 3; ++j) {
+			const SimdVec3 cx = SimdVec3::cross(ua[i], ub[j]);
+			const float l2 = cx.length_sq();
+			if (l2 < 1.0e-6f) continue;
+			const SimdVec3 n = cx / std::sqrt(l2);
+			const float ra = ha[0] * std::abs(SimdVec3::dot(ua[0], n)) + ha[1] * std::abs(SimdVec3::dot(ua[1], n)) + ha[2] * std::abs(SimdVec3::dot(ua[2], n));
+			const float rb = hb[0] * std::abs(SimdVec3::dot(ub[0], n)) + hb[1] * std::abs(SimdVec3::dot(ub[1], n)) + hb[2] * std::abs(SimdVec3::dot(ub[2], n));
+			const float dist = SimdVec3::dot(d, n), pen = ra + rb - std::abs(dist);
+			if (pen < -slop) return patch;
+			if (pen < best_edge_pen) { best_edge_pen = pen; best_ei = i; best_ej = j; best_edge_n = (dist >= 0.0f) ? n : -n; }
+		}
+	}
+	const float min_dim = std::min(std::min(ha[0], std::min(ha[1], ha[2])), std::min(hb[0], std::min(hb[1], hb[2])));
+	const float face_abs_tol = std::min(0.005f, 0.02f * min_dim);
+	if (best_ei >= 0 && best_edge_pen < best_face_pen * 0.95f - face_abs_tol) {
+		SimdVec3 mid_a = ca, mid_b = cb;
+		for (int k = 0; k < 3; ++k) {
+			if (k != best_ei) mid_a += ua[k] * ((SimdVec3::dot(ua[k], best_edge_n) >= 0.0f) ? ha[k] : -ha[k]);
+			if (k != best_ej) mid_b += ub[k] * ((SimdVec3::dot(ub[k], -best_edge_n) >= 0.0f) ? hb[k] : -hb[k]);
+		}
+		float s = 0.0f, t = 0.0f; SimdVec3 pa, pb;
+		closest_points_segment_segment(mid_a - ua[best_ei] * ha[best_ei], mid_a + ua[best_ei] * ha[best_ei],
+		                               mid_b - ub[best_ej] * hb[best_ej], mid_b + ub[best_ej] * hb[best_ej], s, t, pa, pb);
+		patch.normal = best_edge_n; patch.penetration = std::max(0.0f, best_edge_pen); patch.count = 1u;
+		patch.points_a[0] = pa; patch.points_b[0] = pb;
+		return patch;
+	}
+	const bool ref_is_a = best_face_axis < 3;
+	const int ref_idx = ref_is_a ? best_face_axis : (best_face_axis - 3);
+	const SimdVec3 *ref_ax = ref_is_a ? ua : ub, *inc_ax = ref_is_a ? ub : ua;
+	const float *ref_h = ref_is_a ? ha : hb, *inc_h = ref_is_a ? hb : ha;
+	const SimdVec3 ref_c = ref_is_a ? ca : cb, inc_c = ref_is_a ? cb : ca;
+	const SimdVec3 ref_n = ref_is_a ? best_face_n : -best_face_n;
+	SimdVec3 ref_poly[4], inc_poly[4], clipped[16], cand_a[16], cand_b[16];
+	float cand_d[16]; uint32_t cand_n = 0u;
+	ref_build_box_face(ref_c, ref_ax, ref_h, ref_idx, (SimdVec3::dot(ref_ax[ref_idx], ref_n) >= 0.0f) ? 1.0f : -1.0f, ref_poly);
+	int inc_idx = 0; float min_dp = 1.0e30f, inc_sign = 1.0f;
+	for (int k = 0; k < 3; ++k) {
+		const float dp = SimdVec3::dot(inc_ax[k], ref_n);
+		if (dp < min_dp) { min_dp = dp; inc_idx = k; inc_sign = 1.0f; }
+		if (-dp < min_dp) { min_dp = -dp; inc_idx = k; inc_sign = -1.0f; }
+	}
+	ref_build_box_face(inc_c, inc_ax, inc_h, inc_idx, inc_sign, inc_poly);
+	const uint32_t clip_n = clip_polygon_against_face(inc_poly, 4u, ref_poly, 4u, ref_n, clipped, 16u);
+	const SimdVec3 ref_pt = ref_c + ref_n * ref_h[ref_idx];
+	for (uint32_t i = 0u; i < clip_n && cand_n < 16u; ++i) {
+		const float depth = SimdVec3::dot(ref_pt - clipped[i], ref_n);
+		if (depth >= -slop) {
+			const SimdVec3 on_ref = clipped[i] + ref_n * depth;
+			cand_a[cand_n] = ref_is_a ? on_ref : clipped[i];
+			cand_b[cand_n] = ref_is_a ? clipped[i] : on_ref;
+			cand_d[cand_n++] = std::max(0.0f, depth);
+		}
+	}
+	reduce_manifold_to_4(cand_a, cand_b, cand_d, cand_n, best_face_n, patch);
+	return patch;
+}
+
+uint32_t legacy_hash_feature_ref(SubShapeId sub_a, SubShapeId sub_b, SimdVec3 la, SimdVec3 lb) noexcept {
+	auto q = [](float v) noexcept -> uint64_t {
+		return static_cast<uint64_t>(std::llround(std::clamp(static_cast<double>(v) * 100.0, -1.0e9, 1.0e9)));
+	};
+	uint64_t h = sub_a.bits ^ (sub_b.bits * 0x9E3779B97F4A7C15ull);
+	h ^= (q(la.x()) * 0xBF58476D1CE4E5B9ull) ^ (q(la.y()) * 0x94D049BB133111EBull) ^ (q(la.z()) * 0xD6E8FEB86659FD93ull);
+	h ^= (q(lb.x()) * 0xA0761D6478BD642Full) ^ (q(lb.y()) * 0xE7037ED1A0B428DBull) ^ (q(lb.z()) * 0x8EBC6AF09C88C6E3ull);
+	h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
+	h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
+	const uint32_t res = static_cast<uint32_t>(h ^ (h >> 31u));
+	return res ? res : 1u;
+}
+
+} // namespace
+
+TEST_CASE("NeonBoxBoxSat2DClipGregoriusAndFeatureIds600Pairs") {
+	TestRng rng;
+	rng.s = 0x5EEDBEEF99112233ull;
+	constexpr float kSlop = 1.0e-3f;
+	uint32_t face_hits = 0u, edge_hits = 0u, separated = 0u, rounded_hits = 0u;
+
+	for (uint32_t i = 0u; i < 600u; ++i) {
+		const BoxDesc a{SimdVec3(rng.range(0.15f, 1.2f), rng.range(0.15f, 1.2f), rng.range(0.15f, 1.2f)), 0.0f};
+		const BoxDesc b{SimdVec3(rng.range(0.15f, 1.2f), rng.range(0.15f, 1.2f), rng.range(0.15f, 1.2f)), 0.0f};
+		SimdQuat qa = SimdQuat::identity(), qb = SimdQuat::identity();
+		SimdVec3 pa = SimdVec3::zero(), pb = SimdVec3::zero();
+
+		if (i < 100u) {
+			// Flush & slightly rotated stacked face contacts (exercises all-inside and >4-pt 2D Gregorius).
+			qa = SimdQuat::from_axis_angle(SimdVec3::unit_y(), rng.range(0.0f, 3.14159f));
+			qb = SimdQuat::from_axis_angle(SimdVec3::unit_y(), rng.range(0.0f, 3.14159f));
+			pb = SimdVec3(rng.range(-0.15f, 0.15f), a.half_extents.y() + b.half_extents.y() - rng.range(0.01f, 0.08f), rng.range(-0.15f, 0.15f));
+		} else if (i < 180u) {
+			// Crossed edge-edge contacts.
+			qa = SimdQuat::from_axis_angle(SimdVec3::unit_x(), 0.785398f);
+			qb = SimdQuat::from_axis_angle(SimdVec3::unit_y(), 0.785398f) * SimdQuat::from_axis_angle(SimdVec3::unit_z(), 0.785398f);
+			pb = SimdVec3(rng.range(-0.3f, 0.3f), rng.range(0.3f, 1.2f), rng.range(-0.3f, 0.3f));
+		} else if (i < 260u) {
+			// Clearly separated boxes (exercises early-out paths).
+			qa = SimdQuat::from_axis_angle(SimdVec3(rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f)).normalized_or(SimdVec3::unit_y()), rng.range(0.0f, 3.14159f));
+			qb = SimdQuat::from_axis_angle(SimdVec3(rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f)).normalized_or(SimdVec3::unit_x()), rng.range(0.0f, 3.14159f));
+			pb = SimdVec3(rng.range(2.5f, 4.0f), rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f));
+		} else {
+			// Fully random poses & overlaps.
+			qa = SimdQuat::from_axis_angle(SimdVec3(rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f)).normalized_or(SimdVec3::unit_y()), rng.range(0.0f, 3.14159f));
+			qb = SimdQuat::from_axis_angle(SimdVec3(rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f), rng.range(-1.0f, 1.0f)).normalized_or(SimdVec3::unit_x()), rng.range(0.0f, 3.14159f));
+			pb = SimdVec3(rng.range(-1.5f, 1.5f), rng.range(-1.5f, 1.5f), rng.range(-1.5f, 1.5f));
+		}
+		const SimdMat44 tf_a = SimdMat44::from_rotation_translation(qa, pa);
+		const SimdMat44 tf_b = SimdMat44::from_rotation_translation(qb, pb);
+
+		const ContactPatch ref = legacy_box_box_sat_ref(a, tf_a, b, tf_b, kSlop);
+		const ContactPatch neon = collide_box_box_sat_neon(a, tf_a, b, tf_b, kSlop);
+
+		CHECK((ref.count > 0u) == (neon.count > 0u));
+		if (neon.count == 0u) {
+			++separated;
+			continue;
+		}
+		REQUIRE(neon.count <= ContactPatch::kMaxPoints);
+		CHECK(neon.normal.is_finite());
+		CHECK(neon.normal.length() == doctest::Approx(1.0f).epsilon(1.0e-4f));
+		CHECK(std::abs(SimdVec3::dot(neon.normal, ref.normal)) > 0.999f);
+		CHECK(SimdVec3::dot(neon.normal, ref.normal) > 0.0f);
+		CHECK(std::abs(neon.penetration - ref.penetration) <= 2.0e-3f);
+
+		std::set<uint32_t> uniq_feats;
+		for (uint32_t k = 0u; k < neon.count; ++k) {
+			CHECK(neon.feature_ids[k] != 0u);
+			uniq_feats.insert(neon.feature_ids[k]);
+			CHECK(neon.points_a[k].is_finite());
+			CHECK(neon.points_b[k].is_finite());
+			const float d = SimdVec3::dot(neon.points_a[k] - neon.points_b[k], neon.normal);
+			CHECK(d >= -1.0e-4f);
+			CHECK(d <= neon.penetration + 2.0e-3f);
+		}
+		CHECK(uniq_feats.size() == neon.count);
+		if ((neon.feature_ids[0] & 0x8000'0000u) != 0u) {
+			++edge_hits;
+		} else {
+			++face_hits;
+		}
+
+		// Verify rounded box variant stays consistent and finite (returning false only for corner fallback).
+		const float r_a = std::min(0.05f, 0.25f * std::min(a.half_extents.x(), std::min(a.half_extents.y(), a.half_extents.z())));
+		const float r_b = std::min(0.05f, 0.25f * std::min(b.half_extents.x(), std::min(b.half_extents.y(), b.half_extents.z())));
+		const BoxDesc ra{a.half_extents, r_a}, rb{b.half_extents, r_b};
+		ContactPatch rpatch;
+		if (collide_box_box_rounded_sat_neon(ra, tf_a, rb, tf_b, kSlop, rpatch) && rpatch.count > 0u) {
+			++rounded_hits;
+			CHECK(rpatch.normal.is_finite());
+			CHECK(rpatch.normal.length() == doctest::Approx(1.0f).epsilon(1.0e-3f));
+			for (uint32_t k = 0u; k < rpatch.count; ++k) {
+				CHECK(rpatch.feature_ids[k] != 0u);
+			}
+		}
+	}
+	CHECK(face_hits > 100u);
+	CHECK(edge_hits > 10u);
+	CHECK(separated > 60u);
+	CHECK(rounded_hits > 100u);
+
+	// Exact 45-degree overlapping box (8 clipped vertices -> 4 CCW contacts via 2D Gregorius).
+	const BoxDesc unit{SimdVec3(1.0f, 1.0f, 1.0f), 0.0f};
+	const SimdMat44 tf0 = SimdMat44::identity();
+	const SimdMat44 tf45 = SimdMat44::from_rotation_translation(
+		SimdQuat::from_axis_angle(SimdVec3::unit_y(), 0.78539816f), SimdVec3(0.0f, 1.9f, 0.0f));
+	const ContactPatch oct = collide_box_box_sat_neon(unit, tf0, unit, tf45, kSlop);
+	REQUIRE(oct.count == 4u);
+	CHECK(std::abs(oct.penetration - 0.1f) <= 1.0e-4f);
+	// All 4 surviving points should be distinct extreme corners (area > 0) with unique topological IDs.
+	const float dx01 = oct.points_a[1].x() - oct.points_a[0].x();
+	const float dz01 = oct.points_a[1].z() - oct.points_a[0].z();
+	const float dx02 = oct.points_a[2].x() - oct.points_a[0].x();
+	const float dz02 = oct.points_a[2].z() - oct.points_a[0].z();
+	CHECK(std::abs(dx01 * dz02 - dz01 * dx02) > 0.5f);
+	CHECK(oct.feature_ids[0] != oct.feature_ids[1]);
+	CHECK(oct.feature_ids[1] != oct.feature_ids[2]);
+	CHECK(oct.feature_ids[2] != oct.feature_ids[3]);
+}
+
+TEST_CASE("TopologicalFeatureIdPersistsAcrossSlipAndFusedWarmStart") {
+	ShapeStore shapes;
+	BodyStore bodies;
+	MaterialTable mats;
+	Narrowphase np;
+	ManifoldCache cache(64u);
+
+	auto base_sh = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3(1.5f, 0.5f, 1.5f)));
+	auto top_sh = shapes.add_primitive(ConvexPrimitive::make_box(SimdVec3(0.4f, 0.4f, 0.4f)));
+	REQUIRE(base_sh.ok());
+	REQUIRE(top_sh.ok());
+
+	BodyHandle base = make_body(bodies, base_sh.value(), SpacePos::origin(), DQuat::identity(), MotionType::Static);
+	BodyHandle top = make_body(bodies, top_sh.value(), SpacePos::from_dvec3(SimdDVec3(0.0, 0.85, 0.0)));
+	const BroadPhasePair pairs[1] = {{bodies.slot_of(base), bodies.slot_of(top)}};
+
+	core::AlignedBuffer<ContactManifold> out0, out1;
+	NarrowphaseScratch scratch;
+	np.collide_pairs(pairs, bodies, shapes, mats, out0, nullptr, scratch, JobTier::Performance, &cache, true);
+	REQUIRE(out0.size() == 1u);
+	REQUIRE(out0[0].point_count == 4u);
+
+	uint32_t orig_feats[4] = {};
+	for (uint32_t k = 0u; k < 4u; ++k) {
+		orig_feats[k] = out0[0].points[k].feature_id;
+		CHECK(orig_feats[k] != 0u);
+		out0[0].points[k].normal_impulse = 1.0f + static_cast<float>(k) * 0.5f;
+	}
+	REQUIRE(cache.store_impulses_fast(out0[0]));
+	cache.finalize_and_swap();
+
+	// Slide laterally by 0.037 m (> 3x old 1 cm quantization bin) and confirm exact Pass-1 topological match!
+	bodies.positions()[bodies.slot_of(top)] = SpacePos::from_dvec3(SimdDVec3(0.037, 0.85, -0.029));
+	np.collide_pairs(pairs, bodies, shapes, mats, out1, nullptr, scratch, JobTier::Performance, &cache, true);
+	REQUIRE(out1.size() == 1u);
+	REQUIRE(out1[0].point_count == 4u);
+	for (uint32_t k = 0u; k < 4u; ++k) {
+		CHECK(out1[0].points[k].feature_id == orig_feats[k]);
+		CHECK(out1[0].points[k].normal_impulse == doctest::Approx(1.0f + static_cast<float>(k) * 0.5f));
+	}
+
+	// Verify hash_feature_fast matches legacy FP64 llround reference on diverse inputs.
+	const SimdVec3 samples[] = {
+		SimdVec3(0.0f, 0.0f, 0.0f),
+		SimdVec3(1.234f, -5.678f, 0.004f),
+		SimdVec3(-123.456f, 999.999f, -0.006f),
+		SimdVec3(1.0e8f, -1.0e8f, 42.42f),
+	};
+	for (std::size_t i = 0u; i < 4u; ++i) {
+		for (std::size_t j = 0u; j < 4u; ++j) {
+			const SubShapeId sa{static_cast<uint64_t>(i + 1u)};
+			const SubShapeId sb{static_cast<uint64_t>(j + 7u)};
+			CHECK(np_batch::hash_feature_fast(sa, sb, samples[i], samples[j]) ==
+			      legacy_hash_feature_ref(sa, sb, samples[i], samples[j]));
+		}
+	}
+
+	// Verify 2-child compound inline unwrap + fused warm-start + parallel prefix-sum compaction determinism.
+	auto sp_sh = shapes.add_primitive(ConvexPrimitive::make_sphere(0.3f));
+	REQUIRE(sp_sh.ok());
+	CompoundChild ch[2];
+	ch[0] = CompoundChild{sp_sh.value(), SimdVec3(-0.3f, 0.0f, 0.0f), SimdQuat::identity(), SimdVec3::splat(1.0f),
+	                      LocalBounds{SimdVec3(-0.6f, -0.3f, -0.3f), SimdVec3(0.0f, 0.3f, 0.3f)}};
+	ch[1] = CompoundChild{top_sh.value(), SimdVec3(0.4f, 0.0f, 0.0f), SimdQuat::identity(), SimdVec3::splat(1.0f),
+	                      LocalBounds{SimdVec3(0.0f, -0.4f, -0.4f), SimdVec3(0.8f, 0.4f, 0.4f)}};
+	auto comp_res = CompoundLayout::build(ch);
+	REQUIRE(comp_res.ok());
+	auto comp_sh = shapes.add_compound(std::move(comp_res.value()));
+	REQUIRE(comp_sh.ok());
+
+	std::vector<BroadPhasePair> batch_pairs;
+	for (uint32_t i = 0u; i < 120u; ++i) {
+		const SpacePos pa = SpacePos::from_dvec3(SimdDVec3(static_cast<double>(i) * 4.0, 0.0, 0.0));
+		const SpacePos pb = pa.translated(SimdDVec3(0.1, 0.65, 0.0));
+		BodyHandle ha = make_body(bodies, (i & 1u) ? comp_sh.value() : top_sh.value(), pa);
+		BodyHandle hb = make_body(bodies, (i & 2u) ? comp_sh.value() : base_sh.value(), pb);
+		batch_pairs.push_back(BroadPhasePair{bodies.slot_of(ha), bodies.slot_of(hb)});
+	}
+	NarrowphaseConfig cfg;
+	cfg.parallel_grain_size = 16u;
+	Narrowphase bnp(cfg);
+	JobScheduler sched;
+	core::AlignedBuffer<ContactManifold> ser, par;
+	bnp.collide_pairs(batch_pairs, bodies, shapes, mats, ser, nullptr, scratch, JobTier::Performance, &cache, true);
+	bnp.collide_pairs(batch_pairs, bodies, shapes, mats, par, &sched, scratch, JobTier::All, &cache, true);
+	REQUIRE(ser.size() == par.size());
+	REQUIRE(ser.size() > 100u);
+	for (std::size_t i = 0u; i < ser.size(); ++i) {
+		CHECK(std::memcmp(&ser[i].slot_a, &par[i].slot_a, sizeof(uint32_t)) == 0);
+		CHECK(std::memcmp(&ser[i].slot_b, &par[i].slot_b, sizeof(uint32_t)) == 0);
+		CHECK(ser[i].sub_a == par[i].sub_a);
+		CHECK(ser[i].sub_b == par[i].sub_b);
+		CHECK(ser[i].point_count == par[i].point_count);
+		CHECK(std::memcmp(&ser[i].normal, &par[i].normal, sizeof(SimdVec3)) == 0);
+		for (uint32_t k = 0u; k < ser[i].point_count; ++k) {
+			CHECK(ser[i].points[k].feature_id == par[i].points[k].feature_id);
+			CHECK(std::memcmp(&ser[i].points[k].normal_impulse, &par[i].points[k].normal_impulse, sizeof(float)) == 0);
 		}
 	}
 }

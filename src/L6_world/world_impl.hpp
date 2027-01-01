@@ -115,9 +115,10 @@ struct IslandScratch {
 	std::vector<rigid::CompiledContactConstraint> compiled_contacts;
 	std::vector<rigid::ConstraintEntry> local_constraints;
 	std::vector<uint32_t> global_constraint_idx;
-	std::vector<uint32_t> slot_hash_keys;
-	std::vector<uint32_t> slot_hash_vals;
-	uint32_t slot_hash_mask = 0u;
+	std::vector<uint32_t> slot_to_local;
+	std::vector<uint32_t> slot_to_local_gen;
+	uint32_t slot_gen_cur = 0u;
+	bool use_direct_slot_map = false;
 	std::vector<matter::ImpactEvent> impacts;
 	core::AlignedBuffer<rigid::SolvedContactRecord> solved_contacts;
 	matter::SpacePos island_origin = matter::SpacePos::origin();
@@ -190,6 +191,7 @@ struct WorldCore {
 	core::AlignedBuffer<spatial::SpaceBounds> scratch_bounds;
 	core::AlignedBuffer<spatial::BroadPhasePair> scratch_pairs;
 	core::AlignedBuffer<spatial::ContactManifold> scratch_manifolds;
+	core::AlignedBuffer<IslandContactKey, 64u> scratch_contact_keys;
 	spatial::NarrowphaseScratch scratch_np;
 	core::AlignedBuffer<matter::ConstraintEdge> scratch_edges;
 	core::AlignedBuffer<uint32_t> scratch_ground_joints;
@@ -197,6 +199,8 @@ struct WorldCore {
 	core::AlignedBuffer<uint32_t> scratch_small_islands;
 	core::AlignedBuffer<math::SimdDVec3> scratch_pos_deltas;
 	core::AlignedBuffer<uint8_t> scratch_has_pos_delta;
+	core::AlignedBuffer<uint8_t> scratch_rot_dirty;
+	uint8_t pos_delta_gen_cur = 0u;
 	core::AlignedBuffer<uint8_t> scratch_ccd_handled;
 	core::AlignedBuffer<uint32_t> scratch_ccd_slots;
 	core::AlignedBuffer<uint32_t> scratch_ccd_candidates;

@@ -8,6 +8,7 @@
 #include "L5_domains/fluid/thermal_heating.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <span>
 
@@ -302,7 +303,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	}
 
 	// 2. Gather exclusive fluid wrenches from WaterSolvers and AirSolver (masking submerged bodies).
-	const bool have_submerged = (core.scratch_submerged.try_resize(body_count, 0.0f) == ErrorCode::Ok);
+	const bool have_submerged = !core.waters.empty() && (core.scratch_submerged.try_resize(body_count, 0.0f) == ErrorCode::Ok);
 	if (have_submerged) {
 		std::fill(core.scratch_submerged.begin(), core.scratch_submerged.end(), 0.0f);
 	}
@@ -547,12 +548,15 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		}
 	}
 
-	// 3. Prepare Verlet gravity and free-body flag buffers.
-	if (core.scratch_verlet_grav.try_resize(body_count) == ErrorCode::Ok) {
-		std::fill(core.scratch_verlet_grav.begin(), core.scratch_verlet_grav.end(), math::SimdDVec3::zero());
-	}
-	if (core.scratch_free_body_flags.try_resize(body_count) == ErrorCode::Ok) {
-		std::fill(core.scratch_free_body_flags.begin(), core.scratch_free_body_flags.end(), uint8_t{0u});
+	// 3. Prepare Verlet gravity and free-body flag buffers only when non-uniform gravity sources exist.
+	const bool has_grav_sources = (core.gravity.source_count() > 0u);
+	if (has_grav_sources) {
+		if (core.scratch_verlet_grav.try_resize(body_count) == ErrorCode::Ok) {
+			std::fill(core.scratch_verlet_grav.begin(), core.scratch_verlet_grav.end(), math::SimdDVec3::zero());
+		}
+		if (core.scratch_free_body_flags.try_resize(body_count) == ErrorCode::Ok) {
+			std::fill(core.scratch_free_body_flags.begin(), core.scratch_free_body_flags.end(), uint8_t{0u});
+		}
 	}
 
 	// 4. Apply optional sparse EM/thermal fields, wake sleeping dynamics near moving kinematics/frames, and kick Verlet.
@@ -567,6 +571,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	auto ang_vels = core.bodies.angular_velocities();
 	auto forces = core.bodies.forces();
 	auto torques = core.bodies.torques();
+	auto ptimes = core.bodies.proper_times();
 	const auto inv_masses = core.bodies.inv_masses();
 	const auto inv_inertias = core.bodies.inv_inertia_diags();
 	const auto inertia_rots = core.bodies.inertia_rots();
@@ -577,7 +582,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 	const auto shapes = core.bodies.shapes();
 	auto verlet_grav = core.scratch_verlet_grav.span();
 
-	const bool has_grav_sources = (core.gravity.source_count() > 0u);
+	const math::SimdDVec3 uniform_g = core.gravity.uniform_gravity();
 	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kKinematic = static_cast<uint8_t>(matter::MotionType::Kinematic);
 
@@ -597,29 +602,22 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		}
 	}
 
-	core.scratch_wake_queue.clear();
-	for (const uint32_t s : core.bodies.active_slots()) {
-		const uint8_t mt = mtypes[s];
-		if (mt == kStatic) continue;
-		const uint8_t dof = dofs[s];
-		if (mt == kKinematic) {
-			if (is_body_frame_attached(core, core.bodies.handle_at_slot(s))) continue;
-			const math::SimdDVec3 v = mask_linear_dof(lin_vels[s], dof);
-			const math::SimdDVec3 w = mask_angular_dof(ang_vels[s], dof);
-			lin_vels[s] = v;
-			ang_vels[s] = w;
-			// Keep kinematic pose at t through narrowphase/solve/CCD; defer waking so active_slots is not mutated during iteration.
-			if (v.length_sq() > 0.0 || w.length_sq() > 0.0) {
-				(void)core.scratch_wake_queue.try_push_back(s);
-			}
-			continue;
-		}
+	const auto active_slots = core.bodies.active_slots();
+	const uint32_t ac = static_cast<uint32_t>(active_slots.size());
+	const bool rel_on = core.enable_relativity;
+	const double c_light = core.speed_of_light;
 
-		const math::SimdDVec3 g_acc = core.gravity.acceleration_at_for_body(positions[s], core.bodies.handle_at_slot(s));
-		if (s < verlet_grav.size()) verlet_grav[s] = g_acc;
+	auto integrate_dynamic_slot = [&](uint32_t s, double &cached_ld, double &cached_lf, double &cached_ad, double &cached_af) noexcept {
+		const uint8_t dof = dofs[s];
+		const math::SimdDVec3 g_acc = has_grav_sources
+			? core.gravity.acceleration_at_for_body(positions[s], core.bodies.handle_at_slot(s))
+			: uniform_g;
+		if (has_grav_sources && s < verlet_grav.size()) verlet_grav[s] = g_acc;
 
 		math::SimdDVec3 ext_torque = torques[s];
-		const math::DQuat q_eff = compose_eff_rot_f64(rotations[s], inertia_rots[s]);
+		const bool need_q_eff = has_grav_sources || (ext_torque.length_sq() != 0.0);
+		math::DQuat q_eff = math::DQuat::identity();
+		if (need_q_eff) q_eff = compose_eff_rot_f64(rotations[s], inertia_rots[s]);
 		if (has_grav_sources) {
 			const math::SimdVec3 ii = inv_inertias[s];
 			const math::SimdDVec3 inertia_diag(
@@ -630,34 +628,86 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		}
 
 		const double inv_m = static_cast<double>(inv_masses[s]);
-		const math::SimdDVec3 f_acc = (inv_m > 0.0) ? (forces[s] * inv_m) : math::SimdDVec3::zero();
+		const math::SimdDVec3 f_val = forces[s];
+		const bool has_force = (f_val.length_sq() != 0.0);
+		const math::SimdDVec3 f_acc = (inv_m > 0.0 && has_force) ? (f_val * inv_m) : math::SimdDVec3::zero();
 		const double ld = static_cast<double>(lin_damps[s]);
-		const double lin_damp = (ld > 0.0) ? std::exp(-ld * dt_sub) : 1.0;
-		if (core.enable_relativity) {
-			const double c = core.speed_of_light;
+		double lin_damp = 1.0;
+		if (ld > 0.0) {
+			if (ld != cached_ld) { cached_ld = ld; cached_lf = std::exp(-ld * dt_sub); }
+			lin_damp = cached_lf;
+		}
+		if (rel_on) {
 			math::SimdDVec3 v_new = math::SimdDVec3::zero();
 			if (inv_m > 0.0) {
 				const double m = 1.0 / inv_m;
 				const math::SimdDVec3 v_damp = mask_linear_dof(lin_vels[s] * lin_damp, dof);
-				const math::SimdDVec3 p0 = matter::relativity::velocity_to_proper_momentum(v_damp, m, c);
-				const math::SimdDVec3 dp = mask_linear_dof(forces[s] + g_acc * m, dof) * dt_sub;
-				v_new = mask_linear_dof(matter::relativity::proper_momentum_to_velocity(p0 + dp, m, c), dof);
+				const math::SimdDVec3 p0 = matter::relativity::velocity_to_proper_momentum(v_damp, m, c_light);
+				const math::SimdDVec3 dp = mask_linear_dof(f_val + g_acc * m, dof) * dt_sub;
+				v_new = mask_linear_dof(matter::relativity::proper_momentum_to_velocity(p0 + dp, m, c_light), dof);
 			}
 			lin_vels[s] = v_new;
-			auto ptimes = core.bodies.proper_times();
-			if (s < ptimes.size()) {
-				ptimes[s] += dt_sub / matter::relativity::lorentz_gamma(v_new, c);
-			}
+			if (s < ptimes.size()) ptimes[s] += dt_sub / matter::relativity::lorentz_gamma(v_new, c_light);
 		} else {
 			lin_vels[s] = mask_linear_dof(lin_vels[s] * lin_damp + (g_acc + f_acc) * dt_sub, dof);
 		}
 
-		const math::SimdDVec3 ang_acc = apply_world_inv_inertia_f64(q_eff, inv_inertias[s], ext_torque, dof);
 		const double ad = static_cast<double>(ang_damps[s]);
-		const double ang_damp = (ad > 0.0) ? std::exp(-ad * dt_sub) : 1.0;
+		double ang_damp = 1.0;
+		if (ad > 0.0) {
+			if (ad != cached_ad) { cached_ad = ad; cached_af = std::exp(-ad * dt_sub); }
+			ang_damp = cached_af;
+		}
+		const math::SimdDVec3 ang_acc = (ext_torque.length_sq() != 0.0)
+			? apply_world_inv_inertia_f64(q_eff, inv_inertias[s], ext_torque, dof)
+			: math::SimdDVec3::zero();
 		ang_vels[s] = mask_angular_dof(ang_vels[s] * ang_damp + ang_acc * dt_sub, dof);
-		forces[s] = math::SimdDVec3::zero();
-		torques[s] = math::SimdDVec3::zero();
+		if (has_force) forces[s] = math::SimdDVec3::zero();
+		if (torques[s].length_sq() != 0.0) torques[s] = math::SimdDVec3::zero();
+	};
+
+	core.scratch_wake_queue.clear();
+	if (!has_grav_sources && ac >= 512u) {
+		std::atomic<bool> any_kinematic{false};
+		const substrate::JobTier verlet_tier =
+			(core.step_allow_all_cores && core.scheduler.should_use_all_cores(ac, 64u))
+				? substrate::JobTier::All : substrate::JobTier::Performance;
+		core.scheduler.parallel_for(ac, 128u, [&](uint32_t begin, uint32_t end) noexcept {
+			double cached_ld = 0.0, cached_lf = 1.0, cached_ad = 0.0, cached_af = 1.0;
+			bool local_kin = false;
+			for (uint32_t i = begin; i < end; ++i) {
+				const uint32_t s = active_slots[i];
+				const uint8_t mt = mtypes[s];
+				if (mt == kStatic) continue;
+				if (mt == kKinematic) { local_kin = true; continue; }
+				integrate_dynamic_slot(s, cached_ld, cached_lf, cached_ad, cached_af);
+			}
+			if (local_kin) any_kinematic.store(true, std::memory_order_relaxed);
+		}, verlet_tier);
+		if (any_kinematic.load(std::memory_order_relaxed)) {
+			for (const uint32_t s : active_slots) {
+				if (mtypes[s] != kKinematic || is_body_frame_attached(core, core.bodies.handle_at_slot(s))) continue;
+				const uint8_t dof = dofs[s];
+				const math::SimdDVec3 v = mask_linear_dof(lin_vels[s], dof), w = mask_angular_dof(ang_vels[s], dof);
+				lin_vels[s] = v; ang_vels[s] = w;
+				if (v.length_sq() > 0.0 || w.length_sq() > 0.0) (void)core.scratch_wake_queue.try_push_back(s);
+			}
+		}
+	} else {
+		double cached_ld = 0.0, cached_lf = 1.0, cached_ad = 0.0, cached_af = 1.0;
+		for (const uint32_t s : active_slots) {
+			const uint8_t mt = mtypes[s];
+			if (mt == kStatic) continue;
+			if (mt == kKinematic) {
+				if (is_body_frame_attached(core, core.bodies.handle_at_slot(s))) continue;
+				const uint8_t dof = dofs[s];
+				const math::SimdDVec3 v = mask_linear_dof(lin_vels[s], dof), w = mask_angular_dof(ang_vels[s], dof);
+				lin_vels[s] = v; ang_vels[s] = w;
+				if (v.length_sq() > 0.0 || w.length_sq() > 0.0) (void)core.scratch_wake_queue.try_push_back(s);
+				continue;
+			}
+			integrate_dynamic_slot(s, cached_ld, cached_lf, cached_ad, cached_af);
+		}
 	}
 
 	// Wake sleeping dynamics overlapping moving unattached kinematics (current + predicted bounds).
@@ -710,81 +760,6 @@ void advance_unattached_kinematics_post_ccd(
 		}
 	}
 	if (any_moved) core.broadphase.optimize();
-}
-
-void integrate_free_island_f64(WorldCore &core, uint32_t island_idx, double dt_sub) noexcept {
-	if (dt_sub <= 0.0) return;
-	const matter::IslandSlice &island = core.islands.islands()[island_idx];
-	const uint32_t dyn_count = core.islands.dynamic_body_count(island_idx);
-	const auto all_slots = core.islands.body_slots();
-	auto rotations = core.bodies.rotations();
-	auto lin_vels = core.bodies.linear_velocities();
-	auto ang_vels = core.bodies.angular_velocities();
-	const auto inv_masses = core.bodies.inv_masses();
-	const auto inv_inertias = core.bodies.inv_inertia_diags();
-	const auto inertia_rots = core.bodies.inertia_rots();
-	const auto internal_ang_moms = core.bodies.internal_ang_moms();
-	const auto dofs = core.bodies.dof_masks();
-	const auto mtypes = core.bodies.motion_types();
-	const auto verlet_grav = core.scratch_verlet_grav.span();
-	auto free_flags = core.scratch_free_body_flags.span();
-	auto staged_deltas = core.scratch_pos_deltas.span();
-	auto staged_flags = core.scratch_has_pos_delta.span();
-
-	const bool use_verlet = (core.gravity.source_count() > 0u);
-	const double half_dt = 0.5 * dt_sub;
-	const std::size_t body_count = core.bodies.size();
-	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-
-	for (uint32_t k = 0u; k < dyn_count; ++k) {
-		const uint32_t slot = all_slots[island.body_offset + k];
-		if (slot >= body_count || mtypes[slot] != kDynamic) continue;
-		const uint8_t dof = dofs[slot];
-		math::SimdDVec3 v = lin_vels[slot];
-		if (use_verlet && slot < verlet_grav.size() && slot < free_flags.size()) {
-			if (core.enable_relativity && inv_masses[slot] > 0.0f) {
-				const double m = 1.0 / static_cast<double>(inv_masses[slot]);
-				v = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
-					v, verlet_grav[slot] * (-m * half_dt), m, core.speed_of_light), dof);
-			} else {
-				v = mask_linear_dof(v - verlet_grav[slot] * half_dt, dof);
-			}
-			lin_vels[slot] = v;
-			free_flags[slot] = 1u;
-		}
-		if (slot < staged_deltas.size() && slot < staged_flags.size()) {
-			staged_deltas[slot] = mask_linear_dof(v * dt_sub, dof);
-			staged_flags[slot] = 1u;
-		}
-		const math::SimdDVec3 l_int = (slot < internal_ang_moms.size()) ? internal_ang_moms[slot] : math::SimdDVec3::zero();
-		integrate_rotation_with_rotor(rotations[slot], ang_vels[slot], inv_inertias[slot], dof, dt_sub, l_int, inertia_rots[slot]);
-	}
-}
-
-void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
-	if (core.gravity.source_count() == 0u || dt_sub <= 0.0) return;
-	if (core.gravity.has_owned_sources()) core.gravity.sync_owned_sources(core.bodies);
-	const auto free_flags = core.scratch_free_body_flags.span();
-	const auto positions = core.bodies.positions();
-	auto lin_vels = core.bodies.linear_velocities();
-	const auto inv_masses = core.bodies.inv_masses();
-	const auto mtypes = core.bodies.motion_types();
-	const auto dofs = core.bodies.dof_masks();
-	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-	const double half_dt = 0.5 * dt_sub;
-
-	for (const uint32_t s : core.bodies.active_slots()) {
-		if (s >= free_flags.size() || free_flags[s] == 0u || mtypes[s] != kDynamic) continue;
-		const BodyHandle bh = core.bodies.handle_at_slot(s);
-		const math::SimdDVec3 g_acc = core.gravity.acceleration_at_for_body(positions[s], bh);
-		if (core.enable_relativity && inv_masses[s] > 0.0f) {
-			const double m = 1.0 / static_cast<double>(inv_masses[s]);
-			lin_vels[s] = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
-				lin_vels[s], g_acc * (m * half_dt), m, core.speed_of_light), dofs[s]);
-		} else {
-			lin_vels[s] = mask_linear_dof(lin_vels[s] + g_acc * half_dt, dofs[s]);
-		}
-	}
 }
 
 } // namespace boil::world

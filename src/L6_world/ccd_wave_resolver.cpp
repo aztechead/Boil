@@ -726,7 +726,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 		if (core.scratch_ccd_stopped[slot_a] == 0u && core.scratch_ccd_t_cur[slot_a] < 1.0 - kDoneTimeEps && !is_frame_attached_kin(core, slot_a)) {
 			const double t_c = core.scratch_ccd_t_cur[slot_a];
 			if (t_c == 0.0 && core.scratch_ccd_vel_ver[slot_a] == 0u) {
-				positions[slot_a].advance((mtypes[slot_a] == kDynamic && slot_a < has_delta.size() && has_delta[slot_a] != 0u) ?
+				positions[slot_a].advance((mtypes[slot_a] == kDynamic && slot_a < has_delta.size() && has_delta[slot_a] == core.pos_delta_gen_cur) ?
 					pos_deltas[slot_a] : ccd_mask_linear_dof(core.scratch_ccd_swept_vels[idx] * dt_sub, dofs[slot_a]));
 			} else {
 				positions[slot_a].advance(ccd_mask_linear_dof(lin_vels[slot_a] * ((1.0 - t_c) * dt_sub), dofs[slot_a]));
