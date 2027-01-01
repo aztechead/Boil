@@ -29,6 +29,40 @@ pub fn tri_line(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: 
     tri_solid(mut out, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, ink)
 }
 
+pub fn tri_line_clipped(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    w: f32, ink: ui.Color,
+    min_x: f32, min_y: f32, max_x: f32, max_y: f32,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    let ps = [-dx, dx, -dy, dy]
+    let qs = [x0 - min_x, max_x - x0, y0 - min_y, max_y - y0]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let p = ps[k]
+        let q = qs[k]
+        if std.f32.abs(p) < 1.0e-7 {
+            if q < 0.0 { return }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return }
+                if r < t1 { t1 = r }
+            }
+        }
+        k = k + 1u64
+    }
+    if t1 <= t0 { return }
+    tri_line(mut out, x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, w, ink)
+}
+
 pub fn tri_rect_outline(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ink: ui.Color) {
     tri_line(mut out, x0, y0, x1, y0, w, ink)
     tri_line(mut out, x1, y0, x1, y1, w, ink)

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace boil::geom {
 
@@ -120,7 +121,10 @@ public:
 	// ---- Dirty brick tracking & inspection ----
 
 	size_t consume_dirty_bricks(core::AlignedBuffer<BrickCoord> &out_dirty) noexcept;
-	[[nodiscard]] size_t dirty_brick_count() const noexcept { return m_dirty_bricks.size(); }
+	[[nodiscard]] size_t dirty_brick_count() const noexcept {
+		return m_needs_full_dirty_resync ? (m_occupied_slots + m_dirty_bricks.size()) : m_dirty_bricks.size();
+	}
+	[[nodiscard]] bool needs_full_dirty_resync() const noexcept { return m_needs_full_dirty_resync; }
 
 	[[nodiscard]] bool is_initialized() const noexcept { return m_voxel_size > 0.0f && m_band > 0.0f; }
 	[[nodiscard]] uint64_t revision() const noexcept { return m_revision.load(std::memory_order_acquire); }
@@ -134,7 +138,6 @@ public:
 	[[nodiscard]] LocalBounds domain_bounds() const noexcept { return m_domain_bounds; }
 
 	[[nodiscard]] LocalBounds active_bounds() const noexcept {
-		if (m_active_bounds_dirty) const_cast<SdfVolume *>(this)->recompute_active_bounds();
 		return m_active_bounds;
 	}
 
@@ -144,6 +147,12 @@ public:
 	[[nodiscard]] size_t voxel_memory_bytes() const noexcept { return m_mixed_brick_count * sizeof(BrickData); }
 
 private:
+	friend struct SdfCheckpointAccess;
+	friend Result<uint64_t> compute_sdf_checkpoint_bytes(const SdfVolume &) noexcept;
+	friend Result<uint64_t> write_sdf_checkpoint(const SdfVolume &, std::span<uint8_t>) noexcept;
+	friend ErrorCode reserve_sdf_checkpoint(SdfVolume &, const struct SdfCheckpointPlan &) noexcept;
+	friend void apply_sdf_checkpoint(SdfVolume &, std::span<const uint8_t>, const struct SdfCheckpointPlan &) noexcept;
+
 	struct alignas(BOIL_SIMD_ALIGN) BrickData {
 		float values[kBrickVoxels]; // indexed [lz * 64 + ly * 8 + lx]
 	};
@@ -228,6 +237,8 @@ private:
 	LocalBounds m_domain_bounds = LocalBounds::empty();
 	bool m_active_bounds_dirty = false;
 	bool m_has_domain_bounds = false;
+	bool m_needs_full_dirty_resync = false;
+	uint8_t m_oom_inject = 0u; // test-only seam accessed solely via SdfCheckpointAccess (0=off, 1=slot, 2=pool)
 	std::atomic<uint64_t> m_revision{0u};
 };
 

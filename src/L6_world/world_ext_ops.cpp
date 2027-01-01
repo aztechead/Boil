@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L3_matter/relativity.hpp"
 #include "L6_world/contact_event_lazy.hpp"
 
 #include <algorithm>
@@ -29,6 +30,14 @@ inline constexpr double kMaxExtPhysicalMag = 1.0e100;
 	}
 	for (const SphericalTerrainEntry &se : core.spherical_terrains.dense_span()) {
 		if (se.body == h) return true;
+	}
+	for (const actors::VehicleController &vc : core.vehicles.dense_span()) {
+		if (vc.chassis() == h) return true;
+	}
+	for (const RagdollEntry &re : core.ragdolls.dense_span()) {
+		for (const BodyHandle bh : re.rig.bone_bodies()) {
+			if (bh == h) return true;
+		}
 	}
 	return false;
 }
@@ -516,6 +525,29 @@ Result<void> core_set_joint_motor(
 	return Result<void>::success();
 }
 
+Result<void> core_set_joint_dof_motor(
+	WorldCore &core, ConstraintHandle joint, uint32_t dof_index, JointMotorMode mode,
+	float target, float max_effort, float kp, float kd) noexcept {
+	if (dof_index >= 6u || static_cast<uint8_t>(mode) > static_cast<uint8_t>(JointMotorMode::Position) ||
+	    !std::isfinite(target) || !std::isfinite(max_effort) || !std::isfinite(kp) || !std::isfinite(kd) ||
+	    max_effort < 0.0f || kp < 0.0f || kd < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (!core.constraints.set_dof_motor(
+		    joint, dof_index, static_cast<rigid::MotorMode>(static_cast<uint8_t>(mode)), target, max_effort, kp, kd)) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (mode != JointMotorMode::Off) {
+		for (const JointMeta &jm : core.joint_meta.span()) {
+			if (jm.handle != joint) continue;
+			if (jm.body_a.is_valid()) (void)core.bodies.activate(jm.body_a);
+			if (jm.body_b.is_valid()) (void)core.bodies.activate(jm.body_b);
+			break;
+		}
+	}
+	return Result<void>::success();
+}
+
 Result<void> core_set_joint_limits(
 	WorldCore &core, ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept {
 	if (!std::isfinite(min_limit) || !std::isfinite(max_limit)) return ErrorCode::InvalidArgument;
@@ -666,6 +698,58 @@ Result<bool> core_set_character_shape(
 Result<void> core_set_character_ignored_bodies(
 	WorldCore &core, CharacterHandle ch, std::span<const BodyHandle> bodies) noexcept {
 	return core.characters.set_ignored_bodies(ch, bodies);
+}
+
+Result<void> core_apply_impulse(WorldCore &core, BodyHandle body, Vec3d impulse) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const math::SimdDVec3 j = to_dvec3(impulse);
+	if (!j.is_finite() || std::abs(j.x()) > kMaxExtPhysicalMag || std::abs(j.y()) > kMaxExtPhysicalMag || std::abs(j.z()) > kMaxExtPhysicalMag) {
+		return ErrorCode::InvalidArgument;
+	}
+	if (!core.enable_relativity) {
+		return core.bodies.apply_impulse(body, j, true) ? Result<void>::success() : ErrorCode::InvalidArgument;
+	}
+	if (core.bodies.motion_types()[slot] != static_cast<uint8_t>(matter::MotionType::Dynamic)) return ErrorCode::InvalidArgument;
+	const float inv_m = core.bodies.inv_masses()[slot];
+	if (inv_m <= 0.0f) return Result<void>::success();
+	const uint8_t dof = core.bodies.dof_masks()[slot];
+	const math::SimdDVec3 j_m((dof & matter::kDofTx) ? j.x() : 0.0, (dof & matter::kDofTy) ? j.y() : 0.0, (dof & matter::kDofTz) ? j.z() : 0.0);
+	if (j_m.length_sq() == 0.0) return Result<void>::success();
+	const double m_kg = 1.0 / static_cast<double>(inv_m);
+	const math::SimdDVec3 next = matter::relativity::apply_relativistic_impulse(core.bodies.linear_velocities()[slot], j_m, m_kg, core.speed_of_light);
+	if (!next.is_finite()) return ErrorCode::InvalidArgument;
+	core.bodies.linear_velocities()[slot] = math::SimdDVec3((dof & matter::kDofTx) ? next.x() : 0.0, (dof & matter::kDofTy) ? next.y() : 0.0, (dof & matter::kDofTz) ? next.z() : 0.0);
+	(void)core.bodies.activate(body);
+	return Result<void>::success();
+}
+
+Result<void> core_apply_impulse_at_offset(WorldCore &core, BodyHandle body, Vec3d impulse, Vec3d local_offset) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const math::SimdDVec3 j = to_dvec3(impulse);
+	const math::SimdDVec3 lo = to_dvec3(local_offset);
+	if (!j.is_finite() || !lo.is_finite() || std::abs(j.x()) > kMaxExtPhysicalMag || std::abs(j.y()) > kMaxExtPhysicalMag || std::abs(j.z()) > kMaxExtPhysicalMag) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(lo);
+	if (!core.enable_relativity) {
+		return core.bodies.apply_impulse_at_offset(body, j, world_off, true) ? Result<void>::success() : ErrorCode::InvalidArgument;
+	}
+	if (const Result<void> lr = core_apply_impulse(core, body, impulse); !lr.ok()) return lr;
+	const uint8_t dof = core.bodies.dof_masks()[slot];
+	const math::SimdDVec3 tau_imp = math::SimdDVec3::cross(world_off, j);
+	const math::SimdDVec3 tm((dof & matter::kDofRx) ? tau_imp.x() : 0.0, (dof & matter::kDofRy) ? tau_imp.y() : 0.0, (dof & matter::kDofRz) ? tau_imp.z() : 0.0);
+	if (tm.length_sq() > 0.0) {
+		const math::DQuat q_eff = (core.bodies.rotations()[slot] * math::DQuat::from_quat_f32(core.bodies.inertia_rots()[slot])).normalized();
+		const math::SimdDVec3 loc = q_eff.inv_rotate(tm);
+		const math::SimdVec3 ii = core.bodies.inv_inertia_diags()[slot];
+		const math::SimdDVec3 dw = q_eff.rotate(math::SimdDVec3(loc.x() * ii.x(), loc.y() * ii.y(), loc.z() * ii.z()));
+		if (dw.is_finite()) {
+			core.bodies.angular_velocities()[slot] += math::SimdDVec3((dof & matter::kDofRx) ? dw.x() : 0.0, (dof & matter::kDofRy) ? dw.y() : 0.0, (dof & matter::kDofRz) ? dw.z() : 0.0);
+		}
+	}
+	return Result<void>::success();
 }
 
 Result<void> core_solve_character_tether(

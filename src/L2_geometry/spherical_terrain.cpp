@@ -71,6 +71,58 @@ inline constexpr double kFaceCenters[SphericalHeightField::kFaceCount][3] = {
 	return math::SimdDVec3::cross(ref, n).normalized_or(math::SimdDVec3::unit_z());
 }
 
+/// Canonicalizes all 8 cube corners (3 faces each) and 12 cube edges (2 faces each) to bit-identical
+/// elevations (deterministic min) so craters straddling cube-face seams never tear cracks.
+void sync_cube_face_seams(float *elevations, uint32_t res, uint32_t &io_modified) noexcept {
+	const uint32_t r = res - 1u;
+	const size_t stride = static_cast<size_t>(res) * static_cast<size_t>(res);
+	auto at = [&](uint32_t f, uint32_t ix, uint32_t iy) noexcept -> float & {
+		return elevations[static_cast<size_t>(f) * stride + static_cast<size_t>(iy) * res + ix];
+	};
+	auto sync_pair = [&](float &a, float &b) noexcept {
+		const float m = std::min(a, b);
+		const uint32_t mb = std::bit_cast<uint32_t>(m);
+		if (std::bit_cast<uint32_t>(a) != mb) { a = m; ++io_modified; }
+		if (std::bit_cast<uint32_t>(b) != mb) { b = m; ++io_modified; }
+	};
+	struct CornerRef { uint32_t f, x, y; };
+	const CornerRef corners[8][3] = {
+		{{0u, 0u, r}, {2u, r, 0u}, {4u, r, r}},   // (+X, +Y, +Z)
+		{{0u, r, r}, {2u, r, r}, {5u, 0u, r}},   // (+X, +Y, -Z)
+		{{0u, 0u, 0u}, {3u, r, r}, {4u, r, 0u}}, // (+X, -Y, +Z)
+		{{0u, r, 0u}, {3u, r, 0u}, {5u, 0u, 0u}},// (+X, -Y, -Z)
+		{{1u, r, r}, {2u, 0u, 0u}, {4u, 0u, r}}, // (-X, +Y, +Z)
+		{{1u, 0u, r}, {2u, 0u, r}, {5u, r, r}},  // (-X, +Y, -Z)
+		{{1u, r, 0u}, {3u, 0u, r}, {4u, 0u, 0u}},// (-X, -Y, +Z)
+		{{1u, 0u, 0u}, {3u, 0u, 0u}, {5u, r, 0u}},// (-X, -Y, -Z)
+	};
+	for (const auto &c : corners) {
+		float &a = at(c[0].f, c[0].x, c[0].y);
+		float &b = at(c[1].f, c[1].x, c[1].y);
+		float &d = at(c[2].f, c[2].x, c[2].y);
+		const float m = std::min({a, b, d});
+		const uint32_t mb = std::bit_cast<uint32_t>(m);
+		if (std::bit_cast<uint32_t>(a) != mb) { a = m; ++io_modified; }
+		if (std::bit_cast<uint32_t>(b) != mb) { b = m; ++io_modified; }
+		if (std::bit_cast<uint32_t>(d) != mb) { d = m; ++io_modified; }
+	}
+	for (uint32_t i = 1u; i < r; ++i) {
+		const uint32_t ri = r - i;
+		sync_pair(at(0u, i, r), at(2u, r, i));   // (+X, +Y)
+		sync_pair(at(0u, i, 0u), at(3u, r, ri)); // (+X, -Y)
+		sync_pair(at(0u, 0u, i), at(4u, r, i));  // (+X, +Z)
+		sync_pair(at(0u, r, i), at(5u, 0u, i));  // (+X, -Z)
+		sync_pair(at(1u, i, r), at(2u, 0u, ri)); // (-X, +Y)
+		sync_pair(at(1u, i, 0u), at(3u, 0u, i)); // (-X, -Y)
+		sync_pair(at(1u, r, i), at(4u, 0u, i));  // (-X, +Z)
+		sync_pair(at(1u, 0u, i), at(5u, r, i));  // (-X, -Z)
+		sync_pair(at(2u, i, 0u), at(4u, i, r));  // (+Y, +Z)
+		sync_pair(at(2u, i, r), at(5u, ri, r));  // (+Y, -Z)
+		sync_pair(at(3u, i, r), at(4u, i, 0u));  // (-Y, +Z)
+		sync_pair(at(3u, i, 0u), at(5u, ri, 0u));// (-Y, -Z)
+	}
+}
+
 } // namespace
 
 SphericalHeightField::SphericalHeightField(SphericalHeightField &&other) noexcept {
@@ -480,8 +532,9 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 	// Pass 1: Excavate parabolic bowl on all cube faces whose bounding cone intersects the crater,
 	// and gather candidate rim vertices with exact solid-angle weights.
 	double best_dist = std::numeric_limits<double>::infinity();
-	uint32_t best_idx = 0u;
+	uint32_t best_idx = 0u, best_ix = 0u, best_iy = 0u;
 	double best_omega = 0.0;
+	math::SimdDVec3 best_dir = math::SimdDVec3::zero();
 	for (uint32_t face = 0u; face < kFaceCount; ++face) {
 		const math::SimdDVec3 face_center(kFaceCenters[face][0], kFaceCenters[face][1], kFaceCenters[face][2]);
 		if (angular_distance(face_center, impact_dir) > cone_limit) {
@@ -498,7 +551,10 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 				if (surf_dist < best_dist) {
 					best_dist = surf_dist;
 					best_idx = idx;
+					best_ix = ix;
+					best_iy = iy;
 					best_omega = d_omega;
+					best_dir = dir;
 				}
 				if (surf_dist > rim_outer_m) {
 					continue;
@@ -529,14 +585,39 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 	}
 
 	// Sub-cell bowl fallback when a crater falls strictly between vertices of a coarse/even grid.
+	// Lower ALL coincident cube-face seam copies so face borders stay watertight (P2-5).
 	if (modified == 0u && std::isfinite(best_dist) && best_dist <= cell_arc_m) {
-		const double h_orig = static_cast<double>(m_elevations[best_idx]);
-		const float h_new_f = static_cast<float>(h_orig - depth_m);
-		const double dh = h_orig - static_cast<double>(h_new_f);
-		if (dh > 0.0 && std::isfinite(h_new_f)) {
-			m_elevations[best_idx] = h_new_f;
-			excavated_vol += -shell_volume_delta(best_omega, base_r + h_orig, -dh);
-			++modified;
+		const bool on_seam = (best_ix == 0u || best_ix + 1u == res || best_iy == 0u || best_iy + 1u == res);
+		if (!on_seam) {
+			const double h_orig = static_cast<double>(m_elevations[best_idx]);
+			const float h_new_f = static_cast<float>(h_orig - depth_m);
+			const double dh = h_orig - static_cast<double>(h_new_f);
+			if (dh > 0.0 && std::isfinite(h_new_f)) {
+				m_elevations[best_idx] = h_new_f;
+				excavated_vol += -shell_volume_delta(best_omega, base_r + h_orig, -dh);
+				++modified;
+			}
+		} else {
+			for (uint32_t face = 0u; face < kFaceCount; ++face) {
+				for (uint32_t iy = 0u; iy < res; ++iy) {
+					const bool y_edge = (iy == 0u || iy + 1u == res);
+					const double v = static_cast<double>(iy) * inv_n;
+					for (uint32_t ix = 0u; ix < res; ++ix) {
+						if (!y_edge && ix != 0u && ix + 1u != res) continue;
+						const double u = static_cast<double>(ix) * inv_n;
+						if (angular_distance(face_uv_to_dir(face, u, v), best_dir) > 1.0e-9) continue;
+						const uint32_t idx = static_cast<uint32_t>(vertex_index(face, ix, iy));
+						const double h_orig = static_cast<double>(m_elevations[idx]);
+						const float h_new_f = static_cast<float>(h_orig - depth_m);
+						const double dh = h_orig - static_cast<double>(h_new_f);
+						if (dh > 0.0 && std::isfinite(h_new_f)) {
+							m_elevations[idx] = h_new_f;
+							excavated_vol += -shell_volume_delta(vertex_solid_angle(ix, iy, res), base_r + h_orig, -dh);
+							++modified;
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -608,6 +689,7 @@ SphericalCraterResult SphericalHeightField::carve_crater(
 	}
 
 	if (modified > 0u) {
+		sync_cube_face_seams(m_elevations.data(), res, modified);
 		recompute_radius_bounds();
 		result.revision = m_revision.fetch_add(1u, std::memory_order_release) + 1u;
 	} else {

@@ -88,10 +88,22 @@ struct BoostFrame {
 	const double ke_a_star_post = matter::relativity::relativistic_kinetic_energy(p_a_star_post, mass_a, c);
 	const double ke_b_star_post = matter::relativity::relativistic_kinetic_energy(p_b_star_post, mass_b, c);
 
-	// Inverse boost (-beta_cm) back to lab frame; conserves 4-momentum exactly when e == 1.
-	const math::SimdDVec3 neg_beta = -com.beta;
-	const math::SimdDVec3 p_a_post = boost_momentum(mass_a, ke_a_star_post, p_a_star_post, com, neg_beta, c);
-	const math::SimdDVec3 p_b_post = boost_momentum(mass_b, ke_b_star_post, p_b_star_post, com, neg_beta, c);
+	// Choose exact lab-frame momentum-conserving inverse boost (-beta_out):
+	// p_a' + p_b' = gamma_out * beta_out * (E_out* / c) == P_tot for ALL e in [0, 1]
+	// (reduces identically to -com.beta when e == 1, strictly satisfies E_after <= E_before and |v| < c).
+	const math::SimdDVec3 p_tot = p_a + p_b;
+	const double e_out_star = total_energy(mass_a, ke_a_star_post, c) + total_energy(mass_b, ke_b_star_post, c);
+	const double p_tot_len = p_tot.length();
+	BoostFrame out_frame = com;
+	if (e_out_star > 0.0 && p_tot_len > 1.0e-15) {
+		const double u = (p_tot_len * c) / e_out_star;
+		const double inv_gamma = 1.0 / std::sqrt(1.0 + u * u);
+		const double beta_mag = std::min(u * inv_gamma, std::sqrt(matter::relativity::kMaxBetaSq));
+		out_frame = make_boost_frame((p_tot / p_tot_len) * (beta_mag * c), c);
+	}
+	const math::SimdDVec3 neg_beta = -out_frame.beta;
+	const math::SimdDVec3 p_a_post = boost_momentum(mass_a, ke_a_star_post, p_a_star_post, out_frame, neg_beta, c);
+	const math::SimdDVec3 p_b_post = boost_momentum(mass_b, ke_b_star_post, p_b_star_post, out_frame, neg_beta, c);
 	if (!p_a_post.is_finite() || !p_b_post.is_finite()) {
 		return result;
 	}

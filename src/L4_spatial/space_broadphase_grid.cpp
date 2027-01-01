@@ -441,7 +441,10 @@ void SpaceBroadphase::update_active_bounds_batch(
 	const auto layers = bodies.layers();
 	const auto masks = bodies.masks();
 	const auto groups = bodies.collision_groups();
+	const auto lin_vels = bodies.linear_velocities();
 	const std::size_t grp_n = groups.size();
+	const std::size_t vel_n = lin_vels.size();
+	const float dt_s = m_step_dt_s;
 	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kKin = static_cast<uint8_t>(matter::MotionType::Kinematic);
 	if (slots_guaranteed_unique && scheduler != nullptr && count >= 512u &&
@@ -498,14 +501,17 @@ void SpaceBroadphase::update_active_bounds_batch(
 				const math::SimdDVec3 rel(cb.center.lx, cb.center.ly, cb.center.lz);
 				const math::SimdVec3 raw_lo = (rel - cb.half_extents).to_vec3f();
 				const math::SimdVec3 raw_hi = (rel + cb.half_extents).to_vec3f();
-				if (bp_detail::local_box_broke_out(sec.local_bounds[li], raw_lo, raw_hi)) ++local_breakouts;
-				sec.local_bounds[li] = bp_detail::pad_local_box(raw_lo, raw_hi);
+				if (bp_detail::local_box_broke_out(sec.local_bounds[li], raw_lo, raw_hi)) {
+					++local_breakouts;
+					const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
+					sec.local_bounds[li] = bp_detail::pad_local_box_adaptive(raw_lo, raw_hi, spd, dt_s);
+					local_changed = true;
+				}
 				BodyRecord &rw = m_records[s];
 				rw.bounds = cb;
 				rw.handle_index = h.index;
 				rw.handle_generation = h.generation;
 				rw.collision_group = grp;
-				local_changed = true;
 			}
 			if (local_slow) any_slow.store(true, std::memory_order_relaxed);
 			if (local_changed) any_changed.store(true, std::memory_order_relaxed);
@@ -524,8 +530,9 @@ void SpaceBroadphase::update_active_bounds_batch(
 				if (s >= n) continue;
 				const uint8_t mt = mts[s];
 				const BodyHandle h = bodies.handle_at_slot(s);
+				const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
 				update_body_impl(s, bounds[i], mt == kStatic, layers[s], masks[s], mt == kKin,
-					h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u);
+					h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u, spd);
 			}
 		}
 		return;
@@ -535,8 +542,9 @@ void SpaceBroadphase::update_active_bounds_batch(
 		if (s >= n) continue;
 		const uint8_t mt = mts[s];
 		const BodyHandle h = bodies.handle_at_slot(s);
+		const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
 		update_body_impl(s, bounds[i], mt == kStatic, layers[s], masks[s], mt == kKin,
-			h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u);
+			h.index, h.generation, (s < grp_n) ? groups[s] : 0u, have_unb && unbounded[i] != 0u, spd);
 	}
 }
 
@@ -553,7 +561,10 @@ void SpaceBroadphase::sync_active_bounds_fused(
 	const auto layers = bodies.layers();
 	const auto masks = bodies.masks();
 	const auto groups = bodies.collision_groups();
+	const auto lin_vels = bodies.linear_velocities();
 	const std::size_t grp_n = groups.size();
+	const std::size_t vel_n = lin_vels.size();
+	const float dt_s = m_step_dt_s;
 	const uint8_t kStatic = static_cast<uint8_t>(matter::MotionType::Static);
 	const uint8_t kKin = static_cast<uint8_t>(matter::MotionType::Kinematic);
 	if (scheduler != nullptr && count >= 512u &&
@@ -610,14 +621,17 @@ void SpaceBroadphase::sync_active_bounds_fused(
 				const math::SimdDVec3 rel(cb.center.lx, cb.center.ly, cb.center.lz);
 				const math::SimdVec3 raw_lo = (rel - cb.half_extents).to_vec3f();
 				const math::SimdVec3 raw_hi = (rel + cb.half_extents).to_vec3f();
-				if (bp_detail::local_box_broke_out(sec.local_bounds[li], raw_lo, raw_hi)) ++local_breakouts;
-				sec.local_bounds[li] = bp_detail::pad_local_box(raw_lo, raw_hi);
+				if (bp_detail::local_box_broke_out(sec.local_bounds[li], raw_lo, raw_hi)) {
+					++local_breakouts;
+					const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
+					sec.local_bounds[li] = bp_detail::pad_local_box_adaptive(raw_lo, raw_hi, spd, dt_s);
+					local_changed = true;
+				}
 				BodyRecord &rw = m_records[s];
 				rw.bounds = cb;
 				rw.handle_index = h.index;
 				rw.handle_generation = h.generation;
 				rw.collision_group = grp;
-				local_changed = true;
 			}
 			if (local_slow) any_slow.store(true, std::memory_order_relaxed);
 			if (local_changed) any_changed.store(true, std::memory_order_relaxed);
@@ -638,8 +652,9 @@ void SpaceBroadphase::sync_active_bounds_fused(
 				const SpaceBounds cb = compute_fn(ctx, s, unb);
 				const uint8_t mt = mts[s];
 				const BodyHandle h = bodies.handle_at_slot(s);
+				const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
 				update_body_impl(s, cb, mt == kStatic, layers[s], masks[s], mt == kKin,
-					h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u);
+					h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u, spd);
 			}
 		}
 		return;
@@ -650,8 +665,9 @@ void SpaceBroadphase::sync_active_bounds_fused(
 		const SpaceBounds cb = compute_fn(ctx, s, unb);
 		const uint8_t mt = mts[s];
 		const BodyHandle h = bodies.handle_at_slot(s);
+		const float spd = (s < vel_n) ? lin_vels[s].to_vec3f().length() : 0.0f;
 		update_body_impl(s, cb, mt == kStatic, layers[s], masks[s], mt == kKin,
-			h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u);
+			h.index, h.generation, (s < grp_n) ? groups[s] : 0u, unb != 0u, spd);
 	}
 }
 

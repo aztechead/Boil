@@ -294,23 +294,11 @@ Result<void> World::apply_torque(BodyHandle body, Vec3d torque) noexcept {
 }
 
 Result<void> World::apply_impulse(BodyHandle body, Vec3d impulse) noexcept {
-	if (!m_impl->core->bodies.is_alive(body)) {
-		return ErrorCode::InvalidHandle;
-	}
-	return m_impl->core->bodies.apply_impulse(body, world::to_dvec3(impulse), true)
-		? Result<void>::success()
-		: ErrorCode::InvalidArgument;
+	return world::core_apply_impulse(*m_impl->core, body, impulse);
 }
 
 Result<void> World::apply_impulse_at_offset(BodyHandle body, Vec3d impulse, Vec3d local_offset) noexcept {
-	const uint32_t slot = m_impl->core->bodies.slot_of(body);
-	if (slot == kInvalidIndex) {
-		return ErrorCode::InvalidHandle;
-	}
-	const math::SimdDVec3 world_off = m_impl->core->bodies.rotations()[slot].rotate(world::to_dvec3(local_offset));
-	return m_impl->core->bodies.apply_impulse_at_offset(body, world::to_dvec3(impulse), world_off, true)
-		? Result<void>::success()
-		: ErrorCode::InvalidArgument;
+	return world::core_apply_impulse_at_offset(*m_impl->core, body, impulse, local_offset);
 }
 
 Result<void> World::set_body_solver_overrides(

@@ -223,6 +223,12 @@ public:
 	/// on discrete P+E Apple Silicon, QOS_CLASS_USER_INITIATED promotion for E/Perf-tier workers).
 	void set_all_core_burst(bool enabled) noexcept;
 
+	/// Scopes the intra-step frame-active spin window around a simulation step.
+	/// Workers hold monitor-armed wait_u32_if_equal across intra-step phases and park
+	/// cleanly with zero spin between frames. Safe to nest.
+	void begin_frame_active_window() noexcept;
+	void end_frame_active_window() noexcept;
+
 	/// Returns true when all-core burst mode is currently active.
 	[[nodiscard]] bool all_core_burst_enabled() const noexcept;
 
@@ -234,6 +240,11 @@ public:
 	[[nodiscard]] bool should_use_all_cores(
 		uint32_t item_count,
 		uint32_t min_work_per_p_core = 32u) const noexcept;
+
+	/// Time-domain break-even gate using topology-aware wake overhead (120 us on M5 Super+Perf).
+	[[nodiscard]] bool should_use_all_cores_for_time(
+		double est_p_core_us,
+		double wake_overhead_us = 0.0) const noexcept;
 
 	/// Returns true when executing on an Efficiency/Perf-tier worker thread.
 	[[nodiscard]] static bool is_current_thread_eff() noexcept;
@@ -268,6 +279,19 @@ private:
 	HeteroSchedulingModel m_hetero{};
 	TierPool *m_perf_pool = nullptr;
 	TierPool *m_eff_pool = nullptr;
+	double m_eff_wake_overhead_us = 35.0;
+	uint32_t m_frame_window_depth = 0u;
+	bool m_is_super_plus_perf = false;
+};
+
+struct FrameActiveWindowGuard {
+	JobScheduler &scheduler;
+	explicit FrameActiveWindowGuard(JobScheduler &s) noexcept : scheduler(s) {
+		scheduler.begin_frame_active_window();
+	}
+	~FrameActiveWindowGuard() noexcept { scheduler.end_frame_active_window(); }
+	FrameActiveWindowGuard(const FrameActiveWindowGuard &) = delete;
+	FrameActiveWindowGuard &operator=(const FrameActiveWindowGuard &) = delete;
 };
 
 } // namespace boil::substrate

@@ -416,8 +416,10 @@ Result<uint32_t> core_get_ragdoll_bones(const WorldCore &core, RagdollHandle rag
 bool core_destroy_ragdoll(WorldCore &core, RagdollHandle ragdoll) noexcept {
 	RagdollEntry *entry = core.ragdolls.find(ragdoll);
 	if (entry == nullptr) return false;
-	cleanup_ragdoll_resources(core, entry->joints.span(), entry->rig);
-	return core.ragdolls.erase(ragdoll);
+	RagdollEntry owned = std::move(*entry);
+	if (!core.ragdolls.erase(ragdoll)) return false;
+	cleanup_ragdoll_resources(core, owned.joints.span(), owned.rig);
+	return true;
 }
 
 // ---- Spatial Query Ops ----
@@ -560,7 +562,10 @@ Result<TerrainHandle> core_create_terrain(WorldCore &core, const TerrainDesc &de
 		if (sdf_body.is_valid()) (void)core_destroy_body(core, sdf_body);
 		(void)core_destroy_body(core, body_res.value()); cleanup(); return th.error();
 	}
-	if (TerrainEntry *stored = core.terrains.find(th.value())) rebind_terrain_entry(core, th.value(), *stored);
+	// Rebind all terrains because ShapeStore::add_heightfield/add_sdf may have relocated buffers.
+	for (std::size_t ti = 0u; ti < core.terrains.size(); ++ti) {
+		rebind_terrain_entry(core, core.terrains.handle_at(ti), core.terrains.dense_span()[ti]);
+	}
 	return th.value();
 }
 

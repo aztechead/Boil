@@ -1,14 +1,24 @@
 namespace blood_showcase
 
 pub fn ShowcaseState.setup_terrain_tunnel(mut s: ShowcaseState) needs { BoilC } {
-    // Primary world: real heightfield terrain where heavy falling boulders deform via route_terrain_impacts!
+    // Primary world: deformable sandy-soil heightfield so real boulder impacts carve deep visible craters & rims!
+    let soil_mat = s.world.register_material(BoilMaterialDesc {
+        friction_static: 0.65,
+        friction_kinetic: 0.55,
+        restitution: 0.05,
+        density: 1600.0,
+        hardness: 8000.0,
+        compaction: 0.25,
+        angle_of_repose_rad: 0.55,
+        drag_coeff: 0.47,
+    })
     let td = BoilTerrainDesc {
         origin: BoilWorldPos.local(0.0, 0.0, 0.0),
         width: 32u32,
         height: 32u32,
         cell_scale: vec3f(1.0, 1.0, 1.0),
         initial_heights: 0u64,
-        material_id: 0u32,
+        material_id: soil_mat,
         deformable: true,
         attach_sdf_layer: false,
         sdf_voxel_size: 0.25,
@@ -147,19 +157,19 @@ pub fn ShowcaseState.setup_buoyancy(mut s: ShowcaseState) needs { BoilC } {
         use_water_gpu,
     )
 
-    // Floating wood boat (left-mid)
-    let boat = s.world.create_box(vec3f(0.95, 0.42, 0.65), BoilWorldPos.local(-2.5, 0.9, 0.0), 420.0, .Dynamic, 0.6, 0.6)
-    s.bodies.push(SceneBody { handle: boat, kind: .BoatWood, half_w: 0.95, half_h: 0.42, x: -2.5, y: 0.9, z: 0.0, angle_z: 0.0, init_x: -2.5, init_y: 0.9 })
+    // Floating wood boat (background Z-lane so motorboat cuts cleanly down center channel z = 0)
+    let boat = s.world.create_box(vec3f(0.95, 0.42, 0.65), BoilWorldPos.local(-3.2, 0.9, -2.4), 420.0, .Dynamic, 0.6, 0.6)
+    s.bodies.push(SceneBody { handle: boat, kind: .BoatWood, half_w: 0.95, half_h: 0.42, x: -3.2, y: 0.9, z: -2.4, angle_z: 0.0, init_x: -3.2, init_y: 0.9 })
 
-    // Unmoored distant boat (right-mid) that gets pushed by real bow wave!
-    let target = s.world.create_box(vec3f(0.85, 0.40, 0.65), BoilWorldPos.local(2.2, 0.4, 0.0), 260.0, .Dynamic, 0.35, 0.45)
-    s.boat_target_init_x = 2.2
+    // Unmoored distant boat (offset Z-lane) rocked & pushed purely by the motorboat's shallow-water bow wave!
+    let target = s.world.create_box(vec3f(0.85, 0.40, 0.65), BoilWorldPos.local(2.5, 0.4, 1.8), 260.0, .Dynamic, 0.35, 0.45)
+    s.boat_target_init_x = 2.5
     s.boat_target_disp = 0.0
-    s.bodies.push(SceneBody { handle: target, kind: .BoatTarget, half_w: 0.85, half_h: 0.40, x: 2.2, y: 0.4, z: 0.0, angle_z: 0.0, init_x: 2.2, init_y: 0.4 })
+    s.bodies.push(SceneBody { handle: target, kind: .BoatTarget, half_w: 0.85, half_h: 0.40, x: 2.5, y: 0.4, z: 1.8, angle_z: 0.0, init_x: 2.5, init_y: 0.4 })
 
     // Sinking steel crate (density > 1000 kg/m^3 -> sinks to tank floor)
-    let steel = s.world.create_box(vec3f(0.5, 0.5, 0.5), BoilWorldPos.local(9.2, 1.2, 0.0), 2100.0, .Dynamic, 0.35, 0.35)
-    s.bodies.push(SceneBody { handle: steel, kind: .SteelBlock, half_w: 0.5, half_h: 0.5, x: 9.2, y: 1.2, z: 0.0, angle_z: 0.0, init_x: 9.2, init_y: 1.2 })
+    let steel = s.world.create_box(vec3f(0.5, 0.5, 0.5), BoilWorldPos.local(11.5, 1.2, -2.0), 2100.0, .Dynamic, 0.35, 0.35)
+    s.bodies.push(SceneBody { handle: steel, kind: .SteelBlock, half_w: 0.5, half_h: 0.5, x: 11.5, y: 1.2, z: -2.0, angle_z: 0.0, init_x: 11.5, init_y: 1.2 })
 
     // Motorboat ready on the left
     s.motorboat_handle = BoilHandle.invalid()
@@ -180,13 +190,13 @@ pub fn ShowcaseState.launch_motorboat(mut s: ShowcaseState) needs { BoilC } {
         }
         s.bodies = move kept
     }
-    let mb = s.world.create_box(vec3f(1.1, 0.45, 0.8), BoilWorldPos.local(-7.5, 0.15, 0.0), 650.0, .Dynamic, 0.12, 0.4)
-    let _ = s.world.set_velocity(mb, vec3d(13.0, -1.6, 0.0), vec3d(0.0, 0.0, 0.0))
+    let mb = s.world.create_box(vec3f(1.1, 0.45, 0.8), BoilWorldPos.local(-12.0, 0.15, 0.0), 650.0, .Dynamic, 0.08, 0.4)
+    let _ = s.world.set_velocity(mb, vec3d(13.5, -1.6, 0.0), vec3d(0.0, 0.0, 0.0))
     s.motorboat_handle = mb
     s.motorboat_launched = true
     s.motorboat_trail.clear()
-    s.motorboat_trail.push(OrbitPt { x: -7.5, y: 0.15 })
-    s.bodies.push(SceneBody { handle: mb, kind: .Motorboat, half_w: 1.1, half_h: 0.45, x: -7.5, y: 0.15, z: 0.0, angle_z: 0.0, init_x: -7.5, init_y: 0.15 })
+    s.motorboat_trail.push(OrbitPt { x: -12.0, y: 0.15 })
+    s.bodies.push(SceneBody { handle: mb, kind: .Motorboat, half_w: 1.1, half_h: 0.45, x: -12.0, y: 0.15, z: 0.0, angle_z: 0.0, init_x: -12.0, init_y: 0.15 })
 }
 
 pub fn ShowcaseState.sample_water_surface(mut s: ShowcaseState) needs { BoilC } {
@@ -255,12 +265,14 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     let _ = s.world.configure_air_physics(2u8, 0.0065, 11000.0, 9.80665, false, false, false, true)
 
     // True 2-surface trimmed sailplane (m = 8.0 kg, ZERO artificial damping).
+    // Launch into headwind at reduced ground speed so airspeed stays in the realistic soaring envelope (20 m/s calm -> ~27 m/s in 14 m/s headwind).
+    let g_launch_vx = std.f64.max(8.0, 20.0 - 0.45 * s.wind_speed.to_f64())
     let pitch = quat_from_axis_angle_d(0.0, 0.0, 1.0, 0.044) // +2.52 deg nose-up trim pitch
     let gl_desc = BoilC.body_desc_default()
     gl_desc.shape = s.glider_sh
     gl_desc.position = BoilWorldPos.local(-14.0, 12.0, 0.0)
     gl_desc.rotation = pitch
-    gl_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
+    gl_desc.linear_velocity = vec3d(g_launch_vx, 0.0, 0.0)
     gl_desc.angular_velocity = vec3d(0.0, 0.0, 0.0)
     gl_desc.motion_type = .Dynamic
     gl_desc.motion_quality = .Discrete
@@ -325,23 +337,23 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     s.rock_handle = rk
     s.bodies.push(SceneBody { handle: rk, kind: .RockControl, half_w: 0.32, half_h: 0.32, x: -14.0, y: 12.0, z: 2.5, angle_z: 0.0, init_x: -14.0, init_y: 12.0 })
 
-    // Magnus Backspin Sphere (r = 0.25 m, m = 0.5 kg, omega = (0, 0, 65)) + unspun reference
+    // Magnus Backspin Sphere (r = 0.25 m, m = 2.0 kg, omega = (0, 0, 36)) + unspun reference: sustained forward backspin lift (~1.4g)
     let mg_desc = BoilC.body_desc_default()
     mg_desc.shape = s.magnus_sh
     mg_desc.position = BoilWorldPos.local(-14.0, 10.0, -2.5)
     mg_desc.linear_velocity = vec3d(20.0, 0.0, 0.0)
-    mg_desc.angular_velocity = vec3d(0.0, 0.0, 65.0)
+    mg_desc.angular_velocity = vec3d(0.0, 0.0, 36.0)
     mg_desc.motion_type = .Dynamic
     mg_desc.motion_quality = .Discrete
-    mg_desc.mass = 0.5
-    let i_mg: f32 = 0.4 * 0.5 * 0.25 * 0.25
+    mg_desc.mass = 2.0
+    let i_mg: f32 = 0.4 * 2.0 * 0.25 * 0.25
     mg_desc.inertia_diag = vec3f(i_mg, i_mg, i_mg)
     mg_desc.linear_damping = 0.0
     mg_desc.angular_damping = 0.0
     mg_desc.start_active = true
     let mg = BoilHandle.invalid()
     let _ = BoilC.body_create(s.world.handle, mg_desc, mut mg)
-    let _ = s.world.set_body_air_params(mg, 0.0, 0.8, 0.0, false)
+    let _ = s.world.set_body_air_params(mg, 0.0, 0.38, 0.0, false)
     s.magnus_handle = mg
     s.bodies.push(SceneBody { handle: mg, kind: .MagnusBall, half_w: 0.25, half_h: 0.25, x: -14.0, y: 10.0, z: -2.5, angle_z: 0.0, init_x: -14.0, init_y: 10.0 })
 
@@ -352,7 +364,7 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     mr_desc.angular_velocity = vec3d(0.0, 0.0, 0.0)
     mr_desc.motion_type = .Dynamic
     mr_desc.motion_quality = .Discrete
-    mr_desc.mass = 0.5
+    mr_desc.mass = 2.0
     mr_desc.inertia_diag = vec3f(i_mg, i_mg, i_mg)
     mr_desc.linear_damping = 0.0
     mr_desc.angular_damping = 0.0
@@ -384,11 +396,11 @@ pub fn ShowcaseState.relaunch_glider(mut s: ShowcaseState) needs { BoilC } {
     s.glider_y = 12.0
     s.rock_x = -14.0
     s.rock_y = 12.0
-    s.glider_vx = 20.0
+    s.glider_vx = g_launch_vx
     s.glider_vy = 0.0
     s.glider_pitch_deg = 0.044 * 57.2957795
     s.glider_aoa_deg = 0.0
-    s.glider_airspeed = 20.0 + s.wind_speed.to_f64()
+    s.glider_airspeed = g_launch_vx + s.wind_speed.to_f64()
     s.glider_ld = 0.0
     s.glider_max_y = 12.0
     s.magnus_x = -14.0

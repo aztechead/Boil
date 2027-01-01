@@ -339,7 +339,8 @@ uint32_t DeformableTerrain::commit_patch(
 
 CraterResult DeformableTerrain::apply_impact(
 	const matter::ImpactEvent &event,
-	core::AlignedBuffer<matter::DirtyTerrainRegion> *out_dirty_regions) noexcept {
+	core::AlignedBuffer<matter::DirtyTerrainRegion> *out_dirty_regions,
+	bool bypass_threshold) noexcept {
 	TerrainPhaseTimer timer(m_telemetry);
 	CraterResult result{};
 	if (!is_bound() || !m_heightfield->is_initialized()) {
@@ -356,12 +357,12 @@ CraterResult DeformableTerrain::apply_impact(
 	    !std::isfinite(event.kinetic_energy) ||
 	    !std::isfinite(event.normal_impulse) ||
 	    !std::isfinite(event.footprint_radius) ||
-	    event.kinetic_energy < m_params.energy_threshold_j ||
+	    (!bypass_threshold && event.kinetic_energy < m_params.energy_threshold_j) ||
 	    event.kinetic_energy <= 0.0f) {
 		return result;
 	}
 	// Reject micro-settling jitter from heavy resting boulders (v_impact = 2 * KE / J < 0.75 m/s).
-	if (event.normal_impulse > 0.0f &&
+	if (!bypass_threshold && event.normal_impulse > 0.0f &&
 	    (2.0f * event.kinetic_energy) < (kMinImpactSpeedMs * event.normal_impulse)) {
 		return result;
 	}
@@ -377,14 +378,17 @@ CraterResult DeformableTerrain::apply_impact(
 
 	const int32_t max_gx = static_cast<int32_t>(hf.width() - 1u);
 	const int32_t max_gy = static_cast<int32_t>(hf.height() - 1u);
-	const float center_fx = static_cast<float>(local_x / scale_x);
-	const float center_fz = static_cast<float>(local_z / scale_z);
+	const double center_fx_d = local_x / scale_x;
+	const double center_fz_d = local_z / scale_z;
+	if (!std::isfinite(center_fx_d) || !std::isfinite(center_fz_d)) {
+		return result;
+	}
 
 	// Resolve terrain soil material (explicit event material takes precedence over cell default).
 	MaterialId mat_id = event.terrain_material;
 	if (mat_id == kDefaultMaterialId && max_gx >= 1 && max_gy >= 1) {
-		const int32_t cgx = std::clamp<int32_t>(static_cast<int32_t>(std::floor(center_fx)), 0, max_gx - 1);
-		const int32_t cgy = std::clamp<int32_t>(static_cast<int32_t>(std::floor(center_fz)), 0, max_gy - 1);
+		const int32_t cgx = static_cast<int32_t>(std::clamp(std::floor(center_fx_d), 0.0, static_cast<double>(max_gx - 1)));
+		const int32_t cgy = static_cast<int32_t>(std::clamp(std::floor(center_fz_d), 0.0, static_cast<double>(max_gy - 1)));
 		const MaterialId cell_mat = hf.material_at(static_cast<uint32_t>(cgx), static_cast<uint32_t>(cgy));
 		if (m_materials->is_valid(cell_mat)) {
 			mat_id = cell_mat;
@@ -415,10 +419,18 @@ CraterResult DeformableTerrain::apply_impact(
 		? static_cast<int32_t>(std::min<uint32_t>(m_params.talus_relax_iters + 1u, 16u))
 		: 0;
 
-	const int32_t gx0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor((local_x - reach) / scale_x)) - talus_pad);
-	const int32_t gx1 = std::min<int32_t>(max_gx, static_cast<int32_t>(std::ceil((local_x + reach) / scale_x)) + talus_pad);
-	const int32_t gy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor((local_z - reach) / scale_z)) - talus_pad);
-	const int32_t gy1 = std::min<int32_t>(max_gy, static_cast<int32_t>(std::ceil((local_z + reach) / scale_z)) + talus_pad);
+	const double fx0 = std::floor((local_x - reach) / scale_x) - static_cast<double>(talus_pad);
+	const double fx1 = std::ceil((local_x + reach) / scale_x) + static_cast<double>(talus_pad);
+	const double fz0 = std::floor((local_z - reach) / scale_z) - static_cast<double>(talus_pad);
+	const double fz1 = std::ceil((local_z + reach) / scale_z) + static_cast<double>(talus_pad);
+	if (!std::isfinite(fx0) || !std::isfinite(fx1) || !std::isfinite(fz0) || !std::isfinite(fz1) ||
+	    fx1 < 0.0 || fx0 > static_cast<double>(max_gx) || fz1 < 0.0 || fz0 > static_cast<double>(max_gy)) {
+		return result;
+	}
+	const int32_t gx0 = static_cast<int32_t>(std::max(0.0, fx0));
+	const int32_t gx1 = static_cast<int32_t>(std::min(static_cast<double>(max_gx), fx1));
+	const int32_t gy0 = static_cast<int32_t>(std::max(0.0, fz0));
+	const int32_t gy1 = static_cast<int32_t>(std::min(static_cast<double>(max_gy), fz1));
 	if (gx0 > gx1 || gy0 > gy1) {
 		return result;
 	}
@@ -511,12 +523,12 @@ CraterResult DeformableTerrain::apply_impact(
 
 	// Sub-cell crater fallback: distribute bowl depth bilinearly to the containing cell corners.
 	if (bowl_vertices == 0u && max_gx >= 1 && max_gy >= 1 &&
-	    center_fx >= 0.0f && center_fz >= 0.0f &&
-	    center_fx <= static_cast<float>(max_gx) && center_fz <= static_cast<float>(max_gy)) {
-		const int32_t cgx = std::clamp<int32_t>(static_cast<int32_t>(std::floor(center_fx)), 0, max_gx - 1);
-		const int32_t cgy = std::clamp<int32_t>(static_cast<int32_t>(std::floor(center_fz)), 0, max_gy - 1);
-		const double u = std::clamp(static_cast<double>(center_fx - static_cast<float>(cgx)), 0.0, 1.0);
-		const double v = std::clamp(static_cast<double>(center_fz - static_cast<float>(cgy)), 0.0, 1.0);
+	    center_fx_d >= 0.0 && center_fz_d >= 0.0 &&
+	    center_fx_d <= static_cast<double>(max_gx) && center_fz_d <= static_cast<double>(max_gy)) {
+		const int32_t cgx = static_cast<int32_t>(std::clamp(std::floor(center_fx_d), 0.0, static_cast<double>(max_gx - 1)));
+		const int32_t cgy = static_cast<int32_t>(std::clamp(std::floor(center_fz_d), 0.0, static_cast<double>(max_gy - 1)));
+		const double u = std::clamp(center_fx_d - static_cast<double>(cgx), 0.0, 1.0);
+		const double v = std::clamp(center_fz_d - static_cast<double>(cgy), 0.0, 1.0);
 		const int32_t ox[4] = {cgx, cgx + 1, cgx, cgx + 1};
 		const int32_t oy[4] = {cgy, cgy, cgy + 1, cgy + 1};
 		const double bw[4] = {(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v};
@@ -531,6 +543,12 @@ CraterResult DeformableTerrain::apply_impact(
 			const double h_orig = m_patch_orig_heights[idx];
 			const double h_new = quantize_f32(h_orig - depth_in_h * bw[k]);
 			if (h_new < h_orig) {
+				if ((m_patch_flags[idx] & kFlagRim) != 0u) {
+					m_patch_flags[idx] &= static_cast<uint8_t>(~kFlagRim);
+					rim_weighted_sum = std::max(0.0, rim_weighted_sum - m_patch_rim_shape[idx] * scale_y * m_patch_weights[idx]);
+					m_patch_rim_shape[idx] = 0.0;
+					if (rim_vertices > 0u) --rim_vertices;
+				}
 				m_patch_heights[idx] = h_new;
 				m_patch_flags[idx] |= kFlagBowl;
 				excavated_vol += (h_orig - h_new) * scale_y * m_patch_weights[idx];
@@ -577,7 +595,7 @@ CraterResult DeformableTerrain::apply_impact(
 		const double rim_scale = target_rim_vol / rim_weighted_sum;
 		const size_t count = static_cast<size_t>(patch_w) * static_cast<size_t>(patch_h);
 		for (size_t i = 0u; i < count; ++i) {
-			if ((m_patch_flags[i] & kFlagRim) == 0u) {
+			if ((m_patch_flags[i] & kFlagRim) == 0u || (m_patch_flags[i] & kFlagBowl) != 0u) {
 				continue;
 			}
 			const double h_orig = m_patch_orig_heights[i];

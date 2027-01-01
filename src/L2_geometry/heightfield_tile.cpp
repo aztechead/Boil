@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L2_geometry/heightfield_tile.hpp"
+#include "L1_substrate/job_scheduler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +134,13 @@ HeightFieldGrid &HeightFieldGrid::operator=(HeightFieldGrid &&other) noexcept {
 		m_heights = std::move(other.m_heights);
 		m_materials = std::move(other.m_materials);
 		m_tiles = std::move(other.m_tiles);
+		m_dirty_head = std::exchange(other.m_dirty_head, kInvalidIndex);
+		m_dirty_count = std::exchange(other.m_dirty_count, 0u);
+		m_min_owner_tile = std::exchange(other.m_min_owner_tile, kInvalidIndex);
+		m_max_owner_tile = std::exchange(other.m_max_owner_tile, kInvalidIndex);
+		m_global_min_y = std::exchange(other.m_global_min_y, kInf);
+		m_global_max_y = std::exchange(other.m_global_max_y, -kInf);
+		m_global_rescan_count = std::exchange(other.m_global_rescan_count, 0u);
 		m_has_sdf_layer = std::exchange(other.m_has_sdf_layer, false);
 		m_revision.store(other.m_revision.exchange(0u, std::memory_order_relaxed), std::memory_order_relaxed);
 	}
@@ -167,6 +175,12 @@ Result<void> HeightFieldGrid::init(
 	m_heights = std::move(heights);
 	m_materials = std::move(materials);
 	m_tiles = std::move(tiles);
+	m_dirty_head = kInvalidIndex;
+	m_dirty_count = 0u;
+	m_min_owner_tile = m_max_owner_tile = kInvalidIndex;
+	m_global_min_y = kInf;
+	m_global_max_y = -kInf;
+	m_global_rescan_count = 0u;
 
 	for (uint32_t ty = 0u; ty < m_tiles_y; ++ty) {
 		for (uint32_t tx = 0u; tx < m_tiles_x; ++tx) refit_tile(tx, ty);
@@ -190,6 +204,12 @@ void HeightFieldGrid::release() noexcept {
 	m_heights.release();
 	m_materials.release();
 	m_tiles.release();
+	m_dirty_head = kInvalidIndex;
+	m_dirty_count = 0u;
+	m_min_owner_tile = m_max_owner_tile = kInvalidIndex;
+	m_global_min_y = kInf;
+	m_global_max_y = -kInf;
+	m_global_rescan_count = 0u;
 	m_has_sdf_layer = false;
 	m_revision.store(0u, std::memory_order_release);
 }
@@ -212,7 +232,14 @@ bool HeightFieldGrid::decode_sub_shape_id(SubShapeId id, uint32_t &out_gx, uint3
 }
 
 void HeightFieldGrid::mark_tile_dirty(uint32_t tx, uint32_t ty) noexcept {
-	if (tx < m_tiles_x && ty < m_tiles_y) m_tiles[tile_index(tx, ty)].dirty = true;
+	if (tx >= m_tiles_x || ty >= m_tiles_y) return;
+	const uint32_t idx = tile_index(tx, ty);
+	TileData &tile = m_tiles[idx];
+	if (tile.dirty) return;
+	tile.dirty = true;
+	tile.next_dirty = m_dirty_head;
+	m_dirty_head = idx;
+	++m_dirty_count;
 }
 
 void HeightFieldGrid::mark_sample_dirty(uint32_t gx, uint32_t gy) noexcept {
@@ -333,50 +360,151 @@ void HeightFieldGrid::refit_tile(uint32_t tx, uint32_t ty) noexcept {
 	tile.dirty = false;
 }
 
-void HeightFieldGrid::recompute_global_bounds() noexcept {
-	if (!is_initialized()) { m_bounds = LocalBounds::empty(); return; }
-	float min_y = kInf, max_y = -kInf;
-	for (size_t i = 0u; i < m_tiles.size(); ++i) {
-		if (m_tiles[i].min_y[0] <= m_tiles[i].max_y[0]) {
-			min_y = std::min(min_y, m_tiles[i].min_y[0]);
-			max_y = std::max(max_y, m_tiles[i].max_y[0]);
-		}
+std::pair<float, float> HeightFieldGrid::tile_root_bounds(uint32_t tx, uint32_t ty) const noexcept {
+	if (!is_initialized() || tx >= m_tiles_x || ty >= m_tiles_y) return {kInf, -kInf};
+	const TileData &tile = m_tiles[tile_index(tx, ty)];
+	return {tile.min_y[0], tile.max_y[0]};
+}
+
+void HeightFieldGrid::apply_cached_global_bounds() noexcept {
+	if (!is_initialized() || m_global_min_y > m_global_max_y) {
+		m_bounds = LocalBounds::empty();
+		return;
 	}
-	if (min_y > max_y) { m_bounds = LocalBounds::empty(); return; }
-	m_bounds.min = math::SimdVec3(m_origin.x(), min_y, m_origin.z());
+	m_bounds.min = math::SimdVec3(m_origin.x(), m_global_min_y, m_origin.z());
 	m_bounds.max = math::SimdVec3(
 		m_origin.x() + static_cast<float>(m_width - 1u) * m_cell_scale.x(),
-		max_y,
+		m_global_max_y,
 		m_origin.z() + static_cast<float>(m_height - 1u) * m_cell_scale.z());
 }
 
-size_t HeightFieldGrid::commit_dirty_tiles() noexcept {
-	if (!is_initialized()) return 0u;
-	size_t count = 0u;
-	for (uint32_t ty = 0u; ty < m_tiles_y; ++ty) {
-		for (uint32_t tx = 0u; tx < m_tiles_x; ++tx) {
-			if (m_tiles[tile_index(tx, ty)].dirty) { refit_tile(tx, ty); ++count; }
+void HeightFieldGrid::recompute_global_bounds() noexcept {
+	if (!is_initialized()) {
+		m_global_min_y = kInf; m_global_max_y = -kInf;
+		m_min_owner_tile = m_max_owner_tile = kInvalidIndex;
+		m_bounds = LocalBounds::empty();
+		return;
+	}
+	++m_global_rescan_count;
+	float min_y = kInf, max_y = -kInf;
+	uint32_t min_owner = kInvalidIndex, max_owner = kInvalidIndex;
+	for (uint32_t i = 0u; i < static_cast<uint32_t>(m_tiles.size()); ++i) {
+		const float tmin = m_tiles[i].min_y[0];
+		const float tmax = m_tiles[i].max_y[0];
+		if (tmin <= tmax) {
+			if (tmin < min_y) { min_y = tmin; min_owner = i; }
+			if (tmax > max_y) { max_y = tmax; max_owner = i; }
 		}
 	}
-	if (count > 0u) { recompute_global_bounds(); (void)m_revision.fetch_add(1u, std::memory_order_release); }
-	return count;
+	m_global_min_y = min_y;
+	m_global_max_y = max_y;
+	m_min_owner_tile = min_owner;
+	m_max_owner_tile = max_owner;
+	apply_cached_global_bounds();
+}
+
+size_t HeightFieldGrid::commit_dirty_tiles() noexcept {
+	core::AlignedBuffer<TileCoord> dummy;
+	return commit_dirty_tiles_parallel(nullptr, 0u, dummy);
 }
 
 size_t HeightFieldGrid::commit_dirty_tiles(core::AlignedBuffer<TileCoord> &out_dirty_tiles) noexcept {
+	return commit_dirty_tiles_parallel(nullptr, 0u, out_dirty_tiles);
+}
+
+size_t HeightFieldGrid::commit_dirty_tiles_parallel(
+	substrate::JobScheduler *scheduler,
+	uint32_t max_tiles_budget,
+	core::AlignedBuffer<TileCoord> &out_dirty_tiles) noexcept {
 	out_dirty_tiles.clear();
-	if (!is_initialized()) return 0u;
-	size_t count = 0u;
-	for (uint32_t ty = 0u; ty < m_tiles_y; ++ty) {
-		for (uint32_t tx = 0u; tx < m_tiles_x; ++tx) {
-			if (m_tiles[tile_index(tx, ty)].dirty) {
-				refit_tile(tx, ty);
-				(void)out_dirty_tiles.try_push_back(TileCoord{tx, ty});
-				++count;
+	if (!is_initialized() || m_dirty_count == 0u) return 0u;
+
+	core::AlignedBuffer<TileCoord> pending;
+	(void)pending.try_reserve(m_dirty_count);
+	uint32_t cur = m_dirty_head;
+	while (cur != kInvalidIndex && cur < static_cast<uint32_t>(m_tiles.size())) {
+		const uint32_t next = m_tiles[cur].next_dirty;
+		m_tiles[cur].next_dirty = kInvalidIndex;
+		if (m_tiles[cur].dirty) {
+			(void)pending.try_push_back(TileCoord{cur % m_tiles_x, cur / m_tiles_x});
+		}
+		cur = next;
+	}
+	m_dirty_head = kInvalidIndex;
+	m_dirty_count = 0u;
+	if (pending.empty()) return 0u;
+
+	// Canonical (ty, tx) order guarantees bit-exact determinism regardless of mutation history or worker count.
+	if (pending.size() > 1u) {
+		std::sort(pending.begin(), pending.end(), [](const TileCoord &a, const TileCoord &b) noexcept {
+			return (a.ty != b.ty) ? (a.ty < b.ty) : (a.tx < b.tx);
+		});
+	}
+
+	const uint32_t total = static_cast<uint32_t>(pending.size());
+	const uint32_t take = (max_tiles_budget == 0u) ? total : std::min(total, max_tiles_budget);
+	for (uint32_t i = total; i > take; --i) {
+		const TileCoord tc = pending[i - 1u];
+		const uint32_t idx = tile_index(tc.tx, tc.ty);
+		m_tiles[idx].dirty = true;
+		m_tiles[idx].next_dirty = m_dirty_head;
+		m_dirty_head = idx;
+		++m_dirty_count;
+	}
+
+	core::AlignedBuffer<float> old_min, old_max;
+	(void)old_min.try_resize(take, kInf);
+	(void)old_max.try_resize(take, -kInf);
+	const TileCoord *batch = pending.data();
+	for (uint32_t i = 0u; i < take; ++i) {
+		const uint32_t idx = tile_index(batch[i].tx, batch[i].ty);
+		old_min[i] = m_tiles[idx].min_y[0];
+		old_max[i] = m_tiles[idx].max_y[0];
+	}
+
+	// Proto A lock: ALWAYS run dirty-tile refits on JobTier::Performance (never JobTier::All for <=50 tiles).
+	if (scheduler != nullptr && take >= 2u) {
+		scheduler->parallel_for(take, 1u, [&](uint32_t b, uint32_t e) noexcept {
+			for (uint32_t i = b; i < e; ++i) {
+				refit_tile(batch[i].tx, batch[i].ty);
 			}
+		}, substrate::JobTier::Performance);
+	} else {
+		for (uint32_t i = 0u; i < take; ++i) {
+			refit_tile(batch[i].tx, batch[i].ty);
 		}
 	}
-	if (count > 0u) { recompute_global_bounds(); (void)m_revision.fetch_add(1u, std::memory_order_release); }
-	return count;
+
+	bool need_rescan = (m_min_owner_tile == kInvalidIndex || m_max_owner_tile == kInvalidIndex);
+	(void)out_dirty_tiles.try_reserve(take);
+	for (uint32_t i = 0u; i < take; ++i) {
+		const TileCoord tc = batch[i];
+		const uint32_t idx = tile_index(tc.tx, tc.ty);
+		const float new_mn = m_tiles[idx].min_y[0];
+		const float new_mx = m_tiles[idx].max_y[0];
+		const bool valid = (new_mn <= new_mx);
+		if (valid && new_mn <= m_global_min_y) {
+			m_global_min_y = new_mn;
+			m_min_owner_tile = idx;
+		} else if (idx == m_min_owner_tile && (!valid || new_mn > old_min[i])) {
+			need_rescan = true;
+		}
+		if (valid && new_mx >= m_global_max_y) {
+			m_global_max_y = new_mx;
+			m_max_owner_tile = idx;
+		} else if (idx == m_max_owner_tile && (!valid || new_mx < old_max[i])) {
+			need_rescan = true;
+		}
+		(void)out_dirty_tiles.try_push_back(tc);
+	}
+
+	if (need_rescan) {
+		recompute_global_bounds();
+	} else {
+		apply_cached_global_bounds();
+	}
+	(void)m_revision.fetch_add(1u, std::memory_order_release);
+	return static_cast<size_t>(take);
 }
 
 void HeightFieldGrid::refit_tile_unchecked(uint32_t tx, uint32_t ty) noexcept {
@@ -385,9 +513,41 @@ void HeightFieldGrid::refit_tile_unchecked(uint32_t tx, uint32_t ty) noexcept {
 
 size_t HeightFieldGrid::finish_dirty_commit(std::span<const TileCoord> dirty_tiles) noexcept {
 	if (!is_initialized() || dirty_tiles.empty()) return 0u;
+	// Clear any matching entries from the intrusive dirty list so dirty_tile_count stays exact.
+	if (m_dirty_count > 0u) {
+		uint32_t cur = m_dirty_head;
+		uint32_t prev = kInvalidIndex;
+		while (cur != kInvalidIndex && cur < static_cast<uint32_t>(m_tiles.size())) {
+			const uint32_t next = m_tiles[cur].next_dirty;
+			if (!m_tiles[cur].dirty) {
+				m_tiles[cur].next_dirty = kInvalidIndex;
+				if (prev == kInvalidIndex) m_dirty_head = next;
+				else m_tiles[prev].next_dirty = next;
+				if (m_dirty_count > 0u) --m_dirty_count;
+			} else {
+				prev = cur;
+			}
+			cur = next;
+		}
+	}
 	recompute_global_bounds();
 	(void)m_revision.fetch_add(1u, std::memory_order_release);
 	return dirty_tiles.size();
+}
+
+void HeightFieldGrid::finish_height_restore(uint64_t restored_revision) noexcept {
+	if (!is_initialized()) return;
+	uint32_t cur = m_dirty_head;
+	while (cur != kInvalidIndex && cur < static_cast<uint32_t>(m_tiles.size())) {
+		const uint32_t next = m_tiles[cur].next_dirty;
+		m_tiles[cur].next_dirty = kInvalidIndex;
+		if (m_tiles[cur].dirty) refit_tile(cur % m_tiles_x, cur / m_tiles_x);
+		cur = next;
+	}
+	m_dirty_head = kInvalidIndex;
+	m_dirty_count = 0u;
+	recompute_global_bounds();
+	m_revision.store(restored_revision, std::memory_order_release);
 }
 
 HeightSample HeightFieldGrid::sample_height(float world_x, float world_z) const noexcept {
@@ -610,9 +770,7 @@ bool HeightFieldGrid::is_tile_dirty(uint32_t tx, uint32_t ty) const noexcept {
 }
 
 size_t HeightFieldGrid::dirty_tile_count() const noexcept {
-	size_t count = 0u;
-	for (size_t i = 0u; i < m_tiles.size(); ++i) count += m_tiles[i].dirty ? 1u : 0u;
-	return count;
+	return static_cast<size_t>(m_dirty_count);
 }
 
 float HeightFieldGrid::height_at(uint32_t gx, uint32_t gy) const noexcept {

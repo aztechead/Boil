@@ -11,11 +11,13 @@
 #include "L5_domains/fluid/air_wake_grid.hpp"
 #include "L5_domains/soft/fem_solid.hpp"
 #include "L5_domains/soft/soft_body.hpp"
+#include "L5_domains/terrain/terrain_metal4.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -661,6 +663,8 @@ TEST_CASE("ThermalConductionSkidHeatingEclipseCoolingSolarSailAndAutoAblationC11
 		CHECK(boil_fem_get_stats(cw, cfem, &fstats) == BOIL_OK); CHECK(boil_fem_destroy(cw, cfem));
 
 		CHECK(boil_terrain_create(cw, {0,0,0,-8.0,0.0,-8.0}, 16u, 16u, {1.0f,1.0f,1.0f}, nullptr, true, &cter) == BOIL_OK);
+		CHECK(boil_terrain_set_crater_threshold(cw, cter, 25000.0f) == BOIL_OK);
+		CHECK(boil_terrain_set_crater_threshold(cw, cter, -1.0f) == BOIL_ERR_INVALID_ARGUMENT);
 		CHECK(boil_terrain_set_auto_ablation(cw, cter, true, 1.0e4f, 0.15f) == BOIL_OK);
 		CHECK(boil_world_get_auto_ejecta_count(cw) == 0u);
 
@@ -961,6 +965,203 @@ TEST_CASE("DoubleAuditRegressionsP0P1ConservationAndSafety") {
 		const BodyHandle ph = w->create_body(pr).value();
 		REQUIRE(w->step(0.1, 1u).ok());
 		CHECK(pos_to_d(w->get_body_pose(ph).value().position).y >= 0.0);
+	}
+}
+
+TEST_CASE("FemSurfaceTriangleCollisionAndTerrainCraterThreshold") {
+	// 1. Direct FemSolidSim exterior surface-triangle collision: small sphere hits dead-center of coarse face
+	// (distance to every corner vertex = 0.707 m >> sphere radius 0.20 m), verifying exact momentum & energy laws.
+	{
+		boil::soft::FemSolidSim fem;
+		boil::soft::FemMaterialDesc mat{};
+		mat.density_kg_m3 = 1000.0f;
+		REQUIRE(fem.build_box_grid(boil::matter::SpacePos::origin(), 1u, 1u, 1u, {0.5f, 0.5f, 0.5f}, mat, false).ok());
+		CHECK(fem.surface_tri_count() == 12u);
+
+		const float m_s = 10.0f;
+		const boil::math::SimdVec3 sv0(0.0f, -8.0f, 0.0f);
+		const double p_y_before = static_cast<double>(m_s) * static_cast<double>(sv0.y());
+		const double ke_before = 0.5 * static_cast<double>(m_s) * static_cast<double>(sv0.length_sq());
+
+		boil::math::SimdVec3 imp = boil::math::SimdVec3::zero();
+		const uint32_t contacts = fem.collide_sphere({0.0f, 0.62f, 0.0f}, 0.20f, sv0, 0.5f, imp, 1.0f / m_s);
+		CHECK(contacts > 0u);
+		CHECK(imp.y() > 0.0f);
+
+		const boil::math::SimdVec3 sv1 = sv0 + imp * (1.0f / m_s);
+		double p_y_after = static_cast<double>(m_s) * static_cast<double>(sv1.y());
+		double ke_after = 0.5 * static_cast<double>(m_s) * static_cast<double>(sv1.length_sq());
+		for (uint32_t v = 0u; v < fem.vertex_count(); ++v) {
+			const float inv_m = fem.inv_masses()[v];
+			if (inv_m <= 0.0f) continue;
+			const double mv = 1.0 / static_cast<double>(inv_m);
+			const auto vv = fem.vertex_vel(v);
+			p_y_after += mv * static_cast<double>(vv.y());
+			ke_after += 0.5 * mv * static_cast<double>(vv.length_sq());
+		}
+		CHECK(std::abs(p_y_after - p_y_before) < 1.0e-3);
+		CHECK(ke_after <= ke_before * 1.0001);
+		CHECK(ke_after < ke_before);
+
+		// Fully pinned FEM solid still reflects a dynamic sphere cleanly off its exterior triangle face.
+		boil::soft::FemSolidSim pinned_fem;
+		REQUIRE(pinned_fem.build_box_grid(boil::matter::SpacePos::origin(), 1u, 1u, 1u, {0.5f, 0.5f, 0.5f}, mat, false).ok());
+		for (uint32_t v = 0u; v < pinned_fem.vertex_count(); ++v) CHECK(pinned_fem.pin_vertex(v));
+		boil::math::SimdVec3 p_imp = boil::math::SimdVec3::zero();
+		const uint32_t p_contacts = pinned_fem.collide_sphere({0.0f, 0.62f, 0.0f}, 0.20f, sv0, 0.5f, p_imp, 1.0f);
+		CHECK(p_contacts > 0u);
+		const boil::math::SimdVec3 p_sv1 = sv0 + p_imp;
+		CHECK(p_sv1.y() == doctest::Approx(4.0f).epsilon(0.02));
+	}
+
+	// 2. World-level FEM surface-triangle collision: small sphere (r = 0.20 m) hitting coarse 1x1x1 box
+	// dead-center on its +Y face does not tunnel through between vertices and plastically dents the solid.
+	{
+		ScopedWorld w({0.0, 0.0, 0.0});
+		FemSolidDesc fd{};
+		fd.youngs_modulus_pa = 2.0e6f; fd.poissons_ratio = 0.30f; fd.density_kg_m3 = 2000.0f;
+		fd.yield_stress_pa = 5.0e4f; fd.hardening_modulus = 0.1f; fd.damping = 0.08f;
+		fd.substeps = 8u; fd.has_floor = true; fd.floor_y = -0.6f; fd.pin_min_x = true;
+		const auto fem = w->create_fem_box(WorldPos::from_meters(0.0, 0.0, 0.0), 1u, 1u, 1u, {0.6f, 0.6f, 0.6f}, fd).value();
+
+		MaterialDesc m_imp{}; m_imp.restitution = 0.4f;
+		BodyDesc imp{};
+		imp.position = WorldPos::from_meters(0.0, 0.85, 0.0);
+		imp.linear_velocity = {0.0, -15.0, 0.0};
+		imp.shape = w->create_sphere_shape(0.20f).value();
+		imp.material = w->register_material(m_imp).value();
+		imp.mass = 600.0f; imp.linear_damping = 0.0f; imp.can_sleep = false;
+		const BodyHandle ball = w->create_body(imp).value();
+		for (int i = 0; i < 20; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+		CHECK(w->fem_get_stats(fem).value().max_plastic_strain > 0.01f);
+		CHECK(w->get_body_linear_velocity(ball).value().y > -12.0);
+		CHECK(pos_to_d(w->get_body_pose(ball).value().position).y > 0.0);
+	}
+
+	// 3. DeformableTerrain runtime crater energy threshold filters moderate bounces while carving real impacts.
+	{
+		ScopedWorld w;
+		TerrainDesc td{};
+		td.origin = WorldPos::from_meters(0.0, 0.0, 0.0);
+		td.width = 32u; td.height = 32u; td.cell_scale = {1.0f, 1.0f, 1.0f}; td.deformable = true;
+		const auto th = w->create_terrain(td).value();
+		CHECK_FALSE(w->set_terrain_crater_threshold(th, -5.0f).ok());
+		CHECK_FALSE(w->set_terrain_crater_threshold(th, std::numeric_limits<float>::quiet_NaN()).ok());
+		CHECK_FALSE(w->set_terrain_crater_threshold(boil::TerrainHandle::invalid(), 1000.0f).ok());
+		REQUIRE(w->set_terrain_crater_threshold(th, 25000.0f).ok());
+
+		const uint32_t rev0 = w->terrain_revision(th);
+		const ShapeHandle sph = w->create_sphere_shape(0.5f).value();
+
+		// Moderate boulder (~2,000 J: 40x above default 50 J, well below 25,000 J) must NOT carve a crater.
+		BodyDesc mod{};
+		mod.position = WorldPos::from_meters(10.0, 1.5, 10.0);
+		mod.linear_velocity = {0.0, -20.0, 0.0};
+		mod.shape = sph; mod.mass = 10.0f; mod.can_sleep = false;
+		REQUIRE(w->create_body(mod).ok());
+		for (int i = 0; i < 15; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+		CHECK(w->terrain_revision(th) == rev0);
+
+		// Heavy impactor (~225,000 J >> 25,000 J) MUST carve a crater and advance terrain_revision.
+		BodyDesc heavy{};
+		heavy.position = WorldPos::from_meters(20.0, 2.0, 20.0);
+		heavy.linear_velocity = {0.0, -30.0, 0.0};
+		heavy.shape = sph; heavy.mass = 500.0f; heavy.can_sleep = false;
+		REQUIRE(w->create_body(heavy).ok());
+		for (int i = 0; i < 15; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+		CHECK(w->terrain_revision(th) > rev0);
+	}
+
+	// 4. Unified Astra+Helium P0/P1 audit regressions:
+	// (a) 9-terrain checkpoint export/import after ShapeStore relocation (zero UAF) + exact revision restore.
+	{
+		ScopedWorld w;
+		std::vector<boil::TerrainHandle> ths;
+		for (int i = 0; i < 9; ++i) {
+			TerrainDesc td{};
+			td.origin = WorldPos::from_meters(static_cast<double>(i) * 40.0, 0.0, 0.0);
+			td.width = 8u; td.height = 8u; td.cell_scale = {1.0f, 1.0f, 1.0f}; td.deformable = true;
+			ths.push_back(w->create_terrain(td).value());
+		}
+		const uint64_t rev_saved = w->terrain_revision(ths[0]);
+		const uint32_t sz = w->export_checkpoint({}).value();
+		std::vector<uint8_t> ckpt(sz);
+		REQUIRE(w->export_checkpoint(ckpt).value() == sz);
+		REQUIRE(w->apply_terrain_crater(ths[0], WorldPos::from_meters(4.0, 0.0, 4.0), 50000.0f, 1.0f).ok());
+		CHECK(w->terrain_revision(ths[0]) > rev_saved);
+		REQUIRE(w->import_checkpoint(ckpt).ok());
+		CHECK(w->terrain_revision(ths[0]) == rev_saved);
+	}
+	// (b) Low crater threshold (< 10 J) carves on discrete 8 J impact (no hardcoded 10 J rigid cutoff).
+	{
+		ScopedWorld w;
+		TerrainDesc td{};
+		td.origin = WorldPos::from_meters(0.0, 0.0, 0.0);
+		td.width = 16u; td.height = 16u; td.cell_scale = {1.0f, 1.0f, 1.0f}; td.deformable = true;
+		const auto th = w->create_terrain(td).value();
+		REQUIRE(w->set_terrain_crater_threshold(th, 1.0f).ok());
+		const uint64_t rev0 = w->terrain_revision(th);
+		BodyDesc b{};
+		b.position = WorldPos::from_meters(8.0, 0.6, 8.0);
+		b.linear_velocity = {0.0, -4.0, 0.0};
+		b.shape = w->create_sphere_shape(0.5f).value(); b.mass = 1.0f; b.can_sleep = false;
+		REQUIRE(w->create_body(b).ok());
+		for (int i = 0; i < 10; ++i) REQUIRE(w->step(1.0 / 60.0).ok());
+		CHECK(w->terrain_revision(th) > rev0);
+	}
+	// (c) Atmospheric ablation mass loss never artificially accelerates the body (vapor leaves at body velocity).
+	{
+		ScopedWorld w({0.0, 0.0, 0.0});
+		AtmosphereDesc atmo{}; atmo.sea_level_density = 1.225; atmo.sea_level_y = 0.0;
+		REQUIRE(w->set_atmosphere(atmo).ok());
+		BodyDesc pod{};
+		pod.position = WorldPos::from_meters(0.0, 40000.0, 0.0);
+		pod.linear_velocity = {7500.0, 0.0, 0.0};
+		pod.shape = w->create_sphere_shape(1.0f).value();
+		pod.mass = 500.0f; pod.linear_damping = 0.0f; pod.angular_damping = 0.0f; pod.can_sleep = false;
+		const BodyHandle ph = w->create_body(pod).value();
+		REQUIRE(w->set_body_air_params(ph, {0.0f, 0.0f, 0.0f, true}).ok());
+		REQUIRE(w->set_body_thermal_ablation(ph, true, 0.5f, 3.0f, 1200.0f, 1.0e6f, 900.0f, 0.85f, 10.0f).ok());
+		for (int i = 0; i < 60; ++i) REQUIRE(w->step(0.05).ok());
+		CHECK(w->get_body_thermal_state(ph).value().total_ablated_kg > 0.0f);
+		CHECK(w->get_body_linear_velocity(ph).value().x <= 7500.001);
+	}
+	// (d) Checked uint64 SDF voxel dimension overflow returns OutOfCapacity cleanly.
+	{
+		float dummy[4] = {};
+		const boil::math::SimdVec4 sph(0.0f, 0.0f, 0.0f, 1.0f);
+		const auto res = boil::terrain::MetalTerrainAccelerator::carve_sdf_spheres_gpu(
+			dummy, 0x1000000u, 0x1000000u, 0x1000000u, 0.25f, boil::math::SimdVec3::zero(),
+			std::span<const boil::math::SimdVec4>(&sph, 1u), nullptr, nullptr);
+		CHECK_FALSE(res.ok());
+	}
+	// (e) FEM sphere collision splits positional separation (pinned solid supports resting sphere) & respects sensors.
+	{
+		boil::soft::FemSolidSim fem;
+		boil::soft::FemMaterialDesc mat{}; mat.density_kg_m3 = 1000.0f;
+		REQUIRE(fem.build_box_grid(boil::matter::SpacePos::origin(), 1u, 1u, 1u, {0.5f, 0.5f, 0.5f}, mat, false).ok());
+		for (uint32_t v = 0u; v < fem.vertex_count(); ++v) CHECK(fem.pin_vertex(v));
+		boil::math::SimdVec3 imp = boil::math::SimdVec3::zero(), pcorr = boil::math::SimdVec3::zero();
+		const uint32_t hits = fem.collide_sphere({0.0f, 0.60f, 0.0f}, 0.20f, {0.0f, -1.0f, 0.0f}, 0.0f, imp, 1.0f, &pcorr);
+		CHECK(hits > 0u);
+		CHECK(pcorr.y() == doctest::Approx(0.10f).epsilon(0.02));
+	}
+	// (f) Swap-removing a body in collision_group 7 does NOT make a moved group-0 body inherit group 7.
+	{
+		ScopedWorld w({0.0, 0.0, 0.0});
+		const auto sph = w->create_sphere_shape(0.5f).value();
+		BodyDesc bd{}; bd.shape = sph; bd.mass = 1.0f; bd.can_sleep = false;
+		bd.position = WorldPos::from_meters(0.0, 0.0, 0.0); bd.collision_group = 7u;
+		const BodyHandle a = w->create_body(bd).value();
+		bd.position = WorldPos::from_meters(10.0, 0.0, 0.0); bd.collision_group = 7u;
+		const BodyHandle peer = w->create_body(bd).value();
+		bd.position = WorldPos::from_meters(10.4, 0.0, 0.0); bd.collision_group = 0u;
+		bd.linear_velocity = {-5.0, 0.0, 0.0};
+		const BodyHandle b = w->create_body(bd).value();
+		CHECK(w->destroy_body(a));
+		REQUIRE(w->step(1.0 / 60.0).ok());
+		CHECK(w->get_body_linear_velocity(peer).value().x < -0.1);
+		CHECK(w->get_body_linear_velocity(b).value().x > -4.9);
 	}
 }
 

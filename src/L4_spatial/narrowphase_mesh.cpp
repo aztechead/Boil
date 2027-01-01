@@ -726,22 +726,33 @@ void collide_convex_with_spherical_terrain(const NonConvexCtx &ctx) noexcept {
 		const float hh = tap ? prim.data.tapered_capsule.half_height : prim.data.capsule.half_height;
 		eval_pt(am.transform_point(SimdVec3(0.0f, hh, 0.0f)) - rad_w * (tap ? prim.data.tapered_capsule.top_radius : prim.data.capsule.radius));
 		eval_pt(am.transform_point(SimdVec3(0.0f, -hh, 0.0f)) - rad_w * (tap ? prim.data.tapered_capsule.bottom_radius : prim.data.capsule.radius));
+	} else if (k == ShapeKind::Cylinder || k == ShapeKind::TaperedCylinder) {
+		const bool tap = (k == ShapeKind::TaperedCylinder);
+		const float hh = tap ? prim.data.tapered_cylinder.half_height : prim.data.cylinder.half_height;
+		const float rt = tap ? prim.data.tapered_cylinder.top_radius : prim.data.cylinder.radius;
+		const float rb = tap ? prim.data.tapered_cylinder.bottom_radius : prim.data.cylinder.radius;
+		eval_pt(am.transform_point(SimdVec3(0.0f, hh, 0.0f))); eval_pt(am.transform_point(SimdVec3(0.0f, -hh, 0.0f)));
+		for (int i = 0; i < 8; ++i) {
+			const float a = static_cast<float>(i) * (0.25f * static_cast<float>(units::kPi)), ca = std::cos(a), sa = std::sin(a);
+			eval_pt(am.transform_point(SimdVec3(ca * rt, hh, sa * rt))); eval_pt(am.transform_point(SimdVec3(ca * rb, -hh, sa * rb)));
+		}
+	} else if (k == ShapeKind::ConvexHull) {
+		if (const ConvexHull *hull = ctx.shapes->hull(ctx.rec_a->payload_index); hull && hull->valid()) {
+			const auto verts = hull->vertices();
+			for (std::size_t i = 0u, st = std::max<std::size_t>(1u, (verts.size() + 63u) / 64u); i < verts.size(); i += st) eval_pt(am.transform_point(verts[i]));
+		}
 	}
 	clusters.flush(ctx, nullptr, true);
 }
-
 } // namespace
-
 namespace np_detail {
-
 void try_capsule_face_manifold(
 	const ShapeRecord &cap_rec, const SimdMat44 &cap_tf, const ConvexPrimitive &cap_prim,
 	const ShapeRecord &face_rec, const SimdMat44 &face_tf, bool face_is_rigid, const ConvexPrimitive *face_prim_override,
 	const ShapeStore &shapes, SimdVec3 epa_normal, bool cap_is_a, float slop, ContactPatch &io_patch) noexcept {
 	const SimdVec3 face_dir = cap_is_a ? -epa_normal : epa_normal;
 	SimdVec3 rf_v[kMaxFaceVerts], rf_n = SimdVec3::zero();
-	const uint32_t rf_c = extract_supporting_face_raw(
-		face_rec, shapes, face_tf, face_is_rigid, face_prim_override, face_dir, rf_v, kMaxFaceVerts, rf_n);
+	const uint32_t rf_c = extract_supporting_face_raw(face_rec, shapes, face_tf, face_is_rigid, face_prim_override, face_dir, rf_v, kMaxFaceVerts, rf_n);
 	if (rf_c < 3u || SimdVec3::dot(rf_n, face_dir) < 0.85f) return;
 	const float hh = (cap_rec.kind == ShapeKind::Capsule) ? cap_prim.data.capsule.half_height : cap_prim.data.tapered_capsule.half_height;
 	const float rt = (cap_rec.kind == ShapeKind::Capsule) ? cap_prim.data.capsule.radius : cap_prim.data.tapered_capsule.top_radius;
@@ -767,33 +778,23 @@ void try_capsule_face_manifold(
 		const float depth = SimdVec3::dot(rf_v[0] - pts[k], rf_n);
 		if (depth < -slop) continue;
 		const SimdVec3 on_ref = pts[k] + rf_n * depth;
-		ca[cn] = cap_is_a ? pts[k] : on_ref; cb[cn] = cap_is_a ? on_ref : pts[k];
-		cd[cn++] = std::max(0.0f, depth);
+		ca[cn] = cap_is_a ? pts[k] : on_ref; cb[cn] = cap_is_a ? on_ref : pts[k]; cd[cn++] = std::max(0.0f, depth);
 	}
 	if (cn == 2u) geom::reduce_manifold_to_4(ca, cb, cd, 2u, cap_is_a ? -rf_n : rf_n, io_patch);
 }
-
 void collide_convex_vs_nonconvex(
-	uint32_t slot_a, uint32_t slot_b, SpacePos base_origin, math::SimdDVec3 b_rel_origin, math::DQuat b_rot,
-	MaterialId mat_a, MaterialId mat_b,
-	const ShapeStore &shapes, const matter::MaterialTable &materials,
-	const NarrowphaseConfig &cfg, core::AlignedBuffer<ContactManifold> &out,
-	const ShapeRecord &rec_a, const SimdMat44 &tf_a_mat, bool tf_a_is_rigid,
-	const ConvexPrimitive &baked_a, const SimdMat44 &baked_tf_a, bool has_baked_a,
-	const LocalBounds &bounds_a, SubShapeId sub_a,
-	const ShapeRecord &rec_b, const SimdMat44 &tf_b_mat, bool tf_b_is_rigid,
-	const SimdMat44 &tf_b_inv_mat, const SimdMat44 &tf_b_normal_mat,
+	uint32_t slot_a, uint32_t slot_b, SpacePos base_origin, math::SimdDVec3 b_rel_origin, math::DQuat b_rot, MaterialId mat_a, MaterialId mat_b,
+	const ShapeStore &shapes, const matter::MaterialTable &materials, const NarrowphaseConfig &cfg, core::AlignedBuffer<ContactManifold> &out,
+	const ShapeRecord &rec_a, const SimdMat44 &tf_a_mat, bool tf_a_is_rigid, const ConvexPrimitive &baked_a, const SimdMat44 &baked_tf_a, bool has_baked_a, const LocalBounds &bounds_a, SubShapeId sub_a,
+	const ShapeRecord &rec_b, const SimdMat44 &tf_b_mat, bool tf_b_is_rigid, const SimdMat44 &tf_b_inv_mat, const SimdMat44 &tf_b_normal_mat,
 	const geom::CompoundLayout *const *b_layouts, const uint32_t *b_children, uint32_t b_depth) noexcept {
-	const NonConvexCtx ctx{
-		slot_a, slot_b, base_origin, b_rel_origin, b_rot, mat_a, mat_b, &shapes, &materials, &cfg, &out,
+	const NonConvexCtx ctx{slot_a, slot_b, base_origin, b_rel_origin, b_rot, mat_a, mat_b, &shapes, &materials, &cfg, &out,
 		&rec_a, &tf_a_mat, tf_a_is_rigid, &baked_a, &baked_tf_a, has_baked_a, bounds_a, sub_a,
-		&rec_b, &tf_b_mat, tf_b_is_rigid, &tf_b_inv_mat, &tf_b_normal_mat, b_layouts, b_children, b_depth
-	};
+		&rec_b, &tf_b_mat, tf_b_is_rigid, &tf_b_inv_mat, &tf_b_normal_mat, b_layouts, b_children, b_depth};
 	if (rec_b.kind == ShapeKind::TriangleMesh) collide_convex_with_mesh(ctx);
 	else if (rec_b.kind == ShapeKind::HeightField) collide_convex_with_heightfield(ctx);
 	else if (rec_b.kind == ShapeKind::SphericalTerrain) collide_convex_with_spherical_terrain(ctx);
 	else collide_convex_with_sdf(ctx);
 }
-
 } // namespace np_detail
 } // namespace boil::spatial

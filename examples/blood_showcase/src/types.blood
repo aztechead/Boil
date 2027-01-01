@@ -264,6 +264,9 @@ pub struct Df2xCraft {
     pub y: f64
     pub z: f64
     pub angle_z: f32
+    pub pod_x: f64
+    pub pod_y: f64
+    pub pod_ang: f32
 }
 
 pub struct ShowcaseState {
@@ -705,9 +708,18 @@ pub struct ShowcaseState {
     pub u18_fem_stats: BoilFemSolidStats
     pub u18_fem_hammer_x: f64
     pub u18_fem_hammer_y: f64
+    pub u18_fem_front_dent: f32
+    pub u18_fem_center_dent: f32
     pub u18_tear_cloth: BoilHandle
+    pub u18_tear_bar: BoilHandle
+    pub u18_tear_weight: BoilHandle
+    pub u18_tear_weight_x: f64
+    pub u18_tear_weight_y: f64
     pub u18_tear_verts: Vec<BoilVec3f>
+    pub u18_tear_prev_verts: Vec<BoilVec3f>
     pub u18_torn_edges: u32
+    pub u18_tear_max_gap: f32
+    pub u18_tear_max_spd: f32
     pub u18_water: BoilHandle
     pub u18_water_cloth: BoilHandle
     pub u18_water_cloth_verts: Vec<BoilVec3f>
@@ -717,8 +729,14 @@ pub struct ShowcaseState {
     pub u18_am_plain_ball: BoilHandle
     pub u18_am_auto_y: f64
     pub u18_am_plain_y: f64
+    pub u18_am_peak_dy: f64
     pub u18_terr: BoilHandle
     pub u18_meteor: BoilHandle
+    pub u18_meteor_x: f64
+    pub u18_meteor_y: f64
+    pub u18_meteor_impacted: bool
+    pub u18_meteor_flash_age: u32
+    pub u18_terr_min_h: f32
     pub u18_terr_profile: Vec<f32>
     pub u18_ejecta_cnt: u32
     pub u18_ejecta_pts: Vec<OrbitPt>
@@ -757,6 +775,7 @@ pub struct ShowcaseState {
     pub df2x_q1_sh_fairing: BoilHandle
     pub df2x_q1_chutes: Vec<BoilHandle>
     pub df2x_q1_chute_verts: Vec<BoilVec3f>
+    pub df2x_q1_water_surface: Vec<f32>
     pub df2x_q1_phase: u32
     pub df2x_q1_phase_tick: u64
     pub df2x_q1_prop_burned: f64
@@ -766,6 +785,8 @@ pub struct ShowcaseState {
     pub df2x_q1_rocket_x: f64
     pub df2x_q1_rocket_y: f64
     pub df2x_q1_rocket_ang: f32
+    pub df2x_q1_peak_alt: f64
+    pub df2x_q1_max_abs_pitch: f32
     pub df2x_q1_booster_x: f64
     pub df2x_q1_booster_y: f64
     pub df2x_q1_booster_ang: f32
@@ -775,8 +796,10 @@ pub struct ShowcaseState {
     pub df2x_q1_lander_ang: f32
     pub df2x_q1_fair_l_x: f64
     pub df2x_q1_fair_l_y: f64
+    pub df2x_q1_fair_l_ang: f32
     pub df2x_q1_fair_r_x: f64
     pub df2x_q1_fair_r_y: f64
+    pub df2x_q1_fair_r_ang: f32
     pub df2x_q1_splashed: bool
     pub df2x_q1_trail: Vec<OrbitPt>
 
@@ -842,6 +865,7 @@ pub struct ShowcaseState {
     pub df2x_q4_max_speed: f64
     pub df2x_q4_water_peak_eta: f32
     pub df2x_q4_salvo_count: u32
+    pub df2x_q4_underground_bodies: u32
 }
 
 pub fn fmt_fixed(v: f64, decimals: u32) -> str {

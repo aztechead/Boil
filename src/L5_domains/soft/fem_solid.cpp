@@ -145,6 +145,54 @@ struct Quat4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f; };
 	return std::isfinite(psi) ? std::max(0.0f, psi) : 0.0f;
 }
 
+/// Exact Voronoi-region closest point on triangle (a, b, c) with barycentric weights (u, v, w).
+[[nodiscard]] Vec3 closest_point_on_triangle(
+	Vec3 p, Vec3 a, Vec3 b, Vec3 c, float &out_u, float &out_v, float &out_w) noexcept {
+	const Vec3 ab = b - a, ac = c - a, ap = p - a;
+	const float d1 = Vec3::dot(ab, ap), d2 = Vec3::dot(ac, ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) { out_u = 1.0f; out_v = 0.0f; out_w = 0.0f; return a; }
+
+	const Vec3 bp = p - b;
+	const float d3 = Vec3::dot(ab, bp), d4 = Vec3::dot(ac, bp);
+	if (d3 >= 0.0f && d4 <= d3) { out_u = 0.0f; out_v = 1.0f; out_w = 0.0f; return b; }
+
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+		const float denom = d1 - d3;
+		const float v = (denom > 1.0e-20f) ? (d1 / denom) : 0.0f;
+		out_u = 1.0f - v; out_v = v; out_w = 0.0f;
+		return a + ab * v;
+	}
+
+	const Vec3 cp = p - c;
+	const float d5 = Vec3::dot(ab, cp), d6 = Vec3::dot(ac, cp);
+	if (d6 >= 0.0f && d5 <= d6) { out_u = 0.0f; out_v = 0.0f; out_w = 1.0f; return c; }
+
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+		const float denom = d2 - d6;
+		const float w = (denom > 1.0e-20f) ? (d2 / denom) : 0.0f;
+		out_u = 1.0f - w; out_v = 0.0f; out_w = w;
+		return a + ac * w;
+	}
+
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		const float num = d4 - d3;
+		const float denom = num + (d5 - d6);
+		const float t = (denom > 1.0e-20f) ? (num / denom) : 0.0f;
+		out_u = 0.0f; out_v = 1.0f - t; out_w = t;
+		return b + (c - b) * t;
+	}
+
+	const float sum = va + vb + vc;
+	if (sum <= 1.0e-20f) { out_u = 1.0f; out_v = 0.0f; out_w = 0.0f; return a; }
+	const float inv_sum = 1.0f / sum;
+	const float v = vb * inv_sum, w = vc * inv_sum;
+	out_u = 1.0f - v - w; out_v = v; out_w = w;
+	return a + ab * v + ac * w;
+}
+
 } // namespace
 
 void FemSolidSim::clear() noexcept {
@@ -153,6 +201,8 @@ void FemSolidSim::clear() noexcept {
 	m_inv_mass.clear();
 	m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
 	m_tets.clear();
+	m_surface_tris.clear();
+	m_surface_dirty = false; ++m_topology_rev;
 }
 
 void FemSolidSim::set_material(const FemMaterialDesc &mat) noexcept { m_material = sanitize_material(mat); }
@@ -212,7 +262,58 @@ Result<uint32_t> FemSolidSim::add_tet(uint32_t v0, uint32_t v1, uint32_t v2, uin
 	dm_inv.to_array(tet.dm_inv);
 	const uint32_t idx = static_cast<uint32_t>(m_tets.size());
 	if (m_tets.try_push_back(tet) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	m_surface_dirty = true; ++m_topology_rev;
 	return idx;
+}
+
+void FemSolidSim::rebuild_surface_tris() noexcept {
+	m_surface_tris.clear();
+	const uint32_t nt = tet_count();
+	if (nt == 0u) { m_surface_dirty = false; return; }
+
+	struct FaceEntry {
+		uint32_t k0, k1, k2;
+		uint32_t v0, v1, v2;
+	};
+	core::AlignedBuffer<FaceEntry, 16> faces;
+	if (faces.try_reserve(static_cast<std::size_t>(nt) * 4u) != ErrorCode::Ok) return;
+
+	bool alloc_ok = true;
+	auto push_face = [&faces, &alloc_ok](uint32_t a, uint32_t b, uint32_t c) noexcept {
+		uint32_t s0 = a, s1 = b, s2 = c;
+		if (s0 > s1) std::swap(s0, s1);
+		if (s1 > s2) std::swap(s1, s2);
+		if (s0 > s1) std::swap(s0, s1);
+		if (faces.try_push_back(FaceEntry{s0, s1, s2, a, b, c}) != ErrorCode::Ok) alloc_ok = false;
+	};
+	for (const FemTet &t : m_tets.span()) {
+		// Outward-oriented faces for positive-volume tet det(x1-x0, x2-x0, x3-x0) > 0.
+		push_face(t.v1, t.v2, t.v3);
+		push_face(t.v0, t.v3, t.v2);
+		push_face(t.v0, t.v1, t.v3);
+		push_face(t.v0, t.v2, t.v1);
+	}
+	if (!alloc_ok) return;
+	std::sort(faces.begin(), faces.end(), [](const FaceEntry &l, const FaceEntry &r) noexcept {
+		if (l.k0 != r.k0) return l.k0 < r.k0;
+		if (l.k1 != r.k1) return l.k1 < r.k1;
+		return l.k2 < r.k2;
+	});
+	const std::size_t nf = faces.size();
+	for (std::size_t i = 0u; i < nf; ) {
+		std::size_t j = i + 1u;
+		while (j < nf && faces[j].k0 == faces[i].k0 && faces[j].k1 == faces[i].k1 && faces[j].k2 == faces[i].k2) {
+			++j;
+		}
+		if (j - i == 1u) {
+			if (m_surface_tris.try_push_back(FemSurfaceTri{faces[i].v0, faces[i].v1, faces[i].v2}) != ErrorCode::Ok) {
+				m_surface_tris.clear();
+				return;
+			}
+		}
+		i = j;
+	}
+	m_surface_dirty = false;
 }
 
 bool FemSolidSim::pin_vertex(uint32_t vertex) noexcept {
@@ -317,6 +418,7 @@ Result<void> FemSolidSim::build_box_grid(
 			}
 		}
 	}
+	rebuild_surface_tris();
 	return Result<void>::success();
 }
 
@@ -347,35 +449,156 @@ uint32_t FemSolidSim::apply_impulse_sphere(Vec3 local_center, float radius, Vec3
 
 uint32_t FemSolidSim::collide_sphere(
 	Vec3 local_center, float radius, Vec3 sphere_vel, float restitution,
-	Vec3 &out_impulse_on_sphere, float sphere_inv_mass) noexcept {
+	Vec3 &out_impulse_on_sphere, float sphere_inv_mass, Vec3 *out_pos_corr_on_sphere) noexcept {
 	out_impulse_on_sphere = Vec3::zero();
+	if (out_pos_corr_on_sphere != nullptr) *out_pos_corr_on_sphere = Vec3::zero();
 	if (!local_center.is_finite() || !sphere_vel.is_finite() || !std::isfinite(radius) || radius <= 0.0f) return 0u;
 	const float e = std::clamp(sanitize_val(restitution, 0.0f), 0.0f, 1.0f);
 	const float inv_m_s = std::isfinite(sphere_inv_mass) ? std::max(0.0f, sphere_inv_mass) : 0.0f;
 	const float r_sq = radius * radius;
-	const uint32_t nv = vertex_count();
+	Vec3 cur_center = local_center;
 	Vec3 cur_sv = sphere_vel;
 	uint32_t contacts = 0u;
-	for (uint32_t v = 0u; v < nv; ++v) {
-		const Vec3 p = vertex_pos_fast(v), d = p - local_center;
+
+	if (m_tets.empty()) {
+		// Bare-vertex fallback when no tetrahedra are present.
+		const uint32_t nv = vertex_count();
+		for (uint32_t v = 0u; v < nv; ++v) {
+			const Vec3 p = vertex_pos_fast(v), d = p - cur_center;
+			const float d_sq = d.length_sq();
+			if (d_sq >= r_sq) continue;
+			++contacts;
+			const float inv_m_v = m_inv_mass[v];
+			const float w_sum = inv_m_v + inv_m_s;
+			if (w_sum <= 0.0f) continue;
+			float dist = 0.0f;
+			Vec3 n = Vec3::unit_y();
+			if (d_sq > 1.0e-12f) { dist = std::sqrt(d_sq); n = d * (1.0f / dist); }
+			const float pen = radius - dist;
+			const float fem_pen = (out_pos_corr_on_sphere != nullptr) ? (pen * (inv_m_v / w_sum)) : ((inv_m_v > 0.0f) ? pen : 0.0f);
+			const float sph_pen = (out_pos_corr_on_sphere != nullptr) ? (pen * (inv_m_s / w_sum)) : 0.0f;
+			if (fem_pen > 0.0f) {
+				const Vec3 p_out = p + n * fem_pen;
+				m_pos_x[v] = p_out.x(); m_pos_y[v] = p_out.y(); m_pos_z[v] = p_out.z();
+			}
+			if (sph_pen > 0.0f) {
+				const Vec3 ds = n * (-sph_pen);
+				cur_center += ds;
+				*out_pos_corr_on_sphere += ds;
+			}
+			const Vec3 vv = vertex_vel_fast(v);
+			const float vn = Vec3::dot(vv - cur_sv, n);
+			if (vn < 0.0f) {
+				const float j_n = -(1.0f + e) * vn / w_sum;
+				const Vec3 j_vec = n * j_n;
+				if (inv_m_v > 0.0f) {
+					const Vec3 dv = j_vec * inv_m_v;
+					m_vel_x[v] = vv.x() + dv.x(); m_vel_y[v] = vv.y() + dv.y(); m_vel_z[v] = vv.z() + dv.z();
+				}
+				cur_sv -= j_vec * inv_m_s;
+				out_impulse_on_sphere -= j_vec;
+			}
+		}
+		return contacts;
+	}
+
+	if (m_surface_dirty) rebuild_surface_tris();
+
+	// Exterior surface-triangle collision with Galilean-invariant sidedness & mass-weighted projection/impulse.
+	for (const FemSurfaceTri &tri : m_surface_tris.span()) {
+		const Vec3 s_min = cur_center - Vec3::splat(radius);
+		const Vec3 s_max = cur_center + Vec3::splat(radius);
+		const uint32_t i0 = tri.v0, i1 = tri.v1, i2 = tri.v2;
+		const Vec3 p0 = vertex_pos_fast(i0), p1 = vertex_pos_fast(i1), p2 = vertex_pos_fast(i2);
+		const Vec3 t_min = Vec3::min(p0, Vec3::min(p1, p2));
+		const Vec3 t_max = Vec3::max(p0, Vec3::max(p1, p2));
+		if (t_max.x() < s_min.x() || t_min.x() > s_max.x() ||
+		    t_max.y() < s_min.y() || t_min.y() > s_max.y() ||
+		    t_max.z() < s_min.z() || t_min.z() > s_max.z()) {
+			continue;
+		}
+		float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+		const Vec3 q = closest_point_on_triangle(cur_center, p0, p1, p2, b0, b1, b2);
+		const Vec3 d = q - cur_center;
 		const float d_sq = d.length_sq();
 		if (d_sq >= r_sq) continue;
-		++contacts;
-		const float inv_m_v = m_inv_mass[v];
-		if (inv_m_v <= 0.0f) continue;
-		float dist = 0.0f;
+
+		const Vec3 v_q = vertex_vel_fast(i0) * b0 + vertex_vel_fast(i1) * b1 + vertex_vel_fast(i2) * b2;
+		const Vec3 tri_n_raw = Vec3::cross(p1 - p0, p2 - p0);
+		const float tri_n_sq = tri_n_raw.length_sq();
 		Vec3 n = Vec3::unit_y();
-		if (d_sq > 1.0e-12f) { dist = std::sqrt(d_sq); n = d * (1.0f / dist); }
-		const Vec3 p_out = p + n * (radius - dist);
-		m_pos_x[v] = p_out.x(); m_pos_y[v] = p_out.y(); m_pos_z[v] = p_out.z();
-		const Vec3 vv = vertex_vel_fast(v);
-		const float vn = Vec3::dot(vv - cur_sv, n);
+		float pen = radius;
+		if (d_sq > 1.0e-12f) {
+			const float dist = std::sqrt(d_sq);
+			if (tri_n_sq > 1.0e-12f) {
+				const float tri_n_len = std::sqrt(tri_n_sq);
+				const float signed_side = Vec3::dot(cur_center - q, tri_n_raw) / tri_n_len;
+				if (signed_side < -1.0e-5f) {
+					const bool interior_q = (b0 > 1.0e-4f && b1 > 1.0e-4f && b2 > 1.0e-4f);
+					const bool entering = Vec3::dot(cur_sv - v_q, tri_n_raw) < 0.0f;
+					if (!interior_q || !entering || dist >= 0.5f * radius) continue;
+					n = tri_n_raw * (-1.0f / tri_n_len);
+					pen = std::min(radius + dist, 2.0f * radius);
+				} else {
+					n = d * (1.0f / dist);
+					pen = radius - dist;
+				}
+			} else {
+				n = d * (1.0f / dist);
+				pen = radius - dist;
+			}
+		} else if (tri_n_sq > 1.0e-12f) {
+			n = tri_n_raw * (-1.0f / std::sqrt(tri_n_sq));
+		}
+
+		++contacts;
+		const float w0 = m_inv_mass[i0], w1 = m_inv_mass[i1], w2 = m_inv_mass[i2];
+		const float bw0 = b0 * w0, bw1 = b1 * w1, bw2 = b2 * w2;
+		const float max_bw = std::max(bw0, std::max(bw1, bw2));
+		const float w_tri = b0 * bw0 + b1 * bw1 + b2 * bw2;
+		const float w_sum = w_tri + inv_m_s;
+		if (w_sum <= 1.0e-20f) continue;
+
+		const float fem_pen = (out_pos_corr_on_sphere != nullptr) ? (pen * (w_tri / w_sum)) : pen;
+		const float sph_pen = (out_pos_corr_on_sphere != nullptr) ? (pen * (inv_m_s / w_sum)) : 0.0f;
+		if (w_tri > 1.0e-20f && max_bw > 1.0e-20f && fem_pen > 0.0f) {
+			const float pos_scale = std::min(fem_pen / w_tri, (1.5f * fem_pen) / max_bw);
+			if (w0 > 0.0f) {
+				const Vec3 dp = n * (bw0 * pos_scale);
+				m_pos_x[i0] += dp.x(); m_pos_y[i0] += dp.y(); m_pos_z[i0] += dp.z();
+			}
+			if (w1 > 0.0f) {
+				const Vec3 dp = n * (bw1 * pos_scale);
+				m_pos_x[i1] += dp.x(); m_pos_y[i1] += dp.y(); m_pos_z[i1] += dp.z();
+			}
+			if (w2 > 0.0f) {
+				const Vec3 dp = n * (bw2 * pos_scale);
+				m_pos_x[i2] += dp.x(); m_pos_y[i2] += dp.y(); m_pos_z[i2] += dp.z();
+			}
+		}
+		if (sph_pen > 0.0f) {
+			const Vec3 ds = n * (-sph_pen);
+			cur_center += ds;
+			*out_pos_corr_on_sphere += ds;
+		}
+
+		const float vn = Vec3::dot(v_q - cur_sv, n);
 		if (vn < 0.0f) {
-			const float w_sum = inv_m_v + inv_m_s;
-			const float j_n = -(1.0f + e) * vn / w_sum;
+			const float w_sum_eff = std::max(w_sum, 0.5f * max_bw);
+			const float j_n = -(1.0f + e) * vn / w_sum_eff;
 			const Vec3 j_vec = n * j_n;
-			const Vec3 dv = j_vec * inv_m_v;
-			m_vel_x[v] = vv.x() + dv.x(); m_vel_y[v] = vv.y() + dv.y(); m_vel_z[v] = vv.z() + dv.z();
+			if (w0 > 0.0f) {
+				const Vec3 dv = j_vec * bw0;
+				m_vel_x[i0] += dv.x(); m_vel_y[i0] += dv.y(); m_vel_z[i0] += dv.z();
+			}
+			if (w1 > 0.0f) {
+				const Vec3 dv = j_vec * bw1;
+				m_vel_x[i1] += dv.x(); m_vel_y[i1] += dv.y(); m_vel_z[i1] += dv.z();
+			}
+			if (w2 > 0.0f) {
+				const Vec3 dv = j_vec * bw2;
+				m_vel_x[i2] += dv.x(); m_vel_y[i2] += dv.y(); m_vel_z[i2] += dv.z();
+			}
 			cur_sv -= j_vec * inv_m_s;
 			out_impulse_on_sphere -= j_vec;
 		}
@@ -404,6 +627,18 @@ void FemSolidSim::step_substep(float dt_sub) noexcept {
 	const float yield_s = m_material.yield_stress_pa, H = m_material.hardening_modulus;
 	const float max_ps = m_material.max_plastic_strain, damp = m_material.damping;
 	constexpr float kSqrt6 = 2.449489742783178f;
+
+	// Uniform mesh-wide CFL stiffness scaling avoids intra-cell Kuhn 5-tet skew while preserving momentum.
+	float min_h = 0.0f;
+	for (const FemTet &t : m_tets.span()) {
+		if (t.h_min > 1.0e-6f && (min_h == 0.0f || t.h_min < min_h)) min_h = t.h_min;
+	}
+	float global_cfl = 1.0f;
+	const float wave_dist = p_wave_speed * dt_sub, cfl_limit = 0.45f * min_h;
+	if (min_h > 0.0f && wave_dist > cfl_limit && wave_dist > 1.0e-9f) {
+		const float r = cfl_limit / wave_dist;
+		global_cfl = r * r;
+	}
 
 	for (uint32_t e = 0u; e < nt; ++e) {
 		FemTet &tet = m_tets[e];
@@ -461,13 +696,7 @@ void FemSolidSim::step_substep(float dt_sub) noexcept {
 			P = P + (F * E_dot) * c_v;
 		}
 
-		// Uniform per-tet CFL stiffness scaling preserves exact linear & angular momentum balance.
-		float cfl_scale = 1.0f;
-		const float wave_dist = p_wave_speed * dt_sub, cfl_limit = 0.45f * tet.h_min;
-		if (wave_dist > cfl_limit && wave_dist > 1.0e-9f) {
-			const float r = cfl_limit / wave_dist;
-			cfl_scale = r * r;
-		}
+		const float cfl_scale = (tet.h_min > 1.0e-6f) ? global_cfl : 0.0f;
 		const Mat3 H_mat = P.mul_transpose(Dm_inv) * (-tet.rest_volume * cfl_scale);
 		if (!H_mat.is_finite()) continue;
 		Vec3 f1 = H_mat.c0, f2 = H_mat.c1, f3 = H_mat.c2, f0 = -(f1 + f2 + f3);

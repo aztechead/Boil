@@ -67,8 +67,13 @@ public:
 		math::SimdDVec3 &out_b,
 		const matter::BodyStore *bodies = nullptr) const noexcept;
 
-	/// Advances Lorentz velocities (Boris pusher), passive eddy braking, dipole torques, and dipole-dipole forces.
-	void step_and_apply(matter::BodyStore &bodies, double dt) noexcept;
+	/// Advances Lorentz velocities (Newtonian or relativistic Boris pusher), passive eddy braking,
+	/// dipole torques, and dipole-dipole forces, waking affected sleeping dynamic bodies.
+	void step_and_apply(
+		matter::BodyStore &bodies,
+		double dt,
+		bool enable_relativity = false,
+		double speed_of_light = units::kSpeedOfLight) noexcept;
 
 private:
 	[[nodiscard]] std::size_t find_body_index(BodyHandle body) const noexcept;

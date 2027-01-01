@@ -20,15 +20,15 @@ struct alignas(16) BoilWaterParams {
 	uint dim_x;
 	uint dim_y;
 	uint dim_z;
-	uint jacobi_phase;
-	float inv_cell_size;
 	float dt;
+	float inv_cell_x;
+	float inv_cell_y;
+	float inv_cell_z;
 	float damping;
 	float buoyancy_accel;
-	float gravity;
-	float surface_y_local;
-	float cell_size;
-	float _pad;
+	float scale_x;
+	float scale_y;
+	float scale_z;
 };
 
 static_assert(sizeof(BoilWaterParams) == 48u, "BoilWaterParams must be 48 bytes");
@@ -102,7 +102,7 @@ kernel void boil_water3d_advect_fp16(
 {
 	if (gid.x >= params.dim_x || gid.y >= params.dim_y || gid.z >= params.dim_z) { return; }
 	const uint idx = water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y);
-	const float3 back_pos = float3(gid) - float3(vel_in[idx].xyz) * (params.dt * params.inv_cell_size);
+	const float3 back_pos = float3(gid) - float3(vel_in[idx].xyz) * (params.dt * float3(params.inv_cell_x, params.inv_cell_y, params.inv_cell_z));
 	half4 v_next = trilinear_sample_vel(vel_in, back_pos, params);
 	v_next.y += half(params.buoyancy_accel * params.dt) * v_next.w;
 	v_next = clamp_vel(v_next * half(params.damping));
@@ -136,9 +136,9 @@ kernel void boil_water3d_divergence_fp16(
 	if (lid.z + 1u == tg_dim.z) { tile[tz + 1u][ty][tx] = sample_vel_clamped(vel_in, ix, iy, iz + 1, params); }
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 	if (gid.x >= params.dim_x || gid.y >= params.dim_y || gid.z >= params.dim_z) { return; }
-	const half du = tile[tz][ty][tx + 1u].x - tile[tz][ty][tx].x;
-	const half dv = tile[tz][ty + 1u][tx].y - tile[tz][ty][tx].y;
-	const half dw = tile[tz + 1u][ty][tx].z - tile[tz][ty][tx].z;
+	const half du = (tile[tz][ty][tx + 1u].x - tile[tz][ty][tx].x) * half(params.scale_x);
+	const half dv = (tile[tz][ty + 1u][tx].y - tile[tz][ty][tx].y) * half(params.scale_y);
+	const half dw = (tile[tz + 1u][ty][tx].z - tile[tz][ty][tx].z) * half(params.scale_z);
 	div_out[water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y)] = du + dv + dw;
 }
 
@@ -169,25 +169,29 @@ kernel void boil_water3d_jacobi_pressure_fp16(
 	const half div_c = in_bounds ? div_in[water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y)] : half(0.0h);
 	const uint parity = (lid.x + lid.y + lid.z) & 1u;
 	const half omega = half(1.25h);
+	const half wx2 = half(params.scale_x * params.scale_x);
+	const half wy2 = half(params.scale_y * params.scale_y);
+	const half wz2 = half(params.scale_z * params.scale_z);
+	const half inv_diag = half(1.0h) / max(half(2.0h) * (wx2 + wy2 + wz2), half(1.0e-4h));
 
 	// 3 in-SRAM Schwarz red-black SOR sub-sweeps reuse the halo tile with zero extra SLC traffic.
 	for (uint sub = 0u; sub < 3u; ++sub) {
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		if (in_bounds && parity == 0u) {
 			const half p_sum =
-				(p_tile[tz][ty][tx - 1u] + p_tile[tz][ty][tx + 1u]) +
-				(p_tile[tz][ty - 1u][tx] + p_tile[tz][ty + 1u][tx]) +
-				(p_tile[tz - 1u][ty][tx] + p_tile[tz + 1u][ty][tx]);
-			const half p_gs = (p_sum - div_c) / half(6.0h);
+				wx2 * (p_tile[tz][ty][tx - 1u] + p_tile[tz][ty][tx + 1u]) +
+				wy2 * (p_tile[tz][ty - 1u][tx] + p_tile[tz][ty + 1u][tx]) +
+				wz2 * (p_tile[tz - 1u][ty][tx] + p_tile[tz + 1u][ty][tx]);
+			const half p_gs = (p_sum - div_c) * inv_diag;
 			p_tile[tz][ty][tx] = clamp(mix(p_tile[tz][ty][tx], p_gs, omega), half(-kMaxPressureHalf), half(kMaxPressureHalf));
 		}
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		if (in_bounds && parity == 1u) {
 			const half p_sum =
-				(p_tile[tz][ty][tx - 1u] + p_tile[tz][ty][tx + 1u]) +
-				(p_tile[tz][ty - 1u][tx] + p_tile[tz][ty + 1u][tx]) +
-				(p_tile[tz - 1u][ty][tx] + p_tile[tz + 1u][ty][tx]);
-			const half p_gs = (p_sum - div_c) / half(6.0h);
+				wx2 * (p_tile[tz][ty][tx - 1u] + p_tile[tz][ty][tx + 1u]) +
+				wy2 * (p_tile[tz][ty - 1u][tx] + p_tile[tz][ty + 1u][tx]) +
+				wz2 * (p_tile[tz - 1u][ty][tx] + p_tile[tz + 1u][ty][tx]);
+			const half p_gs = (p_sum - div_c) * inv_diag;
 			p_tile[tz][ty][tx] = clamp(mix(p_tile[tz][ty][tx], p_gs, omega), half(-kMaxPressureHalf), half(kMaxPressureHalf));
 		}
 	}
@@ -234,9 +238,9 @@ kernel void boil_water3d_project_fp16(
 	const uint idx = water_idx(gid.x, gid.y, gid.z, params.dim_x, params.dim_y);
 	half4 v = vel_in[idx];
 	const half3 grad_p = half3(
-		p_tile[tz][ty][tx] - p_tile[tz][ty][tx - 1u],
-		p_tile[tz][ty][tx] - p_tile[tz][ty - 1u][tx],
-		p_tile[tz][ty][tx] - p_tile[tz - 1u][ty][tx]);
+		(p_tile[tz][ty][tx] - p_tile[tz][ty][tx - 1u]) * half(params.scale_x),
+		(p_tile[tz][ty][tx] - p_tile[tz][ty - 1u][tx]) * half(params.scale_y),
+		(p_tile[tz][ty][tx] - p_tile[tz - 1u][ty][tx]) * half(params.scale_z));
 	v.xyz -= grad_p;
 	v = clamp_vel(v);
 

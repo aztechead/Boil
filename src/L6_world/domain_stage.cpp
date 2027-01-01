@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/domain_stage.hpp"
+#include "L3_matter/relativity.hpp"
 #include "L5_domains/soft/soft_collision.hpp"
+#include "L6_world/fem_rigid_coupling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -435,54 +437,7 @@ void step_domains_and_actors(
 			}
 		}
 		if (!core.fem_solids.empty()) {
-			const auto positions = core.bodies.positions();
-			auto lin_vels = core.bodies.linear_velocities();
-			const auto inv_masses = core.bodies.inv_masses();
-			const auto mtypes = core.bodies.motion_types();
-			const auto active_flags = core.bodies.active_flags();
-			const auto dofs = core.bodies.dof_masks();
-			const auto shapes = core.bodies.shapes();
-			const auto materials = core.bodies.materials();
-			const std::size_t body_count = core.bodies.size();
-			const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-			const spatial::QueryFilter dyn_filter{kAllLayersMask, BodyHandle::invalid(), false, true, false};
-			for (soft::FemSolidSim &fem : core.fem_solids.dense_span()) {
-				soft::FemSolidConfig fcfg = fem.config();
-				fcfg.gravity = core.gravity.acceleration_at(fem.origin()).to_vec3f();
-				fem.set_config(fcfg);
-				(void)fem.step(dt_sub_f);
-				const soft::FemBounds fb = fem.bounds();
-				if (!fb.valid) continue;
-				const math::SimdVec3 he_local = (fb.max_pt - fb.min_pt) * 0.5f;
-				const math::SimdVec3 c_local = (fb.min_pt + fb.max_pt) * 0.5f;
-				const spatial::SpaceBounds fem_world_b{
-					fem.origin().translated(math::SimdDVec3::from_vec3f(c_local)),
-					math::SimdDVec3::from_vec3f(he_local) + math::SimdDVec3::splat(0.5)};
-				core.broadphase.query_aabb(fem_world_b, dyn_filter, [&](uint32_t slot) noexcept {
-					if (slot >= body_count || mtypes[slot] != kDynamic || active_flags[slot] == 0u || inv_masses[slot] <= 0.0f) return;
-					const geom::ShapeRecord *rec = core.shapes.find(shapes[slot]);
-					if (rec == nullptr || rec->kind != geom::ShapeKind::Sphere) return;
-					const float radius = rec->primitive.data.sphere.radius;
-					if (!(radius > 0.0f)) return;
-					const math::SimdVec3 center_local = (positions[slot] - fem.origin()).to_vec3f();
-					if (center_local.x() + radius < fb.min_pt.x() || center_local.x() - radius > fb.max_pt.x() ||
-					    center_local.y() + radius < fb.min_pt.y() || center_local.y() - radius > fb.max_pt.y() ||
-					    center_local.z() + radius < fb.min_pt.z() || center_local.z() - radius > fb.max_pt.z()) return;
-					const float raw_e = core.materials.get(materials[slot]).restitution;
-					const float restitution = std::isfinite(raw_e) ? std::clamp(raw_e, 0.0f, 1.0f) : 0.0f;
-					math::SimdVec3 imp_on_sphere = math::SimdVec3::zero();
-					const uint32_t hits = fem.collide_sphere(
-						center_local, radius, lin_vels[slot].to_vec3f(), restitution, imp_on_sphere, inv_masses[slot]);
-					if (hits > 0u && imp_on_sphere.length_sq() > 0.0f && imp_on_sphere.is_finite()) {
-						const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(imp_on_sphere) * static_cast<double>(inv_masses[slot]);
-						const uint8_t dof = dofs[slot];
-						lin_vels[slot] += math::SimdDVec3(
-							(dof & matter::kDofTx) ? dv.x() : 0.0,
-							(dof & matter::kDofTy) ? dv.y() : 0.0,
-							(dof & matter::kDofTz) ? dv.z() : 0.0);
-					}
-				});
-			}
+			step_and_couple_fem_solids(core, dt_sub_f);
 		}
 	}
 

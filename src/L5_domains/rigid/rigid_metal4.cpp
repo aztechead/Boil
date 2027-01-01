@@ -60,12 +60,6 @@ static_assert(sizeof(BoilRigidBatchParams) == 64u && alignof(BoilRigidBatchParam
 		^ (static_cast<uint32_t>(cz) * 83492791u)) & mask;
 }
 
-[[nodiscard]] uint32_t pack_cell_key_cpu(int32_t cx, int32_t cy, int32_t cz) noexcept {
-	return ((static_cast<uint32_t>(cx) & 0x3FFu) << 20u)
-		| ((static_cast<uint32_t>(cy) & 0x3FFu) << 10u)
-		| (static_cast<uint32_t>(cz) & 0x3FFu);
-}
-
 void apply_bounds_cpu(BoilVec4f &p, BoilVec4f &v, const BoilRigidBatchParams &params) noexcept {
 	const float r = std::max(p.w, 1e-4f);
 	const float min_y = params.floor_y + r;
@@ -123,13 +117,14 @@ MetalRigidBatchSolver::MetalRigidBatchSolver(MetalRigidBatchSolver &&other) noex
 	  m_pso_clear(other.m_pso_clear), m_pso_integrate_hash(other.m_pso_integrate_hash),
 	  m_pso_scan_local(other.m_pso_scan_local), m_pso_scan_blocks(other.m_pso_scan_blocks),
 	  m_pso_scan_add(other.m_pso_scan_add), m_pso_scatter(other.m_pso_scatter),
+	  m_pso_sort_buckets(other.m_pso_sort_buckets),
 	  m_pso_count_contacts(other.m_pso_count_contacts), m_pso_jacobi(other.m_pso_jacobi),
 	  m_pso_unsort(other.m_pso_unsort),
 	  m_dispatch_scratch(std::move(other.m_dispatch_scratch)),
 	  m_binding_scratch(std::move(other.m_binding_scratch)),
 	  m_cpu_pos{std::move(other.m_cpu_pos[0]), std::move(other.m_cpu_pos[1])},
 	  m_cpu_vel{std::move(other.m_cpu_vel[0]), std::move(other.m_cpu_vel[1])},
-	  m_cpu_cell(std::move(other.m_cpu_cell)), m_cpu_cell_key(std::move(other.m_cpu_cell_key)),
+	  m_cpu_cell(std::move(other.m_cpu_cell)), m_cpu_cell_coord(std::move(other.m_cpu_cell_coord)),
 	  m_cpu_slot(std::move(other.m_cpu_slot)),
 	  m_cpu_count(std::move(other.m_cpu_count)), m_cpu_start(std::move(other.m_cpu_start)),
 	  m_cpu_end(std::move(other.m_cpu_end)), m_cpu_sorted(std::move(other.m_cpu_sorted)),
@@ -171,12 +166,12 @@ void MetalRigidBatchSolver::release() noexcept {
 	m_front_index = 0u;
 	m_block_count = 0u;
 	m_pso_clear = m_pso_integrate_hash = m_pso_scan_local = m_pso_scan_blocks = {};
-	m_pso_scan_add = m_pso_scatter = m_pso_count_contacts = m_pso_jacobi = m_pso_unsort = {};
+	m_pso_scan_add = m_pso_scatter = m_pso_sort_buckets = m_pso_count_contacts = m_pso_jacobi = m_pso_unsort = {};
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
 	m_cpu_pos[0].clear(); m_cpu_pos[1].clear();
 	m_cpu_vel[0].clear(); m_cpu_vel[1].clear();
-	m_cpu_cell.clear(); m_cpu_cell_key.clear(); m_cpu_slot.clear(); m_cpu_count.clear();
+	m_cpu_cell.clear(); m_cpu_cell_coord.clear(); m_cpu_slot.clear(); m_cpu_count.clear();
 	m_cpu_start.clear(); m_cpu_end.clear(); m_cpu_sorted.clear(); m_cpu_contact_count.clear();
 }
 
@@ -199,6 +194,7 @@ Result<void> MetalRigidBatchSolver::init_gpu_pipelines() noexcept {
 		{"boil_rigid_scan_blocks", &m_pso_scan_blocks},
 		{"boil_rigid_scan_add", &m_pso_scan_add},
 		{"boil_rigid_scatter", &m_pso_scatter},
+		{"boil_rigid_sort_buckets", &m_pso_sort_buckets},
 		{"boil_rigid_count_contacts", &m_pso_count_contacts},
 		{"boil_rigid_jacobi_collide", &m_pso_jacobi},
 		{"boil_rigid_unsort", &m_pso_unsort},
@@ -228,7 +224,7 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 		m_cpu_vel[0].assign(m_config.max_bodies, BoilVec4f{0.0f, 0.0f, 0.0f, 1.0f});
 		m_cpu_vel[1].assign(m_config.max_bodies, BoilVec4f{0.0f, 0.0f, 0.0f, 1.0f});
 		m_cpu_cell.assign(m_config.max_bodies, 0u);
-		m_cpu_cell_key.assign(m_config.max_bodies, 0u);
+		m_cpu_cell_coord.assign(m_config.max_bodies, CpuCellCoord{});
 		m_cpu_slot.assign(m_config.max_bodies, 0u);
 		m_cpu_sorted.assign(m_config.max_bodies, 0u);
 		m_cpu_contact_count.assign(m_config.max_bodies, 0u);
@@ -244,6 +240,7 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 
 	const uint64_t bv = static_cast<uint64_t>(m_config.max_bodies) * sizeof(BoilVec4f);
 	const uint64_t bu = static_cast<uint64_t>(m_config.max_bodies) * sizeof(uint32_t);
+	const uint64_t bc = static_cast<uint64_t>(m_config.max_bodies) * sizeof(int32_t) * 4ull;
 	const uint64_t tu = static_cast<uint64_t>(m_config.hash_table_size) * sizeof(uint32_t);
 	const uint64_t tr = static_cast<uint64_t>(m_config.hash_table_size) * sizeof(uint32_t) * 2ull;
 	const uint64_t ku = std::max<uint64_t>(16u, static_cast<uint64_t>(m_block_count) * sizeof(uint32_t));
@@ -253,7 +250,7 @@ Result<void> MetalRigidBatchSolver::init(gpu::MetalRuntime *runtime, const Rigid
 		{bv, &m_pos_radius}, {bv, &m_vel_invmass},
 		{bv, &m_pos_sorted[0]}, {bv, &m_pos_sorted[1]},
 		{bv, &m_vel_sorted[0]}, {bv, &m_vel_sorted[1]},
-		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bu, &m_cell_key}, {bu, &m_sorted_bodies}, {bu, &m_contact_counts},
+		{bu, &m_grid_cell}, {bu, &m_cell_slot}, {bc, &m_cell_key}, {bu, &m_sorted_bodies}, {bu, &m_contact_counts},
 		{tu, &m_cell_count}, {tr, &m_cell_range},
 		{ku, &m_block_sums}, {16u, &m_max_radius_bits},
 	};
@@ -299,8 +296,8 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 	BoilRigidBatchParams params_rehash = params_vel;
 	params_rehash.dt = 0.0f; params_rehash.gravity = 0.0f; params_rehash.damping = 0.0f;
 
-	const size_t max_dispatches = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 2u : (18u + jacobi_iters));
-	const size_t max_bindings = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 8u : (84u + jacobi_iters * 8u));
+	const size_t max_dispatches = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 2u : (20u + jacobi_iters));
+	const size_t max_bindings = static_cast<size_t>(substeps) * (jacobi_iters == 0u ? 8u : (104u + jacobi_iters * 9u));
 	m_dispatch_scratch.clear();
 	m_binding_scratch.clear();
 	m_dispatch_scratch.reserve(max_dispatches);
@@ -309,6 +306,7 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 	binding_offsets.reserve(max_dispatches);
 
 	const uint32_t table_vec_grid = round_up_group(m_config.hash_table_size / kScanElemsPerThread);
+	const uint32_t table_grid = round_up_group(m_config.hash_table_size);
 	const uint32_t body_grid = round_up_group(count);
 
 	auto add_pass = [&](gpu::PipelineHandle pso, uint32_t grid, const BoilRigidBatchParams *p, std::initializer_list<gpu::BufferBinding> list) {
@@ -339,6 +337,10 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 			{5u, m_pos_sorted[0], 0u}, {6u, m_vel_sorted[0], 0u},
 			{7u, m_cell_key, 0u}, {8u, m_sorted_bodies, 0u},
 		});
+		add_pass(m_pso_sort_buckets, table_grid, hash_params, {
+			{0u, m_cell_range, 0u}, {1u, m_pos_sorted[0], 0u}, {2u, m_vel_sorted[0], 0u},
+			{3u, m_cell_key, 0u}, {4u, m_sorted_bodies, 0u},
+		});
 		add_pass(m_pso_count_contacts, body_grid, hash_params, {
 			{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[0], 0u},
 			{2u, m_cell_range, 0u}, {3u, m_cell_key, 0u},
@@ -366,7 +368,7 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 				{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[vfront], 0u},
 				{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[vback], 0u},
 				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
-				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u}, {8u, m_sorted_bodies, 0u},
 			});
 			vfront = vback;
 		}
@@ -375,7 +377,7 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 			{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[vfront], 0u},
 			{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[vpos_out], 0u},
 			{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
-			{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+			{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u}, {8u, m_sorted_bodies, 0u},
 		});
 		add_pass(m_pso_unsort, body_grid, &params_pos, {
 			{0u, m_pos_sorted[1], 0u}, {1u, m_vel_sorted[vpos_out], 0u},
@@ -387,7 +389,7 @@ Result<void> MetalRigidBatchSolver::step_gpu(
 				{0u, m_pos_sorted[0], 0u}, {1u, m_vel_sorted[0], 0u},
 				{2u, m_pos_sorted[1], 0u}, {3u, m_vel_sorted[1], 0u},
 				{4u, m_cell_range, 0u}, {5u, m_cell_key, 0u},
-				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u},
+				{6u, m_max_radius_bits, 0u}, {7u, m_contact_counts, 0u}, {8u, m_sorted_bodies, 0u},
 			});
 			add_pass(m_pso_unsort, body_grid, &params_pos, {
 				{0u, m_pos_sorted[1], 0u}, {1u, m_vel_sorted[1], 0u},
@@ -427,7 +429,7 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 			const int32_t cz = static_cast<int32_t>(std::floor(pos[i].z * inv_cell));
 			const uint32_t h = hash_cell_cpu(cx, cy, cz, mask);
 			m_cpu_cell[i] = h;
-			m_cpu_cell_key[i] = pack_cell_key_cpu(cx, cy, cz);
+			m_cpu_cell_coord[i] = CpuCellCoord{cx, cy, cz};
 			m_cpu_slot[i] = m_cpu_count[h]++;
 		}
 		uint32_t prefix = 0u;
@@ -451,10 +453,10 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 					for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
 						const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
 						if (m_cpu_start[h] == kEmptyCell) { continue; }
-						const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
 						for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
 							const uint32_t j = m_cpu_sorted[k];
-							if (j == i || m_cpu_cell_key[j] != target_key || vi.w + vel[j].w <= 0.0f) { continue; }
+							const CpuCellCoord cc = m_cpu_cell_coord[j];
+							if (j == i || cc.x != cx_i || cc.y != cy_i || cc.z != cz_i || vi.w + vel[j].w <= 0.0f) { continue; }
 							const BoilVec4f &pj = pos[j];
 							const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
 							const float min_d = std::max(pi.w, 1e-4f) + std::max(pj.w, 1e-4f);
@@ -509,10 +511,10 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 							for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
 								const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
 								if (m_cpu_start[h] == kEmptyCell) { continue; }
-								const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
 								for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
 									const uint32_t j = m_cpu_sorted[k];
-									if (j == i || m_cpu_cell_key[j] != target_key) { continue; }
+									const CpuCellCoord cc = m_cpu_cell_coord[j];
+									if (j == i || cc.x != cx_i || cc.y != cy_i || cc.z != cz_i) { continue; }
 									const BoilVec4f &pj = pin[j], &vj = vin[j];
 									const float inv_sum = vi.w + vj.w;
 									if (inv_sum <= 0.0f) { continue; }
@@ -575,10 +577,10 @@ Result<void> MetalRigidBatchSolver::step_cpu_fallback(
 							for (int32_t cx_i = x0; cx_i <= x1; ++cx_i) {
 								const uint32_t h = hash_cell_cpu(cx_i, cy_i, cz_i, mask);
 								if (m_cpu_start[h] == kEmptyCell) { continue; }
-								const uint32_t target_key = pack_cell_key_cpu(cx_i, cy_i, cz_i);
 								for (uint32_t k = m_cpu_start[h]; k < m_cpu_end[h]; ++k) {
 									const uint32_t j = m_cpu_sorted[k];
-									if (j == i || m_cpu_cell_key[j] != target_key) { continue; }
+									const CpuCellCoord cc = m_cpu_cell_coord[j];
+									if (j == i || cc.x != cx_i || cc.y != cy_i || cc.z != cz_i) { continue; }
 									const BoilVec4f &pj = pin[j], &vj = vin[j];
 									const float inv_sum = vi.w + vj.w;
 									if (inv_sum <= 0.0f) { continue; }

@@ -87,7 +87,9 @@ public:
 		float linear_slop_fraction = 0.25f,
 		float restitution = 0.0f,
 		const math::SimdDVec3 *swept_vel_override = nullptr,
-		const math::SimdDVec3 *other_swept_vel = nullptr) noexcept;
+		const math::SimdDVec3 *other_swept_vel = nullptr,
+		bool enable_relativity = false,
+		double speed_of_light = units::kSpeedOfLight) noexcept;
 };
 
 } // namespace boil::spatial

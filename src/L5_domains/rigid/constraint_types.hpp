@@ -70,8 +70,8 @@ struct MotorSettings {
 ///  - SwingTwist:    `min_limit` = swing Y half-angle (rad), `max_limit` = swing Z half-angle (rad),
 ///                   `twist_min`/`twist_max` (rad), `motor` (twist), `secondary_motor` (swing).
 ///  - SixDof:        `dof_locked_mask` (bits 0..2 trans X,Y,Z; bits 3..5 rot X,Y,Z in A's frame),
-///                   `dof_limited_mask` + `dof_min[6]`/`dof_max[6]`, `motor` (primary free axis),
-///                   `secondary_motor` (first free angular axis when linear motor also active).
+///                   `dof_limited_mask` + `dof_min[6]`/`dof_max[6]`, per-axis `dof_motors[6]`
+///                   (enabled via `dof_motor_mask` bits 0..5), or legacy fallback `motor` / `secondary_motor`.
 ///  - Gear:          `omega_b . axis_b = -ratio * (omega_a . axis_a)` (`ratio = teeth_a / teeth_b`).
 ///  - RackAndPinion: `v_a . axis_a = ratio * (omega_b . axis_b)` (A = rack, B = pinion, `ratio` in m/rad).
 ///  - Pulley:        `fixed_point_a/b`, `local_pos_a/b`, `len_a + ratio * len_b = max_limit`
@@ -112,6 +112,8 @@ struct ConstraintDesc {
 
 	MotorSettings motor{};
 	MotorSettings secondary_motor{};
+	MotorSettings dof_motors[6]{};
+	uint8_t dof_motor_mask = 0u;
 	SpringSettings spring{};
 
 	float break_force = 1.0e30f;   // Newtons (JNT-23)

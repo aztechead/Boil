@@ -196,6 +196,7 @@ public:
 	[[nodiscard]] const CharacterVirtual *get(CharacterHandle handle) const noexcept;
 
 	[[nodiscard]] uint32_t count() const noexcept { return static_cast<uint32_t>(m_characters.size()); }
+	[[nodiscard]] CharacterHandle handle_at(std::size_t idx) const noexcept { return m_characters.handle_at(idx); }
 	[[nodiscard]] std::span<CharacterVirtual> characters() noexcept { return m_characters.dense_span(); }
 	[[nodiscard]] std::span<const CharacterVirtual> characters() const noexcept { return m_characters.dense_span(); }
 

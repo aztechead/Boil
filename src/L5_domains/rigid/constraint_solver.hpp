@@ -113,6 +113,7 @@ struct ConstraintEntry {
 	AxisConstraintPart linear[3]{};
 	AngleConstraintPart angular[3]{};
 	AxisConstraintPart motor_linear{};
+	AxisConstraintPart motor_linear_extra[2]{};
 	AngleConstraintPart motor_angular{}, secondary_motor_angular{}, secondary_motor_angular_z{};
 	DualAxisConstraintPart dual{};
 	float cached_length = 0.0f;
@@ -148,6 +149,7 @@ public:
 	bool set_enabled(ConstraintHandle h, bool enabled) noexcept;
 	[[nodiscard]] bool is_enabled(ConstraintHandle h) const noexcept;
 	bool set_motor(ConstraintHandle h, MotorMode mode, float target, float max_effort) noexcept;
+	bool set_dof_motor(ConstraintHandle h, uint32_t dof_index, MotorMode mode, float target, float max_effort, float kp = 200.0f, float kd = 25.0f) noexcept;
 	bool set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept;
 	bool rebind(ConstraintHandle h, uint32_t new_a, math::SimdVec3 new_local_pos_a, uint32_t new_b, math::SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept;
 	[[nodiscard]] bool has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept;
@@ -169,7 +171,8 @@ public:
 	static void begin_step_reactions(std::span<ConstraintEntry> entries) noexcept;
 	static void setup_velocity_constraints(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, float dt) noexcept;
 	static void warm_start(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
-	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations) noexcept;
+	static void solve_velocity(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, bool finalize_reactions = true) noexcept;
+	static void finalize_reactions(std::span<const matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries) noexcept;
 	static void solve_position(std::span<matter::LocalSolverBody> bodies, std::span<ConstraintEntry> entries, uint32_t iterations, float baumgarte = 0.2f) noexcept;
 	static uint32_t check_breakage(std::span<ConstraintEntry> entries, float dt, core::AlignedBuffer<ConstraintHandle> &out_broken_handles) noexcept;
 };

@@ -67,6 +67,9 @@ void SoftBodySim::sync_from_gpu_slow() const noexcept {
 		std::memcpy(m_pos_x.data(), rt->buffer_contents(m_gpu.pos_x), nb);
 		std::memcpy(m_pos_y.data(), rt->buffer_contents(m_gpu.pos_y), nb);
 		std::memcpy(m_pos_z.data(), rt->buffer_contents(m_gpu.pos_z), nb);
+		std::memcpy(m_prev_x.data(), rt->buffer_contents(m_gpu.prev_x), nb);
+		std::memcpy(m_prev_y.data(), rt->buffer_contents(m_gpu.prev_y), nb);
+		std::memcpy(m_prev_z.data(), rt->buffer_contents(m_gpu.prev_z), nb);
 		std::memcpy(m_vel_x.data(), rt->buffer_contents(m_gpu.vel_x), nb);
 		std::memcpy(m_vel_y.data(), rt->buffer_contents(m_gpu.vel_y), nb);
 		std::memcpy(m_vel_z.data(), rt->buffer_contents(m_gpu.vel_z), nb);
@@ -172,6 +175,27 @@ bool SoftBodySim::ensure_gpu_ready(gpu::MetalRuntime *metal) noexcept {
 
 Result<void> SoftBodySim::step_gpu(float dt, math::SimdVec3 gravity, gpu::MetalRuntime *metal) noexcept {
 	const uint32_t nv = vertex_count(), substeps = std::max(1u, m_config.substeps), iters = std::max(1u, m_config.iterations);
+	if (m_step_start_x.size() != nv &&
+	    (m_step_start_x.try_resize(nv) != ErrorCode::Ok ||
+	     m_step_start_y.try_resize(nv) != ErrorCode::Ok ||
+	     m_step_start_z.try_resize(nv) != ErrorCode::Ok)) {
+		return ErrorCode::OutOfMemory;
+	}
+	if (nv > 0u) {
+		const std::size_t nb = static_cast<std::size_t>(nv) * sizeof(float);
+		if (m_gpu_dirty_cpu && m_gpu.runtime == metal && m_gpu.pos_x.is_valid()) {
+			if (metal->is_deferred_batch_active() && !metal->flush_deferred_batch().ok()) {
+				return ErrorCode::InvalidState;
+			}
+			std::memcpy(m_step_start_x.data(), metal->buffer_contents(m_gpu.pos_x), nb);
+			std::memcpy(m_step_start_y.data(), metal->buffer_contents(m_gpu.pos_y), nb);
+			std::memcpy(m_step_start_z.data(), metal->buffer_contents(m_gpu.pos_z), nb);
+		} else {
+			std::memcpy(m_step_start_x.data(), m_pos_x.data(), nb);
+			std::memcpy(m_step_start_y.data(), m_pos_y.data(), nb);
+			std::memcpy(m_step_start_z.data(), m_pos_z.data(), nb);
+		}
+	}
 	const uint32_t ncolors = static_cast<uint32_t>(m_color_ranges.size());
 	const uint32_t nbcolors = static_cast<uint32_t>(m_bend_color_ranges.size());
 	const float dt_sub = dt / static_cast<float>(substeps), inv_dt = 1.0f / dt_sub, inv_dt_sq = inv_dt * inv_dt;

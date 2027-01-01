@@ -118,6 +118,11 @@ public:
 	/// Releases optional incremental refit index buffers without altering tree topology.
 	void clear_incremental_index() noexcept;
 
+	/// Deterministic Kopta 12+16 BVH4 lane-swap treelet rotations driven by `io_opath`.
+	/// Performs up to `max_rotations` improving swaps (sibling 16-pair + parent-child 12-pair)
+	/// strictly preserving tree acyclicity and parent union bounds. Returns rotations applied.
+	uint32_t optimize_incremental_rotations(uint32_t max_rotations, uint32_t &io_opath) noexcept;
+
 	/// Ratio of current refitted SAH surface-area cost to the last build's SAH cost (1.0 when freshly built).
 	[[nodiscard]] float sah_bloat_ratio() const noexcept {
 		return (m_build_sah_cost > 0.0f) ? (m_cur_sah_cost / m_build_sah_cost) : 1.0f;

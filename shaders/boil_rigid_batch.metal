@@ -19,10 +19,6 @@ inline uint boil_hash_cell(int3 c, uint table_mask) {
 	return ((uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u)) & table_mask;
 }
 
-inline uint boil_pack_cell_key(int3 c) {
-	return ((uint(c.x) & 0x3FFu) << 20u) | ((uint(c.y) & 0x3FFu) << 10u) | (uint(c.z) & 0x3FFu);
-}
-
 inline int3 boil_pos_to_cell(float3 p, float inv_cell_size) {
 	return int3(floor(p * inv_cell_size));
 }
@@ -223,7 +219,7 @@ kernel void boil_rigid_scatter(
 	device const uint2 *cell_range [[buffer(4)]],
 	device float4 *pos_sorted [[buffer(5)]],
 	device float4 *vel_sorted [[buffer(6)]],
-	device uint *cell_key [[buffer(7)]],
+	device int4 *cell_coord [[buffer(7)]],
 	device uint *sorted_bodies [[buffer(8)]],
 	constant BoilRigidBatchParams &params [[buffer(9)]],
 	uint gid [[thread_position_in_grid]])
@@ -234,8 +230,49 @@ kernel void boil_rigid_scatter(
 	const float4 pr = pos_in[gid];
 	pos_sorted[dst] = pr;
 	vel_sorted[dst] = vel_in[gid];
-	cell_key[dst] = boil_pack_cell_key(boil_pos_to_cell(pr.xyz, params.inv_cell_size));
+	cell_coord[dst] = int4(boil_pos_to_cell(pr.xyz, params.inv_cell_size), 0);
 	sorted_bodies[dst] = gid;
+}
+
+// Canonicalizes each hash bucket by ascending original body ID so Jacobi sums and tie-breaks
+// are 100% deterministic across GPU thread schedules and match the CPU fallback.
+kernel void boil_rigid_sort_buckets(
+	device const uint2 *cell_range [[buffer(0)]],
+	device float4 *pos_sorted [[buffer(1)]],
+	device float4 *vel_sorted [[buffer(2)]],
+	device int4 *cell_coord [[buffer(3)]],
+	device uint *sorted_bodies [[buffer(4)]],
+	constant BoilRigidBatchParams &params [[buffer(5)]],
+	uint gid [[thread_position_in_grid]])
+{
+	if (gid >= params.table_size) { return; }
+	const uint2 range = cell_range[gid];
+	if (range.x == kBoilRigidEmptyCell || range.y <= range.x + 1u) { return; }
+	const uint n = range.y - range.x;
+	for (uint gap = n >> 1u; gap > 0u; gap >>= 1u) {
+		for (uint i = gap; i < n; ++i) {
+			const uint idx_i = range.x + i;
+			const uint b_id = sorted_bodies[idx_i];
+			const float4 p_tmp = pos_sorted[idx_i];
+			const float4 v_tmp = vel_sorted[idx_i];
+			const int4 c_tmp = cell_coord[idx_i];
+			uint j = i;
+			while (j >= gap && sorted_bodies[range.x + j - gap] > b_id) {
+				const uint dst = range.x + j;
+				const uint src = range.x + j - gap;
+				sorted_bodies[dst] = sorted_bodies[src];
+				pos_sorted[dst] = pos_sorted[src];
+				vel_sorted[dst] = vel_sorted[src];
+				cell_coord[dst] = cell_coord[src];
+				j -= gap;
+			}
+			const uint out_idx = range.x + j;
+			sorted_bodies[out_idx] = b_id;
+			pos_sorted[out_idx] = p_tmp;
+			vel_sorted[out_idx] = v_tmp;
+			cell_coord[out_idx] = c_tmp;
+		}
+	}
 }
 
 // Pre-pass counting exact overlapping dynamic neighbors per body so Jacobi impulses use
@@ -244,7 +281,7 @@ kernel void boil_rigid_count_contacts(
 	device const float4 *pos_sorted_in [[buffer(0)]],
 	device const float4 *vel_sorted_in [[buffer(1)]],
 	device const uint2 *cell_range [[buffer(2)]],
-	device const uint *cell_key [[buffer(3)]],
+	device const int4 *cell_coord [[buffer(3)]],
 	device const atomic_uint *max_radius_bits [[buffer(4)]],
 	device uint *contact_counts [[buffer(5)]],
 	constant BoilRigidBatchParams &params [[buffer(6)]],
@@ -274,10 +311,9 @@ kernel void boil_rigid_count_contacts(
 				const uint h = boil_hash_cell(c, table_mask);
 				const uint2 range = cell_range[h];
 				if (range.x == kBoilRigidEmptyCell) { continue; }
-				const uint target_key = boil_pack_cell_key(c);
 
 				for (uint k = range.x; k < range.y; ++k) {
-					if (k == gid || cell_key[k] != target_key) { continue; }
+					if (k == gid || any(cell_coord[k].xyz != c)) { continue; }
 					const float4 pr_j = pos_sorted_in[k];
 					const float3 diff = p_i - pr_j.xyz;
 					const float min_d = r_i + max(pr_j.w, 1e-4f);
@@ -300,10 +336,11 @@ kernel void boil_rigid_jacobi_collide(
 	device float4 *pos_sorted_out [[buffer(2)]],
 	device float4 *vel_sorted_out [[buffer(3)]],
 	device const uint2 *cell_range [[buffer(4)]],
-	device const uint *cell_key [[buffer(5)]],
+	device const int4 *cell_coord [[buffer(5)]],
 	device const atomic_uint *max_radius_bits [[buffer(6)]],
 	device const uint *contact_counts [[buffer(7)]],
-	constant BoilRigidBatchParams &params [[buffer(8)]],
+	device const uint *sorted_bodies [[buffer(8)]],
+	constant BoilRigidBatchParams &params [[buffer(9)]],
 	uint gid [[thread_position_in_grid]])
 {
 	if (gid >= params.body_count) { return; }
@@ -321,6 +358,7 @@ kernel void boil_rigid_jacobi_collide(
 	}
 
 	const uint my_count = contact_counts[gid];
+	const uint my_body_id = sorted_bodies[gid];
 	if (my_count > 0u) {
 		const float max_r = as_type<float>(atomic_load_explicit(max_radius_bits, memory_order_relaxed));
 		const float reach = r_i + max_r + 1e-4f;
@@ -338,10 +376,9 @@ kernel void boil_rigid_jacobi_collide(
 					const uint h = boil_hash_cell(c, table_mask);
 					const uint2 range = cell_range[h];
 					if (range.x == kBoilRigidEmptyCell) { continue; }
-					const uint target_key = boil_pack_cell_key(c);
 
 					for (uint k = range.x; k < range.y; ++k) {
-						if (k == gid || cell_key[k] != target_key) { continue; }
+						if (k == gid || any(cell_coord[k].xyz != c)) { continue; }
 						const float4 pr_j = pos_sorted_in[k];
 						const float3 diff = p_i - pr_j.xyz;
 						const float min_d = r_i + max(pr_j.w, 1e-4f);
@@ -356,7 +393,7 @@ kernel void boil_rigid_jacobi_collide(
 						const float pair_scale = 1.0f / float(max(pair_deg, 1u));
 						const float inv_dist = (d2 > 1e-10f) ? rsqrt(d2) : 0.0f;
 						const float dist = d2 * inv_dist;
-						const float3 n = (d2 > 1e-10f) ? (diff * inv_dist) : ((gid < k) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f));
+						const float3 n = (d2 > 1e-10f) ? (diff * inv_dist) : ((my_body_id < sorted_bodies[k]) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, -1.0f, 0.0f));
 						const float w_share = inv_m_i / inv_m_sum;
 						if (do_pos) {
 							pos_corr += n * ((min_d - dist) * w_share * params.relax * pair_scale);

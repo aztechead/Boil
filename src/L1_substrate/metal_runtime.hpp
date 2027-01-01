@@ -81,6 +81,10 @@ public:
 	/// Releases all GPU resources and destroys the runtime instance.
 	static void destroy(MetalRuntime *runtime) noexcept;
 
+	/// Registers a process-wide callback invoked immediately before any MetalRuntime is destroyed.
+	using DestroyHook = void (*)(MetalRuntime *) noexcept;
+	static void register_destroy_hook(DestroyHook hook) noexcept;
+
 	/// Returns cached device capabilities for the active GPU.
 	[[nodiscard]] DeviceInfo device_info() const noexcept;
 

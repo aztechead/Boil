@@ -25,6 +25,8 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	const matter::SpacePos &island_origin,
 	const math::SimdVec3 &normal,
 	const math::SimdVec3 &base_offset,
+	float t1_share,
+	float t2_share,
 	float t_share_mag,
 	uint32_t slot_a,
 	uint32_t slot_b,
@@ -38,9 +40,10 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	const math::SimdVec3 vb_after = bb.vel + math::SimdVec3::cross(bb.omega, rb);
 	const math::SimdVec3 dv_after = vb_after - va_after;
 	const float vn_after = math::SimdVec3::dot(dv_after, normal);
-	const float vt_slip = std::hypot(
-		math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent1)),
-		math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent2)));
+	const float vt1_after = math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent1));
+	const float vt2_after = math::SimdVec3::dot(dv_after, math::SimdVec3::load3(c.tangent2));
+	const float vt_pre_mag = std::hypot(cold.initial_vt1, cold.initial_vt2);
+	const float vt_post_mag = std::hypot(vt1_after, vt2_after);
 	const float u_before = -cold.initial_vn[pt_idx];
 	const math::SimdVec3 grav_a = (c.a_dynamic != 0u) ? ba.grav_delta_v : math::SimdVec3::zero();
 	const math::SimdVec3 grav_b = (c.b_dynamic != 0u) ? bb.grav_delta_v : math::SimdVec3::zero();
@@ -49,7 +52,9 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	const float normal_thr = std::max(cold.restitution_threshold, 0.35f);
 	const float e_normal = (u_before > normal_thr && u_impact > normal_thr)
 		? (0.5f * c.normal_impulse[pt_idx] * std::max(0.0f, u_before - vn_after)) : 0.0f;
-	const float e_skid = (vt_slip > 0.05f) ? (t_share_mag * vt_slip) : 0.0f;
+	const float e_skid = (vt_pre_mag > 0.05f || vt_post_mag > 0.05f)
+		? std::max(0.0f, -(t1_share * 0.5f * (cold.initial_vt1 + vt1_after) + t2_share * 0.5f * (cold.initial_vt2 + vt2_after)))
+		: 0.0f;
 	const math::SimdVec3 pt_rel = (m.points[pt_idx].local_a + m.points[pt_idx].local_b) * 0.5f + base_offset;
 
 	matter::ContactEvent ev{};
@@ -167,7 +172,7 @@ void materialize_island_serial(
 			}
 			const matter::ContactEvent ev = build_contact_event(
 				c, cold, m, i, ba, bb, work.island_origin, normal, base_offset,
-				t_share_mag, slot_a, slot_b, core.bodies, mats, world_body_count);
+				t1_share, t2_share, t_share_mag, slot_a, slot_b, core.bodies, mats, world_body_count);
 			if (do_thermal) {
 				record_thermal_contact_pair(
 					core, slot_a, slot_b, ev.body_a, ev.body_b, static_cast<double>(ev.dissipated_energy_j), dt_sub);
@@ -250,7 +255,7 @@ void materialize_island_parallel(WorldCore &core, const IslandScratch &work) noe
 				if (!(c.normal_impulse[i] > 0.0f)) continue;
 				out_ptr[out_off++] = build_contact_event(
 					c, cold, m, i, ba, bb, work.island_origin, normal, base_offset,
-					t_share_mag, slot_a, slot_b, core.bodies, mats, world_body_count);
+					t1_share, t2_share, t_share_mag, slot_a, slot_b, core.bodies, mats, world_body_count);
 			}
 		}
 	}, substrate::JobTier::Performance);

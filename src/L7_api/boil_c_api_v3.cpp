@@ -315,7 +315,14 @@ BOIL_C_API bool boil_fem_destroy(BoilWorld *world, BoilHandle fem) {
 	return world->world->destroy_fem_solid(from_c_handle<boil::FemSolidTag>(fem));
 }
 
-/* Terrain Auto-Ablation & Ejecta */
+/* Terrain Crater Threshold, Auto-Ablation & Ejecta */
+BOIL_C_API BoilStatus boil_terrain_set_crater_threshold(
+	BoilWorld *world, BoilHandle terrain, float energy_threshold_j) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_terrain_crater_threshold(
+		from_c_handle<boil::TerrainTag>(terrain), energy_threshold_j));
+}
+
 BOIL_C_API BoilStatus boil_terrain_set_auto_ablation(
 	BoilWorld *world, BoilHandle terrain, bool enabled, float threshold_j, float efficiency) {
 	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;

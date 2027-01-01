@@ -117,6 +117,13 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
         radius: 8.0,
         clip_children: true,
     })
+    let hdr_st = v.style(ui.Style {
+        pad: ui.Insets { left: 76.0, top: 8.0, right: 14.0, bottom: 8.0 },
+        bg: Option.Some(c_bg_panel()),
+        border_w: 1.0,
+        border: Option.Some(c_border()),
+        radius: 8.0,
+    })
     let bar_st = v.style(ui.Style {
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 },
         bg: Option.Some(c_bg_panel()),
@@ -126,10 +133,10 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
     })
 
     v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 } }) { mut v =>
-        // Top Header Bar
-        v.row("header", ui.Box { style: bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        // Top Header Bar (left pad clears macOS traffic lights cleanly)
+        v.row("header", ui.Box { style: hdr_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
             v.row("h_left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                v.text("brand", "BOIL × BLOOD 0.0.28", title_st)
+                v.text("brand", "BOIL × BLOOD 0.0.30", title_st)
                 v.text("stitle", SceneKind.title(s.scene), sub_st)
             }
             let gpu_tag = if !s.enable_metal_gpu {
@@ -365,19 +372,20 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
                         v.text("ro6", "Eclipse: ${s.u17_ecl_in_shadow} (${fmt_fixed(s.u17_ecl_temp, 0)} K) | Sail: ${fmt_fixed(s.u17_sail_vx, 3)}", mono_st)
                     }
                     .ContinuumLab => {
-                        v.text("ro1", "FEM eps_p: ${fmt_fixed(s.u18_fem_stats.max_plastic_strain.to_f64(), 4)}", mono_st)
-                        v.text("ro2", "Torn cloth edges: ${s.u18_torn_edges}", mono_st)
+                        v.text("ro1", "FEM eps_p: ${fmt_fixed(s.u18_fem_stats.max_plastic_strain.to_f64(), 4)} | dent: ${fmt_fixed(s.u18_fem_front_dent.to_f64(), 2)}m", mono_st)
+                        v.text("ro2", "Torn edges: ${s.u18_torn_edges} | gap: ${fmt_fixed(s.u18_tear_max_gap.to_f64(), 2)}m", mono_st)
                         v.text("ro3", "Water cloth Y: ${fmt_fixed(s.u18_water_cloth_mean_y, 2)} m", mono_st)
-                        v.text("ro4", "AddedMass dY: ${fmt_fixed(s.u18_am_auto_y - s.u18_am_plain_y, 3)} m", mono_st)
-                        v.text("ro5", "Auto ejecta: ${s.u18_ejecta_cnt}", mono_st)
+                        v.text("ro4", "AddedMass dY: ${fmt_fixed(s.u18_am_auto_y - s.u18_am_plain_y, 3)} (pk ${fmt_fixed(s.u18_am_peak_dy, 3)}m)", mono_st)
+                        v.text("ro5", "Crater: ${fmt_fixed((-s.u18_terr_min_h).to_f64(), 2)}m | ejecta: ${s.u18_ejecta_cnt}", mono_st)
                         v.text("ro6", "Moon cloth min r: ${fmt_fixed(s.u18_planet_cloth_min_r, 2)} m", mono_st)
                     }
                     .Driftfall2x => {
+                        let q2_clr = s.df2x_q2_astro_a_pos.x.to_f64() - (s.df2x_q2_rover_x + 3.35)
                         v.text("ro1", "Budget: ${fmt_fixed(s.df2x_avg_ms, 2)} / ${fmt_fixed(s.df2x_p95_ms, 2)} ms (4.0)", mono_st)
-                        v.text("ro2", "Q1: ${df2x_phase_name(s.df2x_q1_phase)} dP=${fmt_fixed(s.df2x_q1_split_p_err, 4)}", mono_st)
-                        v.text("ro3", "Q2: 12W ack=${fmt_fixed(s.df2x_q2_ack_diff.to_f64(), 3)} rut=${fmt_fixed(s.df2x_q2_rut_depth.to_f64(), 2)}m", mono_st)
+                        v.text("ro2", "Q1: ${df2x_phase_name(s.df2x_q1_phase)} pk=${fmt_fixed(s.df2x_q1_peak_alt, 1)}m dP=${fmt_fixed(s.df2x_q1_split_p_err, 4)}", mono_st)
+                        v.text("ro3", "Q2: ack=${fmt_fixed(s.df2x_q2_ack_diff.to_f64(), 3)} rut=${fmt_fixed(s.df2x_q2_rut_depth.to_f64(), 2)}m clr=${fmt_fixed(q2_clr, 1)}m", mono_st)
                         v.text("ro4", "Q3: L/D=${fmt_fixed(s.df2x_q3_ld, 1)} alt=${fmt_fixed(s.df2x_q3_plane_y, 1)}m", mono_st)
-                        v.text("ro5", "Q4: ${s.df2x_q4_crafts.len()}+${s.df2x_q4_divers.len()} cr=${s.df2x_q4_craters} ej=${s.df2x_q4_ejecta_cnt}", mono_st)
+                        v.text("ro5", "Q4: ${s.df2x_q4_crafts.len()}+${s.df2x_q4_divers.len()} cr=${s.df2x_q4_craters} ej=${s.df2x_q4_ejecta_cnt} und=${s.df2x_q4_underground_bodies}", mono_st)
                         v.text("ro6", "Bodies: ${s.df2x_total_bodies} (${s.df2x_active_bodies} act / ${s.df2x_sleeping_bodies} slp)", mono_st)
                         v.text("ro7", "Splash Q1/Q4: ${s.df2x_q1_splashed}/${s.df2x_q4_splashes} eta=${fmt_fixed(s.df2x_q4_water_peak_eta.to_f64(), 2)}m", mono_st)
                         v.text("ro8", "[Space] Salvo+Relaunch | [R] Reset", sub_st)
@@ -386,18 +394,21 @@ fn draw_app(s: ShowcaseState, mut v: ui.View<Msg>) {
             }
 
             // Right Live Viewport rendered 100% via uncapped ui.View.tris (ZERO dropped tris!)
-            v.col("viewport", ui.Box { style: vp_st, w: .Fill, h: .Fill }) { mut v =>
-                let cw: f32 = 972.0
-                let ch: f32 = if s.scene == .SpaceOrbit { 640.0 } else { 668.0 }
-                let tris: Vec<ui.engine.TriInst> = Vec.new()
-                build_scene_tris(s, cw, ch, mut tris)
-                v.tris(tris.view_of())
+            v.col("vp_wrap", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                v.col("viewport", ui.Box { style: vp_st, w: .Fill, h: .Fill }) { mut v =>
+                    let cw: f32 = 972.0
+                    let ch: f32 = if s.scene == .SpaceOrbit { 664.0 } else { 696.0 }
+                    let tris: Vec<ui.engine.TriInst> = Vec.new()
+                    build_scene_tris(s, cw, ch, mut tris)
+                    v.tris(tris.view_of())
+                }
                 if s.scene == .SpaceOrbit {
                     let dz_bar_st = v.style(ui.Style {
                         pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0 },
                         bg: Option.Some(ui.Color.srgb(14u8, 22u8, 36u8, 0.98)),
                         border_w: 1.0,
                         border: Option.Some(ui.Color.srgb(54u8, 128u8, 178u8, 0.85)),
+                        radius: 6.0,
                     })
                     v.row("dzhan_bar", ui.Box { style: dz_bar_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("dzhan_title", "ZERO-G DZHANIBEKOV T-HANDLE (I1 < I2 < I3)", mono_st)
@@ -484,6 +495,37 @@ fn on_msg(mut s: ShowcaseState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { 
     }
 }
 
+fn tour_scene_frames(scene_num: u32) -> u64 {
+    if scene_num == 19u32 { 390u64 }
+    else if scene_num == 18u32 || scene_num == 13u32 { 330u64 }
+    else { 210u64 }
+}
+
+fn tour_action_frame(scene_num: u32) -> u64 {
+    match scene_num {
+        1u32 => 45u64,
+        2u32 => 65u64,
+        3u32 => 90u64,
+        4u32 => 135u64,
+        5u32 => 105u64,
+        6u32 => 90u64,
+        7u32 => 75u64,
+        8u32 => 150u64,
+        9u32 => 110u64,
+        10u32 => 90u64,
+        11u32 => 120u64,
+        12u32 => 130u64,
+        13u32 => 260u64,
+        14u32 => 160u64,
+        15u32 => 150u64,
+        16u32 => 140u64,
+        17u32 => 150u64,
+        18u32 => 260u64,
+        19u32 => 340u64,
+        _ => 9999u64,
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, BoilC } {
         let args = std.os.args()
@@ -491,25 +533,65 @@ pub fn main() -> u8 {
         let metallib_path = resolve_metallib_path(exe_path)
         let metallib_found = metallib_path != ""
         let headless = false
+        let live_tour = false
+        let render_scene = ""
+        let render_out = ""
+        let action_frame: i64 = -1i64
         let i: u64 = 0u64
         while i < args.len() {
             if args[i] == "--headless" { headless = true }
+            if args[i] == "--live-tour" { live_tour = true }
+            if args[i] == "--render-frames" && i + 2u64 < args.len() {
+                render_scene = args[i + 1u64]
+                render_out = args[i + 2u64]
+            }
+            if args[i] == "--action-frame" && i + 1u64 < args.len() {
+                let af_s = args[i + 1u64]
+                if af_s == "180" { action_frame = 180i64 }
+                else if af_s == "240" { action_frame = 240i64 }
+                else if af_s == "120" { action_frame = 120i64 }
+            }
             i = i + 1u64
+        }
+        if render_scene != "" {
+            return run_render_frames_cli(render_scene, render_out, action_frame, metallib_path, metallib_found)
         }
         if headless { return run_headless_showcase_with_metallib(metallib_path, metallib_found) }
 
         let s = create_state_with_metallib(.Pyramid, metallib_path, metallib_found)
         defer s.destroy()
+        let tour_idx: u32 = 0u32
+        let tour_f: u64 = 0u64
+        let tour_done = false
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
-        while r.next(
+        while !tour_done && r.next(
             mut s,
             { _st, mut sh =>
-                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.28 (19 Scenes, ABI v2)", 1280.0, 800.0)
+                sh.window(ui.app.MAIN, "Boil Physics Showcase — Blood 0.0.30 (19 Scenes, ABI v2)", 1280.0, 800.0)
                 sh.every("sim_tick", std.time.Duration { ns: 16_666_667i64 }, Msg.Tick)
             },
             { _win, st, mut v => draw_app(st, mut v) },
-            { mut st, move msg, mut cmds => on_msg(mut st, move msg, mut cmds) },
+            { mut st, move msg, mut cmds =>
+                let is_tick = msg == Msg.Tick
+                on_msg(mut st, move msg, mut cmds)
+                if live_tour && is_tick {
+                    tour_f = tour_f + 1u64
+                    let snum = tour_idx + 1u32
+                    if tour_f == tour_action_frame(snum) {
+                        on_msg(mut st, Msg.SceneAction, mut cmds)
+                    }
+                    if tour_f >= tour_scene_frames(snum) {
+                        tour_idx = tour_idx + 1u32
+                        tour_f = 0u64
+                        if tour_idx >= SCENE_COUNT {
+                            tour_done = true
+                        } else {
+                            on_msg(mut st, Msg.SelectScene { kind: scene_at(tour_idx) }, mut cmds)
+                        }
+                    }
+                }
+            },
         ) {}
         0u8
     }

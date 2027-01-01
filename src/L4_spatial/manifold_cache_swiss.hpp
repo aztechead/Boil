@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace boil::spatial {
 
@@ -187,6 +188,13 @@ void warm_start_tangent_fast(
 	bool use_gen_filter) noexcept;
 
 void invalidate_slot(SwissFlatArena &arena, uint32_t body_slot, bool clear_gen) noexcept;
+
+uint32_t invalidate_slot_in_bounds(
+	SwissFlatArena &arena,
+	uint32_t body_slot,
+	const SpaceBounds &region,
+	std::span<const matter::SpacePos> body_positions,
+	bool clear_gen) noexcept;
 
 [[nodiscard]] ErrorCode remap_arena(
 	SwissFlatArena &arena,

@@ -224,55 +224,70 @@ Result<TriangleMesh> TriangleMesh::build(
 	const uint32_t v_count = static_cast<uint32_t>(vertices.size());
 	const uint32_t t_count = static_cast<uint32_t>(triangles.size());
 
-	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> tri_bounds;
-	if (tri_bounds.try_resize(t_count) != ErrorCode::Ok) {
+	if (mesh.m_active_edges_ext.try_resize(t_count, 0x3Fu) != ErrorCode::Ok ||
+	    mesh.m_edge_pseudonormals.try_resize(static_cast<std::size_t>(t_count) * 3u, math::SimdVec3::unit_y()) != ErrorCode::Ok ||
+	    mesh.m_vert_pseudonormals.try_resize(v_count, math::SimdVec3::zero()) != ErrorCode::Ok ||
+	    mesh.m_tri_e1.try_resize(t_count) != ErrorCode::Ok ||
+	    mesh.m_tri_e2.try_resize(t_count) != ErrorCode::Ok ||
+	    mesh.m_tri_bounds.try_resize(t_count) != ErrorCode::Ok ||
+	    mesh.m_tri_max_r.try_resize(t_count, 0.0f) != ErrorCode::Ok) {
 		return ErrorCode::OutOfMemory;
 	}
 
 	std::vector<EdgeRef> edges;
 	edges.reserve(static_cast<std::size_t>(t_count) * 3u);
 
+	auto accum_corner_pn = [&](uint32_t vi, math::SimdVec3 a, math::SimdVec3 b, math::SimdVec3 c, math::SimdVec3 nf) noexcept {
+		const math::SimdVec3 u = (b - a).normalized_or(math::SimdVec3::zero(), 1.0e-12f);
+		const math::SimdVec3 v = (c - a).normalized_or(math::SimdVec3::zero(), 1.0e-12f);
+		mesh.m_vert_pseudonormals[vi] += nf * std::acos(std::clamp(math::SimdVec3::dot(u, v), -1.0f, 1.0f));
+	};
+
 	for (uint32_t ti = 0u; ti < t_count; ++ti) {
 		const IndexedTriangle &src = triangles[ti];
 		if (src.i0 >= v_count || src.i1 >= v_count || src.i2 >= v_count) {
 			return ErrorCode::InvalidArgument;
 		}
-
 		IndexedTriangle dst = src;
-		dst.active_edges = 0x07u; // Start with all edges active; clear internal coplanar/concave seams below.
+		dst.active_edges = 0x07u; // Start with all front edges active; clear internal coplanar/concave seams below.
 		mesh.m_triangles[ti] = dst;
 
 		const math::SimdVec3 p0 = vertices[dst.i0];
 		const math::SimdVec3 p1 = vertices[dst.i1];
 		const math::SimdVec3 p2 = vertices[dst.i2];
+		const math::SimdVec3 e1 = p1 - p0;
+		const math::SimdVec3 e2 = p2 - p0;
+		mesh.m_tri_e1[ti] = e1;
+		mesh.m_tri_e2[ti] = e2;
+		mesh.m_tri_bounds[ti] = LocalBounds{
+			math::SimdVec3::min(math::SimdVec3::min(p0, p1), p2),
+			math::SimdVec3::max(math::SimdVec3::max(p0, p1), p2)};
+		mesh.m_tri_max_r[ti] = std::max({p0.length(), p1.length(), p2.length()});
 
-		LocalBounds b;
-		b.min = math::SimdVec3::min(math::SimdVec3::min(p0, p1), p2);
-		b.max = math::SimdVec3::max(math::SimdVec3::max(p0, p1), p2);
-		tri_bounds[ti] = b;
+		const math::SimdVec3 nf = math::SimdVec3::cross(e1, e2).normalized_or(math::SimdVec3::zero(), 1.0e-20f);
+		mesh.m_tri_normals[ti] = nf;
+		const std::size_t ep_base = static_cast<std::size_t>(ti) * 3u;
+		mesh.m_edge_pseudonormals[ep_base + 0u] = nf;
+		mesh.m_edge_pseudonormals[ep_base + 1u] = nf;
+		mesh.m_edge_pseudonormals[ep_base + 2u] = nf;
+		if (!nf.is_near_zero()) {
+			accum_corner_pn(dst.i0, p0, p1, p2, nf);
+			accum_corner_pn(dst.i1, p1, p2, p0, nf);
+			accum_corner_pn(dst.i2, p2, p0, p1, nf);
+		}
 
-		const math::SimdVec3 cr = math::SimdVec3::cross(p1 - p0, p2 - p0);
-		mesh.m_tri_normals[ti] = cr.normalized_or(math::SimdVec3::zero(), 1.0e-20f);
-
-		const uint32_t edge_pairs[3][2] = {
-			{dst.i0, dst.i1},
-			{dst.i1, dst.i2},
-			{dst.i2, dst.i0},
-		};
+		const uint32_t edge_pairs[3][2] = {{dst.i0, dst.i1}, {dst.i1, dst.i2}, {dst.i2, dst.i0}};
 		for (uint8_t e = 0u; e < 3u; ++e) {
-			const uint32_t a = edge_pairs[e][0];
-			const uint32_t c = edge_pairs[e][1];
-			edges.push_back(EdgeRef{
-				std::min(a, c),
-				std::max(a, c),
-				ti,
-				e,
-				static_cast<uint8_t>(a > c ? 1u : 0u),
-			});
+			const uint32_t a = edge_pairs[e][0], c = edge_pairs[e][1];
+			edges.push_back(EdgeRef{std::min(a, c), std::max(a, c), ti, e, static_cast<uint8_t>(a > c ? 1u : 0u)});
 		}
 	}
 
-	// Sort undirected edges deterministically to classify shared dihedral angles.
+	for (uint32_t vi = 0u; vi < v_count; ++vi) {
+		mesh.m_vert_pseudonormals[vi] = mesh.m_vert_pseudonormals[vi].normalized_or(math::SimdVec3::unit_y(), 1.0e-16f);
+	}
+
+	// Sort undirected edges deterministically to classify shared dihedral angles & Bærentzen–Aanæs pseudonormals.
 	std::sort(edges.begin(), edges.end(), [](const EdgeRef &a, const EdgeRef &b) noexcept {
 		if (a.v_min != b.v_min) return a.v_min < b.v_min;
 		if (a.v_max != b.v_max) return a.v_max < b.v_max;
@@ -283,30 +298,44 @@ Result<TriangleMesh> TriangleMesh::build(
 	std::size_t idx = 0u;
 	while (idx < edges.size()) {
 		std::size_t end = idx + 1u;
-		while (end < edges.size() &&
-		       edges[end].v_min == edges[idx].v_min &&
-		       edges[end].v_max == edges[idx].v_max) {
-			++end;
-		}
-		if ((end - idx) == 2u) {
+		while (end < edges.size() && edges[end].v_min == edges[idx].v_min && edges[end].v_max == edges[idx].v_max) ++end;
+		const std::size_t valence = end - idx;
+		if (valence == 1u) {
+			mesh.m_active_edges_ext[edges[idx].tri_idx] |= kActiveEdgeBoundaryBit;
+		} else if (valence == 2u) {
 			const EdgeRef &e0 = edges[idx];
 			const EdgeRef &e1 = edges[idx + 1u];
 			if (e0.tri_idx != e1.tri_idx && e0.reversed != e1.reversed) {
 				const math::SimdVec3 n0 = mesh.m_tri_normals[e0.tri_idx];
 				const math::SimdVec3 n1 = mesh.m_tri_normals[e1.tri_idx];
 				if (!n0.is_near_zero() && !n1.is_near_zero()) {
-					const float cos_angle = math::SimdVec3::dot(n0, n1);
+					const math::SimdVec3 pn_e = (n0 + n1).normalized_or(n0, 1.0e-12f);
+					mesh.m_edge_pseudonormals[static_cast<std::size_t>(e0.tri_idx) * 3u + e0.edge_idx] = pn_e;
+					mesh.m_edge_pseudonormals[static_cast<std::size_t>(e1.tri_idx) * 3u + e1.edge_idx] = pn_e;
+					const float cos_angle = std::clamp(math::SimdVec3::dot(n0, n1), -1.0f, 1.0f);
 					const math::SimdVec3 shared_v = vertices[e0.v_min];
 					const math::SimdVec3 opp0 = vertices[edge_opposite_vertex(mesh.m_triangles[e0.tri_idx], e0.edge_idx)];
 					const math::SimdVec3 opp1 = vertices[edge_opposite_vertex(mesh.m_triangles[e1.tri_idx], e1.edge_idx)];
 					const float side0 = math::SimdVec3::dot(n1, opp0 - shared_v);
 					const float side1 = math::SimdVec3::dot(n0, opp1 - shared_v);
-					const bool coplanar = (cos_angle > active_edge_cos_threshold);
-					if (coplanar || side1 > 0.0f) {
+					if (cos_angle > active_edge_cos_threshold) {
 						mesh.m_triangles[e0.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e0.edge_idx));
-					}
-					if (coplanar || side0 > 0.0f) {
 						mesh.m_triangles[e1.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e1.edge_idx));
+						mesh.m_active_edges_ext[e0.tri_idx] &= static_cast<uint8_t>(~((1u << e0.edge_idx) | (1u << (e0.edge_idx + kActiveEdgeBackShift))));
+						mesh.m_active_edges_ext[e1.tri_idx] &= static_cast<uint8_t>(~((1u << e1.edge_idx) | (1u << (e1.edge_idx + kActiveEdgeBackShift))));
+					} else {
+						if (side1 > 0.0f) {
+							mesh.m_triangles[e0.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e0.edge_idx));
+							mesh.m_active_edges_ext[e0.tri_idx] &= static_cast<uint8_t>(~(1u << e0.edge_idx));
+						} else if (side1 < 0.0f) {
+							mesh.m_active_edges_ext[e0.tri_idx] &= static_cast<uint8_t>(~(1u << (e0.edge_idx + kActiveEdgeBackShift)));
+						}
+						if (side0 > 0.0f) {
+							mesh.m_triangles[e1.tri_idx].active_edges &= static_cast<uint8_t>(~(1u << e1.edge_idx));
+							mesh.m_active_edges_ext[e1.tri_idx] &= static_cast<uint8_t>(~(1u << e1.edge_idx));
+						} else if (side0 < 0.0f) {
+							mesh.m_active_edges_ext[e1.tri_idx] &= static_cast<uint8_t>(~(1u << (e1.edge_idx + kActiveEdgeBackShift)));
+						}
 					}
 				}
 			}
@@ -314,7 +343,7 @@ Result<TriangleMesh> TriangleMesh::build(
 		idx = end;
 	}
 
-	const Result<void> bvh_res = mesh.m_bvh.build(tri_bounds.span());
+	const Result<void> bvh_res = mesh.m_bvh.build(mesh.m_tri_bounds.span());
 	if (!bvh_res.ok()) {
 		return bvh_res.error();
 	}
@@ -706,7 +735,14 @@ SubShapeId CompoundLayout::encode_child_sub_shape(
 		(void)builder.push(child_index, m_child_id_bits);
 		return builder.finish();
 	}
+	if (m_child_id_bits == 0u || m_child_id_bits >= 64u) {
+		return SubShapeId::empty();
+	}
 	const uint64_t mask = (1ull << m_child_id_bits) - 1ull;
+	const uint64_t top = leaf_sub_shape.bits >> (64u - m_child_id_bits);
+	if (top != 0ull && top != mask) {
+		return SubShapeId::empty();
+	}
 	return SubShapeId{(leaf_sub_shape.bits << m_child_id_bits) | (static_cast<uint64_t>(child_index) & mask)};
 }
 

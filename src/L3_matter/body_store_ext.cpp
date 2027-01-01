@@ -336,7 +336,7 @@ Result<MassTransferResult> BodyStore::capture_mass_packet(
 	if (world_offset_from_com.length_sq() > 0.0) {
 		const double ratio = packet_mass / m1;
 		const math::SimdDVec3 dc_w = mask_lin(world_offset_from_com * ratio, dof);
-		const math::SimdDVec3 rl = q.inv_rotate(world_offset_from_com), dl = rl * ratio;
+		const math::SimdDVec3 rl = q.inv_rotate(world_offset_from_com), dl = q.inv_rotate(dc_w);
 		if (rd != 0u) {
 			SymMat3 il = build_sym_inertia(math::DQuat::from_quat_f32(iq0).normalized(), ii0);
 			add_steiner(il, m0, -dl, 1.0);
@@ -376,14 +376,14 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 	bool shifted = false;
 
 	if (world_offset_from_com.length_sq() > 0.0 && rd != 0u) {
-		const math::SimdDVec3 rl = q.inv_rotate(world_offset_from_com), dl = rl * (-packet_mass / m1);
+		const math::SimdDVec3 dc_w = mask_lin(world_offset_from_com * (-packet_mass / m1), dof);
+		const math::SimdDVec3 rl = q.inv_rotate(world_offset_from_com), dl = q.inv_rotate(dc_w);
 		SymMat3 il = build_sym_inertia(math::DQuat::from_quat_f32(iq0).normalized(), ii0);
 		add_steiner(il, m1, dl, -1.0);
 		add_steiner(il, packet_mass, rl, -1.0);
 		math::SimdVec3 cand_ii = ii0; math::SimdQuat cand_iq = iq0;
 		if (try_sym_to_inertia(il, rd, cand_ii, cand_iq)) {
 			// Physically admissible ejection: shift COM, update 3x3 inertia, conserve exact P and L_C0.
-			const math::SimdDVec3 dc_w = mask_lin(world_offset_from_com * (-packet_mass / m1), dof);
 			ii1 = cand_ii; iq1 = cand_iq;
 			const math::SimdDVec3 l1 = l0 - mask_ang(math::SimdDVec3::cross(world_offset_from_com, packet_velocity * packet_mass) + math::SimdDVec3::cross(dc_w, v1 * m1), dof);
 			w1 = apply_inv_i(eff_rot(q, iq1), ii1, l1, dof);
@@ -519,7 +519,7 @@ Result<WeldBodyResult> BodyStore::weld_bodies_conserving_momentum(
 	if (!std::isfinite(m_tot) || m_tot <= 0.0 || !std::isfinite(1.0f / static_cast<float>(m_tot))) return ErrorCode::InvalidArgument;
 
 	const uint8_t dof_new = static_cast<uint8_t>(m_dof_mask[sa] & m_dof_mask[sb] & kDofAll), rd = static_cast<uint8_t>(dof_new & kDofRotationMask);
-	const SpacePos com = m_pos[sa].translated((m_pos[sb] - m_pos[sa]) * (m_b / m_tot));
+	const SpacePos com = m_pos[sa].translated(mask_lin((m_pos[sb] - m_pos[sa]) * (m_b / m_tot), dof_new));
 	const math::SimdDVec3 r_a = m_pos[sa] - com, r_b = m_pos[sb] - com;
 	const math::SimdDVec3 v_a = m_lin_vel[sa], v_b = m_lin_vel[sb], w_a = m_ang_vel[sa], w_b = m_ang_vel[sb];
 	const math::DQuat q_a = m_rot[sa], q_b = m_rot[sb], qe_b = eff_rot(q_b, m_inertia_rot[sb]);

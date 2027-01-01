@@ -129,6 +129,7 @@ public:
 	[[nodiscard]] std::span<WheelState> wheel_states_mut() noexcept { return m_wheel_states.span(); }
 	[[nodiscard]] uint32_t wheel_count() const noexcept { return static_cast<uint32_t>(m_wheel_configs.size()); }
 	[[nodiscard]] float current_lean_angle_rad() const noexcept { return m_lean_angle_rad; }
+	void set_lean_angle_rad(float rad) noexcept { m_lean_angle_rad = rad; }
 
 	/// Advances ground queries, suspension, tire friction-ellipse forces, wheel spin, and lean assist.
 	void update(

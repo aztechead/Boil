@@ -100,6 +100,14 @@ public:
 		sync_from_gpu();
 		return math::SimdVec3(m_vel_x[v], m_vel_y[v], m_vel_z[v]);
 	}
+	void restore_vertex_state(uint32_t v, math::SimdVec3 pos, math::SimdVec3 vel) noexcept {
+		if (v < m_pos_x.size()) {
+			m_pos_x[v] = pos.x(); m_pos_y[v] = pos.y(); m_pos_z[v] = pos.z();
+			m_prev_x[v] = pos.x(); m_prev_y[v] = pos.y(); m_prev_z[v] = pos.z();
+			m_vel_x[v] = vel.x(); m_vel_y[v] = vel.y(); m_vel_z[v] = vel.z();
+			m_gpu.dirty_verts = true; m_gpu.dirty_gpu_from_cpu = true; m_gpu.dirty_cpu_from_gpu = false;
+		}
+	}
 	[[nodiscard]] float lra_rest_length(uint32_t v) const noexcept { return m_lra_rest_len[v]; }
 	[[nodiscard]] spatial::SpaceBounds aggregate_bounds() const noexcept;
 	[[nodiscard]] bool all_finite() const noexcept;

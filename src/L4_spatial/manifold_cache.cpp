@@ -11,18 +11,14 @@ namespace boil::spatial {
 
 namespace {
 
-BOIL_FORCE_INLINE void cpu_yield() noexcept {
-	asm volatile("yield" ::: "memory");
-}
-
-struct SpinLockGuard {
-	std::atomic_flag &flag;
-	explicit SpinLockGuard(std::atomic_flag &f) noexcept : flag(f) {
-		while (flag.test_and_set(std::memory_order_acquire)) cpu_yield();
+struct UnfairLockGuard {
+	os_unfair_lock &lock;
+	explicit UnfairLockGuard(os_unfair_lock &l) noexcept : lock(l) {
+		os_unfair_lock_lock(&lock);
 	}
-	~SpinLockGuard() noexcept { flag.clear(std::memory_order_release); }
-	SpinLockGuard(const SpinLockGuard &) = delete;
-	SpinLockGuard &operator=(const SpinLockGuard &) = delete;
+	~UnfairLockGuard() noexcept { os_unfair_lock_unlock(&lock); }
+	UnfairLockGuard(const UnfairLockGuard &) = delete;
+	UnfairLockGuard &operator=(const UnfairLockGuard &) = delete;
 };
 
 BOIL_FORCE_INLINE void zero_point_impulses(ContactPoint &pt) noexcept {
@@ -121,7 +117,7 @@ ErrorCode ManifoldCache::append_pending(
 	uint32_t shard_idx, const ManifoldKey &key, uint64_t hash,
 	bool is_erase, const CachedManifold &value) noexcept {
 	PendingShard &shard = m_pending[shard_idx];
-	SpinLockGuard guard(shard.lock);
+	UnfairLockGuard guard(shard.lock);
 	PendingOp op{};
 	op.key = key;
 	op.hash = hash;
@@ -512,6 +508,21 @@ void ManifoldCache::invalidate_slot(uint32_t body_slot) noexcept {
 	swiss::invalidate_slot(m_buffers[m_write_idx], body_slot, true);
 	m_layout_synced = false;
 	m_need_full_mirror = true;
+}
+
+uint32_t ManifoldCache::invalidate_slot_in_bounds(
+	uint32_t body_slot,
+	const SpaceBounds &region,
+	std::span<const matter::SpacePos> body_positions) noexcept {
+	if (body_slot == kInvalidIndex || !region.is_valid()) return 0u;
+	flush_pending_to_write();
+	const uint32_t rm_r = swiss::invalidate_slot_in_bounds(m_buffers[m_read_idx], body_slot, region, body_positions, false);
+	const uint32_t rm_w = swiss::invalidate_slot_in_bounds(m_buffers[m_write_idx], body_slot, region, body_positions, true);
+	if (rm_r > 0u || rm_w > 0u) {
+		m_layout_synced = false;
+		m_need_full_mirror = true;
+	}
+	return rm_r;
 }
 
 ErrorCode ManifoldCache::remap_slot(uint32_t old_slot, uint32_t new_slot) noexcept {

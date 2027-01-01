@@ -227,7 +227,8 @@ public:
 		const matter::GravityField *gravity,
 		std::span<const float> surface_exposures = {},
 		std::span<const float> surface_ground_clearances = {},
-		core::AlignedBuffer<WakeReactionImpulse, 16> *out_wake_reactions = nullptr) const noexcept;
+		core::AlignedBuffer<WakeReactionImpulse, 16> *out_wake_reactions = nullptr,
+		std::span<const float> body_submerged = {}) const noexcept;
 
 	[[nodiscard]] WakeGridStats wake_grid_stats() const noexcept;
 	[[nodiscard]] WakeGridStats last_stats() const noexcept { return m_wake.stats(); }

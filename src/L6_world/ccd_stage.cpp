@@ -4,6 +4,7 @@
 #include "L6_world/ccd_stage.hpp"
 #include "L6_world/ccd_grid.hpp"
 #include "L6_world/ccd_wave_resolver.hpp"
+#include "L5_domains/rigid/relativistic_contact.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -391,6 +392,7 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 				if (slot_b == slot_a || slot_b >= body_count || (a_kin && mtypes[slot_b] != kDynamic)) return;
 				const CollisionMask bit_b = (layers[slot_b] < 64u) ? (1ull << layers[slot_b]) : 0ull;
 				if ((masks[slot_a] & bit_b) == 0ull || (masks[slot_b] & bit_a) == 0ull) return;
+				if (!ccd_pair_can_collide(core, slot_a, slot_b)) return;
 				const math::SimdDVec3 vb = lin_vels[slot_b];
 				const geom::ShapeRecord *rec_b = core.shapes.find(shapes[slot_b]);
 				if (!ccd_pair_needs_rel_vel(core, slot_b, rec_a, rec_b, lin_vels[slot_a], vb, dt_sub)) return;
@@ -486,6 +488,118 @@ void apply_ccd_and_positions(WorldCore &core, double dt_sub) noexcept {
 		all_nonstatic_in_fast, fast_origin, max_slow_disp,
 		core.scratch_ccd_handled.span(), in_fast};
 	resolve_ccd_waves(wave_ctx);
+}
+
+void compute_ccd_point_response(
+	const WorldCore &core, uint32_t slot_a, bool upd_a, uint32_t slot_b, bool upd_b,
+	const matter::SpacePos &contact_point, const math::SimdDVec3 &n_ab, double e,
+	const math::SimdDVec3 &va, const math::SimdDVec3 &vb,
+	const math::SimdDVec3 &wa, const math::SimdDVec3 &wb,
+	math::SimdDVec3 &out_va, math::SimdDVec3 &out_vb,
+	math::SimdDVec3 &out_wa, math::SimdDVec3 &out_wb) noexcept {
+	const auto dofs = core.bodies.dof_masks();
+	const auto inv_masses = core.bodies.inv_masses();
+	const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto positions = core.bodies.positions();
+	const auto rotations = core.bodies.rotations();
+	const auto inertia_rots = core.bodies.inertia_rots();
+	const uint8_t dof_a = dofs[slot_a], dof_b = upd_b ? dofs[slot_b] : uint8_t{0u};
+	out_va = va; out_vb = vb; out_wa = wa; out_wb = wb;
+
+	auto can_rel_dyn = [](uint8_t dof, const math::SimdDVec3 &n) noexcept -> bool {
+		const uint8_t lin = dof & matter::kDofTranslationMask;
+		if (lin == matter::kDofTranslationMask) return true;
+		if (lin == 0u) return false;
+		const double free_sq = ccd_mask_linear_dof(n, lin).length_sq();
+		return free_sq > 1.0e-12 && std::max(0.0, n.length_sq() - free_sq) <= 1.0e-10;
+	};
+	if (core.enable_relativity) {
+		const bool a_has = upd_a && inv_masses[slot_a] > 0.0f, b_has = upd_b && inv_masses[slot_b] > 0.0f;
+		bool da = a_has && can_rel_dyn(dof_a, n_ab), db = b_has && can_rel_dyn(dof_b, n_ab);
+		if (a_has && !b_has && !da && ccd_mask_linear_dof(n_ab, dof_a).length_sq() > 1.0e-12) da = true;
+		else if (!a_has && b_has && !db && ccd_mask_linear_dof(n_ab, dof_b).length_sq() > 1.0e-12) db = true;
+		const rigid::RelativisticCollisionResult rel = rigid::resolve_relativistic_pair_collision(
+			va, da ? (1.0 / static_cast<double>(inv_masses[slot_a])) : 0.0, da,
+			vb, db ? (1.0 / static_cast<double>(inv_masses[slot_b])) : 0.0, db, n_ab, e, core.speed_of_light);
+		if (rel.resolved) {
+			if (da) out_va = ccd_mask_linear_dof(rel.new_vel_a, dof_a);
+			if (db) out_vb = ccd_mask_linear_dof(rel.new_vel_b, dof_b);
+		}
+		return;
+	}
+
+	auto apply_inv_i = [&](uint32_t s, const math::SimdDVec3 &tau, uint8_t dof) noexcept -> math::SimdDVec3 {
+		const math::DQuat q_eff = (rotations[s] * math::DQuat::from_quat_f32(inertia_rots[s])).normalized();
+		const math::SimdDVec3 loc = q_eff.inv_rotate(ccd_mask_angular_dof(tau, dof));
+		const math::SimdVec3 ii = inv_inertias[s];
+		return ccd_mask_angular_dof(q_eff.rotate(math::SimdDVec3(
+			loc.x() * static_cast<double>(ii.x()),
+			loc.y() * static_cast<double>(ii.y()),
+			loc.z() * static_cast<double>(ii.z()))), dof);
+	};
+	// Single-point GJK TOI on flat/parallel faces picks an arbitrary support corner; project
+	// tangential coordinates onto the centroid of the two TOI bounds' tangential overlap so
+	// face-on hits do not get spurious corner spin while genuine off-center hits conserve L exactly.
+	matter::SpacePos eff_cp = contact_point;
+	const bool b_valid = (slot_b < core.bodies.size());
+	const spatial::SpaceBounds ba = compute_body_space_bounds(core, slot_a);
+	const spatial::SpaceBounds bb = b_valid ? compute_body_space_bounds(core, slot_b) : spatial::SpaceBounds::empty();
+	const geom::ShapeRecord *rec_b = b_valid ? core.shapes.find(core.bodies.shapes()[slot_b]) : nullptr;
+	const bool b_unbounded = !b_valid || !bb.is_valid() || ccd_is_rec_unbounded(core, slot_b, rec_b);
+	if (ba.is_valid()) {
+		const math::SimdDVec3 n = n_ab.normalized_or(math::SimdDVec3::unit_y());
+		const math::SimdDVec3 ref_ax = (std::abs(n.y()) < 0.9) ? math::SimdDVec3::unit_y() : math::SimdDVec3::unit_x();
+		const math::SimdDVec3 t1 = math::SimdDVec3::cross(n, ref_ax).normalized_or(math::SimdDVec3::unit_x());
+		const math::SimdDVec3 t2 = math::SimdDVec3::cross(n, t1).normalized_or(math::SimdDVec3::unit_z());
+		const math::SimdDVec3 ca = ba.center - contact_point;
+		const double ra1 = math::SimdDVec3::dot(ba.half_extents, t1.abs());
+		const double ra2 = math::SimdDVec3::dot(ba.half_extents, t2.abs());
+		double lo1 = math::SimdDVec3::dot(ca, t1) - ra1, hi1 = math::SimdDVec3::dot(ca, t1) + ra1;
+		double lo2 = math::SimdDVec3::dot(ca, t2) - ra2, hi2 = math::SimdDVec3::dot(ca, t2) + ra2;
+		if (!b_unbounded) {
+			const math::SimdDVec3 cb = bb.center - contact_point;
+			const double rb1 = math::SimdDVec3::dot(bb.half_extents, t1.abs());
+			const double rb2 = math::SimdDVec3::dot(bb.half_extents, t2.abs());
+			const double blo1 = math::SimdDVec3::dot(cb, t1) - rb1, bhi1 = math::SimdDVec3::dot(cb, t1) + rb1;
+			const double blo2 = math::SimdDVec3::dot(cb, t2) - rb2, bhi2 = math::SimdDVec3::dot(cb, t2) + rb2;
+			if (std::max(lo1, blo1) <= std::min(hi1, bhi1)) { lo1 = std::max(lo1, blo1); hi1 = std::min(hi1, bhi1); }
+			if (std::max(lo2, blo2) <= std::min(hi2, bhi2)) { lo2 = std::max(lo2, blo2); hi2 = std::min(hi2, bhi2); }
+		}
+		double u1 = 0.5 * (lo1 + hi1), u2 = 0.5 * (lo2 + hi2);
+		if (!upd_b && upd_a) {
+			// Against a static/kinematic surface, clamp the dynamic COM into the tangential
+			// support footprint (exact center of pressure for flat/OffsetCom impacts).
+			const math::SimdDVec3 pa = positions[slot_a] - contact_point;
+			u1 = std::clamp(math::SimdDVec3::dot(pa, t1), lo1, hi1);
+			u2 = std::clamp(math::SimdDVec3::dot(pa, t2), lo2, hi2);
+		}
+		eff_cp = contact_point.translated(t1 * u1 + t2 * u2);
+	}
+	const math::SimdDVec3 ra = upd_a ? (eff_cp - positions[slot_a]) : math::SimdDVec3::zero();
+	const math::SimdDVec3 rb = upd_b ? (eff_cp - positions[slot_b]) : math::SimdDVec3::zero();
+	const math::SimdDVec3 va_pt = va + (upd_a ? math::SimdDVec3::cross(wa, ra) : math::SimdDVec3::zero());
+	const math::SimdDVec3 vb_pt = vb + (upd_b ? math::SimdDVec3::cross(wb, rb) : math::SimdDVec3::zero());
+	const double vn = math::SimdDVec3::dot(va_pt - vb_pt, n_ab);
+	if (vn <= 0.0) return;
+
+	const math::SimdDVec3 rna = upd_a ? ccd_mask_angular_dof(math::SimdDVec3::cross(ra, n_ab), dof_a) : math::SimdDVec3::zero();
+	const math::SimdDVec3 rnb = upd_b ? ccd_mask_angular_dof(math::SimdDVec3::cross(rb, n_ab), dof_b) : math::SimdDVec3::zero();
+	const math::SimdDVec3 ia_rna = upd_a ? apply_inv_i(slot_a, rna, dof_a) : math::SimdDVec3::zero();
+	const math::SimdDVec3 ib_rnb = upd_b ? apply_inv_i(slot_b, rnb, dof_b) : math::SimdDVec3::zero();
+	const double inv_a = upd_a ? (static_cast<double>(inv_masses[slot_a]) * ccd_mask_linear_dof(n_ab, dof_a).length_sq() + math::SimdDVec3::dot(rna, ia_rna)) : 0.0;
+	const double inv_b = upd_b ? (static_cast<double>(inv_masses[slot_b]) * ccd_mask_linear_dof(n_ab, dof_b).length_sq() + math::SimdDVec3::dot(rnb, ib_rnb)) : 0.0;
+	const double inv_sum = inv_a + inv_b;
+	if (inv_sum > 1.0e-12) {
+		const double j = (1.0 + e) * vn / inv_sum;
+		if (upd_a) {
+			out_va = va - ccd_mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+			out_wa = wa - ia_rna * j;
+		}
+		if (upd_b) {
+			out_vb = vb + ccd_mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
+			out_wb = wb + ib_rnb * j;
+		}
+	}
 }
 
 } // namespace boil::world

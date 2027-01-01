@@ -456,6 +456,57 @@ void invalidate_slot(SwissFlatArena &arena, uint32_t body_slot, bool clear_gen) 
 	}
 }
 
+uint32_t invalidate_slot_in_bounds(
+	SwissFlatArena &arena,
+	uint32_t body_slot,
+	const SpaceBounds &region,
+	std::span<const matter::SpacePos> body_positions,
+	bool clear_gen) noexcept {
+	if (arena.capacity == 0u || arena.count == 0u || !region.is_valid()) return 0u;
+	uint8_t *BOIL_RESTRICT ctrl = arena.ctrl;
+	const ManifoldKey *BOIL_RESTRICT keys = arena.keys;
+	CachedManifold *BOIL_RESTRICT vals = arena.values;
+	const uint32_t mask = arena.mask;
+	const bool have_pos = !body_positions.empty();
+	uint32_t removed = 0u;
+	for (uint32_t base = 0u; base < arena.capacity; base += kGroupWidth) {
+		uint64_t occ = match_occupied_ctrl_mask(vld1q_u8(ctrl + base));
+		while (occ != 0ull) {
+			const uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(occ) >> 2u);
+			occ &= occ - 1ull;
+			const uint32_t idx = base + lane;
+			const ManifoldKey &k = keys[idx];
+			if (k.slot_a != body_slot && k.slot_b != body_slot) continue;
+			const CachedManifold &v = vals[idx];
+			const uint32_t pc = std::min(v.point_count, ContactManifold::kMaxPoints);
+			bool hit = (pc == 0u);
+			if (!hit) {
+				if (have_pos && k.slot_a >= body_positions.size()) {
+					hit = true;
+				} else {
+					const matter::SpacePos origin = have_pos ? body_positions[k.slot_a] : matter::SpacePos::origin();
+					for (uint32_t p = 0u; p < pc; ++p) {
+						const matter::SpacePos wa = origin.translated(math::SimdDVec3::from_vec3f(v.local_a[p]));
+						const matter::SpacePos wb = origin.translated(math::SimdDVec3::from_vec3f(v.local_b[p]));
+						if (region.contains_point(wa) || region.contains_point(wb)) {
+							hit = true;
+							break;
+						}
+					}
+				}
+			}
+			if (hit) {
+				set_ctrl_mirrored(ctrl, mask, idx, kCtrlDeleted);
+				if (clear_gen) vals[idx].write_gen = 0u;
+				--arena.count;
+				++arena.tombstones;
+				++removed;
+			}
+		}
+	}
+	return removed;
+}
+
 ErrorCode upsert_entry(
 	SwissFlatArena &arena, const ManifoldKey &key, uint64_t hash,
 	const CachedManifold &value, uint32_t *out_slot, bool *out_inserted) noexcept {

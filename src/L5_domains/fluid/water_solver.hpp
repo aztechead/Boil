@@ -72,7 +72,7 @@ struct BuoyancyBodyParams {
 	math::SimdVec3 cob_offset_local = math::SimdVec3::zero();
 	math::SimdVec3 added_mass_diag = math::SimdVec3::zero();
 	math::SimdVec3 added_inertia_diag = math::SimdVec3::zero();
-	bool use_auto_added_mass = false;
+	uint8_t auto_added_mass_mode = 0u; ///< 0=inherit water desc, 1=explicitly off, 2=explicitly on
 };
 
 /// Per-step execution telemetry for adaptive-budget and GPU profiling validation.
@@ -163,6 +163,19 @@ public:
 	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.
 	[[nodiscard]] Result<void> set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept;
 	[[nodiscard]] const BuoyancyBodyParams *body_buoyancy_params(BodyHandle body) const noexcept { return find_buoyancy_params(body); }
+	void remove_body(BodyHandle body) noexcept {
+		for (std::size_t i = 0u; i < m_buoyancy_params.size(); ++i) {
+			if (m_buoyancy_params[i].body == body) {
+				const std::size_t last = m_buoyancy_params.size() - 1u;
+				if (i != last) m_buoyancy_params[i] = m_buoyancy_params[last];
+				m_buoyancy_params.pop_back();
+				break;
+			}
+		}
+		for (HydroSurface &hs : m_hydro_surfaces.span()) {
+			if (hs.body == body) { hs.body = BodyHandle::invalid(); hs.spec.area = 0.0f; }
+		}
+	}
 	void set_auto_added_mass(bool enabled) noexcept { m_desc.auto_added_mass = enabled; }
 
 	/// Read-only water surface, depth, velocity, and pressure query at world_p.
@@ -200,8 +213,25 @@ public:
 	[[nodiscard]] std::span<float> shallow_vx_mut() noexcept { return m_vx.span(); }
 	[[nodiscard]] std::span<float> shallow_vz_mut() noexcept { return m_vz.span(); }
 	[[nodiscard]] uint64_t gpu_memory_bytes() const noexcept { return m_gpu_total_bytes; }
+	[[nodiscard]] uint32_t active_3d_dim_x() const noexcept { return m_active_3d_x; }
+	[[nodiscard]] uint32_t active_3d_dim_y() const noexcept { return m_active_3d_y; }
+	[[nodiscard]] uint32_t active_3d_dim_z() const noexcept { return m_active_3d_z; }
+	[[nodiscard]] bool last_p_in_b() const noexcept { return m_last_p_in_b; }
+	[[nodiscard]] bool has_3d_checkpoint_state() const noexcept {
+		return m_gpu_ready && m_runtime != nullptr && m_active_3d_x > 0u && m_active_3d_y > 0u && m_active_3d_z > 0u;
+	}
+	void sync_3d_gpu() const noexcept {
+		if (m_runtime != nullptr && m_runtime->is_deferred_batch_active()) (void)m_runtime->flush_deferred_batch();
+	}
 
 private:
+	friend struct WaterCheckpointAccess;
+	friend Result<uint64_t> compute_water_3d_checkpoint_bytes(const WaterSolver &) noexcept;
+	friend Result<uint64_t> write_water_3d_checkpoint(const WaterSolver &, std::span<uint8_t>) noexcept;
+	friend ErrorCode validate_water_3d_checkpoint(const WaterSolver &, std::span<const uint8_t>) noexcept;
+	friend void apply_water_3d_checkpoint(WaterSolver &, std::span<const uint8_t>) noexcept;
+	friend void clear_water_3d_state(WaterSolver &) noexcept;
+
 	[[nodiscard]] Result<void> init_gpu(gpu::MetalRuntime *external_runtime, const char *shader_path) noexcept;
 	void release_gpu() noexcept;
 	void clear_3d_buffers() noexcept;

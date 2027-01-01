@@ -128,7 +128,8 @@ template <typename T> inline void get_le(const uint8_t *p, T &v) noexcept { std:
 
 	bool water_first = false;
 	double t_water = static_cast<double>(max_range) + 1.0;
-	const double water_rel_y = static_cast<double>(water_surface_y) - terrain_origin.to_dvec3().y();
+	// Split SpacePos cell & local components to avoid double cancellation when terrain_origin.cy is large.
+	const double water_rel_y = (static_cast<double>(water_surface_y) - terrain_origin.ly) - static_cast<double>(terrain_origin.cy) * matter::kSpaceCellSize;
 	if (has_water && std::isfinite(water_surface_y)) {
 		if (orig_d.y() <= water_rel_y) {
 			t_water = 0.0;
@@ -475,7 +476,7 @@ size_t TerrainEditLog::replay(
 			ev.world_point = r.pos; ev.normal = r.dir_or_normal;
 			ev.normal_impulse = r.param0; ev.kinetic_energy = r.param1;
 			ev.footprint_radius = r.param2; ev.terrain_material = r.material_id;
-			(void)terrain.apply_impact(ev, out_dirty);
+			(void)terrain.apply_impact(ev, out_dirty, true);
 			break;
 		}
 		case TerrainEditKind::LevelPad:

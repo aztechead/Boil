@@ -1008,6 +1008,16 @@ pub extern service BoilC {
         target: f32,
         max_effort: f32,
     ) -> BoilStatus = "boil_joint_set_motor"
+    fn joint_set_dof_motor(
+        world: BoilWorld,
+        move joint: BoilHandle,
+        dof_index: u32,
+        mode: u8,
+        target: f32,
+        max_effort: f32,
+        kp: f32,
+        kd: f32,
+    ) -> BoilStatus = "boil_joint_set_dof_motor"
     fn joint_set_limits(
         world: BoilWorld,
         move joint: BoilHandle,
@@ -1356,6 +1366,11 @@ pub extern service BoilC {
         world: BoilWorld,
         move fem: BoilHandle,
     ) -> bool = "boil_fem_destroy"
+    fn terrain_set_crater_threshold(
+        world: BoilWorld,
+        move terrain: BoilHandle,
+        energy_threshold_j: f32,
+    ) -> BoilStatus = "boil_terrain_set_crater_threshold"
     fn terrain_set_auto_ablation(
         world: BoilWorld,
         move terrain: BoilHandle,
@@ -1456,7 +1471,8 @@ pub fn ground_state_name(g: u8) -> str {
     match g { 0u8 => "OnGround", 1u8 => "OnSteep", 2u8 => "NoSupport", _ => "InAir" }
 }
 
-@derive(Copy, Eq)
+// Owning non-Copy handle to a native BoilWorld (prevents accidental aliased double-free).
+@derive(Eq)
 pub struct World {
     handle: BoilWorld
 }
@@ -1697,7 +1713,7 @@ pub fn World.create_cylinder(w: World, half_height: f32, radius: f32, pos: BoilW
 }
 
 pub fn World.create_body_batch(w: World, descs: [BoilBodyDesc], mut out_bodies: [BoilHandle]) -> BoilStatus needs { BoilC } {
-    if !BoilWorld.is_valid(w.handle) || descs.len == 0u64 { return .InvalidArgument }
+    if !BoilWorld.is_valid(w.handle) || descs.len == 0u64 || out_bodies.len < descs.len { return .InvalidArgument }
     BoilC.body_create_batch(w.handle, descs, std.ffi.CSize.from_u64(descs.len), mut out_bodies)
 }
 
@@ -2137,6 +2153,13 @@ pub fn World.joint_set_motor(w: World, joint: BoilHandle, mode: u8, target: f32,
     BoilC.joint_set_motor(w.handle, move joint, mode, target, max_effort)
 }
 
+pub fn World.joint_set_dof_motor(
+    w: World, joint: BoilHandle, dof_index: u32, mode: u8, target: f32, max_effort: f32, kp: f32, kd: f32,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
+    BoilC.joint_set_dof_motor(w.handle, move joint, dof_index, mode, target, max_effort, kp, kd)
+}
+
 pub fn World.joint_set_limits(w: World, joint: BoilHandle, has_limits: bool, min_limit: f32, max_limit: f32) -> BoilStatus needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(joint) { return .InvalidArgument }
     BoilC.joint_set_limits(w.handle, move joint, has_limits, min_limit, max_limit)
@@ -2485,6 +2508,13 @@ pub fn World.fem_get_stats(w: World, fem: BoilHandle) -> BoilFemSolidStats needs
 pub fn World.fem_destroy(w: World, fem: BoilHandle) -> bool needs { BoilC } {
     if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(fem) { return false }
     BoilC.fem_destroy(w.handle, move fem)
+}
+
+pub fn World.terrain_set_crater_threshold(
+    w: World, terrain: BoilHandle, energy_threshold_j: f32,
+) -> BoilStatus needs { BoilC } {
+    if !BoilWorld.is_valid(w.handle) || !BoilHandle.is_valid(terrain) { return .InvalidArgument }
+    BoilC.terrain_set_crater_threshold(w.handle, move terrain, energy_threshold_j)
 }
 
 pub fn World.terrain_set_auto_ablation(

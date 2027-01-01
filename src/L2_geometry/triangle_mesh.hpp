@@ -19,6 +19,8 @@ namespace boil::geom {
 
 /// Indexed triangle with precomputed 3-bit active-edge mask to suppress ghost ridges.
 /// Bit 0: edge (i0, i1), Bit 1: edge (i1, i2), Bit 2: edge (i2, i0).
+/// Full packed front/back/boundary flags (bits 0..2 front, 3..5 back, 6 boundary) live in
+/// `TriangleMesh::packed_active_edges()` with zero struct size growth on `IndexedTriangle`.
 struct IndexedTriangle {
 	uint32_t i0 = 0u;
 	uint32_t i1 = 0u;
@@ -26,6 +28,12 @@ struct IndexedTriangle {
 	MaterialId material_id = kDefaultMaterialId;
 	uint8_t active_edges = 0x07u;
 };
+
+/// Packed per-triangle edge classification flags returned by `TriangleMesh::packed_active_edges()`.
+inline constexpr uint8_t kActiveEdgeFrontMask = 0x07u;   // bits 0..2: front-side active edges
+inline constexpr uint8_t kActiveEdgeBackShift = 3u;      // bits 3..5: back-side active edges
+inline constexpr uint8_t kActiveEdgeBackMask = 0x38u;
+inline constexpr uint8_t kActiveEdgeBoundaryBit = 0x40u; // bit 6: triangle has >= 1 boundary edge
 
 /// Transforms a local-space AABB by non-uniform scale, quaternion rotation, and translation (Arvo method).
 [[nodiscard]] LocalBounds transform_bounds(
@@ -142,6 +150,12 @@ public:
 		});
 	}
 
+	/// Visits `SubShapeId` for every candidate triangle whose leaf bounds overlap `swept_box` (100% recall).
+	template <typename Visitor>
+	void query_swept_aabb(const LocalBounds &swept_box, Visitor &&on_triangle) const noexcept {
+		query_aabb(swept_box, on_triangle);
+	}
+
 	/// Visits `SubShapeId` for every candidate triangle whose leaf bounds overlap `(center, radius)` (100% recall).
 	template <typename Visitor>
 	void query_sphere(math::SimdVec3 center, float radius, Visitor &&on_triangle) const noexcept {
@@ -172,8 +186,18 @@ public:
 	}
 
 	[[nodiscard]] math::SimdVec3 triangle_normal(uint32_t index) const noexcept { return m_tri_normals[index]; }
+	[[nodiscard]] bool is_triangle_boundary(uint32_t index) const noexcept {
+		return (m_active_edges_ext[index] & kActiveEdgeBoundaryBit) != 0u;
+	}
 	[[nodiscard]] std::span<const math::SimdVec3> vertices() const noexcept { return m_vertices.span(); }
 	[[nodiscard]] std::span<const IndexedTriangle> triangles() const noexcept { return m_triangles.span(); }
+	[[nodiscard]] std::span<const uint8_t> packed_active_edges() const noexcept { return m_active_edges_ext.span(); }
+	[[nodiscard]] std::span<const math::SimdVec3> edge_pseudonormals() const noexcept { return m_edge_pseudonormals.span(); }
+	[[nodiscard]] std::span<const math::SimdVec3> vertex_pseudonormals() const noexcept { return m_vert_pseudonormals.span(); }
+	[[nodiscard]] std::span<const math::SimdVec3> triangle_e1() const noexcept { return m_tri_e1.span(); }
+	[[nodiscard]] std::span<const math::SimdVec3> triangle_e2() const noexcept { return m_tri_e2.span(); }
+	[[nodiscard]] std::span<const LocalBounds> triangle_bounds() const noexcept { return m_tri_bounds.span(); }
+	[[nodiscard]] std::span<const float> triangle_max_radii() const noexcept { return m_tri_max_r.span(); }
 	[[nodiscard]] const LocalBounds &bounds() const noexcept { return m_bvh.root_bounds(); }
 	[[nodiscard]] const Bvh4Tree &bvh() const noexcept { return m_bvh; }
 
@@ -181,6 +205,13 @@ private:
 	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_vertices;
 	core::AlignedBuffer<IndexedTriangle, BOIL_SIMD_ALIGN> m_triangles;
 	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_tri_normals;
+	core::AlignedBuffer<uint8_t, 16> m_active_edges_ext;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_edge_pseudonormals;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_vert_pseudonormals;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_tri_e1;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> m_tri_e2;
+	core::AlignedBuffer<LocalBounds, BOIL_SIMD_ALIGN> m_tri_bounds;
+	core::AlignedBuffer<float, 16> m_tri_max_r;
 	Bvh4Tree m_bvh;
 };
 
