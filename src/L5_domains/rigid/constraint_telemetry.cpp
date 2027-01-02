@@ -50,11 +50,14 @@ void prepare_dof_motor_substep(ConstraintEntry &e) noexcept {
 }
 
 void write_back_dof_motor_telemetry(ConstraintEntry &e) noexcept {
+	const bool sixdof = (e.desc.kind == ConstraintKind::SixDof);
+	const bool primary_motor = e.desc.motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x07u) != 0u);
+	const bool angular_motor = e.desc.motor.is_active() || (sixdof && (e.desc.secondary_motor.is_active() || (e.desc.dof_motor_mask & 0x38u) != 0u));
 	const float lam[6] = {
-		e.motor_linear.is_active() ? e.motor_linear.total_lambda : 0.0f,
-		e.motor_linear_extra[0].is_active() ? e.motor_linear_extra[0].total_lambda : 0.0f,
-		e.motor_linear_extra[1].is_active() ? e.motor_linear_extra[1].total_lambda : 0.0f,
-		e.motor_angular.is_active() ? e.motor_angular.total_lambda : 0.0f,
+		(primary_motor && e.motor_linear.is_active()) ? e.motor_linear.total_lambda : 0.0f,
+		(primary_motor && e.motor_linear_extra[0].is_active()) ? e.motor_linear_extra[0].total_lambda : 0.0f,
+		(primary_motor && e.motor_linear_extra[1].is_active()) ? e.motor_linear_extra[1].total_lambda : 0.0f,
+		(angular_motor && e.motor_angular.is_active()) ? e.motor_angular.total_lambda : 0.0f,
 		e.secondary_motor_angular.is_active() ? e.secondary_motor_angular.total_lambda : 0.0f,
 		e.secondary_motor_angular_z.is_active() ? e.secondary_motor_angular_z.total_lambda : 0.0f,
 	};

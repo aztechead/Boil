@@ -388,7 +388,8 @@ void update_post_solve_island_sleep_fast(WorldCore &core, float dt_sub_f) noexce
 				if (s < gj_flags.size() && gj_flags[s] != 0u) has_ground_joint = true;
 			}
 		}
-		if (!cfg.allow_free_body_sleep && !has_ground_joint && isl.contact_count == 0u && isl.constraint_count == 0u) {
+		const uint32_t non_dyn_count = isl.body_count - dyn_count;
+		if (!cfg.allow_free_body_sleep && !has_ground_joint && isl.contact_count == 0u && non_dyn_count == 0u) {
 			for (uint32_t k = 0u; k < dyn_count; ++k) {
 				const uint32_t s = all_slots[isl.body_offset + k];
 				if (sleep_timers[s] != 0.0f) sleep_timers[s] = 0.0f;
@@ -396,7 +397,6 @@ void update_post_solve_island_sleep_fast(WorldCore &core, float dt_sub_f) noexce
 			continue;
 		}
 
-		const uint32_t non_dyn_count = isl.body_count - dyn_count;
 		const uint32_t non_dyn_begin = isl.body_offset + dyn_count;
 		bool has_static_or_kin = false;
 		bool all_non_dyn_static_rest = true;

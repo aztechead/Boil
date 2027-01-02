@@ -371,8 +371,11 @@ Result<MassTransferResult> BodyStore::capture_mass_packet(
 			add_steiner(il, packet_mass, rl - dl, 1.0);
 			(void)try_sym_to_inertia(il, rd, ii1, iq1);
 		}
-		const math::SimdDVec3 p_tot = v0 * m0 + packet_velocity * packet_mass;
-		const math::SimdDVec3 l1 = l0 + mask_ang(math::SimdDVec3::cross(world_offset_from_com, packet_velocity * packet_mass) - math::SimdDVec3::cross(dc_w, p_tot), dof);
+		const bool all_lin = (dof & kDofTranslationMask) == kDofTranslationMask;
+		const math::SimdDVec3 dl_raw = all_lin
+			? math::SimdDVec3::cross(world_offset_from_com, (packet_velocity - v1) * packet_mass)
+			: (math::SimdDVec3::cross(world_offset_from_com, packet_velocity * packet_mass) - math::SimdDVec3::cross(dc_w, v0 * m0 + packet_velocity * packet_mass));
+		const math::SimdDVec3 l1 = l0 + mask_ang(dl_raw, dof);
 		w1 = apply_inv_i(eff_rot(q, iq1), ii1, l1, dof);
 		m_pos[s].advance(dc_w);
 	}
@@ -399,7 +402,7 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 	const math::SimdDVec3 v0 = m_lin_vel[s], w0 = m_ang_vel[s];
 	const math::SimdDVec3 l0 = world_ang_mom(qe0, ii0, w0);
 	const double ke0 = 0.5 * m0 * v0.length_sq() + 0.5 * math::SimdDVec3::dot(w0, l0);
-	const math::SimdDVec3 dv = mask_lin(((v0 * m0 - packet_velocity * packet_mass) / m1) - v0, dof), v1 = v0 + dv;
+	const math::SimdDVec3 dv = mask_lin((v0 - packet_velocity) * (packet_mass / m1), dof), v1 = v0 + dv;
 	math::SimdVec3 ii1 = ii0; math::SimdQuat iq1 = iq0; math::SimdDVec3 w1 = w0;
 	bool shifted = false;
 
@@ -411,9 +414,13 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 		add_steiner(il, packet_mass, rl, -1.0);
 		math::SimdVec3 cand_ii = ii0; math::SimdQuat cand_iq = iq0;
 		if (try_sym_to_inertia(il, rd, cand_ii, cand_iq)) {
-			// Physically admissible ejection: shift COM, update 3x3 inertia, conserve exact P and L_C0.
+			// Physically admissible ejection: shift COM, update 3x3 inertia, conserve exact P and L_C0 (Galilean cancellation-free).
 			ii1 = cand_ii; iq1 = cand_iq;
-			const math::SimdDVec3 l1 = l0 - mask_ang(math::SimdDVec3::cross(world_offset_from_com, packet_velocity * packet_mass) + math::SimdDVec3::cross(dc_w, v1 * m1), dof);
+			const bool all_lin = (dof & kDofTranslationMask) == kDofTranslationMask;
+			const math::SimdDVec3 dl_raw = all_lin
+				? math::SimdDVec3::cross(world_offset_from_com, (packet_velocity - v1) * packet_mass)
+				: (math::SimdDVec3::cross(world_offset_from_com, (packet_velocity - v1) * packet_mass) + math::SimdDVec3::cross(world_offset_from_com * packet_mass + dc_w * m1, v1));
+			const math::SimdDVec3 l1 = l0 - mask_ang(dl_raw, dof);
 			w1 = apply_inv_i(eff_rot(q, iq1), ii1, l1, dof);
 			m_pos[s].advance(dc_w);
 			shifted = true;

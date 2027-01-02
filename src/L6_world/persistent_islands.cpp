@@ -571,12 +571,12 @@ uint32_t IslandBuilder::update_island_sleep(
 			for (uint32_t k = 0u; k < dyn_count; ++k) sleep_timers[m_body_slots[island.body_offset + k]] = 0.0f;
 			continue;
 		}
-		if (!config.allow_free_body_sleep && island.contact_count == 0u && island.constraint_count == 0u) {
+		const uint32_t non_dyn_count = island.body_count - dyn_count;
+		if (!config.allow_free_body_sleep && island.contact_count == 0u && non_dyn_count == 0u) {
 			for (uint32_t k = 0u; k < dyn_count; ++k) sleep_timers[m_body_slots[island.body_offset + k]] = 0.0f;
 			continue;
 		}
 
-		const uint32_t non_dyn_count = island.body_count - dyn_count;
 		const uint32_t non_dyn_begin = island.body_offset + dyn_count;
 		bool has_static_or_kin = false;
 		bool all_non_dyn_static_rest = true;
