@@ -712,8 +712,8 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 			? q_b
 			: (q_b * irot_b.normalized_or_identity()).normalized_or_identity();
 		const Affine3 body_to_soft = affine_from_trs(rel_b, q_b, math::SimdVec3::splat(1.0f));
-		const bool is_dyn = (mt_col[slot] == kDyn) && (invm_col[slot] > 0.0f);
-		const float wb_lin = is_dyn ? invm_col[slot] : 0.0f;
+		const bool is_dyn = (mt_col[slot] == kDyn) && (invm_col[slot] > 0.0);
+		const float wb_lin = is_dyn ? static_cast<float>(invm_col[slot]) : 0.0f;
 		const math::SimdVec3 inv_i = is_dyn ? invi_col[slot] : math::SimdVec3::zero();
 		const uint8_t dof = dof_col[slot];
 

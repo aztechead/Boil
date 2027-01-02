@@ -726,12 +726,12 @@ Result<void> core_apply_impulse(WorldCore &core, BodyHandle body, Vec3d impulse)
 		return core.bodies.apply_impulse(body, j, true) ? Result<void>::success() : ErrorCode::InvalidArgument;
 	}
 	if (core.bodies.motion_types()[slot] != static_cast<uint8_t>(matter::MotionType::Dynamic)) return ErrorCode::InvalidArgument;
-	const float inv_m = core.bodies.inv_masses()[slot];
-	if (inv_m <= 0.0f) return Result<void>::success();
+	const double inv_m = core.bodies.inv_masses()[slot];
+	if (inv_m <= 0.0) return Result<void>::success();
 	const uint8_t dof = core.bodies.dof_masks()[slot];
 	const math::SimdDVec3 j_m((dof & matter::kDofTx) ? j.x() : 0.0, (dof & matter::kDofTy) ? j.y() : 0.0, (dof & matter::kDofTz) ? j.z() : 0.0);
 	if (j_m.length_sq() == 0.0) return Result<void>::success();
-	const double m_kg = 1.0 / static_cast<double>(inv_m);
+	const double m_kg = 1.0 / inv_m;
 	const math::SimdDVec3 next = matter::relativity::apply_relativistic_impulse(core.bodies.linear_velocities()[slot], j_m, m_kg, core.speed_of_light);
 	if (!next.is_finite()) return ErrorCode::InvalidArgument;
 	core.bodies.linear_velocities()[slot] = math::SimdDVec3((dof & matter::kDofTx) ? next.x() : 0.0, (dof & matter::kDofTy) ? next.y() : 0.0, (dof & matter::kDofTz) ? next.z() : 0.0);

@@ -465,7 +465,7 @@ SoftTriangleMeshStats resolve_soft_vs_triangle_mesh(
 
 	const bool is_dyn = (bodies != nullptr) && (body_slot < bodies->size()) &&
 	                    (static_cast<matter::MotionType>(bodies->motion_types()[body_slot]) == matter::MotionType::Dynamic) &&
-	                    (bodies->inv_masses()[body_slot] > 0.0f);
+	                    (bodies->inv_masses()[body_slot] > 0.0);
 
 	if (!is_dyn) {
 		for (const ContactRec &c : contacts.span()) {
@@ -528,7 +528,7 @@ SoftTriangleMeshStats resolve_soft_vs_triangle_mesh(
 	trimesh_detail::PoseLocal64 dyn_pose = pose1;
 	math::SimdDVec3 dyn_vel = bodies->linear_velocities()[body_slot];
 	math::SimdDVec3 dyn_omega = bodies->angular_velocities()[body_slot];
-	const double wb_lin_raw = static_cast<double>(bodies->inv_masses()[body_slot]);
+	const double wb_lin_raw = bodies->inv_masses()[body_slot];
 	const math::SimdVec3 inv_i = bodies->inv_inertia_diags()[body_slot];
 	const math::DQuat q_inertia_off = math::DQuat::from_quat_f32(bodies->inertia_rots()[body_slot]);
 	const uint8_t dof = bodies->dof_masks()[body_slot];

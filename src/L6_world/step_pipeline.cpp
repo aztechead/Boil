@@ -329,8 +329,8 @@ void solve_single_island(
 		math::SimdDVec3 raw_vel = body_lin_vels[slot];
 		if (dv_f32.length_sq() > 0.0f) {
 			const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(dv_f32);
-			if (rel_on && body_inv_masses[slot] > 0.0f) {
-				const double m_kg = 1.0 / static_cast<double>(body_inv_masses[slot]);
+			if (rel_on && body_inv_masses[slot] > 0.0) {
+				const double m_kg = 1.0 / body_inv_masses[slot];
 				raw_vel = matter::relativity::apply_relativistic_impulse(body_lin_vels[slot], dv * m_kg, m_kg, c_light);
 			} else {
 				raw_vel = body_lin_vels[slot] + dv;
@@ -531,11 +531,11 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 					const math::SimdDVec3 vb = b_ok ? body_vels[m.slot_b] : math::SimdDVec3::zero();
 					if ((va - vb).length_sq() > rel_v_thr_sq || va.length_sq() > rel_abs_thr_sq || vb.length_sq() > rel_abs_thr_sq) {
 						const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(m.normal).normalized_or(math::SimdDVec3::unit_y());
-						const bool da = a_ok && mtypes[m.slot_a] == kDyn && inv_masses[m.slot_a] > 0.0f && can_rel_dyn(dof_masks[m.slot_a], n);
-						const bool db = b_ok && mtypes[m.slot_b] == kDyn && inv_masses[m.slot_b] > 0.0f && can_rel_dyn(dof_masks[m.slot_b], n);
+						const bool da = a_ok && mtypes[m.slot_a] == kDyn && inv_masses[m.slot_a] > 0.0 && can_rel_dyn(dof_masks[m.slot_a], n);
+						const bool db = b_ok && mtypes[m.slot_b] == kDyn && inv_masses[m.slot_b] > 0.0 && can_rel_dyn(dof_masks[m.slot_b], n);
 						const rigid::RelativisticCollisionResult rel = rigid::resolve_relativistic_pair_collision(
-							va, da ? (1.0 / static_cast<double>(inv_masses[m.slot_a])) : 0.0, da,
-							vb, db ? (1.0 / static_cast<double>(inv_masses[m.slot_b])) : 0.0, db,
+							va, da ? (1.0 / inv_masses[m.slot_a]) : 0.0, da,
+							vb, db ? (1.0 / inv_masses[m.slot_b]) : 0.0, db,
 							n, static_cast<double>(m.restitution), core.speed_of_light);
 						if (rel.resolved) {
 							if (da) body_vels[m.slot_a] = mask_linear_dof(rel.new_vel_a, dof_masks[m.slot_a]);
@@ -548,8 +548,8 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 							for (uint32_t p = 1u; p < m.point_count; ++p) if (m.points[p].penetration > m.points[best_pt].penetration) best_pt = p;
 							const spatial::ContactPoint &cp = m.points[best_pt];
 							const double pen = std::max(0.0, static_cast<double>(cp.penetration) - 0.005);
-							const double wa = da ? static_cast<double>(inv_masses[m.slot_a]) : 0.0;
-							const double wb = db ? static_cast<double>(inv_masses[m.slot_b]) : 0.0;
+							const double wa = da ? inv_masses[m.slot_a] : 0.0;
+							const double wb = db ? inv_masses[m.slot_b] : 0.0;
 							if (pen > 0.0 && (wa + wb) > 0.0) {
 								auto body_pos = core.bodies.positions();
 								const double inv_w = pen / (wa + wb);
@@ -566,6 +566,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 								ev.material_a = (m.mat_a != kInvalidIndex) ? m.mat_a : (a_ok ? body_mats[m.slot_a] : kDefaultMaterialId);
 								ev.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : (b_ok ? body_mats[m.slot_b] : kDefaultMaterialId);
 								ev.normal_impulse = static_cast<float>(rel.impulse_on_b.length());
+								ev.impulse_vec = ev.world_normal * ev.normal_impulse;
 								ev.dissipated_energy_j = static_cast<float>(std::min(e_diss, 1.0e35));
 								ev.penetration_depth = cp.penetration; ev.closing_speed = static_cast<float>(vn); ev.is_new = true;
 								(void)core.contact_events.try_push_back(ev);
@@ -573,7 +574,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 							if (!core.terrains.empty() && vn > 0.0) {
 								const bool b_imp = (!da && db);
 								const uint32_t imp_s = b_imp ? m.slot_b : m.slot_a, ter_s = b_imp ? m.slot_a : m.slot_b;
-								const double m_imp = (imp_s < bc && inv_masses[imp_s] > 0.0f) ? (1.0 / static_cast<double>(inv_masses[imp_s])) : 0.0;
+								const double m_imp = (imp_s < bc && inv_masses[imp_s] > 0.0) ? (1.0 / inv_masses[imp_s]) : 0.0;
 								const double ke_rel = (m_imp > 0.0) ? matter::relativity::relativistic_kinetic_energy(
 									matter::relativity::velocity_to_proper_momentum(b_imp ? vb : va, m_imp, core.speed_of_light), m_imp, core.speed_of_light) : 0.0;
 								if (ke_rel > 0.0 && ter_s < bc) {

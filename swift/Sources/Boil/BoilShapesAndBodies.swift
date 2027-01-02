@@ -220,7 +220,7 @@ public struct BodyDesc: Sendable {
 }
 
 /// Contact event drained from the simulation mirroring `BoilContactEvent`.
-public struct ContactEvent: Sendable {
+public struct ContactEvent: Sendable, Equatable {
 	public let bodyA: Handle
 	public let bodyB: Handle
 	public let subShapeA: UInt64
@@ -253,6 +253,74 @@ public struct ContactEvent: Sendable {
 		self.closingSpeed = c.closing_speed
 		self.isSensor = c.is_sensor
 		self.isNew = c.is_new
+	}
+}
+
+/// Symmetric 3x3 matrix stored as `(xx, yy, zz, xy, xz, yz)`.
+public struct SymMat3f: Sendable, Equatable {
+	public var xx: Float
+	public var yy: Float
+	public var zz: Float
+	public var xy: Float
+	public var xz: Float
+	public var yz: Float
+
+	public static let zero = SymMat3f()
+
+	public init(xx: Float = 0, yy: Float = 0, zz: Float = 0, xy: Float = 0, xz: Float = 0, yz: Float = 0) {
+		self.xx = xx
+		self.yy = yy
+		self.zz = zz
+		self.xy = xy
+		self.xz = xz
+		self.yz = yz
+	}
+
+	init(_ c: (Float, Float, Float, Float, Float, Float)) {
+		self.init(xx: c.0, yy: c.1, zz: c.2, xy: c.3, xz: c.4, yz: c.5)
+	}
+}
+
+/// Live body mass and world-space inertia report mirroring `BoilBodyMassPropsReport`.
+public struct BodyMassPropsReport: Sendable, Equatable {
+	public let mass: Double
+	public let invMass: Double
+	public let inertiaDiag: Vec3f
+	public let inertiaRot: Quatf
+	public let worldInertiaSym6: SymMat3f
+
+	init(_ c: BoilBodyMassPropsReport) {
+		self.mass = c.mass
+		self.invMass = c.inv_mass
+		self.inertiaDiag = Vec3f(c.inertia_diag)
+		self.inertiaRot = Quatf(c.inertia_rot)
+		self.worldInertiaSym6 = SymMat3f(c.world_inertia_sym6)
+	}
+}
+
+/// Shape mass, local center of mass, and inertia tensor report mirroring `BoilShapeMassPropsReport`.
+public struct ShapeMassPropsReport: Sendable, Equatable {
+	public let mass: Float
+	public let centerOfMass: Vec3f
+	public let inertia: SymMat3f
+
+	init(_ c: BoilShapeMassPropsReport) {
+		self.mass = c.mass
+		self.centerOfMass = Vec3f(c.center_of_mass)
+		self.inertia = SymMat3f(c.inertia_sym6)
+	}
+}
+
+/// Interstellar world-space axis-aligned bounding box mirroring `BoilWorldBounds`.
+public struct WorldBounds: Sendable, Equatable {
+	public let min: WorldPos
+	public let max: WorldPos
+	public let valid: Bool
+
+	init(_ c: BoilWorldBounds) {
+		self.min = WorldPos(c.min)
+		self.max = WorldPos(c.max)
+		self.valid = c.valid
 	}
 }
 
@@ -714,5 +782,23 @@ public extension BoilWorld {
 		var out: Double = 0
 		try BoilError.check(boil_body_get_proper_time(ptr, body.raw, &out))
 		return out
+	}
+
+	func bodyMassProps(_ body: Handle) throws(BoilError) -> BodyMassPropsReport {
+		var report = BoilBodyMassPropsReport()
+		try BoilError.check(boil_body_get_mass_props(ptr, body.raw, &report))
+		return BodyMassPropsReport(report)
+	}
+
+	func bodyBounds(_ body: Handle) throws(BoilError) -> WorldBounds {
+		var bounds = BoilWorldBounds()
+		try BoilError.check(boil_body_get_bounds(ptr, body.raw, &bounds))
+		return WorldBounds(bounds)
+	}
+
+	func computeShapeMassProps(_ shape: Handle, densityKgM3: Float) throws(BoilError) -> ShapeMassPropsReport {
+		var report = BoilShapeMassPropsReport()
+		try BoilError.check(boil_shape_compute_mass_props(ptr, shape.raw, densityKgM3, &report))
+		return ShapeMassPropsReport(report)
 	}
 }

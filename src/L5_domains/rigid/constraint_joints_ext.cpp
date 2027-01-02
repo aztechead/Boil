@@ -520,7 +520,7 @@ void update_reaction(ConstraintEntry &e) noexcept {
 		e.peak_force_n = std::max(e.peak_force_n, lin_mag * inv_dt);
 		e.peak_torque_nm = std::max(e.peak_torque_nm, ang_mag * inv_dt);
 	}
-	e.reaction.solved = true;
+	e.reaction.solved = true; write_back_dof_motor_telemetry(e);
 }
 
 void apply_yield_setup(ConstraintEntry &e, float dt) noexcept {
@@ -586,10 +586,10 @@ bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
 	const bool instant_break = (peak_force > e.desc.break_force) || (inst_torque > e.desc.break_torque);
 	const bool fatigue_break = (e.desc.fatigue_threshold_n > 0.0f) && (e.reaction.overload_fraction >= 1.0f);
 	if (!instant_break && !fatigue_break) return false;
-	const ConstraintReaction saved = e.reaction;
+	const ConstraintReaction saved = e.reaction; const DofMotorTelemetry saved_dof = e.dof_telemetry;
 	e.desc.enabled = false;
 	e.reset_impulses();
-	e.reaction = saved;
+	e.reaction = saved; e.dof_telemetry = saved_dof;
 	e.reaction.broken = true;
 	return true;
 }
@@ -606,7 +606,7 @@ void ConstraintSolver::begin_step_reactions(std::span<ConstraintEntry> entries) 
 		e.reaction.linear_impulse_vec = SimdVec3::zero(); e.reaction.angular_impulse_vec = SimdVec3::zero();
 		e.reaction.linear_impulse = 0.0f; e.reaction.angular_impulse = 0.0f;
 		e.reaction.motor_work_joules = 0.0f; e.reaction.positive_motor_work_joules = 0.0f;
-		e.reaction.peak_substep_impulse = 0.0f; e.reaction.yield_work_joules = 0.0f; e.reaction.solved = false;
+		e.reaction.peak_substep_impulse = 0.0f; e.reaction.yield_work_joules = 0.0f; e.reaction.solved = false; detail::begin_step_dof_telemetry(e);
 	}
 }
 

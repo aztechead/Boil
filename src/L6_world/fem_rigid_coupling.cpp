@@ -721,7 +721,7 @@ void step_and_couple_fem_solids(WorldCore &core, float dt_sub_f) noexcept {
 		std::sort(cands.begin(), cands.end()); cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
 		ensure_con(); rbs.clear(); rbs.reserve(cands.size());
 		for (uint32_t s : cands) {
-			const ShapeRecord *rec = core.shapes.find(shapes[s]); const bool is_dyn = (mtypes[s] == kDyn && inv_masses[s] > 0.0f);
+			const ShapeRecord *rec = core.shapes.find(shapes[s]); const bool is_dyn = (mtypes[s] == kDyn && inv_masses[s] > 0.0);
 			const auto &mat = core.materials.get(materials[s]); FemRigidBodyState st{};
 			st.slot = s; st.shape = shapes[s]; st.pos = positions[s] - fem.origin(); st.rot = rotations[s];
 			st.lin_vel = lin_vels[s]; st.ang_vel = ang_vels[s]; st.init_pos = st.pos; st.init_rot = st.rot; st.init_lin_vel = st.lin_vel;

@@ -526,8 +526,8 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			surface_temps[slot] = load.surface_temp_k;
 			heat_doses[slot] += static_cast<float>(static_cast<double>(load.heat_flux_w_m2) * dt_sub);
 
-			if (load.ablated_mass_kg > 0.0f && inv_m_col[slot] > 0.0f) {
-				const double old_m = 1.0 / static_cast<double>(inv_m_col[slot]);
+			if (load.ablated_mass_kg > 0.0f && inv_m_col[slot] > 0.0) {
+				const double old_m = 1.0 / inv_m_col[slot];
 				const double min_m = std::max(1.0e-5, static_cast<double>(min_dry_masses[slot]));
 				if (old_m > min_m) {
 					const double dm = std::min(static_cast<double>(load.ablated_mass_kg), old_m - min_m);
@@ -538,7 +538,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 						const math::SimdVec3 ii = inv_i_col[slot];
 						const math::SimdVec3 new_ii(ii.x() * inv_ratio, ii.y() * inv_ratio, ii.z() * inv_ratio);
 						if (std::isfinite(inv_ratio) && new_ii.is_finite()) {
-							inv_m_col[slot] = static_cast<float>(1.0 / new_m);
+							inv_m_col[slot] = 1.0 / new_m;
 							inv_i_col[slot] = new_ii;
 							total_ablated[slot] += static_cast<float>(dm);
 						}
@@ -627,7 +627,7 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			ext_torque += mask_angular_dof(core.gravity.gravity_gradient_torque(positions[s], q_eff, inertia_diag), dof);
 		}
 
-		const double inv_m = static_cast<double>(inv_masses[s]);
+		const double inv_m = inv_masses[s];
 		const math::SimdDVec3 f_val = forces[s];
 		const bool has_force = (f_val.length_sq() != 0.0);
 		const math::SimdDVec3 f_acc = (inv_m > 0.0 && has_force) ? (f_val * inv_m) : math::SimdDVec3::zero();

@@ -366,8 +366,8 @@ static void spawn_ablation_chunks(
 	WorldCore &core, TerrainEntry &te, std::size_t ti, const matter::SpacePos &wp,
 	const math::SimdDVec3 &surf_n, uint32_t imp_slot, double v_in, uint64_t seed, bool &spawned_any) noexcept {
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
-	if (imp_slot >= core.bodies.size() || core.bodies.motion_types()[imp_slot] != kDynamic || core.bodies.inv_masses()[imp_slot] <= 0.0f) return;
-	const double imp_mass = 1.0 / static_cast<double>(core.bodies.inv_masses()[imp_slot]);
+	if (imp_slot >= core.bodies.size() || core.bodies.motion_types()[imp_slot] != kDynamic || core.bodies.inv_masses()[imp_slot] <= 0.0) return;
+	const double imp_mass = 1.0 / core.bodies.inv_masses()[imp_slot];
 	const geom::ShapeRecord *rec = core.shapes.find(core.bodies.shapes()[imp_slot]);
 	const double imp_r = (rec != nullptr && rec->local_bounds.is_valid())
 		? static_cast<double>(std::max({0.1f, rec->local_bounds.half_extents().x(), rec->local_bounds.half_extents().y(), rec->local_bounds.half_extents().z()})) : 0.5;
@@ -426,8 +426,8 @@ void process_auto_ablation(
 		for (std::size_t ti = 0u; ti < core.terrains.size(); ++ti) {
 			TerrainEntry &te = core.terrains.dense_span()[ti];
 			if (!te.terrain.auto_ablation_enabled() || core.bodies.slot_of(te.body) != iv.terrain_slot) continue;
-			if (iv.impactor_slot >= core.bodies.size() || core.bodies.motion_types()[iv.impactor_slot] != kDynamic || core.bodies.inv_masses()[iv.impactor_slot] <= 0.0f) continue;
-			const double m = 1.0 / static_cast<double>(core.bodies.inv_masses()[iv.impactor_slot]);
+			if (iv.impactor_slot >= core.bodies.size() || core.bodies.motion_types()[iv.impactor_slot] != kDynamic || core.bodies.inv_masses()[iv.impactor_slot] <= 0.0) continue;
+			const double m = 1.0 / core.bodies.inv_masses()[iv.impactor_slot];
 			const double v_in = (iv.kinetic_energy > 0.0f) ? std::sqrt(2.0 * static_cast<double>(iv.kinetic_energy) / m) : 0.0;
 			if (v_in <= 5.0 || !mark_pair_ablated(iv.terrain_slot, iv.impactor_slot)) continue;
 			const uint64_t seed = core.step_count ^ (static_cast<uint64_t>(iv.impactor_slot) * 0x9E3779B97F4A7C15ull) ^ ((static_cast<uint64_t>(ci) + 1024u) << 32u);
@@ -444,7 +444,7 @@ void process_auto_ablation(
 			if (!is_a && ev.body_b != te.body) continue;
 			const uint32_t t_slot = core.bodies.slot_of(te.body);
 			const uint32_t imp_slot = core.bodies.slot_of(is_a ? ev.body_b : ev.body_a);
-			if (imp_slot >= core.bodies.size() || core.bodies.motion_types()[imp_slot] != kDynamic || core.bodies.inv_masses()[imp_slot] <= 0.0f) continue;
+			if (imp_slot >= core.bodies.size() || core.bodies.motion_types()[imp_slot] != kDynamic || core.bodies.inv_masses()[imp_slot] <= 0.0) continue;
 			if (!mark_pair_ablated(t_slot, imp_slot)) continue;
 			const math::SimdDVec3 surf_n = math::SimdDVec3::from_vec3f(is_a ? ev.world_normal : -ev.world_normal);
 			const uint64_t seed = core.step_count ^ (static_cast<uint64_t>(imp_slot) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(ei) << 32u);

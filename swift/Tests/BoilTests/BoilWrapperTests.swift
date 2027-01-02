@@ -2333,4 +2333,243 @@ struct BoilWrapperTests {
 			#expect(abs(rawBuf[i].z - expectedVels[i].z) < 1.0e-5)
 		}
 	}
+
+	@Test("PR #17 queries, mass props, bounds, extended contacts, per-DOF motor telemetry & FP64 micro-flow")
+	func pr17QueriesMassPropsBoundsContactsAndDofMotorTelemetry() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 128,
+			maxContacts: 1_024,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: Vec3d(x: 0.0, y: -9.80665, z: 0.0)
+		))
+
+		// 1. FP64 micro-flow ejectBodyMass (4.45e-8 kg x 100 steps on 1000 kg body) verified via bodyMassProps.
+		let sphere1m = try world.createSphereShape(radius: 1.0)
+		let tank = try world.createBody(BodyDesc(
+			shape: sphere1m,
+			position: WorldPos.meters(-12.0, 2.0, 0.0),
+			motionType: .dynamic,
+			mass: 1_000.0,
+			inertiaDiag: Vec3f(x: 400.0, y: 400.0, z: 400.0),
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		let dm = 4.45e-8
+		for _ in 0..<100 {
+			try world.ejectBodyMass(tank, massKg: dm, localOffset: .zero, exhaustVelocityWorld: Vec3d(x: -10.0, y: 0.0, z: 0.0))
+		}
+		let tankProps = try world.bodyMassProps(tank)
+		let expectedMass = 1_000.0 - 100.0 * dm
+		#expect(abs(tankProps.mass - expectedMass) < 1.0e-9)
+		#expect(abs(tankProps.invMass - (1.0 / expectedMass)) < 1.0e-15)
+		#expect(abs(tankProps.inertiaDiag.x - 400.0) < 1.0e-2)
+		#expect(tankProps.worldInertiaSym6.xx > 0.0)
+		#expect(tankProps.worldInertiaSym6.yy > 0.0)
+		#expect(tankProps.worldInertiaSym6.zz > 0.0)
+		#expect(tankProps.inertiaRot.w.isFinite)
+
+		// 2. computeShapeMassProps on a 2 x 1 x 0.5 m box (volume = 1 m^3) at 1000 kg/m^3.
+		let boxShape = try world.createBoxShape(halfExtents: Vec3f(x: 1.0, y: 0.5, z: 0.25))
+		let shapeProps = try world.computeShapeMassProps(boxShape, densityKgM3: 1_000.0)
+		#expect(abs(shapeProps.mass - 1_000.0) < 1.0e-2)
+		#expect(simd_length(shapeProps.centerOfMass.simd) < 1.0e-4)
+		#expect(abs(shapeProps.inertia.xx - Float(1_000.0 * (1.0 + 0.25) / 12.0)) < 1.0e-1)
+		#expect(abs(shapeProps.inertia.yy - Float(1_000.0 * (4.0 + 0.25) / 12.0)) < 1.0e-1)
+		#expect(abs(shapeProps.inertia.zz - Float(1_000.0 * (4.0 + 1.0) / 12.0)) < 1.0e-1)
+		#expect(abs(shapeProps.inertia.xy) < 1.0e-3)
+		#expect(abs(shapeProps.inertia.xz) < 1.0e-3)
+		#expect(abs(shapeProps.inertia.yz) < 1.0e-3)
+
+		// 3. bodyBounds on a unit sphere at (10, 2, -3).
+		let probeA = try world.createBody(BodyDesc(
+			shape: sphere1m,
+			position: WorldPos.meters(10.0, 2.0, -3.0),
+			motionType: .static
+		))
+		let probeB = try world.createBody(BodyDesc(
+			shape: sphere1m,
+			position: WorldPos.meters(13.0, 2.0, -3.0),
+			motionType: .static
+		))
+		let boundsA = try world.bodyBounds(probeA)
+		#expect(boundsA.valid)
+		#expect(abs(boundsA.min.localX - 9.0) < 1.0e-4)
+		#expect(abs(boundsA.min.localY - 1.0) < 1.0e-4)
+		#expect(abs(boundsA.min.localZ - (-4.0)) < 1.0e-4)
+		#expect(abs(boundsA.max.localX - 11.0) < 1.0e-4)
+		#expect(abs(boundsA.max.localY - 3.0) < 1.0e-4)
+		#expect(abs(boundsA.max.localZ - (-2.0)) < 1.0e-4)
+
+		// 4. queryShapesDistance (separated & overlapping) and queryBodiesDistance.
+		let sepHit = try world.queryShapesDistance(
+			shapeA: sphere1m,
+			poseA: WorldPose(position: WorldPos.meters(0.0, 0.0, 0.0)),
+			shapeB: sphere1m,
+			poseB: WorldPose(position: WorldPos.meters(3.0, 0.0, 0.0)),
+			maxDistance: 5.0
+		)
+		#expect(sepHit.valid)
+		#expect(!sepHit.overlapping)
+		#expect(abs(sepHit.signedDistance - 1.0) < 1.0e-4)
+		#expect(simd_length(sepHit.normal.simd) > 0.99)
+
+		let ovlHit = try world.queryShapesDistance(
+			shapeA: sphere1m,
+			poseA: WorldPose(position: WorldPos.meters(0.0, 0.0, 0.0)),
+			shapeB: sphere1m,
+			poseB: WorldPose(position: WorldPos.meters(1.5, 0.0, 0.0)),
+			maxDistance: 5.0
+		)
+		#expect(ovlHit.valid)
+		#expect(ovlHit.overlapping)
+		#expect(ovlHit.signedDistance < 0.0)
+
+		let bodyDist = try world.queryBodiesDistance(bodyA: probeA, bodyB: probeB, maxDistance: 5.0)
+		#expect(bodyDist.valid)
+		#expect(!bodyDist.overlapping)
+		#expect(abs(bodyDist.signedDistance - 1.0) < 1.0e-4)
+
+		// 5. queryShapeRay, rayCastEx & rayCastAllEx with cullBackfaces true vs false.
+		let triVerts: [Vec3f] = [
+			Vec3f(x: -2.0, y: 0.0, z: -2.0),
+			Vec3f(x: -2.0, y: 0.0, z: 4.0),
+			Vec3f(x: 4.0, y: 0.0, z: -2.0),
+		]
+		let triMesh = try world.createMeshShape(vertices: triVerts, indices: [0, 1, 2])
+		let triPose = WorldPose(position: WorldPos.meters(0.0, 20.0, 0.0))
+		_ = try world.createBody(BodyDesc(shape: triMesh, position: triPose.position, motionType: .static))
+		world.optimizeBroadphase()
+
+		// Front face normal is +Y: ray from y=22 going -Y hits with both settings.
+		let shapeFrontCull = try world.queryShapeRay(
+			shape: triMesh,
+			pose: triPose,
+			origin: WorldPos.meters(0.0, 22.0, 0.0),
+			direction: Vec3d(x: 0.0, y: -1.0, z: 0.0),
+			maxDistance: 5.0,
+			cullBackfaces: true
+		)
+		#expect(shapeFrontCull.hit)
+		#expect(abs(shapeFrontCull.distance - 2.0) < 1.0e-3)
+
+		// Back face ray from y=18 going +Y misses when cullBackfaces is true and hits when false.
+		let shapeBackCulled = try world.queryShapeRay(
+			shape: triMesh,
+			pose: triPose,
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			cullBackfaces: true
+		)
+		let shapeBackTwoSided = try world.queryShapeRay(
+			shape: triMesh,
+			pose: triPose,
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			cullBackfaces: false
+		)
+		#expect(!shapeBackCulled.hit)
+		#expect(shapeBackTwoSided.hit)
+		#expect(abs(shapeBackTwoSided.distance - 2.0) < 1.0e-3)
+
+		let worldBackCulled = try world.rayCastEx(
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			filter: QueryFilter(),
+			cullBackfaces: true
+		)
+		let worldBackTwoSided = try world.rayCastEx(
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			filter: QueryFilter(),
+			cullBackfaces: false
+		)
+		#expect(!worldBackCulled.hit)
+		#expect(worldBackTwoSided.hit)
+
+		let allBackCulled = try world.rayCastAllEx(
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			filter: QueryFilter(),
+			cullBackfaces: true
+		)
+		let allBackTwoSided = try world.rayCastAllEx(
+			origin: WorldPos.meters(0.0, 18.0, 0.0),
+			direction: Vec3d(x: 0.0, y: 1.0, z: 0.0),
+			maxDistance: 5.0,
+			filter: QueryFilter(),
+			cullBackfaces: false
+		)
+		#expect(allBackCulled.isEmpty)
+		#expect(allBackTwoSided.count == 1)
+
+		// 6. drainContactsEx (impulseVec & postClosingSpeed) and jointDofMotorTelemetry.
+		let floor = try world.createPlaneShape(normal: Vec3f(x: 0.0, y: 1.0, z: 0.0), constant: 0.0)
+		_ = try world.createBody(BodyDesc(shape: floor, motionType: .static))
+		let dropSphere = try world.createSphereShape(radius: 0.5)
+		_ = try world.createBody(BodyDesc(
+			shape: dropSphere,
+			position: WorldPos.meters(0.0, 0.55, 0.0),
+			linearVelocity: Vec3d(x: 0.0, y: -4.0, z: 0.0),
+			motionType: .dynamic,
+			mass: 5.0
+		))
+
+		let anchor = try world.createBody(BodyDesc(
+			shape: dropSphere,
+			position: WorldPos.meters(0.0, 6.0, 6.0),
+			motionType: .static
+		))
+		let slider = try world.createBody(BodyDesc(
+			shape: dropSphere,
+			position: WorldPos.meters(0.0, 6.0, 6.0),
+			motionType: .dynamic,
+			mass: 4.0
+		))
+		try world.setBodyCanSleep(slider, canSleep: false)
+		let sixDof = try world.createJoint(JointDesc(
+			kind: .sixDof,
+			bodyA: anchor,
+			bodyB: slider,
+			dofLockedMask: [.ty, .tz, .rx, .ry, .rz]
+		))
+		try world.setJointDofMotor(
+			sixDof,
+			dofIndex: 0,
+			mode: .velocity,
+			target: 4.0,
+			maxEffort: 200.0,
+			kp: 0.0,
+			kd: 0.0
+		)
+
+		world.optimizeBroadphase()
+		for _ in 0..<10 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+
+		let contactsEx = try world.drainContactsEx()
+		#expect(!contactsEx.isEmpty)
+		#expect(contactsEx.contains { ev in
+			ev.base.normalImpulse > 0.0 &&
+			ev.postClosingSpeed.isFinite &&
+			simd_length(ev.impulseVec.simd) > 0.0
+		})
+		#expect(try world.drainContactsEx().isEmpty)
+
+		let dofTel = try world.jointDofMotorTelemetry(sixDof)
+		#expect(dofTel.solved)
+		#expect(dofTel.impulse.count == 6)
+		#expect(dofTel.workJoules.count == 6)
+		#expect(dofTel.positiveWorkJoules.count == 6)
+		#expect(dofTel.impulseSqOverDt.count == 6)
+		#expect(abs(dofTel.impulse[0]) > 0.0)
+		#expect(dofTel.positiveWorkJoules[0] > 0.0)
+		#expect(dofTel.impulseSqOverDt[0] > 0.0)
+	}
 }

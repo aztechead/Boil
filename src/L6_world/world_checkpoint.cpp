@@ -33,7 +33,7 @@ inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(do
 inline constexpr uint64_t kMotorBytes = sizeof(uint8_t) + 5u * sizeof(float);
 inline constexpr uint64_t kBodyRecordBytes =
 	kHandleBytes + kSpacePosBytes + 4u * sizeof(double) + 6u * sizeof(double) +
-	sizeof(uint8_t) + 2u * sizeof(float) + 7u * sizeof(float) + 3u * sizeof(uint8_t) +
+	sizeof(uint8_t) + sizeof(float) + sizeof(double) + 7u * sizeof(float) + 3u * sizeof(uint8_t) +
 	4u * sizeof(double) + 4u * sizeof(float) + 6u * sizeof(double);
 inline constexpr uint64_t kConstraintRecordBytes =
 	kHandleBytes + 7u * sizeof(uint8_t) + 13u * sizeof(float) + 17u * sizeof(float) +
@@ -283,7 +283,7 @@ void write_payload(
 		w.put_pos(b.positions()[s]); w.put_dq(b.rotations()[s]);
 		w.put_d3(b.linear_velocities()[s]); w.put_d3(b.angular_velocities()[s]);
 		w.put_u8(b.active_flags()[s] != 0u ? 1u : 0u);
-		w.put_f32(b.sleep_timers()[s]); w.put_f32(b.inv_masses()[s]);
+		w.put_f32(b.sleep_timers()[s]); w.put_f64(b.inv_masses()[s]);
 		w.put_v3(b.inv_inertia_diags()[s]); w.put_qf(b.inertia_rots()[s]);
 		w.put_u8(b.dof_masks()[s]); w.put_u8(b.can_sleep_flags()[s] != 0u ? 1u : 0u);
 		w.put_u8(b.is_sensor_flags()[s] != 0u ? 1u : 0u);
@@ -415,9 +415,9 @@ template <bool Apply>
 		BodyHandle h{}; matter::SpacePos pos{}; math::DQuat rot{};
 		math::SimdDVec3 lv{}, av{}, il{}, f{}, t{}; math::SimdVec3 ii{}; math::SimdQuat iq{};
 		uint8_t act = 0u, dof = 0u, cs = 0u, sens = 0u;
-		float slp = 0.0f, im = 0.0f, temp = 0.0f, dp = 0.0f, hd = 0.0f, abl = 0.0f; double pt = 0.0;
+		float slp = 0.0f, temp = 0.0f, dp = 0.0f, hd = 0.0f, abl = 0.0f; double pt = 0.0, im = 0.0;
 		if (!r.get_h(h) || !r.get_pos(pos) || !r.get_dq(rot) || !r.get_d3(lv) || !r.get_d3(av) ||
-		    !r.get_u8(act) || !r.get_f32(slp) || !r.get_f32(im) || !r.get_v3(ii) || !r.get_qf(iq) ||
+		    !r.get_u8(act) || !r.get_f32(slp) || !r.get_f64(im) || !r.get_v3(ii) || !r.get_qf(iq) ||
 		    !r.get_u8(dof) || !r.get_u8(cs) || !r.get_u8(sens) || !r.get_d3(il) || !r.get_f64(pt) ||
 		    !r.get_f32(temp) || !r.get_f32(dp) || !r.get_f32(hd) || !r.get_f32(abl) ||
 		    !r.get_d3(f) || !r.get_d3(t)) return ErrorCode::InvalidArgument;
@@ -426,7 +426,7 @@ template <bool Apply>
 			if (act > 1u || cs > 1u || sens > 1u || (dof & ~matter::kDofAll) != 0u) return ErrorCode::InvalidArgument;
 			if (version < kCheckpointVersion && mtypes[s] == static_cast<uint8_t>(matter::MotionType::Static) && act != 0u) return ErrorCode::InvalidState;
 			if (!fin_pos(pos) || !valid_dq(rot) || !fin_d3(lv) || !fin_d3(av) || !fin_f(slp) ||
-			    !fin_f(im) || im < 0.0f || !fin_v3(ii) || ii.x() < 0.0f || ii.y() < 0.0f || ii.z() < 0.0f ||
+			    !fin_d(im) || im < 0.0 || !fin_v3(ii) || ii.x() < 0.0f || ii.y() < 0.0f || ii.z() < 0.0f ||
 			    !fin_qf(iq) || !fin_d3(il) || !fin_d(pt) || !fin_f(temp) || temp < 0.0f ||
 			    !fin_f(dp) || !fin_f(hd) || !fin_f(abl) || !fin_d3(f) || !fin_d3(t)) return ErrorCode::InvalidArgument;
 		} else {

@@ -514,13 +514,13 @@ void compute_ccd_point_response(
 		return free_sq > 1.0e-12 && std::max(0.0, n.length_sq() - free_sq) <= 1.0e-10;
 	};
 	if (core.enable_relativity) {
-		const bool a_has = upd_a && inv_masses[slot_a] > 0.0f, b_has = upd_b && inv_masses[slot_b] > 0.0f;
+		const bool a_has = upd_a && inv_masses[slot_a] > 0.0, b_has = upd_b && inv_masses[slot_b] > 0.0;
 		bool da = a_has && can_rel_dyn(dof_a, n_ab), db = b_has && can_rel_dyn(dof_b, n_ab);
 		if (a_has && !b_has && !da && ccd_mask_linear_dof(n_ab, dof_a).length_sq() > 1.0e-12) da = true;
 		else if (!a_has && b_has && !db && ccd_mask_linear_dof(n_ab, dof_b).length_sq() > 1.0e-12) db = true;
 		const rigid::RelativisticCollisionResult rel = rigid::resolve_relativistic_pair_collision(
-			va, da ? (1.0 / static_cast<double>(inv_masses[slot_a])) : 0.0, da,
-			vb, db ? (1.0 / static_cast<double>(inv_masses[slot_b])) : 0.0, db, n_ab, e, core.speed_of_light);
+			va, da ? (1.0 / inv_masses[slot_a]) : 0.0, da,
+			vb, db ? (1.0 / inv_masses[slot_b]) : 0.0, db, n_ab, e, core.speed_of_light);
 		if (rel.resolved) {
 			if (da) out_va = ccd_mask_linear_dof(rel.new_vel_a, dof_a);
 			if (db) out_vb = ccd_mask_linear_dof(rel.new_vel_b, dof_b);
@@ -586,17 +586,17 @@ void compute_ccd_point_response(
 	const math::SimdDVec3 rnb = upd_b ? ccd_mask_angular_dof(math::SimdDVec3::cross(rb, n_ab), dof_b) : math::SimdDVec3::zero();
 	const math::SimdDVec3 ia_rna = upd_a ? apply_inv_i(slot_a, rna, dof_a) : math::SimdDVec3::zero();
 	const math::SimdDVec3 ib_rnb = upd_b ? apply_inv_i(slot_b, rnb, dof_b) : math::SimdDVec3::zero();
-	const double inv_a = upd_a ? (static_cast<double>(inv_masses[slot_a]) * ccd_mask_linear_dof(n_ab, dof_a).length_sq() + math::SimdDVec3::dot(rna, ia_rna)) : 0.0;
-	const double inv_b = upd_b ? (static_cast<double>(inv_masses[slot_b]) * ccd_mask_linear_dof(n_ab, dof_b).length_sq() + math::SimdDVec3::dot(rnb, ib_rnb)) : 0.0;
+	const double inv_a = upd_a ? (inv_masses[slot_a] * ccd_mask_linear_dof(n_ab, dof_a).length_sq() + math::SimdDVec3::dot(rna, ia_rna)) : 0.0;
+	const double inv_b = upd_b ? (inv_masses[slot_b] * ccd_mask_linear_dof(n_ab, dof_b).length_sq() + math::SimdDVec3::dot(rnb, ib_rnb)) : 0.0;
 	const double inv_sum = inv_a + inv_b;
 	if (inv_sum > 1.0e-12) {
 		const double j = (1.0 + e) * vn / inv_sum;
 		if (upd_a) {
-			out_va = va - ccd_mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_a])), dof_a);
+			out_va = va - ccd_mask_linear_dof(n_ab * (j * inv_masses[slot_a]), dof_a);
 			out_wa = wa - ia_rna * j;
 		}
 		if (upd_b) {
-			out_vb = vb + ccd_mask_linear_dof(n_ab * (j * static_cast<double>(inv_masses[slot_b])), dof_b);
+			out_vb = vb + ccd_mask_linear_dof(n_ab * (j * inv_masses[slot_b]), dof_b);
 			out_wb = wb + ib_rnb * j;
 		}
 	}

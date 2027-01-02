@@ -173,7 +173,7 @@ uint32_t EjectaRingPool::spawn_batch(
 		if (core.enable_relativity && ej_v.length_sq() >= max_v_rel * max_v_rel) {
 			ej_v = ej_v * (max_v_rel / ej_v.length());
 		}
-		const float inv_mass = 1.0f / sp.mass;
+		const double inv_mass = 1.0 / static_cast<double>(sp.mass);
 		const float inertia_val = std::max(0.4f * sp.mass * sp.radius * sp.radius, 1.0e-5f);
 		const math::SimdVec3 inv_inertia = math::SimdVec3::splat(1.0f / inertia_val);
 

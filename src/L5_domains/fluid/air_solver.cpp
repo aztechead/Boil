@@ -454,7 +454,7 @@ uint32_t AirSolver::wake_bodies_in_wind(
 	}
 
 	for (uint32_t slot = 0u; slot < n; ++slot) {
-		if (active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
+		if (active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0) continue;
 		const AirBodyParams *bp = body_air_params(bodies.handle_at_slot(slot));
 		const bool body_has_surf = !has_surface.empty() && has_surface[slot] != 0u;
 		const float bluff_scale = body_has_surf ? (bp ? std::max(bp->fuselage_bluff_drag_scale, 0.0f) : 0.0f) : 1.0f;
@@ -476,7 +476,7 @@ uint32_t AirSolver::wake_bodies_in_wind(
 	}
 	for (const AeroSurface &surf : m_aero_surfaces) {
 		const uint32_t slot = surf.body_slot;
-		if (slot >= n || surf.area <= 0.0f || active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0f) continue;
+		if (slot >= n || surf.area <= 0.0f || active_flags[slot] != 0u || motion_types[slot] != dynamic_tag || inv_masses[slot] <= 0.0) continue;
 		const AirSample air = sample_air(positions[slot]);
 		const float wind_sq = air.wind_velocity.length_sq();
 		if (air.density <= 0.0f || wind_sq <= 1.0e-4f) continue;
@@ -484,7 +484,7 @@ uint32_t AirSolver::wake_bodies_in_wind(
 	}
 	uint32_t woken = 0u;
 	for (uint32_t slot = 0u; slot < n; ++slot) {
-		if (const float f = slot_force[slot]; f > thresh && f * inv_masses[slot] >= min_a && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
+		if (const float f = slot_force[slot]; f > thresh && static_cast<double>(f) * inv_masses[slot] >= static_cast<double>(min_a) && bodies.activate(bodies.handle_at_slot(slot))) ++woken;
 	}
 	return woken;
 }
@@ -558,9 +558,9 @@ Result<void> AirSolver::compute_body_wrenches(
 	const GasProperties gas = build_gas_properties(m_desc);
 	for (const uint32_t slot : active_slots) {
 		if (slot >= n_bodies || motion_types[slot] != dynamic_tag) continue;
-		const float inv_m_f = inv_masses[slot];
+		const double inv_m = inv_masses[slot];
 		const math::SimdVec3 inv_i_f = inv_inertias[slot];
-		const bool has_lin = (inv_m_f > 0.0f), has_rot = (inv_i_f.length_sq() > 0.0f);
+		const bool has_lin = (inv_m > 0.0), has_rot = (inv_i_f.length_sq() > 0.0f);
 		if (!has_lin && !has_rot) continue;
 
 		const AirBodyParams *bp = body_air_params(bodies.handle_at_slot(slot));
@@ -596,7 +596,7 @@ Result<void> AirSolver::compute_body_wrenches(
 				cd_eff = bluff_body_drag_coeff(mach, re, knudsen_number(static_cast<double>(air.density), char_len, gas), cd_eff, gas);
 			}
 			const double eff_spd = (math::SimdDVec3(air.wind_velocity).length_sq() <= 1.0e-12) ? (speed_d * l_damp) : speed_d;
-			const double max_drag_d = 0.85 * (1.0 / static_cast<double>(inv_m_f)) * eff_spd / safe_dt;
+			const double max_drag_d = 0.85 * (1.0 / inv_m) * eff_spd / safe_dt;
 			double f_mag = q_dyn_d * cd_eff * static_cast<double>(area) * static_cast<double>(bluff_scale);
 			if (!std::isfinite(f_mag) || f_mag > max_drag_d) f_mag = max_drag_d;
 			force += flow_dir_d * f_mag; wrote_bluff = (f_mag > 0.0);
@@ -633,8 +633,8 @@ Result<void> AirSolver::compute_body_wrenches(
 		if (body_air_frac <= 0.0) continue;
 		force *= body_air_frac; torque *= body_air_frac; mag_k *= body_air_frac; buoy_f *= body_air_frac;
 		if (mag_k > 0.0) {
-			const math::SimdDVec3 v_post_drag = (lin_vels[slot] * l_damp - math::SimdDVec3(air.wind_velocity)) + mask_lin(force * (static_cast<double>(inv_m_f) * safe_dt), dof_masks[slot]);
-			force += magnus_cayley_force(ang_vels[slot], v_post_drag, mag_k, inv_m_f, safe_dt);
+			const math::SimdDVec3 v_post_drag = (lin_vels[slot] * l_damp - math::SimdDVec3(air.wind_velocity)) + mask_lin(force * (inv_m * safe_dt), dof_masks[slot]);
+			force += magnus_cayley_force(ang_vels[slot], v_post_drag, mag_k, inv_m, safe_dt);
 		}
 		force += buoy_f;
 		if (force.length_sq() > 0.0 || torque.length_sq() > 0.0) {
@@ -653,9 +653,9 @@ Result<void> AirSolver::compute_body_wrenches(
 
 	for (const uint32_t slot : active_slots) {
 		if (slot >= n_bodies || active_flags[slot] == 0u || motion_types[slot] != dynamic_tag || slot_head[slot] == kInvalidIndex) continue;
-		const float inv_m_f = inv_masses[slot];
+		const double inv_m = inv_masses[slot];
 		const math::SimdVec3 inv_i_f = inv_inertias[slot];
-		if (inv_m_f <= 0.0f && inv_i_f.length_sq() <= 0.0f) continue;
+		if (inv_m <= 0.0 && inv_i_f.length_sq() <= 0.0f) continue;
 
 		uint32_t s_count = 0u;
 		for (uint32_t si = slot_head[slot]; si != kInvalidIndex; si = surf_next[si]) ++s_count;
@@ -706,8 +706,8 @@ Result<void> AirSolver::compute_body_wrenches(
 		if (k == 0u && body_air_frac <= 0.0) continue;
 
 		math::SimdDVec3 eq_f = f_raw_sum, eq_tau = tau_raw_sum; float max_q = max_q_raw;
-		if (k > 0u && (has_wind_shear || !is_explicit_step_passive(v_body - ref_wind, w_body, f_raw_sum, tau_raw_sum, eff_inertia_rot(rot, inertia_rots[slot]), inv_m_f, inv_i_f, dof, safe_dt, slot_has_bluff[slot] != 0u))) {
-			const CoupledAeroBodyResult res = solve_coupled_aero_body_6dof(std::span<const CoupledAeroSurfaceInput>(in_ptr, k), rot, inertia_rots[slot], v_body, w_body, inv_m_f, inv_i_f, dof, safe_dt, std::span<CoupledAeroSurfaceReaction>(rx_ptr, k));
+		if (k > 0u && (has_wind_shear || !is_explicit_step_passive(v_body - ref_wind, w_body, f_raw_sum, tau_raw_sum, eff_inertia_rot(rot, inertia_rots[slot]), inv_m, inv_i_f, dof, safe_dt, slot_has_bluff[slot] != 0u))) {
+			const CoupledAeroBodyResult res = solve_coupled_aero_body_6dof(std::span<const CoupledAeroSurfaceInput>(in_ptr, k), rot, inertia_rots[slot], v_body, w_body, inv_m, inv_i_f, dof, safe_dt, std::span<CoupledAeroSurfaceReaction>(rx_ptr, k));
 			eq_f = res.equiv_force_world; eq_tau = res.equiv_torque_world; max_q = res.max_q_dyn;
 			for (uint32_t i = 0u; i < k; ++i) {
 				if (const uint32_t si = idx_ptr[i]; si < m_last_surface_loads.size()) {
@@ -721,7 +721,7 @@ Result<void> AirSolver::compute_body_wrenches(
 		if (!has_wind_shear && (slot_has_bluff[slot] != 0u || (still_air && (l_damp < 1.0 || a_damp < 1.0)))) {
 			const math::SimdDVec3 u0_m = mask_lin((still_air ? (v_body * l_damp) : (v_body - ref_wind)), dof);
 			const math::SimdDVec3 w0_m = mask_ang(w_body * a_damp, dof);
-			const math::SimdDVec3 dv = mask_lin(aero_f * (static_cast<double>(inv_m_f) * safe_dt), dof);
+			const math::SimdDVec3 dv = mask_lin(aero_f * (inv_m * safe_dt), dof);
 			const math::DQuat q_i = eff_inertia_rot(rot, inertia_rots[slot]);
 			const math::SimdDVec3 tl = q_i.inv_rotate(mask_ang(aero_tau, dof));
 			const math::SimdDVec3 dw = mask_ang(q_i.rotate(math::SimdDVec3(tl.x() * inv_i_f.x(), tl.y() * inv_i_f.y(), tl.z() * inv_i_f.z())) * safe_dt, dof);
@@ -744,9 +744,9 @@ Result<void> AirSolver::compute_body_wrenches(
 				}
 			}
 		}
-		if (const double eff_mag_k = slot_magnus_k[slot] * body_air_frac; eff_mag_k > 0.0 && inv_m_f > 0.0f) {
-			const math::SimdDVec3 v_post_aero = (v_body * l_damp - ref_wind) + mask_lin(aero_f * (static_cast<double>(inv_m_f) * safe_dt), dof);
-			aero_f += magnus_cayley_force(w_body, v_post_aero, eff_mag_k, inv_m_f, safe_dt);
+		if (const double eff_mag_k = slot_magnus_k[slot] * body_air_frac; eff_mag_k > 0.0 && inv_m > 0.0) {
+			const math::SimdDVec3 v_post_aero = (v_body * l_damp - ref_wind) + mask_lin(aero_f * (inv_m * safe_dt), dof);
+			aero_f += magnus_cayley_force(w_body, v_post_aero, eff_mag_k, inv_m, safe_dt);
 		}
 		if (emit_wake && k > 0u) {
 			for (uint32_t i = 0u; i < k; ++i) {

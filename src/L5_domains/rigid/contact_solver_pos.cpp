@@ -599,11 +599,15 @@ void ContactSolver::write_back_impulses_and_impacts(
 				rec.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : ((slot_b < body_materials.size()) ? body_materials[slot_b] : kDefaultMaterialId);
 				rec.world_point = island_origin.translated(math::SimdDVec3::from_vec3f(pt_rel));
 				rec.world_normal = normal;
+				rec.impulse_vec = normal * c.normal_impulse[i]
+					+ math::SimdVec3::load3(c.tangent1) * t1_share
+					+ math::SimdVec3::load3(c.tangent2) * t2_share;
 				rec.normal_impulse = c.normal_impulse[i];
 				rec.tangent_impulse = t_share_mag;
 				rec.dissipated_energy_j = e_normal + e_skid;
 				rec.penetration_depth = m.points[i].penetration;
 				rec.closing_speed = std::max(0.0f, u_before);
+				rec.post_closing_speed = vn_after;
 				rec.is_new = (cold.is_new_mask & static_cast<uint8_t>(1u << i)) != 0u;
 				rec.point_idx = static_cast<uint8_t>(i);
 				const std::size_t key = static_cast<std::size_t>(cold.manifold_index) * 4u + i;
@@ -615,11 +619,13 @@ void ContactSolver::write_back_impulses_and_impacts(
 						if (dst.slot_a == slot_a && dst.slot_b == slot_b &&
 						    dst.sub_shape_a == m.sub_a && dst.sub_shape_b == m.sub_b &&
 						    dst.point_idx == rec.point_idx) {
+							dst.impulse_vec += rec.impulse_vec;
 							dst.normal_impulse += rec.normal_impulse;
 							dst.tangent_impulse += rec.tangent_impulse;
 							dst.dissipated_energy_j += rec.dissipated_energy_j;
 							dst.penetration_depth = std::max(dst.penetration_depth, rec.penetration_depth);
 							dst.closing_speed = std::max(dst.closing_speed, rec.closing_speed);
+							dst.post_closing_speed = rec.post_closing_speed;
 							dst.is_new = dst.is_new || rec.is_new;
 							merged = true;
 						}

@@ -746,4 +746,25 @@ void core_em_sample_field(const WorldCore &core, const WorldPos &pos, Vec3d &out
 [[nodiscard]] Result<SoftPinReaction> core_get_soft_body_pin_reaction(
 	const WorldCore &core, SoftBodyHandle sb, BodyHandle body_filter) noexcept;
 
+// ---- PR17 Query, Mass/Bounds & Telemetry Ops (world_query_and_telemetry.cpp) ----
+
+struct CoreShapeDistanceHit { bool valid = false, overlapping = false; double signed_distance = 0.0; WorldPos point_a{}, point_b{}; Vec3f normal{}; SubShapeId sub_shape_a = SubShapeId::empty(), sub_shape_b = SubShapeId::empty(); MaterialId material_a = kDefaultMaterialId, material_b = kDefaultMaterialId; };
+struct CoreBodyMassProps { double mass = 0.0, inv_mass = 0.0; Vec3f inertia_diag{}; Quatf inertia_rot = Quatf::identity(); float world_inertia_sym6[6] = {}; };
+struct CoreShapeMassProps { float mass = 0.0f; Vec3f center_of_mass{}; float inertia_sym6[6] = {}; };
+struct CoreWorldBounds { WorldPos min{}, max{}; bool valid = false; };
+struct CoreContactEventEx { ContactEventReport base{}; Vec3f impulse_vec{}; float post_closing_speed = 0.0f; };
+struct CoreJointDofMotorTelemetry { float impulse[6] = {}, work_joules[6] = {}, positive_work_joules[6] = {}, impulse_sq_over_dt[6] = {}; bool solved = false; };
+
+[[nodiscard]] geom::MassProperties core_derive_shape_mass_props(const geom::ShapeStore &shapes, ShapeHandle h, float density, uint32_t depth = 0u) noexcept;
+[[nodiscard]] Result<CoreShapeDistanceHit> core_query_shapes_distance(const WorldCore &core, ShapeHandle shape_a, const WorldPose &pose_a, ShapeHandle shape_b, const WorldPose &pose_b, double max_distance) noexcept;
+[[nodiscard]] Result<CoreShapeDistanceHit> core_query_bodies_distance(const WorldCore &core, BodyHandle body_a, BodyHandle body_b, double max_distance) noexcept;
+[[nodiscard]] Result<RayHitReport> core_query_shape_ray(const WorldCore &core, ShapeHandle shape, const WorldPose &pose, const WorldPos &origin, Vec3d direction, double max_distance, bool cull_backfaces) noexcept;
+[[nodiscard]] RayHitReport core_ray_cast_ex(const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter, bool cull_backfaces) noexcept;
+[[nodiscard]] uint32_t core_ray_cast_all_ex(const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter, bool cull_backfaces, std::span<RayHitReport> out_hits) noexcept;
+[[nodiscard]] Result<CoreBodyMassProps> core_get_body_mass_props(const WorldCore &core, BodyHandle body) noexcept;
+[[nodiscard]] Result<CoreWorldBounds> core_get_body_bounds(const WorldCore &core, BodyHandle body) noexcept;
+[[nodiscard]] Result<CoreShapeMassProps> core_compute_shape_mass_props(const WorldCore &core, ShapeHandle shape, float density_kg_m3) noexcept;
+[[nodiscard]] uint32_t core_drain_contact_events_ex(WorldCore &core, std::span<CoreContactEventEx> out_events) noexcept;
+[[nodiscard]] Result<CoreJointDofMotorTelemetry> core_get_joint_dof_motor_telemetry(const WorldCore &core, ConstraintHandle joint) noexcept;
+
 } // namespace boil::world

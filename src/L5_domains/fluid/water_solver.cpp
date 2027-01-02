@@ -607,7 +607,7 @@ uint32_t WaterSolver::wake_sleeping_in_waves(matter::BodyStore &bodies, const ge
 	const double y0 = m_desc.surface_y - m_desc.rest_depth, y1 = m_desc.surface_y + std::max(4.0, 0.85 * m_desc.rest_depth);
 	uint32_t woken = 0u;
 	for (uint32_t s = 0u; s < static_cast<uint32_t>(bodies.size()); ++s) {
-		if (act_col[s] != 0u || mt_col[s] != dyn_tag || invm_col[s] <= 0.0f) continue;
+		if (act_col[s] != 0u || mt_col[s] != dyn_tag || invm_col[s] <= 0.0) continue;
 		const BuoyancyBodyParams *bp = !m_buoyancy_params.empty() ? find_buoyancy_params(bodies.handle_at_slot(s)) : nullptr;
 		const SimdDVec3 lpd = pos_col[s] - m_desc.origin;
 		const geom::ShapeRecord *rec = lpd.is_finite() ? shapes.find(sh_col[s]) : nullptr;
@@ -626,7 +626,7 @@ uint32_t WaterSolver::wake_sleeping_in_waves(matter::BodyStore &bodies, const ge
 		if (vol_sub <= 1.0e-7f) continue;
 		const SimdVec3 v_w = combine_water_vel(wx, wz, sample_3d_vel_pressure(lp.x(), lp.y(), lp.z(), nullptr));
 		const float g_mag = sample_g_mag(gravity, pos_col[s], m_desc.gravity, bodies.handle_at_slot(s));
-		const float eff_m = (1.0f / invm_col[s]) + ((bp != nullptr) ? bp->ballast_mass_kg : 0.0f);
+		const float eff_m = static_cast<float>(1.0 / invm_col[s]) + ((bp != nullptr) ? bp->ballast_mass_kg : 0.0f);
 		if (std::fabs(eta) > 0.005f || v_w.length_sq() > 0.01f || (g_mag > 1.0e-4f && m_desc.density_kg_m3 * vol_sub > eff_m * 1.05f))
 			if (bodies.activate(bodies.handle_at_slot(s))) ++woken;
 	}
@@ -700,9 +700,9 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 			const float area = std::max(sub.area_ref * std::pow(frac, 2.0f / 3.0f), 1.0e-4f);
 			SimdVec3 f_drag = -v_rel * (0.5f * rho * m_desc.drag_coefficient * area * v_len + rho * m_desc.viscosity * area * 4.0f);
 			const SimdVec3 ii = invi_col[slot]; const math::DQuat eff_rot = bodies.effective_inertia_rotation(slot); const math::SimdQuat irot = irot_col[slot];
-			if (invm_col[slot] > 0.0f && v_len > 1.0e-6f) {
+			if (invm_col[slot] > 0.0 && v_len > 1.0e-6f) {
 				const SimdDVec3 rxu_l = eff_rot.inv_rotate(SimdDVec3::from_vec3f(SimdVec3::cross(r_cb, v_rel / v_len)));
-				const double k_eff = static_cast<double>(invm_col[slot]) + rxu_l.x() * rxu_l.x() * ii.x() + rxu_l.y() * rxu_l.y() * ii.y() + rxu_l.z() * rxu_l.z() * ii.z();
+				const double k_eff = invm_col[slot] + rxu_l.x() * rxu_l.x() * ii.x() + rxu_l.y() * rxu_l.y() * ii.y() + rxu_l.z() * rxu_l.z() * ii.z();
 				const float max_d = (k_eff > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(v_len) / (k_eff * safe_dt)) : 0.0f, fl = f_drag.length();
 				if (!std::isfinite(fl) || fl > max_d) f_drag = (std::isfinite(fl) && fl > 0.0f) ? (f_drag * (max_d / fl)) : SimdVec3::zero();
 			}
@@ -728,7 +728,7 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 		const auto active_flags = bodies.active_flags();
 		for (const HydroSurface &hs : m_hydro_surfaces.span()) {
 			const uint32_t slot = bodies.slot_of(hs.body);
-			if (slot == kInvalidIndex || active_flags[slot] == 0u || mt_col[slot] != dyn_tag || invm_col[slot] <= 0.0f || hs.spec.area <= 0.0f) continue;
+			if (slot == kInvalidIndex || active_flags[slot] == 0u || mt_col[slot] != dyn_tag || invm_col[slot] <= 0.0 || hs.spec.area <= 0.0f) continue;
 			const SimdDVec3 r_cp_d = rot_col[slot].rotate(SimdDVec3(hs.spec.local_cp));
 			const WaterSample ws = sample_water(pos_col[slot].translated(r_cp_d), gravity);
 			if (!ws.submerged) continue;
@@ -741,7 +741,7 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 	}
 	if (has_buoy_ov || m_desc.auto_added_mass) {
 		for (matter::FluidWrench &w : out_wrenches.span()) {
-			const uint32_t slot = w.body_slot; if (w.submerged_fraction <= 0.0f || invm_col[slot] <= 0.0f) continue;
+			const uint32_t slot = w.body_slot; if (w.submerged_fraction <= 0.0f || invm_col[slot] <= 0.0) continue;
 			const BuoyancyBodyParams *bp = has_buoy_ov ? find_buoyancy_params(bodies.handle_at_slot(slot)) : nullptr;
 			SimdVec3 ma = SimdVec3::zero(), ia = SimdVec3::zero();
 			const bool has_ma = bp != nullptr && (bp->added_mass_diag.x() != 0.0f || bp->added_mass_diag.y() != 0.0f || bp->added_mass_diag.z() != 0.0f);
@@ -752,7 +752,7 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 			if (!want_auto && !has_ma && !has_ia) continue;
 			const double frac = w.submerged_fraction;
 			if (ma.x() > 0.0f || ma.y() > 0.0f || ma.z() > 0.0f) {
-				const double m = 1.0 / static_cast<double>(invm_col[slot]);
+				const double m = 1.0 / invm_col[slot];
 				const SimdDVec3 g_vec = (gravity != nullptr) ? gravity->acceleration_at_for_body(pos_col[slot], bodies.handle_at_slot(slot)) : SimdDVec3(0.0, -static_cast<double>(m_desc.gravity), 0.0);
 				const SimdDVec3 fl = rot_col[slot].inv_rotate(w.force), fe = rot_col[slot].inv_rotate(force_col[slot]), gl = rot_col[slot].inv_rotate(g_vec);
 				auto sf = [m, frac](double f_old, double f_ext, double g, float a) noexcept { if (!(a > 0.0f)) return f_old; const double mg = m * g; return (f_old + f_ext + mg) * (m / (m + static_cast<double>(a) * frac)) - mg - f_ext; };

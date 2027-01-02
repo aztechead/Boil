@@ -136,11 +136,13 @@ struct SolvedContactRecord {
 	MaterialId material_b = kDefaultMaterialId;
 	matter::SpacePos world_point = matter::SpacePos::origin();
 	math::SimdVec3 world_normal = math::SimdVec3::unit_y();
+	math::SimdVec3 impulse_vec = math::SimdVec3::zero();
 	float normal_impulse = 0.0f;
 	float tangent_impulse = 0.0f;
 	float dissipated_energy_j = 0.0f;
 	float penetration_depth = 0.0f;
 	float closing_speed = 0.0f;
+	float post_closing_speed = 0.0f;
 	bool is_new = false;
 	uint8_t point_idx = 0u;
 };

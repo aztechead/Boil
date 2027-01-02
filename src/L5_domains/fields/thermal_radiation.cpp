@@ -502,7 +502,7 @@ void ThermalRadiationSolver::step_and_apply(matter::BodyStore &bodies, double dt
 		const bool apply_sail = (entry.sail_area_m2 > 0.0) &&
 		                        (motion_types[slot] == dynamic_tag) &&
 		                        (active_flags[slot] != 0u) &&
-		                        (inv_masses[slot] > 0.0f);
+		                        (inv_masses[slot] > 0.0);
 		const math::SimdDVec3 sail_n_world = apply_sail
 			? rotations[slot].rotate(math::SimdDVec3::from_vec3f(entry.sail_normal_local))
 				.normalized_or(math::SimdDVec3::unit_y())

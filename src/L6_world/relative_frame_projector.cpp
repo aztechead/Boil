@@ -76,7 +76,7 @@ matter::LocalSolverBody RelativeFrameProjector::project_body(
 		out.grav_delta_v = mask_linear_dof(grav_delta_v, dof).to_vec3f();
 		out.inertia_rot = i_rot;
 		out.inv_inertia_diag = inv_i;
-		out.inv_mass = bodies.inv_masses()[body_slot];
+		out.inv_mass = static_cast<float>(bodies.inv_masses()[body_slot]);
 		out.world_inv_inertia = compute_world_inv_inertia(q_eff, inv_i);
 	} else {
 		out.grav_delta_v = math::SimdVec3::zero();

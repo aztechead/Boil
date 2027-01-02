@@ -61,6 +61,20 @@ struct ClosestPointHit {
 	double distance = 0.0;
 };
 
+/// Signed separation / overlap result returned by `shapes_distance`.
+struct ShapeDistanceHit {
+	bool valid = false;
+	bool overlapping = false;
+	double signed_distance = 0.0;
+	matter::SpacePos point_a = matter::SpacePos::origin();
+	matter::SpacePos point_b = matter::SpacePos::origin();
+	math::SimdVec3 normal = math::SimdVec3::unit_y(); // unit vector from A toward B
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kInvalidIndex;
+	MaterialId material_b = kInvalidIndex;
+};
+
 /// Lock-free interstellar-precision query engine.
 /// Automatically transforms every query into each body's local frame using exact SpacePos
 /// cell-minus-cell subtraction so hits at 1 AU or 10^15 m retain sub-millimeter precision.
@@ -176,6 +190,15 @@ public:
 		const matter::BodyStore &bodies,
 		const geom::ShapeStore &shapes,
 		std::span<const uint32_t> candidates = {}) noexcept;
+
+	[[nodiscard]] static ShapeDistanceHit shapes_distance(
+		ShapeHandle shape_a, const matter::SpacePos &pos_a, const math::DQuat &rot_a,
+		ShapeHandle shape_b, const matter::SpacePos &pos_b, const math::DQuat &rot_b,
+		double max_distance, const geom::ShapeStore &shapes) noexcept;
+
+	[[nodiscard]] static SpaceRayHit shape_ray_cast(
+		ShapeHandle shape, const matter::SpacePos &pos, const math::DQuat &rot,
+		const SpaceRay &ray, bool cull_backfaces, const geom::ShapeStore &shapes) noexcept;
 };
 
 } // namespace boil::spatial

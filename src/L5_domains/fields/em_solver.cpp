@@ -249,7 +249,7 @@ void EmSolver::step_and_apply(
 		sample_field(positions[slot], desc.body, e_field, b_field, &bodies);
 
 		const uint8_t dof = dof_masks[slot];
-		const double inv_m = static_cast<double>(inv_masses[slot]);
+		const double inv_m = inv_masses[slot];
 		bool changed = false;
 
 		if (inv_m > 0.0 && (has_charge || has_eddy)) {
@@ -322,7 +322,7 @@ void EmSolver::step_and_apply(
 		if (slot_a == kInvalidIndex) {
 			continue;
 		}
-		const bool dyn_a = (motion_types[slot_a] == dynamic_tag) && (inv_masses[slot_a] > 0.0f);
+		const bool dyn_a = (motion_types[slot_a] == dynamic_tag) && (inv_masses[slot_a] > 0.0);
 		const math::SimdDVec3 m_a = world_dipole(rotations[slot_a], a.magnetic_dipole_local);
 		const matter::SpacePos pos_a = positions[slot_a];
 
@@ -335,7 +335,7 @@ void EmSolver::step_and_apply(
 			if (slot_b == kInvalidIndex) {
 				continue;
 			}
-			const bool dyn_b = (motion_types[slot_b] == dynamic_tag) && (inv_masses[slot_b] > 0.0f);
+			const bool dyn_b = (motion_types[slot_b] == dynamic_tag) && (inv_masses[slot_b] > 0.0);
 			if (!dyn_a && !dyn_b) {
 				continue;
 			}

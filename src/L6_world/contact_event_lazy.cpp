@@ -60,6 +60,9 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	matter::ContactEvent ev{};
 	ev.world_point = island_origin.translated(math::SimdDVec3::from_vec3f(pt_rel));
 	ev.world_normal = normal;
+	ev.impulse_vec = normal * c.normal_impulse[pt_idx]
+		+ math::SimdVec3::load3(c.tangent1) * t1_share
+		+ math::SimdVec3::load3(c.tangent2) * t2_share;
 	ev.body_a = (slot_a < world_body_count) ? bodies.handle_at_slot(slot_a) : BodyHandle::invalid();
 	ev.body_b = (slot_b < world_body_count) ? bodies.handle_at_slot(slot_b) : BodyHandle::invalid();
 	ev.sub_shape_a = m.sub_a;
@@ -71,6 +74,7 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	ev.dissipated_energy_j = e_normal + e_skid;
 	ev.penetration_depth = m.points[pt_idx].penetration;
 	ev.closing_speed = std::max(0.0f, u_before);
+	ev.post_closing_speed = vn_after;
 	ev.is_sensor = false;
 	ev.is_new = (cold.is_new_mask & static_cast<uint8_t>(1u << pt_idx)) != 0u;
 	return ev;
@@ -103,6 +107,7 @@ void append_solved_records(
 		matter::ContactEvent ev{};
 		ev.world_point = r.world_point;
 		ev.world_normal = r.world_normal;
+		ev.impulse_vec = r.impulse_vec;
 		ev.body_a = body_a;
 		ev.body_b = body_b;
 		ev.sub_shape_a = r.sub_shape_a;
@@ -114,6 +119,7 @@ void append_solved_records(
 		ev.dissipated_energy_j = r.dissipated_energy_j;
 		ev.penetration_depth = r.penetration_depth;
 		ev.closing_speed = r.closing_speed;
+		ev.post_closing_speed = r.post_closing_speed;
 		ev.is_sensor = false;
 		ev.is_new = r.is_new;
 		if (want_ev) (void)core.contact_events.try_push_back(ev);

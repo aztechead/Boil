@@ -196,7 +196,7 @@ template <typename LeafRayFn>
 }
 
 [[nodiscard]] LocalQueryHit ray_cast_shape_d(
-	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 orig, SimdDVec3 dir, double max_t, uint32_t depth = 0u) noexcept {
+	ShapeHandle h, const ShapeStore &shapes, SimdDVec3 orig, SimdDVec3 dir, double max_t, uint32_t depth = 0u, bool cull_backfaces = false) noexcept {
 	LocalQueryHit out;
 	if (depth >= kMaxShapeDepth || max_t < 0.0) return out;
 	const ShapeRecord *rec = shapes.find(h);
@@ -214,7 +214,7 @@ template <typename LeafRayFn>
 	}
 	case ShapeKind::TriangleMesh: {
 		const geom::TriangleMesh *mesh = shapes.mesh(rec->payload_index);
-		return (mesh != nullptr && mesh->valid()) ? run_shifted_leaf_ray(rec->local_bounds, true, orig, dir, max_t, [&](const Ray3f &r) noexcept { return mesh->ray_cast(r); }, true) : out;
+		return (mesh != nullptr && mesh->valid()) ? run_shifted_leaf_ray(rec->local_bounds, true, orig, dir, max_t, [&](const Ray3f &r) noexcept { return mesh->ray_cast(r, cull_backfaces); }, true) : out;
 	}
 	case ShapeKind::HeightField: {
 		const geom::HeightFieldGrid *hf = shapes.heightfield(rec->payload_index);
@@ -237,20 +237,20 @@ template <typename LeafRayFn>
 	case ShapeKind::Scaled: {
 		const SimdDVec3 s = SimdDVec3::from_vec3f(rec->decorator.scale);
 		if (!has_valid_scale(s)) return out;
-		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, orig / s, dir / s, max_t, depth + 1u);
+		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, orig / s, dir / s, max_t, depth + 1u, cull_backfaces);
 		if (c.hit) { c.point = c.point * s; c.normal = (c.normal / s).normalized_or(c.normal); }
 		return c;
 	}
 	case ShapeKind::Transformed: {
 		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation);
 		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
-		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, q.inv_rotate(orig - t), q.inv_rotate(dir), max_t, depth + 1u);
+		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, q.inv_rotate(orig - t), q.inv_rotate(dir), max_t, depth + 1u, cull_backfaces);
 		if (c.hit) { c.point = q.rotate(c.point) + t; c.normal = q.rotate(c.normal); }
 		return c;
 	}
 	case ShapeKind::OffsetCom: {
 		const SimdDVec3 off = SimdDVec3::from_vec3f(rec->decorator.com_offset);
-		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, orig + off, dir, max_t, depth + 1u);
+		LocalQueryHit c = ray_cast_shape_d(rec->decorator.child, shapes, orig + off, dir, max_t, depth + 1u, cull_backfaces);
 		if (c.hit) c.point = c.point - off;
 		return c;
 	}
@@ -271,7 +271,7 @@ template <typename LeafRayFn>
 			const SimdDVec3 s = SimdDVec3::from_vec3f(ch.scale);
 			if (!has_valid_scale(s)) return;
 			const DQuat rot = DQuat::from_quat_f32(ch.rot);
-			const LocalQueryHit ch_hit = ray_cast_shape_d(ch.shape, shapes, rot.inv_rotate(orig - SimdDVec3::from_vec3f(ch.pos)) / s, rot.inv_rotate(dir) / s, best_t, depth + 1u);
+			const LocalQueryHit ch_hit = ray_cast_shape_d(ch.shape, shapes, rot.inv_rotate(orig - SimdDVec3::from_vec3f(ch.pos)) / s, rot.inv_rotate(dir) / s, best_t, depth + 1u, cull_backfaces);
 			if (ch_hit.hit && (!out.hit ? ch_hit.t <= best_t : ch_hit.t < best_t)) {
 				best_t = ch_hit.t;
 				io_best_dist = static_cast<float>(std::max(0.0, best_t * dir_len - d_shift));
@@ -613,20 +613,16 @@ struct ScaledConvexSupport {
 		}
 		return found;
 	}
-	case ShapeKind::Scaled:
-		return capsule_overlap_scaled_d(rec->decorator.child, shapes, la, lb, radius, SimdDVec3::from_vec3f(rec->decorator.scale), out, depth + 1u);
+	case ShapeKind::Scaled: return capsule_overlap_scaled_d(rec->decorator.child, shapes, la, lb, radius, SimdDVec3::from_vec3f(rec->decorator.scale), out, depth + 1u);
 	case ShapeKind::Transformed: {
-		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation);
-		const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
+		const SimdDVec3 t = SimdDVec3::from_vec3f(rec->decorator.translation); const DQuat q = DQuat::from_quat_f32(rec->decorator.rotation);
 		if (!capsule_overlap_shape_d(rec->decorator.child, shapes, q.inv_rotate(la - t), q.inv_rotate(lb - t), radius, out, depth + 1u)) return false;
-		out.point = q.rotate(out.point) + t; out.normal = q.rotate(out.normal);
-		return true;
+		out.point = q.rotate(out.point) + t; out.normal = q.rotate(out.normal); return true;
 	}
 	case ShapeKind::OffsetCom: {
 		const SimdDVec3 off = SimdDVec3::from_vec3f(rec->decorator.com_offset);
 		if (!capsule_overlap_shape_d(rec->decorator.child, shapes, la + off, lb + off, radius, out, depth + 1u)) return false;
-		out.point = out.point - off;
-		return true;
+		out.point = out.point - off; return true;
 	}
 	case ShapeKind::Compound: {
 		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
@@ -635,12 +631,9 @@ struct ScaledConvexSupport {
 		comp->query_aabb(cap_bounds, [&](uint32_t idx) noexcept {
 			if (!comp->is_child_enabled(idx)) return;
 			const geom::CompoundChild &ch = comp->child(idx);
-			const SimdDVec3 pos = SimdDVec3::from_vec3f(ch.pos);
-			const DQuat rot = DQuat::from_quat_f32(ch.rot);
-			LocalQueryHit ch_hit;
+			const SimdDVec3 pos = SimdDVec3::from_vec3f(ch.pos); const DQuat rot = DQuat::from_quat_f32(ch.rot); LocalQueryHit ch_hit;
 			if (!capsule_overlap_scaled_d(ch.shape, shapes, rot.inv_rotate(la - pos), rot.inv_rotate(lb - pos), radius, SimdDVec3::from_vec3f(ch.scale), ch_hit, depth + 1u)) return;
-			ch_hit.point = rot.rotate(ch_hit.point) + pos;
-			ch_hit.normal = rot.rotate(ch_hit.normal).normalized_or(ch_hit.normal);
+			ch_hit.point = rot.rotate(ch_hit.point) + pos; ch_hit.normal = rot.rotate(ch_hit.normal).normalized_or(ch_hit.normal);
 			ch_hit.sub_shape = comp->encode_child_sub_shape(idx, ch_hit.sub_shape); if (ch_hit.material_id == kInvalidIndex && ch.material_id != kInvalidIndex) ch_hit.material_id = ch.material_id;
 			if (!found || ch_hit.t > out.t) { found = true; out = ch_hit; }
 		});
@@ -684,18 +677,13 @@ bool QueryEngine::passes_filter(uint32_t slot, const QueryFilter &filter, const 
 SpaceRayHit QueryEngine::ray_cast_closest(
 	const SpaceRay &ray, const QueryFilter &filter, const BodyStore &bodies,
 	const ShapeStore &shapes, std::span<const uint32_t> candidates) noexcept {
-	SpaceRayHit best;
-	best.t = ray.max_t;
+	SpaceRayHit best; best.t = ray.max_t;
 	if (ray.max_t < 0.0 || ray.direction.length_sq() <= kDirEps) return best;
 	for_each_candidate(bodies, candidates, [&](uint32_t slot) noexcept {
 		if (!passes_filter(slot, filter, bodies)) return;
-		const SpacePos bpos = bodies.positions()[slot];
-		const DQuat brot = bodies.rotations()[slot];
-		const LocalQueryHit lh = ray_cast_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(ray.origin - bpos), brot.inv_rotate(ray.direction), best.t);
-		if (lh.hit && (!best.hit ? lh.t <= best.t : lh.t < best.t)) {
-			best = to_space_hit(slot, bodies, bpos, brot, lh);
-			best.point = ray.origin.translated(ray.direction * lh.t);
-		}
+		const SpacePos bpos = bodies.positions()[slot]; const DQuat brot = bodies.rotations()[slot];
+		const LocalQueryHit lh = ray_cast_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(ray.origin - bpos), brot.inv_rotate(ray.direction), best.t, 0u, filter.cull_backfaces);
+		if (lh.hit && (!best.hit ? lh.t <= best.t : lh.t < best.t)) { best = to_space_hit(slot, bodies, bpos, brot, lh); best.point = ray.origin.translated(ray.direction * lh.t); }
 	});
 	return best;
 }
@@ -708,18 +696,23 @@ void QueryEngine::ray_cast_all(
 	if (ray.max_t < 0.0 || ray.direction.length_sq() <= kDirEps) return;
 	for_each_candidate(bodies, candidates, [&](uint32_t slot) noexcept {
 		if (!passes_filter(slot, filter, bodies)) return;
-		const SpacePos bpos = bodies.positions()[slot];
-		const DQuat brot = bodies.rotations()[slot];
-		const LocalQueryHit lh = ray_cast_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(ray.origin - bpos), brot.inv_rotate(ray.direction), ray.max_t);
-		if (lh.hit) {
-			SpaceRayHit hit = to_space_hit(slot, bodies, bpos, brot, lh);
-			hit.point = ray.origin.translated(ray.direction * lh.t);
-			(void)out_hits.try_push_back(hit);
-		}
+		const SpacePos bpos = bodies.positions()[slot]; const DQuat brot = bodies.rotations()[slot];
+		const LocalQueryHit lh = ray_cast_shape_d(bodies.shapes()[slot], shapes, brot.inv_rotate(ray.origin - bpos), brot.inv_rotate(ray.direction), ray.max_t, 0u, filter.cull_backfaces);
+		if (lh.hit) { SpaceRayHit hit = to_space_hit(slot, bodies, bpos, brot, lh); hit.point = ray.origin.translated(ray.direction * lh.t); (void)out_hits.try_push_back(hit); }
 	});
-	std::sort(out_hits.begin(), out_hits.end(), [](const SpaceRayHit &a, const SpaceRayHit &b) noexcept {
-		return (a.t != b.t) ? (a.t < b.t) : (a.body_slot < b.body_slot);
-	});
+	std::sort(out_hits.begin(), out_hits.end(), [](const SpaceRayHit &a, const SpaceRayHit &b) noexcept { return (a.t != b.t) ? (a.t < b.t) : (a.body_slot < b.body_slot); });
+}
+
+SpaceRayHit QueryEngine::shape_ray_cast(
+	ShapeHandle shape, const SpacePos &pos, const DQuat &rot,
+	const SpaceRay &ray, bool cull_backfaces, const ShapeStore &shapes) noexcept {
+	SpaceRayHit out; out.t = ray.max_t;
+	if (!(ray.max_t >= 0.0) || ray.direction.length_sq() <= kDirEps || !pos.is_finite() || !rot.is_finite() || !ray.origin.is_finite() || !ray.direction.is_finite()) return out;
+	const LocalQueryHit lh = ray_cast_shape_d(shape, shapes, rot.inv_rotate(ray.origin - pos), rot.inv_rotate(ray.direction), ray.max_t, 0u, cull_backfaces);
+	if (!lh.hit) return out;
+	return SpaceRayHit{true, lh.t, BodyHandle::invalid(), kInvalidIndex, lh.sub_shape,
+		(lh.material_id != kInvalidIndex) ? lh.material_id : kDefaultMaterialId,
+		pos.translated(rot.rotate(lh.point)), rot.rotate(lh.normal).normalized_or(SimdDVec3::unit_y()).to_vec3f()};
 }
 
 CcdHit QueryEngine::shape_cast_closest(

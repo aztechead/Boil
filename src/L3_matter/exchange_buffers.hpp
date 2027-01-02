@@ -68,6 +68,7 @@ struct alignas(16) ThermalLoad {
 struct alignas(16) ContactEvent {
 	SpacePos world_point = SpacePos::origin();
 	math::SimdVec3 world_normal = math::SimdVec3::zero();
+	math::SimdVec3 impulse_vec = math::SimdVec3::zero(); // signed 3D total impulse applied to body B
 	BodyHandle body_a = BodyHandle::invalid();
 	BodyHandle body_b = BodyHandle::invalid();
 	SubShapeId sub_shape_a = SubShapeId::empty();
@@ -79,6 +80,7 @@ struct alignas(16) ContactEvent {
 	float dissipated_energy_j = 0.0f;
 	float penetration_depth = 0.0f;
 	float closing_speed = 0.0f;
+	float post_closing_speed = 0.0f; // post-solve relative normal speed dot(vb_after - va_after, world_normal)
 	bool is_sensor = false;
 	bool is_new = false;
 	uint16_t _pad = 0u;

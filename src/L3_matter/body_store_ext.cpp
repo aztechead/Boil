@@ -322,7 +322,7 @@ Result<void> BodyStore::set_motion_type(
 		if (const auto v = validate_mass_properties(type, dof, mass_if_dynamic, inertia_if_dynamic); !v.ok()) return v.error();
 		if (old_mt == kStatic) ++m_nonstatic_count;
 		m_motion_type[s] = static_cast<uint8_t>(type);
-		m_inv_mass[s] = (dof & kDofTranslationMask) ? (1.0f / mass_if_dynamic) : 0.0f;
+		m_inv_mass[s] = (dof & kDofTranslationMask) ? (1.0 / static_cast<double>(mass_if_dynamic)) : 0.0;
 		m_inv_inertia_diag[s] = invert_diag_masked(inertia_if_dynamic, dof);
 		m_inertia_rot[s] = math::SimdQuat::identity();
 		(void)activate_slot(s);
@@ -331,7 +331,7 @@ Result<void> BodyStore::set_motion_type(
 	if (old_mt != kStatic && type == MotionType::Static && m_nonstatic_count > 0u) --m_nonstatic_count;
 	else if (old_mt == kStatic && type != MotionType::Static) ++m_nonstatic_count;
 	m_motion_type[s] = static_cast<uint8_t>(type);
-	m_inv_mass[s] = 0.0f; m_inv_inertia_diag[s] = math::SimdVec3::zero(); m_inertia_rot[s] = math::SimdQuat::identity();
+	m_inv_mass[s] = 0.0; m_inv_inertia_diag[s] = math::SimdVec3::zero(); m_inertia_rot[s] = math::SimdQuat::identity();
 	m_force[s] = math::SimdDVec3::zero(); m_torque[s] = math::SimdDVec3::zero();
 	if (type == MotionType::Static) {
 		deactivate_slot(s);
@@ -346,7 +346,7 @@ Result<MassTransferResult> BodyStore::capture_mass_packet(
 	BodyHandle handle, double packet_mass, math::SimdDVec3 packet_velocity, math::SimdDVec3 world_offset_from_com) noexcept {
 	const uint32_t s = slot_of(handle);
 	if (s == kInvalidIndex) return ErrorCode::InvalidHandle;
-	if (m_motion_type[s] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[s] <= 0.0f) return ErrorCode::InvalidState;
+	if (m_motion_type[s] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[s] <= 0.0) return ErrorCode::InvalidState;
 	if (!std::isfinite(packet_mass) || packet_mass <= 0.0 || !packet_velocity.is_finite() || !world_offset_from_com.is_finite()) return ErrorCode::InvalidArgument;
 	const uint8_t dof = m_dof_mask[s], rd = static_cast<uint8_t>(dof & kDofRotationMask);
 	const double m0 = 1.0 / m_inv_mass[s], m1 = m0 + packet_mass;
@@ -377,7 +377,7 @@ Result<MassTransferResult> BodyStore::capture_mass_packet(
 		m_pos[s].advance(dc_w);
 	}
 	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(eff_rot(q, iq1), ii1, w1));
-	m_inv_mass[s] = static_cast<float>(1.0 / m1); m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = iq1; m_lin_vel[s] = v1; m_ang_vel[s] = w1;
+	m_inv_mass[s] = 1.0 / m1; m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = iq1; m_lin_vel[s] = v1; m_ang_vel[s] = w1;
 	(void)activate_slot(s);
 	return MassTransferResult{m1, dv, w1 - w0, ke1 - ke0};
 }
@@ -386,7 +386,7 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 	BodyHandle handle, double packet_mass, math::SimdDVec3 packet_velocity, math::SimdDVec3 world_offset_from_com) noexcept {
 	const uint32_t s = slot_of(handle);
 	if (s == kInvalidIndex) return ErrorCode::InvalidHandle;
-	if (m_motion_type[s] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[s] <= 0.0f) return ErrorCode::InvalidState;
+	if (m_motion_type[s] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[s] <= 0.0) return ErrorCode::InvalidState;
 	if (!std::isfinite(packet_mass) || packet_mass <= 0.0 || !packet_velocity.is_finite() || !world_offset_from_com.is_finite()) return ErrorCode::InvalidArgument;
 	const double m0 = 1.0 / m_inv_mass[s], m1 = m0 - packet_mass;
 	if (!std::isfinite(m1) || m1 <= 0.0) return ErrorCode::InvalidArgument;
@@ -424,7 +424,7 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 		w1 = w0 + apply_inv_i(qe0, ii0, -math::SimdDVec3::cross(world_offset_from_com, (packet_velocity - v0) * packet_mass), dof);
 	}
 	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(eff_rot(q, iq1), ii1, w1)) + 0.5 * packet_mass * packet_velocity.length_sq();
-	m_inv_mass[s] = static_cast<float>(1.0 / m1); m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = iq1; m_lin_vel[s] = v1; m_ang_vel[s] = w1;
+	m_inv_mass[s] = 1.0 / m1; m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = iq1; m_lin_vel[s] = v1; m_ang_vel[s] = w1;
 	(void)activate_slot(s);
 	return MassTransferResult{m1, dv, w1 - w0, ke1 - ke0};
 }
@@ -441,7 +441,7 @@ Result<MassTransferResult> BodyStore::set_mass_properties_conserving_momentum(
 
 	const math::DQuat q = m_rot[s];
 	const math::SimdDVec3 v0 = m_lin_vel[s], w0 = m_ang_vel[s];
-	const double m0 = (m_inv_mass[s] > 0.0f) ? (1.0 / m_inv_mass[s]) : 0.0;
+	const double m0 = (m_inv_mass[s] > 0.0) ? (1.0 / m_inv_mass[s]) : 0.0;
 	const bool has_lin = (dof & kDofTranslationMask) != 0u;
 	const double m1 = has_lin ? static_cast<double>(new_mass) : 0.0;
 	const math::SimdVec3 ii1 = invert_diag_masked(new_inertia_diag, dof);
@@ -455,7 +455,7 @@ Result<MassTransferResult> BodyStore::set_mass_properties_conserving_momentum(
 	const double ke0 = 0.5 * m0 * v0.length_sq() + 0.5 * math::SimdDVec3::dot(w0, l0);
 	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(q, ii1, w1));
 	if (has_shift) m_pos[s].advance(r_shift);
-	m_inv_mass[s] = has_lin ? (1.0f / new_mass) : 0.0f; m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = math::SimdQuat::identity();
+	m_inv_mass[s] = has_lin ? (1.0 / static_cast<double>(new_mass)) : 0.0; m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = math::SimdQuat::identity();
 	m_lin_vel[s] = v1; m_ang_vel[s] = w1;
 	(void)activate_slot(s);
 	return MassTransferResult{static_cast<double>(new_mass), v1 - v0, w1 - w0, ke1 - ke0};
@@ -490,7 +490,7 @@ Result<MassTransferResult> BodyStore::set_mass_properties_ex(
 	}
 	const math::DQuat q = m_rot[s];
 	const math::SimdDVec3 v0 = m_lin_vel[s], w0 = m_ang_vel[s];
-	const double m0 = (m_inv_mass[s] > 0.0f) ? (1.0 / m_inv_mass[s]) : 0.0;
+	const double m0 = (m_inv_mass[s] > 0.0) ? (1.0 / m_inv_mass[s]) : 0.0;
 	const double m1 = has_lin ? static_cast<double>(new_mass) : 0.0;
 	const bool has_shift = com_shift_local.length_sq() > 0.0;
 	const math::SimdDVec3 r_shift = has_shift ? q.rotate(com_shift_local) : math::SimdDVec3::zero();
@@ -516,7 +516,7 @@ Result<MassTransferResult> BodyStore::set_mass_properties_ex(
 	const double ke0 = 0.5 * m0 * v0.length_sq() + 0.5 * math::SimdDVec3::dot(w0, l0_spin);
 	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(qe1, ii1, w1));
 	if (has_shift) m_pos[s].advance(r_shift);
-	m_inv_mass[s] = has_lin ? (1.0f / new_mass) : 0.0f;
+	m_inv_mass[s] = has_lin ? (1.0 / static_cast<double>(new_mass)) : 0.0;
 	m_inv_inertia_diag[s] = ii1;
 	m_inertia_rot[s] = iq1;
 	m_lin_vel[s] = v1;
@@ -530,7 +530,7 @@ Result<SplitBodyResult> BodyStore::split_body_conserving_momentum(
 	ShapeHandle shape_a, ShapeHandle shape_b) noexcept {
 	const uint32_t ps = slot_of(parent);
 	if (ps == kInvalidIndex) return ErrorCode::InvalidHandle;
-	if (m_motion_type[ps] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[ps] <= 0.0f) return ErrorCode::InvalidState;
+	if (m_motion_type[ps] != static_cast<uint8_t>(MotionType::Dynamic) || m_inv_mass[ps] <= 0.0) return ErrorCode::InvalidState;
 	if (!std::isfinite(frac_a) || frac_a <= 0.0 || frac_a >= 1.0 || !off_a_local.is_finite() || !is_safe_vec3d_ext(sep_j_world)) return ErrorCode::InvalidArgument;
 	const double m_tot = 1.0 / m_inv_mass[ps], frac_b = 1.0 - frac_a, m_a = m_tot * frac_a, m_b = m_tot * frac_b;
 	if (m_a < kMinPhysVal || m_b < kMinPhysVal) return ErrorCode::InvalidArgument;
@@ -606,7 +606,7 @@ Result<WeldBodyResult> BodyStore::weld_bodies_conserving_momentum(
 	const uint32_t sa = slot_of(body_a), sb = slot_of(body_b);
 	if (sa == kInvalidIndex || sb == kInvalidIndex) return ErrorCode::InvalidHandle;
 	if (m_motion_type[sa] != static_cast<uint8_t>(MotionType::Dynamic) || m_motion_type[sb] != static_cast<uint8_t>(MotionType::Dynamic) ||
-	    m_inv_mass[sa] <= 0.0f || m_inv_mass[sb] <= 0.0f) return ErrorCode::InvalidState;
+	    m_inv_mass[sa] <= 0.0 || m_inv_mass[sb] <= 0.0) return ErrorCode::InvalidState;
 	const double m_a = 1.0 / m_inv_mass[sa], m_b = 1.0 / m_inv_mass[sb], m_tot = m_a + m_b;
 	if (!std::isfinite(m_tot) || m_tot <= 0.0 || !std::isfinite(1.0f / static_cast<float>(m_tot))) return ErrorCode::InvalidArgument;
 
@@ -638,7 +638,7 @@ Result<WeldBodyResult> BodyStore::weld_bodies_conserving_momentum(
 
 	m_pos[sa] = com; m_lin_vel[sa] = v_new; m_ang_vel[sa] = w_new;
 	m_force[sa] = math::SimdDVec3::zero(); m_torque[sa] = math::SimdDVec3::zero();
-	m_inv_mass[sa] = static_cast<float>(1.0 / m_tot); m_inv_inertia_diag[sa] = new_ii; m_inertia_rot[sa] = new_iq;
+	m_inv_mass[sa] = 1.0 / m_tot; m_inv_inertia_diag[sa] = new_ii; m_inertia_rot[sa] = new_iq;
 	m_dof_mask[sa] = dof_new; m_internal_ang_mom[sa] = m_internal_ang_mom[sa] + q_a.inv_rotate(q_b.rotate(m_internal_ang_mom[sb]));
 	if (welded_shape.is_valid()) m_shape[sa] = welded_shape;
 	(void)activate_slot(sa);

@@ -249,20 +249,22 @@ void solve_core_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry
 	}
 }
 
-void warm_start_motor_axis(AxisConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work) noexcept {
+void warm_start_motor_axis(AxisConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work, float &io_dof_work) noexcept {
 	if (p.total_lambda == 0.0f) return;
 	const float j0 = SimdVec3::dot(p.axis, b.vel - a.vel) + SimdVec3::dot(p.r2_x_axis, b.omega) - SimdVec3::dot(p.r1_x_axis, a.omega);
 	p.warm_start(a, b);
 	const float j1 = SimdVec3::dot(p.axis, b.vel - a.vel) + SimdVec3::dot(p.r2_x_axis, b.omega) - SimdVec3::dot(p.r1_x_axis, a.omega);
-	io_substep_work += p.total_lambda * (0.5f * (j0 + j1));
+	const float dw = p.total_lambda * (0.5f * (j0 + j1));
+	io_substep_work += dw; io_dof_work += dw;
 }
 
-void warm_start_motor_angle(AngleConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work) noexcept {
+void warm_start_motor_angle(AngleConstraintPart &p, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work, float &io_dof_work) noexcept {
 	if (p.total_lambda == 0.0f) return;
 	const float j0 = SimdVec3::dot(p.axis, b.omega - a.omega);
 	p.warm_start(a, b);
 	const float j1 = SimdVec3::dot(p.axis, b.omega - a.omega);
-	io_substep_work += p.total_lambda * (0.5f * (j0 + j1));
+	const float dw = p.total_lambda * (0.5f * (j0 + j1));
+	io_substep_work += dw; io_dof_work += dw;
 }
 
 void warm_start_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e) noexcept {
@@ -278,13 +280,13 @@ void warm_start_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e
 	const bool pm = e.desc.motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x07u) != 0u);
 	const bool am = e.desc.motor.is_active() || (sixdof && (e.desc.secondary_motor.is_active() || (e.desc.dof_motor_mask & 0x38u) != 0u));
 	const bool sm = e.desc.secondary_motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x38u) != 0u);
-	if (e.motor_linear.is_active()) { if (pm) warm_start_motor_axis(e.motor_linear, a, b, e.substep_motor_work); else e.motor_linear.warm_start(a, b); }
+	if (e.motor_linear.is_active()) { if (pm) warm_start_motor_axis(e.motor_linear, a, b, e.substep_motor_work, e.dof_motor_work_substep[0]); else e.motor_linear.warm_start(a, b); }
 	for (uint32_t i = 0u; i < 2u; ++i) {
-		if (e.motor_linear_extra[i].is_active()) { if (pm) warm_start_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work); else e.motor_linear_extra[i].warm_start(a, b); }
+		if (e.motor_linear_extra[i].is_active()) { if (pm) warm_start_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work, e.dof_motor_work_substep[1u + i]); else e.motor_linear_extra[i].warm_start(a, b); }
 	}
-	if (e.motor_angular.is_active()) { if (am) warm_start_motor_angle(e.motor_angular, a, b, e.substep_motor_work); else e.motor_angular.warm_start(a, b); }
-	if (e.secondary_motor_angular.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work); else e.secondary_motor_angular.warm_start(a, b); }
-	if (e.secondary_motor_angular_z.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work); else e.secondary_motor_angular_z.warm_start(a, b); }
+	if (e.motor_angular.is_active()) { if (am) warm_start_motor_angle(e.motor_angular, a, b, e.substep_motor_work, e.dof_motor_work_substep[3]); else e.motor_angular.warm_start(a, b); }
+	if (e.secondary_motor_angular.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work, e.dof_motor_work_substep[4]); else e.secondary_motor_angular.warm_start(a, b); }
+	if (e.secondary_motor_angular_z.is_active()) { if (sm) warm_start_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work, e.dof_motor_work_substep[5]); else e.secondary_motor_angular_z.warm_start(a, b); }
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		if (e.linear[i].is_active()) e.linear[i].warm_start(a, b);
 		if (e.angular[i].is_active()) e.angular[i].warm_start(a, b);
@@ -292,22 +294,24 @@ void warm_start_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e
 	if (e.dual.is_active()) e.dual.warm_start(a, b);
 }
 
-void solve_motor_axis(AxisConstraintPart &part, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work) noexcept {
+void solve_motor_axis(AxisConstraintPart &part, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work, float &io_dof_work) noexcept {
 	const float old_l = part.total_lambda;
 	const float jv_before = SimdVec3::dot(part.axis, b.vel - a.vel) + SimdVec3::dot(part.r2_x_axis, b.omega) - SimdVec3::dot(part.r1_x_axis, a.omega);
 	if (!part.solve_velocity(a, b)) return;
 	const float d_lambda = part.total_lambda - old_l;
 	const float jv_after = SimdVec3::dot(part.axis, b.vel - a.vel) + SimdVec3::dot(part.r2_x_axis, b.omega) - SimdVec3::dot(part.r1_x_axis, a.omega);
-	io_substep_work += d_lambda * (0.5f * (jv_before + jv_after));
+	const float dw = d_lambda * (0.5f * (jv_before + jv_after));
+	io_substep_work += dw; io_dof_work += dw;
 }
 
-void solve_motor_angle(AngleConstraintPart &part, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work) noexcept {
+void solve_motor_angle(AngleConstraintPart &part, LocalSolverBody &a, LocalSolverBody &b, float &io_substep_work, float &io_dof_work) noexcept {
 	const float old_l = part.total_lambda;
 	const float jv_before = SimdVec3::dot(part.axis, b.omega - a.omega);
 	if (!part.solve_velocity(a, b)) return;
 	const float d_lambda = part.total_lambda - old_l;
 	const float jv_after = SimdVec3::dot(part.axis, b.omega - a.omega);
-	io_substep_work += d_lambda * (0.5f * (jv_before + jv_after));
+	const float dw = d_lambda * (0.5f * (jv_before + jv_after));
+	io_substep_work += dw; io_dof_work += dw;
 }
 
 void solve_velocity_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry &e) noexcept {
@@ -321,21 +325,21 @@ void solve_velocity_entry(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntr
 	const bool primary_motor = e.desc.motor.is_active() || (sixdof && (e.desc.dof_motor_mask & 0x07u) != 0u);
 	const bool angular_motor = e.desc.motor.is_active() || (sixdof && (e.desc.secondary_motor.is_active() || (e.desc.dof_motor_mask & 0x38u) != 0u));
 	if (e.motor_linear.is_active()) {
-		if (primary_motor) solve_motor_axis(e.motor_linear, a, b, e.substep_motor_work);
+		if (primary_motor) solve_motor_axis(e.motor_linear, a, b, e.substep_motor_work, e.dof_motor_work_substep[0]);
 		else e.motor_linear.solve_velocity(a, b);
 	}
 	for (uint32_t i = 0u; i < 2u; ++i) {
 		if (e.motor_linear_extra[i].is_active()) {
-			if (primary_motor) solve_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work);
+			if (primary_motor) solve_motor_axis(e.motor_linear_extra[i], a, b, e.substep_motor_work, e.dof_motor_work_substep[1u + i]);
 			else e.motor_linear_extra[i].solve_velocity(a, b);
 		}
 	}
 	if (e.motor_angular.is_active()) {
-		if (angular_motor) solve_motor_angle(e.motor_angular, a, b, e.substep_motor_work);
+		if (angular_motor) solve_motor_angle(e.motor_angular, a, b, e.substep_motor_work, e.dof_motor_work_substep[3]);
 		else e.motor_angular.solve_velocity(a, b);
 	}
-	if (e.secondary_motor_angular.is_active()) solve_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work);
-	if (e.secondary_motor_angular_z.is_active()) solve_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work);
+	if (e.secondary_motor_angular.is_active()) solve_motor_angle(e.secondary_motor_angular, a, b, e.substep_motor_work, e.dof_motor_work_substep[4]);
+	if (e.secondary_motor_angular_z.is_active()) solve_motor_angle(e.secondary_motor_angular_z, a, b, e.substep_motor_work, e.dof_motor_work_substep[5]);
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		if (e.linear[i].is_active()) e.linear[i].solve_velocity(a, b);
 		if (e.angular[i].is_active()) e.angular[i].solve_velocity(a, b);
@@ -687,7 +691,7 @@ void ConstraintEntry::reset_impulses() noexcept {
 	reaction.peak_substep_impulse = 0.0f; reaction.solved = false;
 	lin_imp_base = SimdVec3::zero(); ang_imp_base = SimdVec3::zero();
 	lin_mag_base = 0.0f; ang_mag_base = 0.0f; peak_force_n = 0.0f; peak_torque_nm = 0.0f;
-	substep_motor_work = 0.0f; yielded = false;
+	substep_motor_work = 0.0f; yielded = false; detail::reset_dof_motor_telemetry(*this);
 	if (!initialized) { unwrapped_angle = 0.0f; has_unwrapped_angle = false; }
 }
 
@@ -707,7 +711,7 @@ void ConstraintSolver::setup_velocity_constraints(std::span<const LocalSolverBod
 		const LocalSolverBody &a = (e.desc.body_a == kInvalidIndex) ? ground : bodies[e.desc.body_a];
 		const LocalSolverBody &b = (e.desc.body_b == kInvalidIndex) ? ground : bodies[e.desc.body_b];
 		if (!a.is_dynamic() && !b.is_dynamic()) { e.reset_impulses(); continue; }
-		e.last_dt = dt; e.yielded = false; e.substep_motor_work = 0.0f;
+		e.last_dt = dt; e.yielded = false; e.substep_motor_work = 0.0f; detail::prepare_dof_motor_substep(e);
 		if (e.reaction_accumulating) {
 			e.motor_work_base = e.reaction.motor_work_joules; e.pos_motor_work_base = e.reaction.positive_motor_work_joules; e.yield_work_base = e.reaction.yield_work_joules;
 			e.lin_imp_base = e.reaction.linear_impulse_vec; e.ang_imp_base = e.reaction.angular_impulse_vec;

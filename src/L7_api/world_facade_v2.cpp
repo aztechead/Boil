@@ -275,4 +275,121 @@ Result<SoftPinReaction> World::get_soft_body_pin_reaction(
 	return world::core_get_soft_body_pin_reaction(*m_impl->core, sb, body_filter);
 }
 
+namespace {
+
+[[nodiscard]] ShapeDistanceHitReport from_core_dist(const world::CoreShapeDistanceHit &c) noexcept {
+	return ShapeDistanceHitReport{
+		c.valid, c.overlapping, c.signed_distance, c.point_a, c.point_b,
+		c.normal, c.sub_shape_a, c.sub_shape_b, c.material_a, c.material_b};
+}
+
+} // namespace
+
+Result<ShapeDistanceHitReport> World::query_shapes_distance(
+	ShapeHandle shape_a, const WorldPose &pose_a, ShapeHandle shape_b, const WorldPose &pose_b,
+	double max_distance) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_query_shapes_distance(*m_impl->core, shape_a, pose_a, shape_b, pose_b, max_distance);
+	if (!res.ok()) return res.error();
+	return from_core_dist(res.value());
+}
+
+Result<ShapeDistanceHitReport> World::query_bodies_distance(
+	BodyHandle body_a, BodyHandle body_b, double max_distance) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_query_bodies_distance(*m_impl->core, body_a, body_b, max_distance);
+	if (!res.ok()) return res.error();
+	return from_core_dist(res.value());
+}
+
+Result<RayHitReport> World::query_shape_ray(
+	ShapeHandle shape, const WorldPose &pose, const WorldPos &origin, Vec3d direction,
+	double max_distance, bool cull_backfaces) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_query_shape_ray(*m_impl->core, shape, pose, origin, direction, max_distance, cull_backfaces);
+}
+
+RayHitReport World::ray_cast_ex(
+	const WorldPos &origin, Vec3d direction, double max_distance,
+	const QueryFilterDesc &filter, bool cull_backfaces) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return RayHitReport{};
+	return world::core_ray_cast_ex(*m_impl->core, origin, direction, max_distance, filter, cull_backfaces);
+}
+
+uint32_t World::ray_cast_all_ex(
+	const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter,
+	bool cull_backfaces, std::span<RayHitReport> out_hits) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return 0u;
+	return world::core_ray_cast_all_ex(*m_impl->core, origin, direction, max_distance, filter, cull_backfaces, out_hits);
+}
+
+Result<BodyMassPropsReport> World::get_body_mass_props(BodyHandle body) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_get_body_mass_props(*m_impl->core, body);
+	if (!res.ok()) return res.error();
+	const world::CoreBodyMassProps &c = res.value();
+	BodyMassPropsReport out{c.mass, c.inv_mass, c.inertia_diag, c.inertia_rot, {}};
+	for (uint32_t i = 0u; i < 6u; ++i) out.world_inertia_sym6[i] = c.world_inertia_sym6[i];
+	return out;
+}
+
+Result<WorldBoundsReport> World::get_body_bounds(BodyHandle body) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_get_body_bounds(*m_impl->core, body);
+	if (!res.ok()) return res.error();
+	const world::CoreWorldBounds &c = res.value();
+	return WorldBoundsReport{c.min, c.max, c.valid};
+}
+
+Result<ShapeMassPropsReport> World::compute_shape_mass_props(
+	ShapeHandle shape, float density_kg_m3) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_compute_shape_mass_props(*m_impl->core, shape, density_kg_m3);
+	if (!res.ok()) return res.error();
+	const world::CoreShapeMassProps &c = res.value();
+	ShapeMassPropsReport out{c.mass, c.center_of_mass, {}};
+	for (uint32_t i = 0u; i < 6u; ++i) out.inertia_sym6[i] = c.inertia_sym6[i];
+	return out;
+}
+
+uint32_t World::drain_contact_events_ex(std::span<ContactEventExReport> out_events) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return 0u;
+	if (out_events.empty()) {
+		return world::core_drain_contact_events_ex(*m_impl->core, std::span<world::CoreContactEventEx>{});
+	}
+	static_assert(sizeof(ContactEventExReport) == sizeof(world::CoreContactEventEx));
+	static_assert(alignof(ContactEventExReport) == alignof(world::CoreContactEventEx));
+	world::CoreContactEventEx stack_buf[64];
+	core::AlignedBuffer<world::CoreContactEventEx> heap_buf;
+	std::span<world::CoreContactEventEx> dst;
+	if (out_events.size() <= 64u) {
+		dst = std::span<world::CoreContactEventEx>(stack_buf, out_events.size());
+	} else {
+		if (heap_buf.try_resize(out_events.size()) != ErrorCode::Ok) return 0u;
+		dst = heap_buf.span();
+	}
+	const uint32_t n = world::core_drain_contact_events_ex(*m_impl->core, dst);
+	for (uint32_t i = 0u; i < n; ++i) {
+		out_events[i] = ContactEventExReport{dst[i].base, dst[i].impulse_vec, dst[i].post_closing_speed};
+	}
+	return n;
+}
+
+Result<JointDofMotorTelemetryReport> World::get_joint_dof_motor_telemetry(
+	ConstraintHandle joint) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const auto res = world::core_get_joint_dof_motor_telemetry(*m_impl->core, joint);
+	if (!res.ok()) return res.error();
+	const world::CoreJointDofMotorTelemetry &c = res.value();
+	JointDofMotorTelemetryReport out{};
+	for (uint32_t k = 0u; k < 6u; ++k) {
+		out.impulse[k] = c.impulse[k];
+		out.work_joules[k] = c.work_joules[k];
+		out.positive_work_joules[k] = c.positive_work_joules[k];
+		out.impulse_sq_over_dt[k] = c.impulse_sq_over_dt[k];
+	}
+	out.solved = c.solved;
+	return out;
+}
+
 } // namespace boil

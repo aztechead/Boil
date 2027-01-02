@@ -480,21 +480,33 @@ TEST_CASE("CharacterAntiTunnelingElevatorsAndStairs") {
 }
 
 TEST_CASE("VehicleMotorcycleLeanHandbrakeAndValidation") {
-	{ // 1) Motorcycle turning leans inward (up.y > 0.7)
+	{ // 1) Motorcycle turning leans inward (up.y > 0.7 throughout, no backflip)
 		ScopedWorld w; (void)add_floor(*w, 0.0, 120.0f);
 		boil::BodyDesc bd{}; bd.shape = w->create_box_shape({0.25f, 0.35f, 0.9f}, 0.02f).value();
 		bd.mass = 180.0f; bd.inertia_diag = {40, 50, 20}; bd.position = boil::WorldPos::from_meters(0, 0.95, 0);
 		const auto ch = w->create_body(bd).value();
-		boil::VehicleDesc vd{}; vd.kind = boil::VehicleKind::Motorcycle; vd.chassis = ch;
-		const std::array<boil::WheelDesc, 2> wh = {{make_wheel({0, -0.2f, 0.75f}, true, false), make_wheel({0, -0.2f, -0.75f}, false, true)}};
+		auto make_moto_wheel = [](boil::Vec3f a, bool st, bool dr) noexcept {
+			boil::WheelDesc mw = make_wheel(a, st, dr);
+			mw.spring_k = 6000.0f; mw.damper_c = 1200.0f; mw.bump_stop_k = 30000.0f;
+			mw.wheel_inertia = 1.0f; mw.max_brake_torque = 1500.0f; return mw;
+		};
+		boil::VehicleDesc vd{}; vd.kind = boil::VehicleKind::Motorcycle; vd.chassis = ch; vd.max_drive_torque = 300.0f;
+		const std::array<boil::WheelDesc, 2> wh = {{make_moto_wheel({0, -0.2f, 0.75f}, true, false), make_moto_wheel({0, -0.2f, -0.75f}, false, true)}};
 		const auto vh = w->create_vehicle(vd, wh).value();
-		REQUIRE(w->set_vehicle_input(vh, {0.8f, 0, 0, 0}).ok()); step_n(*w, 40);
-		REQUIRE(w->set_vehicle_input(vh, {0.3f, 0, 0.6f, 0}).ok()); step_n(*w, 60);
+		double min_up_y = 1.0;
+		auto step_track = [&](int n) {
+			for (int i = 0; i < n; ++i) {
+				REQUIRE(w->step(kDt).ok());
+				min_up_y = std::min(min_up_y, rot_v(w->get_body_pose(ch).value().rotation, {0, 1, 0}).y);
+			}
+		};
+		REQUIRE(w->set_vehicle_input(vh, {0.8f, 0, 0, 0}).ok()); step_track(40);
+		REQUIRE(w->set_vehicle_input(vh, {0.3f, 0, 0.6f, 0}).ok()); step_track(60);
 		const auto q = w->get_body_pose(ch).value().rotation;
 		const auto up = rot_v(q, {0, 1, 0}), fwd = rot_v(q, {0, 0, 1});
 		// Right-handed +Y yaw with +Z forward turns toward +X (turn center on +X side of fwd -> cross(world_up, fwd) = (+fwd.z, 0, -fwd.x))
 		const double inward_lean = up.x * fwd.z - up.z * fwd.x;
-		CHECK(up.y > 0.7); CHECK(inward_lean > 0.02); CHECK(fwd.x > 0.05);
+		CHECK(min_up_y > 0.7); CHECK(up.y > 0.7); CHECK(inward_lean > 0.02); CHECK(fwd.x > 0.05);
 	}
 	{ // 2) 4WD on 20-deg slope with handbrake=1.0 holds position (drift < 0.15 m)
 		ScopedWorld w; const boil::Quatd q = q_axis({1, 0, 0}, -20.0 * kPi / 180.0);

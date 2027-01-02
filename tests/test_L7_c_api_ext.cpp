@@ -4378,4 +4378,539 @@ TEST_CASE("PR16_FramedCharacterCheckpointBatchInertiaAndFrozenSoftPin") {
 	}
 }
 
+TEST_CASE("PR17_PairwiseShapesAndBodiesDistanceAndShapeRay") {
+	BoilWorld *w = make_cpu_world();
+
+	uint32_t mat_a = 0u, mat_b = 0u, mat_c = 0u;
+	BoilMaterialDesc md{0.5f, 0.45f, 0.1f, 1000.0f, 1.0e5f, 0.2f, 0.5f, 0.4f};
+	REQUIRE(boil_material_register(w, &md, &mat_a) == BOIL_OK);
+	REQUIRE(boil_material_register(w, &md, &mat_b) == BOIL_OK);
+	REQUIRE(boil_material_register(w, &md, &mat_c) == BOIL_OK);
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.0f, &box) == BOIL_OK);
+	BoilWorldPose pose_a{make_pos(0.0, 0.0, 0.0), BoilQuatd{0.0, 0.0, 0.0, 1.0}};
+	BoilWorldPose pose_b{make_pos(2.0, 0.0, 0.0), BoilQuatd{0.0, 0.0, 0.0, 1.0}};
+
+	// 1. Convex-vs-convex separation
+	BoilShapeDistanceHit hit{};
+	REQUIRE(boil_query_shapes_distance(w, box, pose_a, box, pose_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK_FALSE(hit.overlapping);
+	CHECK(hit.signed_distance == doctest::Approx(1.0).epsilon(1e-4));
+	CHECK(hit.point_a.local_x == doctest::Approx(0.5).epsilon(1e-4));
+	CHECK(hit.point_b.local_x == doctest::Approx(1.5).epsilon(1e-4));
+	CHECK(hit.normal.x == doctest::Approx(1.0f).epsilon(1e-4));
+
+	// Max distance pruning returns valid == false
+	REQUIRE(boil_query_shapes_distance(w, box, pose_a, box, pose_b, 0.5, &hit) == BOIL_OK);
+	CHECK_FALSE(hit.valid);
+
+	// 2. Convex-vs-convex EPA penetration depth & witness points
+	pose_b.position = make_pos(0.8, 0.0, 0.0);
+	REQUIRE(boil_query_shapes_distance(w, box, pose_a, box, pose_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK(hit.overlapping);
+	CHECK(hit.signed_distance == doctest::Approx(-0.2).epsilon(1e-3));
+	CHECK(hit.normal.x == doctest::Approx(1.0f).epsilon(1e-3));
+
+	// 3. Compound-vs-compound with per-child material/sub-shape & disabled child skipped
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilCompoundChildExDesc kids_a[2]{};
+	kids_a[0] = {sph, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}, mat_a, 11u};
+	kids_a[1] = {sph, BoilVec3f{1.2f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}, mat_c, 99u};
+	BoilCompoundChildExDesc kids_b[1]{};
+	kids_b[0] = {sph, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}, mat_b, 22u};
+	BoilHandle comp_a{}, comp_b{};
+	REQUIRE(boil_shape_create_compound_ex(w, kids_a, 2u, &comp_a) == BOIL_OK);
+	REQUIRE(boil_shape_create_compound_ex(w, kids_b, 1u, &comp_b) == BOIL_OK);
+	REQUIRE(boil_shape_set_compound_child_enabled(w, comp_a, 1u, false) == BOIL_OK);
+
+	pose_b.position = make_pos(2.0, 0.0, 0.0);
+	REQUIRE(boil_query_shapes_distance(w, comp_a, pose_a, comp_b, pose_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK_FALSE(hit.overlapping);
+	CHECK(hit.signed_distance == doctest::Approx(1.0).epsilon(1e-4));
+	CHECK(hit.material_a == mat_a);
+	CHECK(hit.material_b == mat_b);
+	uint32_t ci = 0u, tag = 0u, mat_dec = 0u;
+	REQUIRE(boil_shape_decode_sub_shape(w, comp_a, hit.sub_shape_a, &ci, &tag, &mat_dec) == BOIL_OK);
+	CHECK(ci == 0u);
+	CHECK(tag == 11u);
+	CHECK(mat_dec == mat_a);
+	REQUIRE(boil_shape_decode_sub_shape(w, comp_b, hit.sub_shape_b, &ci, &tag, &mat_dec) == BOIL_OK);
+	CHECK(ci == 0u);
+	CHECK(tag == 22u);
+	CHECK(mat_dec == mat_b);
+
+	// 4. Convex-vs-triangle-mesh & convex-vs-plane
+	const BoilVec3f verts[3] = {{-2.0f, 0.0f, -2.0f}, {2.0f, 0.0f, 2.0f}, {2.0f, 0.0f, -2.0f}};
+	const uint32_t idx[3] = {0u, 1u, 2u}; // CCW normal = +Y
+	const uint32_t tri_mats[1] = {mat_b};
+	BoilHandle mesh{}, plane{};
+	REQUIRE(boil_shape_create_mesh_ex(w, verts, 3u, idx, 3u, tri_mats, &mesh) == BOIL_OK);
+	REQUIRE(boil_shape_create_plane(w, BoilVec3f{0.0f, 1.0f, 0.0f}, 0.0f, &plane) == BOIL_OK);
+
+	pose_a.position = make_pos(0.5, 1.25, -0.25);
+	pose_b.position = make_pos(0.0, 0.0, 0.0);
+	REQUIRE(boil_query_shapes_distance(w, sph, pose_a, mesh, pose_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK(hit.signed_distance == doctest::Approx(0.75).epsilon(1e-3));
+	CHECK(hit.material_b == mat_b);
+	REQUIRE(boil_query_shapes_distance(w, sph, pose_a, plane, pose_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK(hit.signed_distance == doctest::Approx(0.75).epsilon(1e-3));
+
+	// 5. Interstellar 10^12 m precision
+	const int64_t cell = 244140625LL; // ~1.0e12 m / 4096 m
+	BoilWorldPose far_a{{cell, 0, 0, 0.0, 0.0, 0.0}, BoilQuatd{0.0, 0.0, 0.0, 1.0}};
+	BoilWorldPose far_b{{cell, 0, 0, 1.5, 0.0, 0.0}, BoilQuatd{0.0, 0.0, 0.0, 1.0}};
+	REQUIRE(boil_query_shapes_distance(w, sph, far_a, sph, far_b, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK(hit.signed_distance == doctest::Approx(0.5).epsilon(1e-6));
+
+	// 6. boil_query_bodies_distance falls back to body materials
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.material_id = mat_a;
+	bd.position = far_a.position;
+	BoilHandle ba{}, bb{};
+	REQUIRE(boil_body_create(w, &bd, &ba) == BOIL_OK);
+	bd.material_id = mat_b;
+	bd.position = far_b.position;
+	REQUIRE(boil_body_create(w, &bd, &bb) == BOIL_OK);
+	REQUIRE(boil_query_bodies_distance(w, ba, bb, 5.0, &hit) == BOIL_OK);
+	REQUIRE(hit.valid);
+	CHECK(hit.signed_distance == doctest::Approx(0.5).epsilon(1e-6));
+	CHECK(hit.material_a == mat_a);
+	CHECK(hit.material_b == mat_b);
+
+	// 7. boil_query_shape_ray front vs back face culling
+	BoilRayHit rhit{};
+	pose_a.position = make_pos(0.0, 0.0, 0.0);
+	// Ray from below (+Y) hits back face of CCW +Y triangle
+	REQUIRE(boil_query_shape_ray(w, mesh, pose_a, make_pos(0.5, -1.0, -0.25), BoilVec3d{0.0, 1.0, 0.0}, 5.0, false, &rhit) == BOIL_OK);
+	CHECK(rhit.hit);
+	CHECK(rhit.distance == doctest::Approx(1.0).epsilon(1e-4));
+	CHECK(rhit.material_id == mat_b);
+	REQUIRE(boil_query_shape_ray(w, mesh, pose_a, make_pos(0.5, -1.0, -0.25), BoilVec3d{0.0, 1.0, 0.0}, 5.0, true, &rhit) == BOIL_OK);
+	CHECK_FALSE(rhit.hit);
+	// Ray from above (-Y) hits front face even with cull_backfaces = true
+	REQUIRE(boil_query_shape_ray(w, mesh, pose_a, make_pos(0.5, 1.0, -0.25), BoilVec3d{0.0, -1.0, 0.0}, 5.0, true, &rhit) == BOIL_OK);
+	CHECK(rhit.hit);
+	CHECK(rhit.distance == doctest::Approx(1.0).epsilon(1e-4));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_RayCastBackfaceCulling") {
+	BoilWorld *w = make_cpu_world();
+
+	// Two parallel quads along Z:
+	// near plane at z=2 with normal pointing +Z (back-facing to a ray going +Z from z=0),
+	// far plane at z=5 with normal pointing -Z (front-facing to a ray going +Z from z=0).
+	const BoilVec3f verts[8] = {
+		{-2.0f, -2.0f, 2.0f}, {2.0f, -2.0f, 2.0f}, {2.0f, 2.0f, 2.0f}, {-2.0f, 2.0f, 2.0f},
+		{-2.0f, -2.0f, 5.0f}, {2.0f, -2.0f, 5.0f}, {2.0f, 2.0f, 5.0f}, {-2.0f, 2.0f, 5.0f},
+	};
+	const uint32_t indices[12] = {
+		0u, 1u, 2u, 0u, 2u, 3u, // near quad at z=2, normal +Z (backface from z=0)
+		4u, 6u, 5u, 4u, 7u, 6u, // far quad at z=5, normal -Z (frontface from z=0)
+	};
+	BoilHandle mesh{};
+	REQUIRE(boil_shape_create_mesh(w, verts, 8u, indices, 12u, 0u, &mesh) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = mesh;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	BoilHandle wall{};
+	REQUIRE(boil_body_create(w, &bd, &wall) == BOIL_OK);
+
+	// Also place a second front-facing box at z=8 to exercise multi-hit ray_all_ex.
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 1.0f, 0.5f}, 0.0f, &box) == BOIL_OK);
+	bd.shape = box;
+	bd.position = make_pos(0.0, 0.0, 8.0);
+	BoilHandle back_box{};
+	REQUIRE(boil_body_create(w, &bd, &back_box) == BOIL_OK);
+
+	BoilRayHit hit{};
+	REQUIRE(boil_query_ray_ex(w, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 1.0}, 20.0, nullptr, false, &hit) == BOIL_OK);
+	REQUIRE(hit.hit);
+	CHECK(hit.body.index == wall.index);
+	CHECK(hit.distance == doctest::Approx(2.0).epsilon(1e-4));
+
+	REQUIRE(boil_query_ray_ex(w, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 1.0}, 20.0, nullptr, true, &hit) == BOIL_OK);
+	REQUIRE(hit.hit);
+	CHECK(hit.body.index == wall.index);
+	CHECK(hit.distance == doctest::Approx(5.0).epsilon(1e-4));
+	CHECK(hit.normal.z == doctest::Approx(-1.0f).epsilon(1e-4));
+
+	// Sizing probe + full readback for boil_query_ray_all_ex
+	uint32_t cnt = 0u;
+	REQUIRE(boil_query_ray_all_ex(w, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 1.0}, 20.0, nullptr, true, nullptr, 0u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 2u);
+	BoilRayHit hits[4]{};
+	REQUIRE(boil_query_ray_all_ex(w, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 1.0}, 20.0, nullptr, true, hits, 4u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 2u);
+	CHECK(hits[0].body.index == wall.index);
+	CHECK(hits[0].distance == doctest::Approx(5.0).epsilon(1e-4));
+	CHECK(hits[1].body.index == back_box.index);
+	CHECK(hits[1].distance == doctest::Approx(7.5).epsilon(1e-4));
+
+	REQUIRE(boil_query_ray_all_ex(w, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 1.0}, 20.0, nullptr, false, hits, 4u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 2u);
+	CHECK(hits[0].distance == doctest::Approx(2.0).epsilon(1e-4));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_Chr1CheckpointPreservesPreImpulseRefVelocity") {
+	constexpr double kDt = 1.0 / 60.0;
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	BoilHandle deck_sh{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.01f, &deck_sh) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = deck_sh;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 1000.0f;
+	bd.inertia_diag = BoilVec3f{10000.0f, 10000.0f, 10000.0f};
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	BoilHandle ship{};
+	REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(0.0, 1.4, 0.0);
+	cd.half_height = 0.6f;
+	cd.radius = 0.3f;
+	cd.mass = 80.0f;
+	cd.apply_gravity = false;
+	BoilHandle ch{};
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+	BoilCharacterFrameDesc fd{};
+	fd.ref_body = ship;
+	fd.local_pos = BoilVec3f{0.0f, 1.4f, 0.0f};
+	fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+	fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+	fd.attached = true;
+	REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+	for (int i = 0; i < 3; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+	// Apply instantaneous shock impulse to ship BETWEEN step() and export_checkpoint()
+	REQUIRE(boil_body_apply_impulse(w, ship, BoilVec3d{6000.0, 0.0, 0.0}) == BOIL_OK);
+
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	REQUIRE(ck_sz > 0u);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+	for (int i = 0; i < 5; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	const uint64_t expected_hash = boil_world_state_hash(w);
+	BoilCharacterFrameDesc exp_fr{};
+	REQUIRE(boil_character_get_frame(w, ch, &exp_fr) == BOIL_OK);
+	CHECK(exp_fr.local_vel.x < -1.0f); // non-inertial backward shock experienced by crew
+
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	for (int i = 0; i < 5; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	CHECK(boil_world_state_hash(w) == expected_hash);
+	BoilCharacterFrameDesc got_fr{};
+	REQUIRE(boil_character_get_frame(w, ch, &got_fr) == BOIL_OK);
+	CHECK(got_fr.local_vel.x == exp_fr.local_vel.x);
+	CHECK(got_fr.local_vel.y == exp_fr.local_vel.y);
+	CHECK(got_fr.local_vel.z == exp_fr.local_vel.z);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_BodyMassPropsBoundsAndShapeMassProps") {
+	BoilWorld *w = make_cpu_world();
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 0.5f, 0.25f}, 0.0f, &box) == BOIL_OK);
+	BoilShapeMassPropsReport smp{};
+	REQUIRE(boil_shape_compute_mass_props(w, box, 500.0f, &smp) == BOIL_OK);
+	// Volume = 2 * 1 * 0.5 = 1 m^3 => m = 500 kg
+	CHECK(smp.mass == doctest::Approx(500.0f).epsilon(1e-4));
+	CHECK(smp.center_of_mass.x == doctest::Approx(0.0f).epsilon(1e-5));
+	// Ixx = m/12 * (1^2 + 0.5^2) = 500 * 1.25 / 12
+	CHECK(smp.inertia_sym6[0] == doctest::Approx(500.0f * 1.25f / 12.0f).epsilon(1e-3));
+	CHECK(smp.inertia_sym6[1] == doctest::Approx(500.0f * 4.25f / 12.0f).epsilon(1e-3));
+	CHECK(smp.inertia_sym6[2] == doctest::Approx(500.0f * 5.00f / 12.0f).epsilon(1e-3));
+	CHECK(smp.inertia_sym6[3] == doctest::Approx(0.0f).epsilon(1e-4));
+
+	// Asymmetric compound has shifted CoM and non-zero off-diagonal I_xy
+	BoilHandle unit_box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.0f, &unit_box) == BOIL_OK);
+	const BoilCompoundChildDesc kids[2] = {
+		{unit_box, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		{unit_box, BoilVec3f{2.0f, 2.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+	};
+	BoilHandle comp{};
+	REQUIRE(boil_shape_create_compound(w, kids, 2u, &comp) == BOIL_OK);
+	REQUIRE(boil_shape_compute_mass_props(w, comp, 100.0f, &smp) == BOIL_OK);
+	CHECK(smp.mass == doctest::Approx(200.0f).epsilon(1e-4));
+	CHECK(smp.center_of_mass.x == doctest::Approx(1.0f).epsilon(1e-4));
+	CHECK(smp.center_of_mass.y == doctest::Approx(1.0f).epsilon(1e-4));
+	CHECK(smp.inertia_sym6[3] == doctest::Approx(-200.0f).epsilon(1e-2)); // -sum(m * dx * dy)
+
+	// Body mass props with 90 deg rotation around Z swaps world Ixx and Iyy
+	constexpr double kInvSqrt2 = 0.70710678118654752440;
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 12.0f;
+	bd.inertia_diag = BoilVec3f{2.0f, 5.0f, 7.0f};
+	bd.position = make_pos(10.0, 2.0, -3.0);
+	bd.rotation = BoilQuatd{0.0, 0.0, kInvSqrt2, kInvSqrt2};
+	BoilHandle dyn{};
+	REQUIRE(boil_body_create(w, &bd, &dyn) == BOIL_OK);
+
+	BoilBodyMassPropsReport bmp{};
+	REQUIRE(boil_body_get_mass_props(w, dyn, &bmp) == BOIL_OK);
+	CHECK(bmp.mass == doctest::Approx(12.0).epsilon(1e-9));
+	CHECK(bmp.inv_mass == doctest::Approx(1.0 / 12.0).epsilon(1e-9));
+	CHECK(bmp.inertia_diag.x == doctest::Approx(2.0f).epsilon(1e-5));
+	CHECK(bmp.inertia_diag.y == doctest::Approx(5.0f).epsilon(1e-5));
+	CHECK(bmp.inertia_diag.z == doctest::Approx(7.0f).epsilon(1e-5));
+	CHECK(bmp.world_inertia_sym6[0] == doctest::Approx(5.0f).epsilon(1e-4));
+	CHECK(bmp.world_inertia_sym6[1] == doctest::Approx(2.0f).epsilon(1e-4));
+	CHECK(bmp.world_inertia_sym6[2] == doctest::Approx(7.0f).epsilon(1e-4));
+	CHECK(bmp.world_inertia_sym6[3] == doctest::Approx(0.0f).epsilon(1e-4));
+
+	// Rotated bounds swap X and Y half-extents (1.0, 0.5, 0.25) -> (0.5, 1.0, 0.25)
+	BoilWorldBounds wb{};
+	REQUIRE(boil_body_get_bounds(w, dyn, &wb) == BOIL_OK);
+	REQUIRE(wb.valid);
+	CHECK(wb.min.local_x == doctest::Approx(9.5).epsilon(1e-4));
+	CHECK(wb.max.local_x == doctest::Approx(10.5).epsilon(1e-4));
+	CHECK(wb.min.local_y == doctest::Approx(1.0).epsilon(1e-4));
+	CHECK(wb.max.local_y == doctest::Approx(3.0).epsilon(1e-4));
+	CHECK(wb.min.local_z == doctest::Approx(-3.25).epsilon(1e-4));
+	CHECK(wb.max.local_z == doctest::Approx(-2.75).epsilon(1e-4));
+
+	// Static body reports zero mass/inv_mass/inertia
+	bd.motion_type = BOIL_MOTION_STATIC;
+	BoilHandle stat{};
+	REQUIRE(boil_body_create(w, &bd, &stat) == BOIL_OK);
+	REQUIRE(boil_body_get_mass_props(w, stat, &bmp) == BOIL_OK);
+	CHECK(bmp.mass == 0.0);
+	CHECK(bmp.inv_mass == 0.0);
+	CHECK(bmp.world_inertia_sym6[0] == 0.0f);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_ContactEventExSignedImpulseVecAndPostClosingSpeed") {
+	BoilWorld *w = make_cpu_world();
+	uint32_t mat{};
+	BoilMaterialDesc md{0.6f, 0.5f, 0.0f, 1000.0f, 1.0e5f, 0.2f, 0.5f, 0.4f};
+	REQUIRE(boil_material_register(w, &md, &mat) == BOIL_OK);
+
+	BoilHandle floor_sh{}, box_sh{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.0f, &floor_sh) == BOIL_OK);
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.0f, &box_sh) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = floor_sh;
+	bd.material_id = mat;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.position = make_pos(0.0, -0.5, 0.0);
+	BoilHandle floor_b{};
+	REQUIRE(boil_body_create(w, &bd, &floor_b) == BOIL_OK);
+
+	bd.shape = box_sh;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 2.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = make_pos(0.0, 0.49, 0.0);
+	bd.linear_velocity = BoilVec3d{6.0, -4.0, 0.0};
+	BoilHandle dyn{};
+	REQUIRE(boil_body_create(w, &bd, &dyn) == BOIL_OK);
+
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	// Sizing probe MUST NOT clear events
+	uint32_t probe_count = 0u;
+	REQUIRE(boil_world_drain_contacts_ex(w, nullptr, 0u, &probe_count) == BOIL_OK);
+	REQUIRE(probe_count > 0u);
+
+	std::vector<BoilContactEventEx> evs(probe_count);
+	uint32_t got = 0u;
+	REQUIRE(boil_world_drain_contacts_ex(w, evs.data(), probe_count, &got) == BOIL_OK);
+	REQUIRE(got == probe_count);
+
+	float j_n_sum = 0.0f, j_t_sum = 0.0f, j_x_b = 0.0f;
+	bool saw_box = false;
+	for (const BoilContactEventEx &ex : evs) {
+		const BoilContactEvent &e = ex.base;
+		const float n_dot_j =
+			ex.impulse_vec.x * e.world_normal.x +
+			ex.impulse_vec.y * e.world_normal.y +
+			ex.impulse_vec.z * e.world_normal.z;
+		CHECK(n_dot_j == doctest::Approx(e.normal_impulse).epsilon(1e-3));
+		const float tx = ex.impulse_vec.x - n_dot_j * e.world_normal.x;
+		const float ty = ex.impulse_vec.y - n_dot_j * e.world_normal.y;
+		const float tz = ex.impulse_vec.z - n_dot_j * e.world_normal.z;
+		const float t_mag = std::sqrt(tx * tx + ty * ty + tz * tz);
+		CHECK(t_mag == doctest::Approx(e.tangent_impulse).epsilon(1e-3));
+		CHECK(ex.post_closing_speed >= -1.0e-3f);
+		const float sign_on_dyn = (e.body_b.index == dyn.index) ? 1.0f : -1.0f;
+		j_n_sum += e.normal_impulse;
+		j_t_sum += e.tangent_impulse;
+		j_x_b += sign_on_dyn * ex.impulse_vec.x;
+		saw_box = true;
+	}
+	REQUIRE(saw_box);
+	CHECK(j_n_sum > 0.0f);
+	CHECK(j_t_sum > 0.0f);
+	CHECK(j_x_b < -0.5f); // friction opposes +X sliding velocity of dynamic box
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_Fp64InvMassMicroFlowEjectAndSlowAblation") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 1000.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	BoilHandle craft{};
+	REQUIRE(boil_body_create(w, &bd, &craft) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, craft, false) == BOIL_OK);
+
+	constexpr double kDm = 4.45e-8;
+	constexpr int kTicks = 1000;
+	for (int i = 0; i < kTicks; ++i) {
+		REQUIRE(boil_body_eject_mass(w, craft, kDm, BoilVec3d{0.0, 0.0, 0.0}, BoilVec3d{-100.0, 0.0, 0.0}) == BOIL_OK);
+	}
+	const double expected_mass = 1000.0 - kDm * static_cast<double>(kTicks);
+	BoilBodyMassPropsReport bmp{};
+	REQUIRE(boil_body_get_mass_props(w, craft, &bmp) == BOIL_OK);
+	CHECK(std::abs(bmp.mass - expected_mass) < 1.0e-9);
+
+	// Survives BCK1 v5 checkpoint export/import without FP32 rounding
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	REQUIRE(boil_body_get_mass_props(w, craft, &bmp) == BOIL_OK);
+	CHECK(std::abs(bmp.mass - expected_mass) < 1.0e-9);
+
+	// Slow thermal ablation also accumulates accurately in FP64
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	bd.position = make_pos(50.0, 0.0, 0.0);
+	bd.linear_velocity = BoilVec3d{4000.0, 0.0, 0.0};
+	BoilHandle abl_body{};
+	REQUIRE(boil_body_create(w, &bd, &abl_body) == BOIL_OK);
+	REQUIRE(boil_body_set_thermal_ablation(
+		w, abl_body, true, 0.5f, 1.0f, 300.0f, 1.0e7f, 900.0f, 0.85f, 10.0f) == BOIL_OK);
+	for (int i = 0; i < 10; ++i) {
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	}
+	REQUIRE(boil_body_get_mass_props(w, abl_body, &bmp) == BOIL_OK);
+	BoilBodyMassPropsReport before_ck = bmp;
+	CHECK(bmp.mass < 1000.0);
+	BoilBodyThermalState ts{};
+	REQUIRE(boil_body_get_thermal_state(w, abl_body, &ts) == BOIL_OK);
+	CHECK(ts.total_ablated_kg > 0.0f);
+	CHECK(1000.0 - bmp.mass == doctest::Approx(static_cast<double>(ts.total_ablated_kg)).epsilon(1e-3));
+	CHECK(before_ck.inv_mass > 1.0 / 1000.0);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR17_SixDofPerDofMotorTelemetryIsolation") {
+	BoilWorld *w = make_cpu_world();
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.4f, 0.4f, 0.4f}, 0.01f, &box) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.position = make_pos(0.0, 5.0, 0.0);
+	BoilHandle chassis{};
+	REQUIRE(boil_body_create(w, &bd, &chassis) == BOIL_OK);
+
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 15.0f;
+	bd.inertia_diag = BoilVec3f{2.0f, 2.0f, 2.0f};
+	bd.linear_damping = 0.05f;
+	bd.angular_damping = 0.05f;
+	bd.position = make_pos(0.0, 4.9, 0.0);
+	BoilHandle hub{};
+	REQUIRE(boil_body_create(w, &bd, &hub) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, hub, false) == BOIL_OK);
+
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = 7u; // SixDof
+	jd.body_a = chassis;
+	jd.body_b = hub;
+	jd.local_axis_a = BoilVec3f{1.0f, 0.0f, 0.0f};
+	jd.local_axis_b = BoilVec3f{1.0f, 0.0f, 0.0f};
+	jd.local_normal_a = BoilVec3f{0.0f, 1.0f, 0.0f};
+	jd.local_normal_b = BoilVec3f{0.0f, 1.0f, 0.0f};
+	jd.dof_locked_mask = 0x25u; // lock Tx(0), Tz(2), Rz(5); free Ty(1), Rx(3), Ry(4)
+	BoilHandle j{};
+	REQUIRE(boil_joint_create(w, &jd, &j) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, j, 1u, 2u, 0.0f, 500.0f, 200.0f, 20.0f) == BOIL_OK);   // Y suspension
+	REQUIRE(boil_joint_set_dof_motor(w, j, 3u, 1u, 12.0f, 200.0f, 0.0f, 0.0f) == BOIL_OK);    // Rx drive
+	REQUIRE(boil_joint_set_dof_motor(w, j, 4u, 2u, 0.35f, 150.0f, 120.0f, 15.0f) == BOIL_OK); // Ry steer
+
+	// Single-substep exact check: impulse_sq_over_dt[k] == lambda_k^2 / dt
+	constexpr double kDt = 1.0 / 60.0;
+	REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	BoilJointDofMotorTelemetry t1{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, j, &t1) == BOIL_OK);
+	REQUIRE(t1.solved);
+	CHECK(t1.impulse_sq_over_dt[3] > 0.0f);
+	CHECK(t1.impulse_sq_over_dt[3] == doctest::Approx(t1.impulse[3] * t1.impulse[3] / static_cast<float>(kDt)).epsilon(1e-3));
+	for (uint32_t inactive : {0u, 2u, 5u}) {
+		CHECK(t1.impulse[inactive] == 0.0f);
+		CHECK(t1.work_joules[inactive] == 0.0f);
+		CHECK(t1.positive_work_joules[inactive] == 0.0f);
+		CHECK(t1.impulse_sq_over_dt[inactive] == 0.0f);
+	}
+
+	// Multi-substep (substeps = 4): all active DOFs remain isolated and Cauchy-Schwarz holds
+	REQUIRE(boil_world_step(w, kDt, 4u) == BOIL_OK);
+	BoilJointDofMotorTelemetry t4{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, j, &t4) == BOIL_OK);
+	REQUIRE(t4.solved);
+	CHECK(std::abs(t4.work_joules[1]) > 0.0f);
+	CHECK(t4.work_joules[3] > 0.0f);
+	CHECK(std::abs(t4.work_joules[4]) > 0.0f);
+	CHECK(t4.impulse_sq_over_dt[3] > 0.0f);
+	CHECK(t4.impulse_sq_over_dt[3] >= (t4.impulse[3] * t4.impulse[3] / static_cast<float>(kDt)) * 0.999f);
+	for (uint32_t inactive : {0u, 2u, 5u}) {
+		CHECK(t4.impulse[inactive] == 0.0f);
+		CHECK(t4.work_joules[inactive] == 0.0f);
+		CHECK(t4.positive_work_joules[inactive] == 0.0f);
+		CHECK(t4.impulse_sq_over_dt[inactive] == 0.0f);
+	}
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

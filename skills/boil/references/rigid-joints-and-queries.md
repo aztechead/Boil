@@ -170,7 +170,14 @@ try world.setBodyMassPropsEx(
 try world.setBodyInertiaTensor3x3(body, ixx: 4, iyy: 8, izz: 6, ixy: 0.5, ixz: 0, iyz: -0.2)
 try world.setBodyInternalAngularMomentum(gyro, localL: Vec3d(x: 0, y: 120.0, z: 0))
 let localL: Vec3d = try world.bodyInternalAngularMomentum(gyro)
+
+// Mass props, shape mass props & interstellar world bounds readback (SymMat3f: xx, yy, zz, xy, xz, yz)
+let bMass: BodyMassPropsReport = try world.bodyMassProps(body)      // mass (f64), invMass (f64), inertiaDiag, inertiaRot, worldInertiaSym6
+let sMass: ShapeMassPropsReport = try world.computeShapeMassProps(boxShape, densityKgM3: 1_000.0) // mass, centerOfMass, inertia
+let bounds: WorldBounds = try world.bodyBounds(body)                // min (WorldPos), max (WorldPos), valid
 ```
+
+- **FP64 micro-flow mass precision:** `BodyStore::m_inv_mass` is stored in FP64 (`double`), so tiny per-step `ejectBodyMass` / `captureBodyMass` increments (e.g., `4.45e-8 kg` per step on a `1,000 kg` tank) accumulate without FP32 cancellation; inspect live values via `bodyMassProps(_:)` (`mass` and `invMass` in `Double`).
 
 - **State, lifecycle & filtering:** `isBodyAlive(_:)`, `bodyPose`, `setBodyPose(_:pose:activate:)`, `bodyVelocity`, `setBodyVelocity(_:linear:angular:activate:)`, `applyForce`, `applyForceAtOffset(_:forceWorld:localOffset:)`, `applyTorque`, `applyImpulse`, `applyImpulseAtOffset`, `setBodyMotionType(_:motionType:massIfDynamic:inertiaIfDynamic:)`, `setBodyShape`, `setBodyActive`, `isBodyActive`, `setBodyCanSleep`, `setBodyIsSensor(_:isSensor:)`, `setBodyCollisionGroup(_:group:subgroup:)`, `configureCollisionGroup(_:enableSubgroups:)`, `setCollisionGroupPair(_:subgroupA:subgroupB:collide:)`, `setCollisionGroupIgnoreSubgroup(_:subgroup:ignored:)`, `releaseCollisionGroup(_:)`, `setBodyDofMask`, `destroyBody`, `destroyBodiesBatch(_:quietNoWake:) -> UInt32`.
   - **Force-at-offset vs mass-packet rule:** Use `applyForceAtOffset(_:forceWorld:localOffset:)` for continuous open-duct forces (air-breathing engine inlet ram & nozzle thrust, powered rotor thrust, thruster plumes) while subtracting **only consumed onboard fuel** via `setBodyMassPropsEx(..., mode: .galileanFuelBurn)` — reserve `captureBodyMass` / `ejectBodyMass` strictly for discrete solid mass accretion/ejection (rockets, debris capture, payload drop). See [terrain-and-fluids.md](terrain-and-fluids.md#first-principles-atmospheric-flight-air-breathing-engines--powered-rotors).
@@ -204,6 +211,8 @@ let events: [ContactEvent] = try world.drainContacts(maxEvents: 512)
 // ContactEvent: bodyA, bodyB, subShapeA, subShapeB, materialA, materialB,
 //   worldPoint (WorldPos), worldNormal (Vec3f), normalImpulse, tangentImpulse,
 //   dissipatedEnergyJ, penetrationDepth, closingSpeed, isSensor, isNew
+let eventsEx: [ContactEventEx] = try world.drainContactsEx(maxEvents: nil)
+// ContactEventEx: base (ContactEvent), impulseVec (Vec3f), postClosingSpeed (Float)
 world.optimizeBroadphase()
 ```
 
@@ -260,6 +269,8 @@ let ex: JointReactionEx = try world.jointReactionEx(j)      // + motorWorkJoules
                                                             //   linearImpulseVec, angularImpulseVec,
                                                             //   peakSubstepImpulse, overloadFraction,
                                                             //   yieldWorkJoules, solved
+let dofTel: JointDofMotorTelemetry = try world.jointDofMotorTelemetry(j6)
+// dofTel: impulse, workJoules, positiveWorkJoules, impulseSqOverDt ([Float] x6: Tx,Ty,Tz,Rx,Ry,Rz), solved
 _ = world.destroyJoint(j)                                   // live total: world.jointCount
 ```
 
@@ -288,6 +299,19 @@ let filteredRay: RayHit = try world.rayCast(
 let allHits: [RayHit] = try world.rayCastAll(
 	origin: origin, direction: Vec3d(x: 0, y: 0, z: 1), maxDistance: 50.0, filter: filter, maxHits: nil
 )
+let culledRay: RayHit = try world.rayCastEx(
+	origin: origin, direction: Vec3d(x: 0, y: 0, z: 1), maxDistance: 50.0, filter: filter, cullBackfaces: true
+)
+let culledAll: [RayHit] = try world.rayCastAllEx(
+	origin: origin, direction: Vec3d(x: 0, y: 0, z: 1), maxDistance: 50.0, filter: filter, cullBackfaces: true, maxHits: nil
+)
+let shapeRay: RayHit = try world.queryShapeRay(
+	shape: meshShape, pose: pose, origin: origin, direction: Vec3d(x: 0, y: 0, z: 1), maxDistance: 50.0, cullBackfaces: true
+)
+let shapeDist: ShapeDistanceHit = try world.queryShapesDistance(
+	shapeA: shapeA, poseA: poseA, shapeB: shapeB, poseB: poseB, maxDistance: 10.0
+)
+let bodyDist: ShapeDistanceHit = try world.queryBodiesDistance(bodyA: bodyA, bodyB: bodyB, maxDistance: 10.0)
 
 let sweep: RayHit = try world.shapeCastCapsule(
 	origin: start, rotation: .identity,
@@ -322,3 +346,4 @@ let filteredNearest: OverlapHit? = try world.closestPoint(
 | --- | --- |
 | `RayHit` | `hit: Bool`, `distance: Double`, `body: Handle`, `subShapeId: UInt64`, `materialId: UInt32`, `point: WorldPos`, `normal: Vec3f` |
 | `OverlapHit` | `body: Handle`, `subShape: UInt64`, `materialId: UInt32`, `point: WorldPos`, `normal: Vec3f`, `penetration: Float` |
+| `ShapeDistanceHit` | `valid: Bool`, `overlapping: Bool`, `signedDistance: Double`, `pointA: WorldPos`, `pointB: WorldPos`, `normal: Vec3f`, `subShapeA/B: UInt64`, `materialA/B: UInt32` |

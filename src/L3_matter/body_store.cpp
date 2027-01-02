@@ -254,7 +254,7 @@ BodyHandle BodyStore::create_unchecked_reserved(const BodyCreateDesc &desc) noex
 	const math::SimdDVec3 init_lin = is_static ? math::SimdDVec3::zero() : mask_linear_dof(desc.linear_velocity, dof);
 	const math::SimdDVec3 init_ang = is_static ? math::SimdDVec3::zero() : mask_angular_dof(desc.angular_velocity, dof);
 
-	const float inv_mass = (is_dynamic && (dof & kDofTranslationMask) != 0u) ? (1.0f / desc.mass) : 0.0f;
+	const double inv_mass = (is_dynamic && (dof & kDofTranslationMask) != 0u) ? (1.0 / static_cast<double>(desc.mass)) : 0.0;
 	const math::SimdVec3 inv_inertia = is_dynamic
 		? math::SimdVec3(
 			(dof & kDofRx) != 0u ? (1.0f / desc.inertia_diag.x()) : 0.0f,
@@ -543,7 +543,7 @@ bool BodyStore::apply_impulse(BodyHandle handle, math::SimdDVec3 impulse, bool w
 	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) || !is_safe_vec3d(impulse)) {
 		return false;
 	}
-	const double inv_m = static_cast<double>(m_inv_mass[slot]);
+	const double inv_m = m_inv_mass[slot];
 	const math::SimdDVec3 dv = mask_linear_dof(impulse * inv_m, m_dof_mask[slot]);
 	if (!dv.is_finite()) {
 		return false;
@@ -573,7 +573,7 @@ bool BodyStore::apply_impulse_at_offset(
 		return false;
 	}
 	const uint8_t dof = m_dof_mask[slot];
-	const double inv_m = static_cast<double>(m_inv_mass[slot]);
+	const double inv_m = m_inv_mass[slot];
 	const math::SimdDVec3 dv = mask_linear_dof(impulse * inv_m, dof);
 	const math::SimdDVec3 ang_impulse = math::SimdDVec3::cross(world_offset_from_com, impulse);
 	if (!dv.is_finite() || !ang_impulse.is_finite()) {
@@ -615,7 +615,7 @@ void BodyStore::integrate_active_free_motion(double dt, math::SimdDVec3 uniform_
 	math::SimdDVec3 *BOIL_RESTRICT ang_vel = m_ang_vel.data();
 	math::SimdDVec3 *BOIL_RESTRICT force = m_force.data();
 	math::SimdDVec3 *BOIL_RESTRICT torque = m_torque.data();
-	const float *BOIL_RESTRICT inv_mass = m_inv_mass.data();
+	const double *BOIL_RESTRICT inv_mass = m_inv_mass.data();
 	const math::SimdVec3 *BOIL_RESTRICT inv_inertia = m_inv_inertia_diag.data();
 	const math::SimdQuat *BOIL_RESTRICT inertia_rot = m_inertia_rot.data();
 	const float *BOIL_RESTRICT lin_damp = m_linear_damping.data();
@@ -645,7 +645,7 @@ void BodyStore::integrate_active_free_motion(double dt, math::SimdDVec3 uniform_
 		}
 
 		// Dynamic body: Strang-split exponential damping + symplectic kick-drift-kick.
-		const double inv_m = static_cast<double>(inv_mass[s]);
+		const double inv_m = inv_mass[s];
 		const math::SimdDVec3 lin_accel = (inv_m > 0.0)
 			? mask_linear_dof(uniform_gravity + force[s] * inv_m, dof)
 			: math::SimdDVec3::zero();

@@ -338,7 +338,7 @@ void VehicleController::update(
 		return;
 	}
 	const uint32_t cslot = bodies.slot_of(m_config.chassis);
-	const double inv_mass = static_cast<double>(bodies.inv_masses()[cslot]);
+	const double inv_mass = bodies.inv_masses()[cslot];
 	if (bodies.motion_types()[cslot] != static_cast<uint8_t>(MotionType::Dynamic) || inv_mass <= 0.0) {
 		return;
 	}
