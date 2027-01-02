@@ -14,19 +14,16 @@
 
 namespace boil::actors {
 namespace detail {
-bool is_ignored_slot(
-	const matter::BodyStore &bodies, uint32_t slot, const BodyHandle *ignored, uint32_t count) noexcept;
-void prepare_character_step(
-	CharacterVirtual &character, double dt, const matter::GravityField *gravity,
+bool is_ignored_slot(const matter::BodyStore &bodies, uint32_t slot, const BodyHandle *ignored, uint32_t count) noexcept;
+void prepare_character_step(CharacterVirtual &character, double dt, const matter::GravityField *gravity,
 	const math::SimdDVec3 &prev_up, math::SimdDVec3 &out_g_accel, bool &out_use_gravity) noexcept;
-void record_bilateral_push(
-	CharacterVirtual &character, uint32_t character_index, double dt, const spatial::CcdHit &hit,
+math::SimdDVec3 framed_grounded_dv(const math::SimdDVec3 &g_eff, const math::SimdDVec3 &floor_n, double max_slope_rad, double dt) noexcept;
+void record_bilateral_push(CharacterVirtual &character, uint32_t character_index, double dt, const spatial::CcdHit &hit,
 	const math::SimdDVec3 &surf_normal, const math::SimdDVec3 &move_vel, const math::SimdDVec3 &up,
 	const matter::BodyStore &bodies, const matter::ReferenceFrameTree *frames,
 	CharacterPushImpulse *out_pushes, uint32_t max_pushes, uint32_t &io_push_count) noexcept;
-void finalize_character_step(
-	CharacterVirtual &character, uint32_t character_index, bool was_grounded, const math::SimdDVec3 &g_accel,
-	bool use_gravity, double dt, const matter::BodyStore &bodies,
+void finalize_character_step(CharacterVirtual &character, uint32_t character_index, bool was_grounded, const math::SimdDVec3 &g_eff,
+	bool has_eff_accel, double dt, const matter::BodyStore &bodies,
 	CharacterPushImpulse *out_pushes, uint32_t max_pushes, uint32_t &io_push_count) noexcept;
 } // namespace detail
 
@@ -292,12 +289,10 @@ struct GroundProbeResult {
 	const SimdDVec3 surf_n = (-SimdDVec3::from_vec3f(hit.normal)).normalized_or(ctx.up);
 	const double ndu = SimdDVec3::dot(surf_n, ctx.up);
 	if (ndu <= 0.0) return out;
-	out.hit = true;
-	out.initial_overlap = hit.initial_overlap;
+	out.hit = true; out.initial_overlap = hit.initial_overlap;
 	out.slot = hit.slot_b; out.material_id = hit.material_id;
 	out.body = (hit.slot_b < ctx.bodies.size()) ? ctx.bodies.handle_at_slot(hit.slot_b) : BodyHandle::invalid();
-	out.point = hit.contact_point;
-	out.normal = surf_n;
+	out.point = hit.contact_point; out.normal = surf_n;
 	out.hit_dist = static_cast<double>(hit.toi) * probe_dist;
 	out.state = (ndu >= ctx.cos_max_slope) ? GroundState::OnGround : GroundState::OnSteepGround;
 	return out;
@@ -307,11 +302,8 @@ void set_ground_from_probe(
 	CharacterVirtual &ch, const GroundProbeResult &g, const BodyStore &bodies,
 	const matter::ReferenceFrameTree *frames, bool track_vel,
 	const SupportKinematics *ref_kin = nullptr, bool use_frame_rel = false) noexcept {
-	ch.ground_state = g.state;
-	ch.support_body = g.body;
-	ch.support_slot = g.slot;
-	ch.ground_point = g.point;
-	ch.ground_normal = g.normal.to_vec3f();
+	ch.ground_state = g.state; ch.support_body = g.body; ch.support_slot = g.slot;
+	ch.ground_point = g.point; ch.ground_normal = g.normal.to_vec3f();
 	ch.ground_velocity = !track_vel ? SimdDVec3::zero() : (use_frame_rel
 		? ((ref_kin != nullptr && g.body != ch.frame.ref_body) ? (compute_body_kinematics(g.slot, bodies, frames).point_velocity(g.point) - ref_kin->point_velocity(g.point)) : SimdDVec3::zero())
 		: compute_body_kinematics(g.slot, bodies, frames).point_velocity(g.point));
@@ -319,12 +311,8 @@ void set_ground_from_probe(
 }
 
 void set_air_state(CharacterVirtual &ch, const SimdDVec3 &up) noexcept {
-	ch.ground_state = GroundState::InAir;
-	ch.support_body = BodyHandle::invalid();
-	ch.support_slot = kInvalidIndex;
-	ch.ground_normal = up.to_vec3f();
-	ch.ground_velocity = SimdDVec3::zero();
-	ch.ground_material = kDefaultMaterialId;
+	ch.ground_state = GroundState::InAir; ch.support_body = BodyHandle::invalid(); ch.support_slot = kInvalidIndex;
+	ch.ground_normal = up.to_vec3f(); ch.ground_velocity = SimdDVec3::zero(); ch.ground_material = kDefaultMaterialId;
 }
 
 [[nodiscard]] SimdDVec3 slide_along_planes(
@@ -453,10 +441,7 @@ void set_air_state(CharacterVirtual &ch, const SimdDVec3 &up) noexcept {
 } // namespace
 
 void CharacterSystem::clear() noexcept {
-	m_characters.clear();
-	m_push_staging.clear();
-	m_push_counts.clear();
-	m_last_pushes.clear();
+	m_characters.clear(); m_push_staging.clear(); m_push_counts.clear(); m_last_pushes.clear();
 }
 
 ErrorCode CharacterSystem::reserve(std::size_t capacity) noexcept {
@@ -474,16 +459,12 @@ Result<CharacterHandle> CharacterSystem::create(
 		return ErrorCode::InvalidArgument;
 	}
 	CharacterVirtual ch{};
-	ch.config = config;
-	ch.config.up = config.up.normalized_or(SimdVec3::unit_y());
-	ch.position = initial_position;
-	ch.ground_normal = ch.config.up;
+	ch.config = config; ch.config.up = config.up.normalized_or(SimdVec3::unit_y());
+	ch.position = initial_position; ch.ground_normal = ch.config.up;
 	return m_characters.insert(ch);
 }
 
-bool CharacterSystem::destroy(CharacterHandle h) noexcept {
-	return m_characters.erase(h);
-}
+bool CharacterSystem::destroy(CharacterHandle h) noexcept { return m_characters.erase(h); }
 
 Result<void> CharacterSystem::set_desired_velocity(CharacterHandle h, SimdDVec3 desired_vel) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
@@ -521,17 +502,9 @@ Result<void> CharacterSystem::jump(CharacterHandle h, double jump_speed) noexcep
 	return Result<void>::success();
 }
 
-bool CharacterSystem::is_alive(CharacterHandle handle) const noexcept {
-	return m_characters.is_alive(handle);
-}
-
-CharacterVirtual *CharacterSystem::get(CharacterHandle handle) noexcept {
-	return m_characters.find(handle);
-}
-
-const CharacterVirtual *CharacterSystem::get(CharacterHandle handle) const noexcept {
-	return m_characters.find(handle);
-}
+bool CharacterSystem::is_alive(CharacterHandle handle) const noexcept { return m_characters.is_alive(handle); }
+CharacterVirtual *CharacterSystem::get(CharacterHandle handle) noexcept { return m_characters.find(handle); }
+const CharacterVirtual *CharacterSystem::get(CharacterHandle handle) const noexcept { return m_characters.find(handle); }
 
 uint32_t CharacterSystem::update_one(
 	CharacterVirtual &character,
@@ -587,6 +560,11 @@ uint32_t CharacterSystem::update_one(
 	const bool was_grounded = accept_pre_ground && (pre_ground.state == GroundState::OnGround);
 	SupportKinematics active_kin{};
 	SimdDVec3 active_ground_vel = SimdDVec3::zero();
+	const SimdDVec3 g_eff = use_frame_rel
+		? ((use_gravity ? g_accel : SimdDVec3::zero()) + character.last_frame_fict_accel)
+		: (use_gravity ? g_accel : SimdDVec3::zero());
+	const bool has_eff_accel = use_gravity || use_frame_rel;
+	SimdDVec3 grounded_dv = SimdDVec3::zero();
 	if (was_grounded) {
 		set_ground_from_probe(character, pre_ground, bodies, frames, true, ref_kin_ptr, use_frame_rel);
 		active_kin = pre_kin;
@@ -595,15 +573,19 @@ uint32_t CharacterSystem::update_one(
 			// Convert vertical landing speed back into platform-relative frame so ascending elevators never re-launch.
 			character.velocity -= up * SimdDVec3::dot(active_ground_vel, up);
 			if (const double vr = SimdDVec3::dot(character.velocity, up); vr <= 0.1) character.velocity -= up * vr;
+		} else if (use_frame_rel) {
+			grounded_dv = detail::framed_grounded_dv(g_eff, pre_ground.normal, static_cast<double>(cfg.max_slope_angle_rad), dt);
+			character.velocity += grounded_dv;
+			if (const double vu = SimdDVec3::dot(character.velocity, up); vu < 0.0) character.velocity -= up * vu;
 		} else if (use_gravity) {
 			if (const double vu = SimdDVec3::dot(character.velocity, up); vu < 0.0) character.velocity -= up * vu;
 		}
 	} else if (accept_pre_ground && pre_ground.state == GroundState::OnSteepGround) {
 		set_ground_from_probe(character, pre_ground, bodies, frames, false, ref_kin_ptr, use_frame_rel);
-		if (use_gravity) character.velocity += g_accel * dt;
+		if (has_eff_accel) character.velocity += g_eff * dt;
 	} else {
 		active_ground_vel = (prev_on_ground && !use_frame_rel) ? character.ground_velocity : SimdDVec3::zero();
-		if (use_gravity) character.velocity += g_accel * dt;
+		if (has_eff_accel) character.velocity += g_eff * dt;
 	}
 
 	const double vel_up = SimdDVec3::dot(character.velocity, up);
@@ -619,9 +601,10 @@ uint32_t CharacterSystem::update_one(
 	const SimdDVec3 move_vel = (leaving_ground || use_frame_rel) ? character.velocity : (character.velocity + active_ground_vel);
 	const bool allow_upward_climb = (vel_up > 0.1);
 	auto block_vel = [&](uint32_t hit_slot, const SimdDVec3 &n) noexcept {
-		if (!use_frame_rel || hit_slot >= bodies.size() || bodies.motion_types()[hit_slot] == static_cast<uint8_t>(MotionType::Dynamic)) return;
-		const double vn = SimdDVec3::dot(character.velocity, n);
-		if (vn < 0.0) character.velocity -= n * vn;
+		if (!use_frame_rel || hit_slot >= bodies.size()) return;
+		const bool is_ref = has_ref && bodies.handle_at_slot(hit_slot) == character.frame.ref_body;
+		if (bodies.motion_types()[hit_slot] == static_cast<uint8_t>(MotionType::Dynamic) && !is_ref) return;
+		if (const double vn = SimdDVec3::dot(character.velocity, n); vn < 0.0) character.velocity -= n * vn;
 	};
 
 	// 2. Depenetrate against static/kinematic bodies even when idle, then run collide-and-slide.
@@ -701,15 +684,13 @@ uint32_t CharacterSystem::update_one(
 	// 3. Post-move ground probe & stick-to-floor snap.
 	if (stepped_stairs) {
 		set_ground_from_probe(character, stair_ground, bodies, frames, true, ref_kin_ptr, use_frame_rel);
-		if (use_gravity && SimdDVec3::dot(character.velocity, up) < 0.0) {
-			character.velocity -= up * SimdDVec3::dot(character.velocity, up);
-		}
-		detail::finalize_character_step(character, character_index, was_grounded, g_accel, use_gravity, dt, bodies, out_pushes, max_pushes, push_count);
+		if (has_eff_accel && SimdDVec3::dot(character.velocity, up) < 0.0) character.velocity -= up * SimdDVec3::dot(character.velocity, up);
+		detail::finalize_character_step(character, character_index, was_grounded, g_eff, has_eff_accel, dt, bodies, out_pushes, max_pushes, push_count);
 		return push_count;
 	}
 	if (leaving_ground) {
 		set_air_state(character, up);
-		detail::finalize_character_step(character, character_index, was_grounded, g_accel, use_gravity, dt, bodies, out_pushes, max_pushes, push_count);
+		detail::finalize_character_step(character, character_index, was_grounded, g_eff, has_eff_accel, dt, bodies, out_pushes, max_pushes, push_count);
 		return push_count;
 	}
 	const double stick_base = (cfg.stick_to_floor_dist > 0.0f)
@@ -722,7 +703,7 @@ uint32_t CharacterSystem::update_one(
 			post_ground.point, post_ground.body);
 		if (SimdDVec3::dot(character.velocity - post_vel, up) > 0.1) {
 			set_air_state(character, up);
-			detail::finalize_character_step(character, character_index, was_grounded, g_accel, use_gravity, dt, bodies, out_pushes, max_pushes, push_count);
+			detail::finalize_character_step(character, character_index, was_grounded, g_eff, has_eff_accel, dt, bodies, out_pushes, max_pushes, push_count);
 			return push_count;
 		}
 		if (post_ground.state == GroundState::OnGround) {
@@ -747,18 +728,16 @@ uint32_t CharacterSystem::update_one(
 	if (post_ground.state == GroundState::OnGround) {
 		if (was_grounded && post_ground.hit_dist > skin + 1.0e-4) character.position.advance(-up * (post_ground.hit_dist - skin));
 		set_ground_from_probe(character, post_ground, bodies, frames, true, ref_kin_ptr, use_frame_rel);
-		if (use_gravity && SimdDVec3::dot(character.velocity, up) < 0.0) {
-			character.velocity -= up * SimdDVec3::dot(character.velocity, up);
-		}
+		if (has_eff_accel && SimdDVec3::dot(character.velocity, up) < 0.0) character.velocity -= up * SimdDVec3::dot(character.velocity, up);
 	} else if (post_ground.state == GroundState::OnSteepGround) {
-		if (was_grounded && use_gravity) character.velocity += g_accel * dt;
+		if (was_grounded && has_eff_accel) character.velocity += (g_eff * dt - grounded_dv);
 		set_ground_from_probe(character, post_ground, bodies, frames, false, ref_kin_ptr, use_frame_rel);
 	} else {
 		if (was_grounded && !transferred_ground_vel && !use_frame_rel && cfg.inherit_ground_velocity_on_leave) character.velocity += active_ground_vel;
-		if (was_grounded && use_gravity) character.velocity += g_accel * dt;
+		if (was_grounded && has_eff_accel) character.velocity += (g_eff * dt - grounded_dv);
 		set_air_state(character, up);
 	}
-	detail::finalize_character_step(character, character_index, was_grounded, g_accel, use_gravity, dt, bodies, out_pushes, max_pushes, push_count);
+	detail::finalize_character_step(character, character_index, was_grounded, g_eff, has_eff_accel, dt, bodies, out_pushes, max_pushes, push_count);
 	return push_count;
 }
 
@@ -794,6 +773,13 @@ void CharacterSystem::update_batch(
 			(void)bodies.apply_impulse_at_offset(p.target, p.impulse, p.world_offset_from_com, p.wake);
 			(void)m_last_pushes.try_push_back(p);
 		}
+	}
+	for (CharacterVirtual &ch : chars) {
+		if (!ch.frame.attached || !bodies.is_alive(ch.frame.ref_body)) continue;
+		const uint32_t rs = bodies.slot_of(ch.frame.ref_body);
+		ch.prev_ref_lin_vel = bodies.linear_velocities()[rs];
+		ch.prev_ref_ang_vel = bodies.angular_velocities()[rs];
+		ch.has_prev_ref_vel = true;
 	}
 }
 

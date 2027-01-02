@@ -219,6 +219,16 @@ template <bool Apply>
 			for (uint32_t k = ign_n; k < actors::CharacterVirtual::kMaxIgnoredBodies; ++k) {
 				ch.ignored_bodies[k] = BodyHandle::invalid();
 			}
+			ch.last_frame_fict_accel = math::SimdDVec3::zero();
+			if (ch.frame.attached && core.bodies.is_alive(ch.frame.ref_body)) {
+				const uint32_t rs = core.bodies.slot_of(ch.frame.ref_body);
+				ch.last_ref_rot = core.bodies.rotations()[rs];
+				ch.prev_ref_lin_vel = core.bodies.linear_velocities()[rs];
+				ch.prev_ref_ang_vel = core.bodies.angular_velocities()[rs];
+				ch.has_prev_ref_vel = true;
+			} else {
+				ch.has_prev_ref_vel = false;
+			}
 		}
 	}
 	return ErrorCode::Ok;

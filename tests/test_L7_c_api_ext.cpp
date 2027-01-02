@@ -3891,4 +3891,491 @@ TEST_CASE("PR15_AirWakeOriginScrollZerosBorderCells") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR16_FramedCharacterFreefallAndHalfGDescentEquivalence") {
+	constexpr double kDt = 1.0 / 60.0;
+	constexpr double kG = 9.81;
+	constexpr double kShipMass = 1000.0;
+	constexpr double kCharMass = 80.0;
+
+	// Subtest A: Freefall — character stays calmly on deck, ship falls at exact -g (zero phantom 1g weight transfer).
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -kG, 0.0});
+		BoilHandle deck_sh{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &deck_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = deck_sh;
+		bd.motion_type = BOIL_MOTION_KINEMATIC;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 1.41, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = static_cast<float>(kCharMass);
+		cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		// Step 1 frame on stationary deck to establish OnGround, then attach frame and release ship into freefall.
+		REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		BoilCharacterStateEx cs{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+		REQUIRE(cs.ground_state == 0u /* OnGround */);
+
+		REQUIRE(boil_body_set_motion_type(w, ship, BOIL_MOTION_DYNAMIC, static_cast<float>(kShipMass), BoilVec3f{1.0e4f, 1.0e4f, 1.0e4f}) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+		REQUIRE(boil_body_set_velocity(w, ship, BoilVec3d{0.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}, true) == BOIL_OK);
+		REQUIRE(boil_character_set_frame(w, ch, ship, false, true) == BOIL_OK);
+
+		BoilCharacterFrameDesc fr0{};
+		REQUIRE(boil_character_get_frame(w, ch, &fr0) == BOIL_OK);
+		const float initial_local_y = fr0.local_pos.y;
+
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+		BoilCharacterFrameDesc fr{};
+		BoilVec3d ship_lv{}, ship_av{};
+		REQUIRE(boil_character_get_frame(w, ch, &fr) == BOIL_OK);
+		REQUIRE(boil_body_get_velocity(w, ship, &ship_lv, &ship_av) == BOIL_OK);
+		CHECK(std::abs(fr.local_pos.y - initial_local_y) < 0.05f);
+		CHECK(std::abs(fr.local_vel.y) < 0.1f);
+		CHECK(ship_lv.y == doctest::Approx(-kG * 30.0 * kDt).epsilon(1.0e-3));
+		boil_world_destroy(w);
+	}
+
+	// Subtest B: 0.5g powered descent — character stays OnGround and transfers ~0.5g apparent weight to ship.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -kG, 0.0});
+		BoilHandle deck_sh{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &deck_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = deck_sh;
+		bd.motion_type = BOIL_MOTION_KINEMATIC;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 1.41, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = static_cast<float>(kCharMass);
+		cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		BoilCharacterStateEx cs{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+		REQUIRE(cs.ground_state == 0u /* OnGround */);
+
+		REQUIRE(boil_body_set_motion_type(w, ship, BOIL_MOTION_DYNAMIC, static_cast<float>(kShipMass), BoilVec3f{1.0e4f, 1.0e4f, 1.0e4f}) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+		REQUIRE(boil_body_set_velocity(w, ship, BoilVec3d{0.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}, true) == BOIL_OK);
+		REQUIRE(boil_character_set_frame(w, ch, ship, false, true) == BOIL_OK);
+
+		BoilCharacterFrameDesc fr0{};
+		REQUIRE(boil_character_get_frame(w, ch, &fr0) == BOIL_OK);
+		const float initial_local_y = fr0.local_pos.y;
+		const double thrust_y = 0.5 * kShipMass * kG;
+
+		for (int i = 0; i < 30; ++i) {
+			REQUIRE(boil_body_apply_force(w, ship, BoilVec3d{0.0, thrust_y, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+
+		BoilCharacterFrameDesc fr{};
+		BoilVec3d ship_lv{}, ship_av{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+		REQUIRE(boil_character_get_frame(w, ch, &fr) == BOIL_OK);
+		REQUIRE(boil_body_get_velocity(w, ship, &ship_lv, &ship_av) == BOIL_OK);
+		CHECK(cs.ground_state == 0u /* OnGround */);
+		CHECK(std::abs(fr.local_pos.y - initial_local_y) < 0.05f);
+		CHECK(std::abs(fr.local_vel.y) < 0.05f);
+		// Exact coupled 0.5g apparent weight: ~-2.634 m/s (vs -2.453 m/s for 0g transfer, -2.845 m/s for bogus 1g transfer).
+		CHECK(ship_lv.y < -2.55);
+		CHECK(ship_lv.y > -2.75);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR16_FramedCharacterBankedTurnAndPlanetUp") {
+	constexpr double kPi = 3.14159265358979323846;
+	constexpr double kDt = 1.0 / 60.0;
+	constexpr double kG = 9.81;
+
+	// Subtest A: 45 deg coordinated banked turn — g_eff = (0,-g,0) - (-g,0,0) = (+g,-g,0) is pure normal to rolled deck.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -kG, 0.0});
+		BoilHandle deck_sh{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &deck_sh) == BOIL_OK);
+		const double half_roll = 0.5 * (45.0 * kPi / 180.0);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = deck_sh;
+		bd.motion_type = BOIL_MOTION_KINEMATIC;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		bd.rotation = BoilQuatd{0.0, 0.0, std::sin(half_roll), std::cos(half_roll)}; // up = (-1/sqrt2, +1/sqrt2, 0)
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 2.0, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = 80.0f;
+		cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		BoilCharacterFrameDesc fd{};
+		fd.ref_body = ship;
+		fd.local_pos = BoilVec3f{0.0f, 1.40f, 0.0f};
+		fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+		fd.attached = true;
+		fd.seated = false;
+		fd.zero_g = false;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+		for (int i = 0; i < 30; ++i) {
+			const double vx = -static_cast<double>(i + 1) * kG * kDt;
+			REQUIRE(boil_body_set_velocity(w, ship, BoilVec3d{vx, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}, true) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+
+		BoilCharacterStateEx cs{};
+		BoilCharacterFrameDesc got{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+		REQUIRE(boil_character_get_frame(w, ch, &got) == BOIL_OK);
+		CHECK(cs.ground_state == 0u /* OnGround */);
+		CHECK(std::abs(got.local_pos.x) < 0.05f);
+		CHECK(std::abs(got.local_vel.x) < 0.05f);
+		boil_world_destroy(w);
+	}
+
+	// Subtest B: Planetary point gravity source must not clobber ship-local up on an unseated framed character.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		uint32_t gid = 0u;
+		REQUIRE(boil_gravity_add_source(w, make_pos(0.0, -6.371e6, 0.0), 3.986e14, 6.371e6, 0.0, &gid) == BOIL_OK);
+
+		const double pitch_rad = 60.0 * kPi / 180.0;
+		const double half_pitch = 0.5 * pitch_rad;
+		const BoilVec3d ship_up{-std::sin(pitch_rad), std::cos(pitch_rad), 0.0};
+
+		BoilHandle deck_sh{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &deck_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = deck_sh;
+		bd.motion_type = BOIL_MOTION_KINEMATIC;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		bd.rotation = BoilQuatd{0.0, 0.0, std::sin(half_pitch), std::cos(half_pitch)};
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 2.0, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = 80.0f;
+		cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		BoilCharacterFrameDesc fd{};
+		fd.ref_body = ship;
+		fd.local_pos = BoilVec3f{0.0f, 1.40f, 0.0f};
+		fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+		fd.attached = true;
+		fd.seated = false;
+		fd.zero_g = false;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+		for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+		// Jump delta-velocity aligns strictly along character up (ship_up if unclobbered, planet (0,1,0) if clobbered).
+		BoilCharacterStateEx before{}, after{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &before) == BOIL_OK);
+		REQUIRE(before.ground_state == 0u /* OnGround */);
+		REQUIRE(boil_character_jump(w, ch, 5.0) == BOIL_OK);
+		REQUIRE(boil_character_get_state_ex(w, ch, &after) == BOIL_OK);
+		const double dvx = after.velocity.x - before.velocity.x;
+		const double dvy = after.velocity.y - before.velocity.y;
+		const double dvz = after.velocity.z - before.velocity.z;
+		const double dv_len = std::sqrt(dvx * dvx + dvy * dvy + dvz * dvz);
+		REQUIRE(dv_len > 1.0);
+		const double dot_ship_up = (dvx * ship_up.x + dvy * ship_up.y + dvz * ship_up.z) / dv_len;
+		CHECK(dot_ship_up > 0.99);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR16_FramedCharacterDynamicBulkheadAndCentrifuge") {
+	constexpr double kDt = 1.0 / 60.0;
+
+	// Subtest A: Dynamic ship with rear bulkhead accelerating at +10 m/s^2 keeps character bounded against bulkhead.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle floor_sh{}, wall_sh{}, ship_comp{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 0.5f, 2.0f}, 0.01f, &floor_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.25f, 2.0f, 2.0f}, 0.01f, &wall_sh) == BOIL_OK);
+		const BoilCompoundChildDesc kids[2] = {
+			{floor_sh, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+			{wall_sh, BoilVec3f{-1.75f, 2.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		};
+		REQUIRE(boil_shape_create_compound(w, kids, 2u, &ship_comp) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = ship_comp;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 1000.0f;
+		bd.inertia_diag = BoilVec3f{2000.0f, 2000.0f, 2000.0f};
+		bd.dof_mask = 0x07u; /* translation only */
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(-0.8, 1.40, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = 80.0f;
+		cd.apply_gravity = false;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		BoilCharacterFrameDesc fd{};
+		fd.ref_body = ship;
+		fd.local_pos = BoilVec3f{-0.8f, 1.40f, 0.0f};
+		fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+		fd.attached = true;
+		fd.seated = false;
+		fd.zero_g = true;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+		for (int i = 0; i < 60; ++i) {
+			REQUIRE(boil_body_apply_force(w, ship, BoilVec3d{10000.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+
+		BoilCharacterFrameDesc got{};
+		REQUIRE(boil_character_get_frame(w, ch, &got) == BOIL_OK);
+		CHECK(std::isfinite(got.local_pos.x));
+		CHECK(std::isfinite(got.local_vel.x));
+		CHECK(got.local_pos.x > -1.6f);
+		CHECK(std::abs(got.local_vel.x) < 0.5f);
+		boil_world_destroy(w);
+	}
+
+	// Subtest B: Zero-G spinning dynamic centrifuge keeps character grounded on inner rim without divergence.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle rim_sh{}, ship_comp{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{6.0f, 0.5f, 4.0f}, 0.01f, &rim_sh) == BOIL_OK);
+		const BoilCompoundChildDesc kids[2] = {
+			{rim_sh, BoilVec3f{0.0f, -10.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+			{rim_sh, BoilVec3f{0.0f, 10.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		};
+		REQUIRE(boil_shape_create_compound(w, kids, 2u, &ship_comp) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = ship_comp;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 2000.0f;
+		bd.inertia_diag = BoilVec3f{1.0e5f, 1.0e5f, 1.0e5f};
+		bd.dof_mask = 0x20u; /* Rz only */
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		bd.angular_velocity = BoilVec3d{0.0, 0.0, 1.0};
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, -8.55, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = 80.0f;
+		cd.apply_gravity = false;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+		BoilCharacterFrameDesc fd{};
+		fd.ref_body = ship;
+		fd.local_pos = BoilVec3f{0.0f, -8.55f, 0.0f};
+		fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+		fd.attached = true;
+		fd.seated = false;
+		fd.zero_g = true;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+		for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+		BoilCharacterStateEx cs{};
+		BoilCharacterFrameDesc got{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+		REQUIRE(boil_character_get_frame(w, ch, &got) == BOIL_OK);
+		CHECK(cs.ground_state == 0u /* OnGround */);
+		CHECK(std::isfinite(got.local_pos.y));
+		CHECK(std::abs(got.local_vel.y) < 0.2f);
+		CHECK(got.local_pos.y > -9.0f);
+		CHECK(got.local_pos.y < -8.0f);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR16_FramedCharacterCheckpointBatchInertiaAndFrozenSoftPin") {
+	constexpr double kDt = 1.0 / 60.0;
+
+	// Subtest A: BCK1 v5 checkpoint of unseated framed character on accelerating ship matches uninterrupted replay bit-for-bit.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+		BoilHandle deck_sh{}, ship{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &deck_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = deck_sh;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 1000.0f;
+		bd.inertia_diag = BoilVec3f{1.0e4f, 1.0e4f, 1.0e4f};
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, ship, false) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 1.40, 0.0);
+		cd.half_height = 0.6f;
+		cd.radius = 0.3f;
+		cd.mass = 80.0f;
+		cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+		BoilCharacterFrameDesc fd{};
+		fd.ref_body = ship;
+		fd.local_pos = BoilVec3f{0.0f, 1.40f, 0.0f};
+		fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+		fd.attached = true;
+		fd.seated = false;
+		fd.zero_g = false;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+		for (int i = 0; i < 10; ++i) {
+			REQUIRE(boil_body_apply_force(w, ship, BoilVec3d{10000.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+		uint32_t ck_sz = 0u;
+		REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+		REQUIRE(ck_sz > 0u);
+		std::vector<uint8_t> ck(ck_sz);
+		REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+		for (int i = 0; i < 20; ++i) {
+			REQUIRE(boil_body_apply_force(w, ship, BoilVec3d{10000.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+		const uint64_t expected_hash = boil_world_state_hash(w);
+		BoilCharacterFrameDesc exp_fr{};
+		REQUIRE(boil_character_get_frame(w, ch, &exp_fr) == BOIL_OK);
+
+		REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+		for (int i = 0; i < 20; ++i) {
+			REQUIRE(boil_body_apply_force(w, ship, BoilVec3d{10000.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+		CHECK(boil_world_state_hash(w) == expected_hash);
+		BoilCharacterFrameDesc got_fr{};
+		REQUIRE(boil_character_get_frame(w, ch, &got_fr) == BOIL_OK);
+		CHECK(got_fr.local_pos.x == exp_fr.local_pos.x);
+		CHECK(got_fr.local_pos.y == exp_fr.local_pos.y);
+		CHECK(got_fr.local_pos.z == exp_fr.local_pos.z);
+		CHECK(got_fr.local_vel.x == exp_fr.local_vel.x);
+		CHECK(got_fr.local_vel.y == exp_fr.local_vel.y);
+		CHECK(got_fr.local_vel.z == exp_fr.local_vel.z);
+		boil_world_destroy(w);
+	}
+
+	// Subtest B: boil_body_create_batch applies full 3x3 auto-derived off-diagonal inertia matching boil_body_create.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle box{}, comp{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box) == BOIL_OK);
+		const BoilCompoundChildDesc kids[2] = {
+			{box, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+			{box, BoilVec3f{2.0f, 1.5f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		};
+		REQUIRE(boil_shape_create_compound(w, kids, 2u, &comp) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = comp;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 0.0f; /* auto-derive mass */
+		bd.inertia_diag = BoilVec3f{0.0f, 0.0f, 0.0f}; /* auto-derive full 3x3 inertia */
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		BoilHandle single_b{}, batch_b{};
+		REQUIRE(boil_body_create(w, &bd, &single_b) == BOIL_OK);
+		bd.position = make_pos(100.0, 0.0, 0.0);
+		REQUIRE(boil_body_create_batch(w, &bd, 1u, &batch_b) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, single_b, false) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, batch_b, false) == BOIL_OK);
+
+		for (int i = 0; i < 10; ++i) {
+			REQUIRE(boil_body_apply_torque(w, single_b, BoilVec3d{100.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_body_apply_torque(w, batch_b, BoilVec3d{100.0, 0.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+		}
+		BoilVec3d lv_s{}, av_s{}, lv_b{}, av_b{};
+		REQUIRE(boil_body_get_velocity(w, single_b, &lv_s, &av_s) == BOIL_OK);
+		REQUIRE(boil_body_get_velocity(w, batch_b, &lv_b, &av_b) == BOIL_OK);
+		CHECK(std::abs(av_s.y) > 1.0e-3); /* confirms off-diagonal I_xy coupling */
+		CHECK(av_b.x == doctest::Approx(av_s.x).epsilon(1.0e-6));
+		CHECK(av_b.y == doctest::Approx(av_s.y).epsilon(1.0e-6));
+		CHECK(av_b.z == doctest::Approx(av_s.z).epsilon(1.0e-6));
+		boil_world_destroy(w);
+	}
+
+	// Subtest C: Frozen (inv_mass == 0) soft-body vertex pinned to static anchor accumulates zero bogus pin reaction.
+	{
+		BoilWorld *w = make_cpu_world();
+		BoilHandle anchor_sh{}, anchor{}, sb{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &anchor_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = anchor_sh;
+		bd.motion_type = BOIL_MOTION_STATIC;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &anchor) == BOIL_OK);
+
+		const BoilVec3f verts[2] = {{0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
+		const float im[2] = {0.0f, 1.0f};
+		const uint32_t edges[2] = {0u, 1u};
+		const float ecomp[1] = {0.0f};
+		REQUIRE(boil_soft_create_mesh(w, make_pos(0.0, 0.0, 0.0), verts, im, 2u, edges, ecomp, 1u, nullptr, 0u, &sb) == BOIL_OK);
+		REQUIRE(boil_soft_pin_vertex(w, sb, 0u, anchor, BoilVec3f{0.0f, 0.0f, 0.0f}, 1.0e-4f) == BOIL_OK);
+
+		for (int i = 0; i < 5; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+		BoilSoftPinReaction rxn{};
+		REQUIRE(boil_soft_get_pin_reaction(w, sb, anchor, &rxn) == BOIL_OK);
+		CHECK(rxn.taut_pin_count == 0u);
+		CHECK(rxn.force_n.x == 0.0);
+		CHECK(rxn.force_n.y == 0.0);
+		CHECK(rxn.force_n.z == 0.0);
+		CHECK(rxn.torque_nm.x == 0.0);
+		CHECK(rxn.torque_nm.y == 0.0);
+		CHECK(rxn.torque_nm.z == 0.0);
+		CHECK(rxn.impulse_ns.x == 0.0);
+		CHECK(rxn.impulse_ns.y == 0.0);
+		CHECK(rxn.impulse_ns.z == 0.0);
+		CHECK(rxn.max_pin_force_n == 0.0f);
+		boil_world_destroy(w);
+	}
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

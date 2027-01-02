@@ -100,6 +100,7 @@ struct CharacterVirtual {
 	math::SimdDVec3 pending_impulse = math::SimdDVec3::zero();
 	math::SimdDVec3 prev_ref_lin_vel = math::SimdDVec3::zero();
 	math::SimdDVec3 prev_ref_ang_vel = math::SimdDVec3::zero();
+	math::SimdDVec3 last_frame_fict_accel = math::SimdDVec3::zero();
 	math::DQuat last_ref_rot = math::DQuat::identity();
 	BodyHandle ignored_bodies[kMaxIgnoredBodies]{};
 	uint32_t ignored_count = 0u;
