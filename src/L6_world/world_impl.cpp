@@ -596,18 +596,21 @@ Result<BodyHandle> core_create_body(WorldCore &core, const BodyDesc &desc) noexc
 Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc> descs, std::span<BodyHandle> out_handles) noexcept {
 	if (out_handles.size() < descs.size()) return ErrorCode::InvalidArgument;
 	if (descs.empty()) return Result<void>::success();
+	struct I3x3 { float v[6]{}; };
 	core::AlignedBuffer<matter::BodyCreateDesc> batch;
+	core::AlignedBuffer<I3x3> batch_i3x3;
 	if (const ErrorCode err = batch.try_reserve(descs.size()); err != ErrorCode::Ok) return err;
+	if (const ErrorCode err = batch_i3x3.try_reserve(descs.size()); err != ErrorCode::Ok) return err;
 	for (const BodyDesc &d : descs) {
-		if ((d.shape.is_valid() && !core.shapes.is_alive(d.shape)) || (d.frame.is_valid() && !core.frames.is_alive(d.frame)))
-			return ErrorCode::InvalidHandle;
+		if ((d.shape.is_valid() && !core.shapes.is_alive(d.shape)) || (d.frame.is_valid() && !core.frames.is_alive(d.frame))) return ErrorCode::InvalidHandle;
 		if (!core.materials.is_valid(d.material)) return ErrorCode::InvalidArgument;
-		auto bcd_res = prepare_body_create_desc(core, d);
+		I3x3 i3{}; auto bcd_res = prepare_body_create_desc(core, d, i3.v);
 		if (!bcd_res.ok()) return bcd_res.error();
-		(void)batch.try_push_back(bcd_res.value());
+		(void)batch.try_push_back(bcd_res.value()); (void)batch_i3x3.try_push_back(i3);
 	}
 	const Result<void> res = core.bodies.create_batch(batch.span(), out_handles);
 	if (!res.ok()) return res.error();
+	for (std::size_t i = 0u; i < descs.size(); ++i) if (batch_i3x3[i].v[0] > 0.0f) { const auto &t = batch_i3x3[i].v; (void)core.bodies.set_inertia_tensor_3x3(out_handles[i], t[0], t[1], t[2], t[3], t[4], t[5]); }
 	const std::size_t orig_attach = core.frame_attachments.size();
 	auto rollback = [&]() noexcept {
 		while (core.frame_attachments.size() > orig_attach) core.frame_attachments.pop_back();

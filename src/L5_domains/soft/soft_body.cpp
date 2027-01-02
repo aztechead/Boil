@@ -709,7 +709,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 				SharedPinBody &sb = s_bodies[pl.shared_idx];
 				const PinConstraint &pin = m_pins[p];
 				const float wv = m_inv_mass[pin.vertex];
-				if (sb.dynamic && wv <= 0.0f) continue;
+				if (wv <= 0.0f) continue;
 				pl.r_world = sb.q.rotate(math::SimdDVec3::from_vec3f(pin.local_anchor));
 				const math::SimdDVec3 pv(m_pos_x[pin.vertex], m_pos_y[pin.vertex], m_pos_z[pin.vertex]);
 				const math::SimdDVec3 c_vec = pv - (sb.pos_rel + pl.r_world);

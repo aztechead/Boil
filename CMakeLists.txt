@@ -193,6 +193,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 set(BOIL_L5_ACTORS_SOURCES
 	src/L5_actors/character/character_controller.cpp
 	src/L5_actors/character/character_controller_ext.cpp
+	src/L5_actors/character/character_frame_ops.cpp
 	src/L5_actors/vehicle/vehicle_controller.cpp
 	src/L5_actors/ragdoll/ragdoll_rig.cpp
 )

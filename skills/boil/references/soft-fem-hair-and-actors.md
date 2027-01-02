@@ -85,6 +85,7 @@ _ = world.destroySoftBody(cloth)
 > **Gotcha — Local Recentered Coordinates:**
 > - `softVertices(sb)` / `copySoftVertices(sb, into:)` return offsets relative to the **live recentered** `try world.softOrigin(sb)` — always fetch `softOrigin` every frame before uploading to Metal 4.
 > - `setSoftFloor(sb, enabled: true, floorY: ...)` is **LOCAL to `origin.y`** (for world `y = 0` with `origin.y = 4.5`, pass `floorY: -4.5`).
+> - `pinSoftVertex` / `tetherSoftVertex` require dynamic vertices (`invMass > 0`) for two-way rigid-body coupling and reaction telemetry; `invMass == 0` freezes a vertex in soft-body origin space and skips rigid pin constraints.
 
 ### Bulk Metal 4 Export & GPU Auto-Offload
 

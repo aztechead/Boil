@@ -178,7 +178,8 @@ void prepare_character_step(
 
 	out_use_gravity = character.config.apply_gravity && !character.zero_g && (gravity != nullptr);
 	out_g_accel = out_use_gravity ? gravity->acceleration_at(character.position) : SimdDVec3::zero();
-	if (out_use_gravity && !character.up_override && gravity->source_count() > 0u && out_g_accel.length_sq() > 1.0e-12) {
+	if (out_use_gravity && !character.up_override && !(character.frame.attached && !character.frame.seated) &&
+	    gravity->source_count() > 0u && out_g_accel.length_sq() > 1.0e-12) {
 		const SimdDVec3 new_up = (-out_g_accel).normalized();
 		if (character.ground_state == GroundState::OnGround && SimdDVec3::dot(prev_up, new_up) < 1.0 - 1.0e-12) {
 			character.velocity = DQuat::from_to(prev_up, new_up).rotate(character.velocity);
@@ -273,8 +274,8 @@ void finalize_character_step(
 	CharacterVirtual &character,
 	uint32_t character_index,
 	bool was_grounded,
-	const SimdDVec3 &g_accel,
-	bool use_gravity,
+	const SimdDVec3 &g_eff,
+	bool has_eff_accel,
 	double dt,
 	const BodyStore &bodies,
 	CharacterPushImpulse *out_pushes,
@@ -282,7 +283,7 @@ void finalize_character_step(
 	uint32_t &io_push_count) noexcept {
 	(void)was_grounded;
 	// Normal weight transfer onto active (or slammed) dynamic decks without waking resting decks.
-	if (out_pushes != nullptr && use_gravity && dt > 0.0 &&
+	if (out_pushes != nullptr && has_eff_accel && dt > 0.0 &&
 	    character.ground_state == GroundState::OnGround &&
 	    character.support_slot < bodies.size() &&
 	    bodies.motion_types()[character.support_slot] == static_cast<uint8_t>(MotionType::Dynamic)) {
@@ -294,8 +295,8 @@ void finalize_character_step(
 		const bool slammed = (static_cast<double>(character.hardest_impact_speed) >= kDeckSlamWakeSpeed);
 		if (m_char > 0.0 && bodies.inv_masses()[slot] > 1.0e-12f && (is_active || slammed)) {
 			const SimdDVec3 n = SimdDVec3::from_vec3f(character.ground_normal).normalized_or(SimdDVec3::unit_y());
-			const double gn = SimdDVec3::dot(g_accel, n);
-			if (gn < 0.0) {
+			const double gn = SimdDVec3::dot(g_eff, n);
+			if (gn < -1.0e-9) {
 				const SimdDVec3 weight_imp = n * (m_char * gn * dt);
 				const SimdDVec3 r_off = character.ground_point - bodies.positions()[slot];
 				const BodyHandle target = bodies.handle_at_slot(slot);
@@ -395,170 +396,6 @@ Result<void> CharacterSystem::set_zero_g(CharacterHandle h, bool zero_g) noexcep
 	ch->zero_g = zero_g;
 	ch->frame.zero_g = zero_g;
 	return Result<void>::success();
-}
-
-namespace {
-
-void apply_frame_attach(
-	CharacterVirtual &ch, BodyHandle ref_body, bool seated, bool preserve_world_pose, const BodyStore &bodies) noexcept {
-	const uint32_t rslot = bodies.slot_of(ref_body);
-	const SpacePos ref_pos = bodies.positions()[rslot];
-	const DQuat ref_rot = bodies.rotations()[rslot];
-	const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot];
-	const SimdDVec3 ref_omega = bodies.angular_velocities()[rslot];
-	ch.frame.ref_body = ref_body;
-	ch.frame.attached = true;
-	ch.frame.seated = seated;
-	ch.frame.zero_g = ch.zero_g;
-	ch.last_ref_rot = ref_rot;
-	ch.prev_ref_lin_vel = ref_vel;
-	ch.prev_ref_ang_vel = ref_omega;
-	ch.has_prev_ref_vel = true;
-	if (preserve_world_pose) {
-		const SimdDVec3 r_w = ch.position - ref_pos;
-		ch.frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
-		const DQuat char_q = DQuat::from_to(
-			SimdDVec3::unit_y(), SimdDVec3::from_vec3f(ch.config.up).normalized_or(SimdDVec3::unit_y()));
-		ch.frame.local_rot = (ref_rot.conjugate() * char_q).to_quat_f32();
-		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		ch.frame.local_vel = seated ? SimdVec3::zero() : ref_rot.inv_rotate(ch.velocity - v_ref_pt).to_vec3f();
-		ch.velocity = seated ? v_ref_pt : (ch.velocity - v_ref_pt);
-	} else {
-		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_pos));
-		ch.position = ref_pos.translated(r_w);
-		if (seated || !ch.up_override) {
-			ch.config.up = (ref_rot * DQuat::from_quat_f32(ch.frame.local_rot)).rotate(SimdDVec3::unit_y()).to_vec3f();
-		}
-		if (seated) ch.frame.local_vel = SimdVec3::zero();
-		ch.velocity = seated ? (ref_vel + SimdDVec3::cross(ref_omega, r_w)) : ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_vel));
-	}
-}
-
-} // namespace
-
-Result<void> CharacterSystem::set_pose(
-	CharacterHandle h, const SpacePos &world_pos, SimdDVec3 world_vel, const BodyStore *bodies) noexcept {
-	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) return ErrorCode::InvalidHandle;
-	if (!world_pos.is_finite() || !world_vel.is_finite()) return ErrorCode::InvalidArgument;
-	ch->position = world_pos;
-	ch->velocity = world_vel;
-	if (ch->frame.attached && bodies != nullptr) {
-		if (!bodies->is_alive(ch->frame.ref_body)) {
-			ch->frame = CharacterFrameAttachment{};
-			ch->has_prev_ref_vel = false;
-		} else {
-			const uint32_t rslot = bodies->slot_of(ch->frame.ref_body);
-			const SpacePos ref_pos = bodies->positions()[rslot];
-			const DQuat ref_rot = bodies->rotations()[rslot];
-			const SimdDVec3 ref_vel = bodies->linear_velocities()[rslot], ref_omega = bodies->angular_velocities()[rslot];
-			const SimdDVec3 r_w = world_pos - ref_pos, v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-			ch->frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
-			if (ch->frame.seated) {
-				ch->frame.local_vel = SimdVec3::zero();
-				ch->velocity = v_ref_pt;
-			} else {
-				const SimdDVec3 v_rel = world_vel - v_ref_pt;
-				ch->velocity = v_rel;
-				ch->frame.local_vel = ref_rot.inv_rotate(v_rel).to_vec3f();
-			}
-			ch->last_ref_rot = ref_rot; ch->prev_ref_lin_vel = ref_vel; ch->prev_ref_ang_vel = ref_omega; ch->has_prev_ref_vel = true;
-		}
-	}
-	return Result<void>::success();
-}
-
-Result<void> CharacterSystem::set_frame_attachment(
-	CharacterHandle h, BodyHandle ref_body, bool seated, bool preserve_world_pose, const BodyStore &bodies) noexcept {
-	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr || !bodies.is_alive(ref_body)) return ErrorCode::InvalidHandle;
-	apply_frame_attach(*ch, ref_body, seated, preserve_world_pose, bodies);
-	return Result<void>::success();
-}
-
-Result<void> CharacterSystem::set_frame_ex(
-	CharacterHandle h, BodyHandle ref_body, SimdVec3 local_pos, math::SimdQuat local_rot, SimdVec3 local_vel,
-	bool seated, bool zero_g, bool preserve_world_pose, const BodyStore &bodies) noexcept {
-	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr || !bodies.is_alive(ref_body)) return ErrorCode::InvalidHandle;
-	if (!local_pos.is_finite() || !local_rot.is_finite() || !local_vel.is_finite() || local_rot.length_sq() <= 1.0e-12f) {
-		return ErrorCode::InvalidArgument;
-	}
-	ch->zero_g = zero_g;
-	if (!preserve_world_pose) {
-		ch->frame.local_pos = local_pos;
-		ch->frame.local_rot = local_rot.normalized_or_identity();
-		ch->frame.local_vel = seated ? SimdVec3::zero() : local_vel;
-	}
-	apply_frame_attach(*ch, ref_body, seated, preserve_world_pose, bodies);
-	return Result<void>::success();
-}
-
-Result<void> CharacterSystem::detach_frame(CharacterHandle h, const BodyStore &bodies) noexcept {
-	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) return ErrorCode::InvalidHandle;
-	if (ch->frame.attached && bodies.is_alive(ch->frame.ref_body)) {
-		const uint32_t rslot = bodies.slot_of(ch->frame.ref_body);
-		const SpacePos ref_pos = bodies.positions()[rslot];
-		const DQuat ref_rot = bodies.rotations()[rslot];
-		const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot], ref_omega = bodies.angular_velocities()[rslot];
-		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_pos));
-		ch->position = ref_pos.translated(r_w);
-		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		ch->velocity = ch->frame.seated ? v_ref_pt : (v_ref_pt + ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_vel)));
-	}
-	ch->frame = CharacterFrameAttachment{};
-	ch->has_prev_ref_vel = false;
-	return Result<void>::success();
-}
-
-void CharacterSystem::sync_framed_characters(double dt, const BodyStore &bodies) noexcept {
-	for (CharacterVirtual &ch : m_characters.dense_span()) {
-		if (!ch.frame.attached) {
-			continue;
-		}
-		if (!bodies.is_alive(ch.frame.ref_body)) {
-			ch.frame = CharacterFrameAttachment{};
-			ch.has_prev_ref_vel = false;
-			continue;
-		}
-		const uint32_t rslot = bodies.slot_of(ch.frame.ref_body);
-		const SpacePos ref_pos = bodies.positions()[rslot];
-		const DQuat ref_rot = bodies.rotations()[rslot];
-		const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot];
-		const SimdDVec3 ref_omega = bodies.angular_velocities()[rslot];
-		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_pos));
-
-		if (ch.frame.seated) {
-			ch.position = ref_pos.translated(r_w);
-			ch.velocity = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-			ch.frame.local_vel = SimdVec3::zero();
-			ch.config.up = (ref_rot * DQuat::from_quat_f32(ch.frame.local_rot)).rotate(SimdDVec3::unit_y()).to_vec3f();
-		} else {
-			SimdDVec3 v_local = SimdDVec3::from_vec3f(ch.frame.local_vel);
-			if (dt > 0.0) {
-				const SimdDVec3 a_world = ch.has_prev_ref_vel ? ((ref_vel - ch.prev_ref_lin_vel) / dt) : SimdDVec3::zero();
-				const SimdDVec3 alpha_world = ch.has_prev_ref_vel ? ((ref_omega - ch.prev_ref_ang_vel) / dt) : SimdDVec3::zero();
-				const SimdDVec3 v_rel_w = ref_rot.rotate(v_local);
-				// Exact non-inertial fictitious acceleration: -a - alpha x r - omega x (omega x r) - 2 omega x v_rel
-				const SimdDVec3 a_fict_w = -a_world
-					- SimdDVec3::cross(alpha_world, r_w)
-					- SimdDVec3::cross(ref_omega, SimdDVec3::cross(ref_omega, r_w))
-					- SimdDVec3::cross(ref_omega, v_rel_w) * 2.0;
-				v_local += ref_rot.inv_rotate(a_fict_w) * dt;
-				ch.frame.local_vel = v_local.to_vec3f();
-			}
-			ch.position = ref_pos.translated(r_w);
-			ch.velocity = ref_rot.rotate(v_local);
-			if (!ch.up_override) {
-				ch.config.up = (ref_rot * DQuat::from_quat_f32(ch.frame.local_rot)).rotate(SimdDVec3::unit_y()).to_vec3f();
-			}
-		}
-		ch.last_ref_rot = ref_rot;
-		ch.prev_ref_lin_vel = ref_vel;
-		ch.prev_ref_ang_vel = ref_omega;
-		ch.has_prev_ref_vel = true;
-	}
 }
 
 bool CharacterSystem::set_shape(
