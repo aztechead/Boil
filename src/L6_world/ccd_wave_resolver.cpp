@@ -163,7 +163,7 @@ void push_block_normal(WorldCore::CcdBlockNormals &bn, const math::SimdDVec3 &n_
 	out_toi_global = std::clamp(t_start + sub_toi * rem_frac, t_start, 1.0);
 	const math::SimdDVec3 cp_shift = swapped ? (shift_a + va * (sub_toi * rem_dt)) : (shift_b + vb * (sub_toi * rem_dt));
 	return spatial::CcdHit{sub.hit, sub.initial_overlap, static_cast<float>(sub_toi), slot_a, slot_b,
-		swapped ? sub.sub_b : sub.sub_a, swapped ? sub.sub_a : sub.sub_b, sub.contact_point.translated(cp_shift), swapped ? -sub.normal : sub.normal};
+		swapped ? sub.sub_b : sub.sub_a, swapped ? sub.sub_a : sub.sub_b, sub.contact_point.translated(cp_shift), swapped ? -sub.normal : sub.normal, swapped ? kInvalidIndex : sub.material_id};
 }
 [[nodiscard]] WorldCore::CcdMovedEntry make_moved_entry(
 	const WorldCore &core, uint32_t mb, double dt_sub, double t_cur_mb, uint32_t ver_mb,
@@ -517,7 +517,7 @@ void resolve_ccd_waves(CcdWaveContext &ctx) noexcept {
 			const double safe_t_global = std::clamp(t_start + safe_rel * rem_frac_pair, t_start, 1.0);
 			const double advance_dt_a = std::max(0.0, safe_t_global - t_cur_a) * dt_sub;
 			const double advance_dt_b = std::max(0.0, safe_t_global - t_cur_b) * dt_sub;
-			const MaterialId mat_b = b_valid ? materials[slot_b] : kDefaultMaterialId;
+			const MaterialId mat_b = b_valid ? ((ev.hit.material_id != kInvalidIndex) ? ev.hit.material_id : materials[slot_b]) : kDefaultMaterialId;
 			const matter::CombinedMaterial mat = core.materials.combine(materials[slot_a], mat_b);
 			const bool b_is_stat = (!b_valid || mtypes[slot_b] == static_cast<uint8_t>(matter::MotionType::Static));
 			const bool a_final = is_last_wave || (b_is_stat && core.scratch_ccd_bounce_cnt[slot_a] >= kMaxBouncesPerBody);

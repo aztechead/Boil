@@ -264,7 +264,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	}
 }
 
-[[nodiscard]] matter::BodyCreateDesc make_body_create_desc(const WorldCore &core, const BodyDesc &desc) noexcept {
+[[nodiscard]] matter::BodyCreateDesc make_body_create_desc(const WorldCore &core, const BodyDesc &desc, float *out_i3x3 = nullptr) noexcept {
 	matter::BodyCreateDesc out{};
 	out.position = to_space_pos(desc.position); out.rotation = to_dquat(desc.rotation);
 	out.linear_velocity = to_dvec3(desc.linear_velocity); out.angular_velocity = to_dvec3(desc.angular_velocity);
@@ -299,6 +299,15 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 			float ix = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[0].x() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
 			float iy = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[1].y() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
 			float iz = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[2].z() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
+			if (out_i3x3 != nullptr && mp.mass > 1.0e-5f) {
+				const float ixy = 0.5f * (mp.inertia.c[0].y() + mp.inertia.c[1].x()) * sc;
+				const float ixz = 0.5f * (mp.inertia.c[0].z() + mp.inertia.c[2].x()) * sc;
+				const float iyz = 0.5f * (mp.inertia.c[1].z() + mp.inertia.c[2].y()) * sc;
+				if (std::abs(ixy) > 1.0e-6f || std::abs(ixz) > 1.0e-6f || std::abs(iyz) > 1.0e-6f) {
+					out_i3x3[0] = ix; out_i3x3[1] = iy; out_i3x3[2] = iz;
+					out_i3x3[3] = ixy; out_i3x3[4] = ixz; out_i3x3[5] = iyz;
+				}
+			}
 			if (ix > iy + iz) ix = iy + iz;
 			else if (iy > ix + iz) iy = ix + iz;
 			else if (iz > ix + iy) iz = ix + iy;
@@ -312,12 +321,12 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	return out;
 }
 
-[[nodiscard]] Result<matter::BodyCreateDesc> prepare_body_create_desc(const WorldCore &core, const BodyDesc &desc) noexcept {
+[[nodiscard]] Result<matter::BodyCreateDesc> prepare_body_create_desc(const WorldCore &core, const BodyDesc &desc, float *out_i3x3 = nullptr) noexcept {
 	if (static_cast<uint8_t>(desc.motion_type) > static_cast<uint8_t>(MotionType::Dynamic) ||
 	    static_cast<uint8_t>(desc.motion_quality) > static_cast<uint8_t>(MotionQuality::LinearCast)) {
 		return ErrorCode::InvalidArgument;
 	}
-	matter::BodyCreateDesc bcd = make_body_create_desc(core, desc);
+	matter::BodyCreateDesc bcd = make_body_create_desc(core, desc, out_i3x3);
 	if (desc.frame.is_valid()) {
 		auto ws_res = core.frames.world_state(desc.frame);
 		if (!ws_res.ok()) return ws_res.error();
@@ -564,10 +573,12 @@ Result<BodyHandle> core_create_body(WorldCore &core, const BodyDesc &desc) noexc
 	if (desc.shape.is_valid() && !core.shapes.is_alive(desc.shape)) return ErrorCode::InvalidHandle;
 	if (desc.frame.is_valid() && !core.frames.is_alive(desc.frame)) return ErrorCode::InvalidHandle;
 	if (!core.materials.is_valid(desc.material)) return ErrorCode::InvalidArgument;
-	auto bcd_res = prepare_body_create_desc(core, desc);
+	float i3x3[6]{};
+	auto bcd_res = prepare_body_create_desc(core, desc, i3x3);
 	if (!bcd_res.ok()) return bcd_res.error();
 	auto res = core.bodies.create(bcd_res.value());
 	if (!res.ok()) return res.error();
+	if (i3x3[0] > 0.0f) (void)core.bodies.set_inertia_tensor_3x3(res.value(), i3x3[0], i3x3[1], i3x3[2], i3x3[3], i3x3[4], i3x3[5]);
 	if (desc.frame.is_valid() && desc.motion_type != MotionType::Dynamic) {
 		math::DQuat lq = math::DQuat::identity();
 		(void)try_normalize_dquat(to_dquat(desc.rotation), lq);

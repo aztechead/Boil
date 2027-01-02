@@ -19,11 +19,13 @@ inline constexpr uint32_t kSeenJnt1 = 1u << 4u;
 inline constexpr uint32_t kSeenSft1 = 1u << 5u;
 
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
+inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kChrRecordBaseBytes =
 	kHandleBytes + 3u * sizeof(float) + 4u * sizeof(float) + 3u * sizeof(float) +
 	sizeof(uint8_t) + 3u * sizeof(float) + 3u * sizeof(float) + sizeof(uint32_t);
 inline constexpr uint64_t kJntRecordBytes =
-	2u * kHandleBytes + 6u * (3u * sizeof(float)) + 4u * sizeof(float) + 3u * sizeof(float) + sizeof(uint8_t);
+	2u * kHandleBytes + 6u * (3u * sizeof(float)) + 4u * sizeof(float) + 3u * sizeof(float) +
+	sizeof(uint8_t) + sizeof(uint8_t) + kSpacePosBytes;
 inline constexpr uint64_t kSftHeaderBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSftPinBytes =
 	sizeof(uint32_t) + kHandleBytes + 3u * sizeof(float) + 2u * sizeof(float) + sizeof(uint8_t);
@@ -59,9 +61,12 @@ struct TrailerWriter {
 	}
 	void u8(uint8_t v) noexcept { put(&v, 1u); }
 	void u32(uint32_t v) noexcept { put(&v, 4u); }
+	void i64(int64_t v) noexcept { put(&v, 8u); }
 	void f32(float v) noexcept { put(&v, 4u); }
+	void f64(double v) noexcept { put(&v, 8u); }
 	void v3(const math::SimdVec3 &v) noexcept { f32(v.x()); f32(v.y()); f32(v.z()); }
 	void q4(const math::SimdQuat &q) noexcept { f32(q.x()); f32(q.y()); f32(q.z()); f32(q.w()); }
+	void spos(const matter::SpacePos &p) noexcept { i64(p.cx); i64(p.cy); i64(p.cz); f64(p.lx); f64(p.ly); f64(p.lz); }
 	void handle(BodyHandle h) noexcept { u32(h.index); u32(h.generation); }
 };
 
@@ -78,7 +83,16 @@ struct TrailerReader {
 	}
 	[[nodiscard]] bool u8(uint8_t &v) noexcept { return get(&v, 1u); }
 	[[nodiscard]] bool u32(uint32_t &v) noexcept { return get(&v, 4u); }
+	[[nodiscard]] bool i64(int64_t &v) noexcept { return get(&v, 8u); }
 	[[nodiscard]] bool f32(float &v) noexcept { return get(&v, 4u); }
+	[[nodiscard]] bool f64(double &v) noexcept { return get(&v, 8u); }
+	[[nodiscard]] bool spos(matter::SpacePos &p) noexcept {
+		int64_t cx = 0, cy = 0, cz = 0;
+		double lx = 0.0, ly = 0.0, lz = 0.0;
+		if (!i64(cx) || !i64(cy) || !i64(cz) || !f64(lx) || !f64(ly) || !f64(lz)) return false;
+		p = matter::SpacePos{cx, cy, cz, lx, ly, lz};
+		return true;
+	}
 	[[nodiscard]] bool v3(math::SimdVec3 &v) noexcept {
 		float x = 0.0f, y = 0.0f, z = 0.0f;
 		if (!f32(x) || !f32(y) || !f32(z)) return false;
@@ -168,21 +182,23 @@ template <bool Apply>
 		if (count != static_cast<uint32_t>(core.constraints.size())) return ErrorCode::InvalidState;
 	}
 	auto entries = core.constraints.dense_span();
-	const std::size_t body_count = core.bodies.size();
 	for (uint32_t i = 0u; i < count; ++i) {
 		rigid::ConstraintEntry &e = entries[i];
 		BodyHandle ha{}, hb{};
 		math::SimdVec3 pa{}, pb{}, aa{}, ab{}, na{}, nb{};
 		math::SimdQuat rq{};
 		float ft = 0.0f, fd = 0.0f, yf = 0.0f;
-		uint8_t cc = 0u;
+		uint8_t cc = 0u, has_wa = 0u;
+		matter::SpacePos wa = matter::SpacePos::origin();
 		if (!r.handle(ha) || !r.handle(hb) || !r.v3(pa) || !r.v3(pb) ||
 		    !r.v3(aa) || !r.v3(ab) || !r.v3(na) || !r.v3(nb) || !r.q4(rq) ||
-		    !r.f32(ft) || !r.f32(fd) || !r.f32(yf) || !r.u8(cc)) {
+		    !r.f32(ft) || !r.f32(fd) || !r.f32(yf) || !r.u8(cc) ||
+		    !r.u8(has_wa) || !r.spos(wa)) {
 			return ErrorCode::InvalidArgument;
 		}
 		if constexpr (!Apply) {
 			if ((!ha.is_valid() && !hb.is_valid()) || (ha.is_valid() && ha == hb) || cc > 1u ||
+			    has_wa > 1u || (has_wa != 0u && !wa.is_finite()) ||
 			    !fin_v3(pa) || !fin_v3(pb) || !fin_v3(aa) || !fin_v3(ab) || !fin_v3(na) || !fin_v3(nb) ||
 			    aa.length_sq() <= 1.0e-12f || ab.length_sq() <= 1.0e-12f || !valid_q4(rq) ||
 			    !fin_f(ft) || ft < 0.0f || !fin_f(fd) || fd < 0.0f || !fin_f(yf) || yf < 0.0f) {
@@ -211,18 +227,8 @@ template <bool Apply>
 				if (jm.handle != e.handle) continue;
 				jm.body_a = ha;
 				jm.body_b = hb;
-				if (e.desc.kind != rigid::ConstraintKind::Pulley) {
-					if ((sa == kInvalidIndex) != (sb == kInvalidIndex)) {
-						const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
-						if (vs < body_count) {
-							const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f((sa != kInvalidIndex) ? pa : pb);
-							jm.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
-							jm.has_world_anchor = true;
-						}
-					} else {
-						jm.has_world_anchor = false;
-					}
-				}
+				jm.has_world_anchor = (has_wa != 0u);
+				jm.world_anchor = wa;
 				break;
 			}
 		}
@@ -373,6 +379,17 @@ bool write_checkpoint_trailers(
 			w.f32(e.desc.fatigue_decay_rate);
 			w.f32(e.desc.yield_force_n);
 			w.u8(e.desc.collide_connected ? 1u : 0u);
+			uint8_t has_wa = 0u;
+			matter::SpacePos wa = matter::SpacePos::origin();
+			for (const JointMeta &jm : core.joint_meta.span()) {
+				if (jm.handle == e.handle) {
+					has_wa = jm.has_world_anchor ? 1u : 0u;
+					wa = jm.world_anchor;
+					break;
+				}
+			}
+			w.u8(has_wa);
+			w.spos(wa);
 		}
 	}
 	if (!core.soft_bodies.empty()) {

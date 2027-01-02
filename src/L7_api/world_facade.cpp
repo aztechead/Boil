@@ -526,17 +526,7 @@ Result<CharacterHandle> World::create_character(const CharacterDesc &desc) noexc
 }
 
 Result<void> World::set_character_desired_velocity(CharacterHandle ch, Vec3d velocity) noexcept {
-	actors::CharacterVirtual *cv = m_impl->core->characters.get(ch);
-	if (cv == nullptr) {
-		return ErrorCode::InvalidHandle;
-	}
-	const math::SimdDVec3 v = world::to_dvec3(velocity);
-	constexpr double kMaxMag = 1.0e100;
-	if (!v.is_finite() || std::abs(v.x()) > kMaxMag || std::abs(v.y()) > kMaxMag || std::abs(v.z()) > kMaxMag) {
-		return ErrorCode::InvalidArgument;
-	}
-	cv->velocity = v;
-	return Result<void>::success();
+	return m_impl->core->characters.set_desired_velocity(ch, world::to_dvec3(velocity));
 }
 
 Result<void> World::set_character_horizontal_velocity(CharacterHandle ch, Vec3d velocity) noexcept {

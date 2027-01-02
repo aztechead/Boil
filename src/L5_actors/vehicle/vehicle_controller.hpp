@@ -95,7 +95,7 @@ struct VehicleConfig {
 	bool enable_abs = false;           // ABS slip-release service brake modulation
 	float abs_slip_threshold = 0.22f;  // Target peak braking slip ratio for ABS modulation
 	float bekker_compaction_resistance = 0.0f; // Dimensionless Bekker soil compaction rolling resistance coeff
-	spatial::QueryFilter query_filter{};
+	spatial::QueryFilter query_filter{kAllLayersMask, BodyHandle::invalid(), true, true, true, false};
 };
 
 struct VehicleInput {

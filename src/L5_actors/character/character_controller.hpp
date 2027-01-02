@@ -67,7 +67,7 @@ struct CharacterConfig {
 	uint32_t max_slide_iterations = 4u;
 	bool inherit_ground_velocity_on_leave = true;
 	bool apply_gravity = false;        // Integrate GravityField when unsupported (L6 defaults CharacterDesc to true)
-	spatial::QueryFilter query_filter{};
+	spatial::QueryFilter query_filter{kAllLayersMask, BodyHandle::invalid(), true, true, true, false};
 	math::SimdVec3 up = math::SimdVec3::unit_y();
 };
 
@@ -131,6 +131,8 @@ public:
 		const matter::SpacePos &initial_position) noexcept;
 	bool destroy(CharacterHandle h) noexcept;
 
+	/// Sets the character's desired velocity (in reference-frame axes when attached and not seated).
+	[[nodiscard]] Result<void> set_desired_velocity(CharacterHandle h, math::SimdDVec3 desired_vel) noexcept;
 	/// Sets the velocity component orthogonal to `config.up`, preserving the current vertical component.
 	[[nodiscard]] Result<void> set_horizontal_velocity(CharacterHandle h, math::SimdDVec3 desired_horiz) noexcept;
 	/// Sets the vertical velocity component along `config.up` to `jump_speed` when the character is supported.

@@ -198,6 +198,8 @@ _ = world.destroyCharacter(ch)
 ```
 
 > **Gotcha — Crouch Before Spin:** Run `setCharacterShape` headroom checks on a stationary platform before driving fast kinematic frame rotation.
+>
+> **Note — Framed Character Velocity Convention:** For non-seated framed characters (`attached && !seated`), `characterState(_:).velocity` and `setCharacterVelocity(_:velocity:preserveVertical:)` (both `preserveVertical: false` and `true` / `set_character_horizontal_velocity`) operate in ship-relative velocity (rotated into world axes), whereas `setCharacterPose(_:position:velocity:)` accepts inertial world position and velocity and converts into the attached frame automatically.
 
 ---
 

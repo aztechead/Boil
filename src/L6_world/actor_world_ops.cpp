@@ -286,7 +286,7 @@ Result<CharacterHandle> core_create_character(WorldCore &core, const CharacterDe
 	cfg.half_height = desc.half_height; cfg.radius = desc.radius; cfg.mass = desc.mass;
 	cfg.max_slope_angle_rad = desc.max_slope_rad; cfg.max_step_height = desc.max_step_height;
 	cfg.push_strength = desc.push_strength; cfg.up = up_v.normalized();
-	cfg.apply_gravity = desc.apply_gravity; cfg.query_filter.layer_mask = desc.collision_mask;
+	cfg.apply_gravity = desc.apply_gravity; cfg.query_filter.layer_mask = desc.collision_mask; cfg.query_filter.include_sensors = false;
 	return core.characters.create(cfg, pos);
 }
 
@@ -320,7 +320,7 @@ Result<VehicleHandle> core_create_vehicle(WorldCore &core, const VehicleDesc &de
 	actors::VehicleConfig vcfg{};
 	vcfg.kind = static_cast<actors::VehicleKind>(static_cast<uint8_t>(desc.kind));
 	vcfg.chassis = desc.chassis; vcfg.max_drive_torque = desc.max_drive_torque;
-	vcfg.query_filter.layer_mask = desc.suspension_mask; vcfg.query_filter.ignore_body = desc.chassis;
+	vcfg.query_filter.layer_mask = desc.suspension_mask; vcfg.query_filter.ignore_body = desc.chassis; vcfg.query_filter.include_sensors = false;
 	vcfg.enable_ackermann = desc.enable_ackermann; vcfg.fixed_axle_z_ref = desc.fixed_axle_z_ref;
 	vcfg.auto_fixed_axle = desc.auto_fixed_axle; vcfg.enable_abs = desc.enable_abs;
 	vcfg.abs_slip_threshold = desc.abs_slip_threshold; vcfg.bekker_compaction_resistance = desc.bekker_compaction_resistance;

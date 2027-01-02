@@ -511,8 +511,8 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 						ev.body_a = (m.slot_a < bc) ? core.bodies.handle_at_slot(m.slot_a) : BodyHandle::invalid();
 						ev.body_b = (m.slot_b < bc) ? core.bodies.handle_at_slot(m.slot_b) : BodyHandle::invalid();
 						ev.sub_shape_a = m.sub_a; ev.sub_shape_b = m.sub_b;
-						ev.material_a = (m.slot_a < bc) ? body_mats[m.slot_a] : kDefaultMaterialId;
-						ev.material_b = (m.slot_b < bc) ? body_mats[m.slot_b] : kDefaultMaterialId;
+						ev.material_a = (m.mat_a != kInvalidIndex) ? m.mat_a : ((m.slot_a < bc) ? body_mats[m.slot_a] : kDefaultMaterialId);
+						ev.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : ((m.slot_b < bc) ? body_mats[m.slot_b] : kDefaultMaterialId);
 						ev.penetration_depth = cp.penetration; ev.is_sensor = true; ev.is_new = true;
 						ev.closing_speed = (m.slot_a < bc && m.slot_b < bc)
 							? std::max(0.0f, static_cast<float>(math::SimdDVec3::dot(body_vels[m.slot_a] - body_vels[m.slot_b], math::SimdDVec3::from_vec3f(m.normal)))) : 0.0f;
@@ -558,8 +558,8 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 								matter::ContactEvent ev{};
 								ev.world_point = wp; ev.world_normal = m.normal; ev.body_a = ha; ev.body_b = hb;
 								ev.sub_shape_a = m.sub_a; ev.sub_shape_b = m.sub_b;
-								ev.material_a = a_ok ? body_mats[m.slot_a] : kDefaultMaterialId;
-								ev.material_b = b_ok ? body_mats[m.slot_b] : kDefaultMaterialId;
+								ev.material_a = (m.mat_a != kInvalidIndex) ? m.mat_a : (a_ok ? body_mats[m.slot_a] : kDefaultMaterialId);
+								ev.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : (b_ok ? body_mats[m.slot_b] : kDefaultMaterialId);
 								ev.normal_impulse = static_cast<float>(rel.impulse_on_b.length());
 								ev.dissipated_energy_j = static_cast<float>(std::min(e_diss, 1.0e35));
 								ev.penetration_depth = cp.penetration; ev.closing_speed = static_cast<float>(vn); ev.is_new = true;
@@ -574,9 +574,10 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 								if (ke_rel > 0.0 && ter_s < bc) {
 									const geom::ShapeRecord *ri = core.shapes.find(core.bodies.shapes()[imp_s]);
 									const float fr = (ri != nullptr && ri->inner_radius > 0.0f) ? ri->inner_radius : 0.25f;
+									const MaterialId ter_m = b_imp ? m.mat_a : m.mat_b;
 									(void)core.scratch_ccd_impacts.try_push_back(matter::ImpactEvent{
 										wp, b_imp ? m.normal : -m.normal, static_cast<float>(rel.impulse_on_b.length()),
-										static_cast<float>(std::min(ke_rel, 1.0e35)), fr, imp_s, ter_s, body_mats[ter_s]});
+										static_cast<float>(std::min(ke_rel, 1.0e35)), fr, imp_s, ter_s, (ter_m != kInvalidIndex) ? ter_m : body_mats[ter_s]});
 								}
 							}
 							if (!core.thermal_rad.is_empty()) {

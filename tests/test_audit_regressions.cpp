@@ -1114,7 +1114,9 @@ TEST_CASE("DoubleAuditThinWall4541CompoundEscapeBothConvexRadii") {
 				bd.linear_velocity = (sub == 0) ? Vec3d{-212.439, -195.788, -264.428} : Vec3d{-212.439, 198.787, -264.428};
 				bd.angular_velocity = Vec3d{53.176, -46.596, -18.684};
 			} else {
-				bd.position = WorldPos::from_meters(0.0, 49.3, 0.0);
+				// Start clear of the thin wall (wall spans [49.8, 50.2]; capsule top is +1.125 local)
+				// so both cr=0 and cr=0.02 actually exercise early CCD thin-wall stop and rot_scale < 1.
+				bd.position = WorldPos::from_meters(0.0, 48.6, 0.0);
 				bd.rotation = Quatd::identity();
 				bd.linear_velocity = Vec3d{0.0, 250.0, 0.0};
 				bd.angular_velocity = Vec3d{73.5, 0.0, 0.0};

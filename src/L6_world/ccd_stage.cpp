@@ -112,7 +112,7 @@ spatial::CcdHit ccd_sweep_pair_high_prec(
 				const double exact_toi = std::clamp(t0 + static_cast<double>(sub.toi) * (t1 - t0), 0.0, 1.0);
 				out_toi_f64 = exact_toi;
 				return spatial::CcdHit{sub.hit, sub.initial_overlap, static_cast<float>(exact_toi), slot_a, slot_b,
-					swapped ? sub.sub_b : sub.sub_a, swapped ? sub.sub_a : sub.sub_b, sub.contact_point.translated((swapped ? va : vb) * (dt * exact_toi)), swapped ? -sub.normal : sub.normal};
+					swapped ? sub.sub_b : sub.sub_a, swapped ? sub.sub_a : sub.sub_b, sub.contact_point.translated((swapped ? va : vb) * (dt * exact_toi)), swapped ? -sub.normal : sub.normal, swapped ? kInvalidIndex : sub.material_id};
 			}
 		}
 	}
