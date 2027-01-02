@@ -128,7 +128,14 @@ public:
 	void set_wind(math::SimdVec3 wind_vel, float air_density) noexcept;
 	void set_floor(bool enabled, float floor_y) noexcept;
 	void set_origin(const matter::SpacePos &origin) noexcept { m_origin = origin; }
+	void restore_origin_compensating_local_colliders(const matter::SpacePos &new_origin) noexcept;
 	[[nodiscard]] const matter::SpacePos &origin() const noexcept { return m_origin; }
+	[[nodiscard]] float gas_rest_volume_captured() const noexcept { return m_gas_rest_vol; }
+	void set_gas_rest_volume_captured(float v) noexcept { m_gas_rest_vol = v; }
+	[[nodiscard]] std::span<const SphereCollider> sphere_colliders() const noexcept { return m_spheres.span(); }
+	[[nodiscard]] Result<void> restore_sphere_colliders(std::span<const SphereCollider> spheres) noexcept;
+	[[nodiscard]] std::span<const BendConstraint> bends_raw() const noexcept { return m_bends.span(); }
+	[[nodiscard]] Result<void> restore_bend_compliances(std::span<const float> compliances) noexcept;
 	void set_origin_velocity(math::SimdDVec3 vel) noexcept { m_origin_vel = vel; }
 	[[nodiscard]] math::SimdDVec3 origin_velocity() const noexcept { return m_origin_vel; }
 	void recenter_origin_if_far(float threshold = 256.0f) noexcept;
@@ -364,6 +371,7 @@ private:
 	core::AlignedBuffer<float, 64> m_edge_lambda;
 	core::AlignedBuffer<ColorRange, 16> m_color_ranges;
 	core::AlignedBuffer<BendConstraint, 16> m_bends, m_bends_colored;
+	core::AlignedBuffer<uint32_t, 16> m_bend_raw_to_colored;
 	core::AlignedBuffer<float, 64> m_bend_lambda;
 	core::AlignedBuffer<ColorRange, 16> m_bend_color_ranges;
 	core::AlignedBuffer<VolumeConstraint, 16> m_volumes;

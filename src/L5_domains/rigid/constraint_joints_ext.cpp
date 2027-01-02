@@ -190,8 +190,6 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 	const SimdVec3 u = (b.pos + r2) - (a.pos + r1), r1u = r1 + u;
 	SimdVec3 basis[3];
 	detail::build_basis(a.rot.rotate(e.desc.local_axis_a), a.rot.rotate(e.desc.local_normal_a), basis[0], basis[1], basis[2]);
-	e.motor_linear.deactivate(); e.motor_linear_extra[0].deactivate(); e.motor_linear_extra[1].deactivate();
-	e.motor_angular.deactivate(); e.secondary_motor_angular.deactivate(); e.secondary_motor_angular_z.deactivate();
 	const bool has_explicit_lin = (e.desc.dof_motor_mask & 0x07u) != 0u;
 	const bool has_explicit_ang = (e.desc.dof_motor_mask & 0x38u) != 0u;
 	bool lin_motor = false, ang_motor = false;
@@ -203,18 +201,20 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 		if (locked) { e.linear[i].calculate_constraint_properties(a, r1u, b, r2, basis[i]); e.linear[i].min_lambda = -kInfLambda; e.linear[i].max_lambda = kInfLambda; }
 		else if (limited) detail::setup_limit_axis(e.linear[i], a, r1u, b, r2, basis[i], pos, e.desc.dof_min[i], e.desc.dof_max[i]);
 		else e.linear[i].deactivate();
+		AxisConstraintPart &mp = (i == 0u) ? e.motor_linear : e.motor_linear_extra[i - 1u];
+		bool mp_active = false;
 		if (!locked) {
-			AxisConstraintPart &mp = (i == 0u) ? e.motor_linear : e.motor_linear_extra[i - 1u];
 			if ((e.desc.dof_motor_mask & bit) != 0u) {
 				if (e.desc.dof_motors[i].is_active()) {
 					mp.calculate_motor_properties(a, r1u, b, r2, basis[i], dt, pos - e.desc.dof_motors[i].target_position, e.desc.dof_motors[i]);
-					lin_motor = true;
+					lin_motor = mp_active = true;
 				}
 			} else if (!has_explicit_lin && !lin_motor && e.desc.motor.is_active()) {
 				mp.calculate_motor_properties(a, r1u, b, r2, basis[i], dt, pos - e.desc.motor.target_position, e.desc.motor);
-				lin_motor = true;
+				lin_motor = mp_active = true;
 			}
 		}
+		if (!mp_active) mp.deactivate();
 	}
 	SimdVec3 axes[3]; float angles[3] = {0.0f, 0.0f, 0.0f};
 	build_sixdof_rot_frame(a, b, e.desc, basis, axes, angles);
@@ -225,23 +225,25 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 		if (locked) { e.angular[i].calculate_constraint_properties(a, b, axes[i]); e.angular[i].min_lambda = -kInfLambda; e.angular[i].max_lambda = kInfLambda; }
 		else if (limited) detail::setup_limit_angle(e.angular[i], a, b, axes[i], angles[i], e.desc.dof_min[i + 3u], e.desc.dof_max[i + 3u]);
 		else e.angular[i].deactivate();
+		AngleConstraintPart &ap = (i == 0u) ? e.motor_angular : ((i == 1u) ? e.secondary_motor_angular : e.secondary_motor_angular_z);
+		bool ap_active = false;
 		if (!locked) {
-			AngleConstraintPart &ap = (i == 0u) ? e.motor_angular : ((i == 1u) ? e.secondary_motor_angular : e.secondary_motor_angular_z);
 			if ((e.desc.dof_motor_mask & bit) != 0u) {
 				if (e.desc.dof_motors[i + 3u].is_active()) {
 					ap.calculate_motor_properties(a, b, axes[i], dt, detail::wrap_angle(angles[i] - e.desc.dof_motors[i + 3u].target_position), e.desc.dof_motors[i + 3u]);
-					ang_motor = true;
+					ang_motor = ap_active = true;
 				}
 			} else if (!has_explicit_ang && !ang_motor) {
 				if (e.desc.secondary_motor.is_active()) {
 					ap.calculate_motor_properties(a, b, axes[i], dt, detail::wrap_angle(angles[i] - e.desc.secondary_motor.target_position), e.desc.secondary_motor);
-					ang_motor = true;
+					ang_motor = ap_active = true;
 				} else if (!lin_motor && !has_explicit_lin && e.desc.motor.is_active()) {
 					ap.calculate_motor_properties(a, b, axes[i], dt, detail::wrap_angle(angles[i] - e.desc.motor.target_position), e.desc.motor);
-					ang_motor = true;
+					ang_motor = ap_active = true;
 				}
 			}
 		}
+		if (!ap_active) ap.deactivate();
 	}
 }
 

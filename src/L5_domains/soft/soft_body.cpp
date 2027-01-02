@@ -97,7 +97,7 @@ void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 	m_force_x = std::move(o.m_force_x); m_force_y = std::move(o.m_force_y); m_force_z = std::move(o.m_force_z);
 	m_edges_raw = std::move(o.m_edges_raw); m_edges_colored = std::move(o.m_edges_colored); m_edge_raw_to_colored = std::move(o.m_edge_raw_to_colored);
 	m_edge_lambda = std::move(o.m_edge_lambda); m_color_ranges = std::move(o.m_color_ranges);
-	m_bends = std::move(o.m_bends); m_bends_colored = std::move(o.m_bends_colored);
+	m_bends = std::move(o.m_bends); m_bends_colored = std::move(o.m_bends_colored); m_bend_raw_to_colored = std::move(o.m_bend_raw_to_colored);
 	m_bend_lambda = std::move(o.m_bend_lambda); m_bend_color_ranges = std::move(o.m_bend_color_ranges);
 	m_volumes = std::move(o.m_volumes); m_vol_lambda = std::move(o.m_vol_lambda);
 	m_pins = std::move(o.m_pins); m_pin_reactions = std::move(o.m_pin_reactions); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres); m_ignored_bodies = std::move(o.m_ignored_bodies);
@@ -116,7 +116,7 @@ void SoftBodySim::clear() noexcept {
 	m_vel_x.clear(); m_vel_y.clear(); m_vel_z.clear();
 	m_inv_mass.clear(); m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
 	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_raw_to_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
-	m_bends.clear(); m_bends_colored.clear(); m_bend_lambda.clear(); m_bend_color_ranges.clear();
+	m_bends.clear(); m_bends_colored.clear(); m_bend_raw_to_colored.clear(); m_bend_lambda.clear(); m_bend_color_ranges.clear();
 	m_volumes.clear(); m_vol_lambda.clear();
 	m_pins.clear(); m_pin_reactions.clear(); m_tris.clear(); m_spheres.clear(); m_ignored_bodies.clear(); m_sleeping = false; m_pin_reaction_dt = 0.0; m_pin_step_begun = false;
 	m_torn_edge_keys.clear(); m_bend_disabled.clear();
@@ -404,7 +404,7 @@ Result<void> SoftBodySim::build_edge_colors() noexcept {
 	m_colors_dirty = false; m_gpu.dirty_edges = true; return Result<void>::success();
 }
 Result<void> SoftBodySim::build_bend_colors() noexcept {
-	m_bends_colored.clear(); m_bend_color_ranges.clear(); m_bend_lambda.clear();
+	m_bends_colored.clear(); m_bend_raw_to_colored.clear(); m_bend_color_ranges.clear(); m_bend_lambda.clear();
 	const uint32_t nb = bend_count(), nv = vertex_count();
 	if (nb == 0u) { m_bend_colors_dirty = false; m_gpu.dirty_bends = true; return Result<void>::success(); }
 	core::AlignedBuffer<uint64_t, 16> masks;
@@ -435,7 +435,7 @@ Result<void> SoftBodySim::build_bend_colors() noexcept {
 		bcolor[i] = c; num_colors = std::max(num_colors, c + 1u);
 	}
 	if (counts.try_resize(num_colors, 0u) != ErrorCode::Ok || cursor.try_resize(num_colors, 0u) != ErrorCode::Ok ||
-	    m_bends_colored.try_resize(nb) != ErrorCode::Ok || m_bend_lambda.try_resize(nb, 0.0f) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	    m_bends_colored.try_resize(nb) != ErrorCode::Ok || m_bend_lambda.try_resize(nb, 0.0f) != ErrorCode::Ok || m_bend_raw_to_colored.try_resize(nb) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
 	for (uint32_t i = 0u; i < nb; ++i) ++counts[bcolor[i]];
 	uint32_t off = 0u;
 	for (uint32_t c = 0u; c < num_colors; ++c) {
@@ -443,7 +443,7 @@ Result<void> SoftBodySim::build_bend_colors() noexcept {
 		if (m_bend_color_ranges.try_push_back(ColorRange{off, counts[c]}) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
 		cursor[c] = off; off += counts[c];
 	}
-	for (uint32_t i = 0u; i < nb; ++i) m_bends_colored[cursor[bcolor[i]]++] = m_bends[i];
+	for (uint32_t i = 0u; i < nb; ++i) { const uint32_t dst = cursor[bcolor[i]]++; m_bends_colored[dst] = m_bends[i]; m_bend_raw_to_colored[i] = dst; }
 	m_bend_colors_dirty = false; m_gpu.dirty_bends = true; return Result<void>::success();
 }
 

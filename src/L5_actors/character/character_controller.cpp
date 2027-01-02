@@ -275,11 +275,11 @@ struct GroundProbeResult {
 	GroundState state = GroundState::InAir;
 	BodyHandle body = BodyHandle::invalid();
 	uint32_t slot = kInvalidIndex;
+	MaterialId material_id = kInvalidIndex;
 	SpacePos point = SpacePos::origin();
 	SimdDVec3 normal = SimdDVec3::unit_y();
 	double hit_dist = 0.0;
-	bool hit = false;
-	bool initial_overlap = false;
+	bool hit = false, initial_overlap = false;
 };
 
 [[nodiscard]] GroundProbeResult probe_ground(const SweepContext &ctx, const SpacePos &pos, double probe_dist) noexcept {
@@ -294,7 +294,7 @@ struct GroundProbeResult {
 	if (ndu <= 0.0) return out;
 	out.hit = true;
 	out.initial_overlap = hit.initial_overlap;
-	out.slot = hit.slot_b;
+	out.slot = hit.slot_b; out.material_id = hit.material_id;
 	out.body = (hit.slot_b < ctx.bodies.size()) ? ctx.bodies.handle_at_slot(hit.slot_b) : BodyHandle::invalid();
 	out.point = hit.contact_point;
 	out.normal = surf_n;
@@ -315,7 +315,7 @@ void set_ground_from_probe(
 	ch.ground_velocity = !track_vel ? SimdDVec3::zero() : (use_frame_rel
 		? ((ref_kin != nullptr && g.body != ch.frame.ref_body) ? (compute_body_kinematics(g.slot, bodies, frames).point_velocity(g.point) - ref_kin->point_velocity(g.point)) : SimdDVec3::zero())
 		: compute_body_kinematics(g.slot, bodies, frames).point_velocity(g.point));
-	ch.ground_material = (g.slot < bodies.size()) ? bodies.materials()[g.slot] : kDefaultMaterialId;
+	ch.ground_material = (g.material_id != kInvalidIndex) ? g.material_id : ((g.slot < bodies.size()) ? bodies.materials()[g.slot] : kDefaultMaterialId);
 }
 
 void set_air_state(CharacterVirtual &ch, const SimdDVec3 &up) noexcept {
@@ -741,7 +741,7 @@ uint32_t CharacterSystem::update_one(
 		const double ray_gap = rh.t - hh_r;
 		if (rh.hit && SimdDVec3::dot(rn, up) >= cos_max_slope && ray_gap >= -skin && ray_gap <= static_cast<double>(cfg.max_step_height) + skin) {
 			post_ground.state = GroundState::OnGround;
-			post_ground.body = rh.body; post_ground.slot = rh.body_slot; post_ground.point = rh.point; post_ground.normal = rn;
+			post_ground.body = rh.body; post_ground.slot = rh.body_slot; post_ground.point = rh.point; post_ground.normal = rn; post_ground.material_id = rh.material_id;
 		}
 	}
 	if (post_ground.state == GroundState::OnGround) {

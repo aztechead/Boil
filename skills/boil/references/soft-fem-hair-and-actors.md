@@ -190,6 +190,8 @@ let ex: CharacterStateEx = try world.characterStateEx(ch)
 // ex adds: groundPoint, groundVelocity, groundMaterial, hardestImpactSpeed, reactionImpulse, zeroG, seated
 ```
 
+- `setCharacterIgnoredBodies` supports up to 64 unique bodies per character (`CharacterVirtual::kMaxIgnoredBodies = 64u`); pass `[]` to clear.
+
 ### `CharacterGroundState` Values
 
 | Value | Case | Note |

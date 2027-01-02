@@ -148,6 +148,7 @@ Never configure CMake with `-B .build/release`: SwiftPM owns `.build/release` fo
   - `CHR1`: character reference frames (authored `localPos`/`localRot`/`localVel`, `attached`, `seated`, `zeroG`), controller config, and ignored body lists.
   - `JNT1`: rebound joint topology (`bodyA/B`, local anchors/axes/normals, `refRelRot`), fatigue/yield thresholds, and collide-connected flags.
   - `SFT1`: soft-body edge rest lengths, compliances, tension-only flags, dynamic pins, and ignored body lists.
+  - `SFC1`: recenter-safe mutable `SoftBodyConfig` (floor/water elevations, wind, drag, damping, substeps/iterations, gas/buoyancy), captured adiabatic rest volume, local sphere colliders, and per-bend compliances.
   - `AUX1`: compound child-enabled masks, frame attachments, per-body `AirBodyParams`, and per-body `BuoyancyBodyParams`.
 - **Transactional 2-Pass Restore**: `importCheckpoint` runs Pass 1 (`process_payload<false>`) validating magic, version (`4` or `5`), XXH3-64 checksum, exact object counts, finite values (rejecting NaN/Inf/truncation/corruption), and reserving all allocations before Pass 2 (`process_payload<true>`) atomically commits state and rebuilds broadphase bounds.
 - **Cross-Core Determinism**: `CMakeLists.txt` defaults `BOIL_DETERMINISTIC_FP=ON` and compiles with `-ffp-contract=off`. Thread-count-independent island thresholds yield bit-exact `stateHash` parity across `1T`, `6T`, `8T`, and `18T` worker configurations.
