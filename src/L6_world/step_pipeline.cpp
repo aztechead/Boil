@@ -405,8 +405,8 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	core.constraints.begin_step_reactions();
 	struct SoftPinReactionGuard {
 		WorldCore &c;
-		explicit SoftPinReactionGuard(WorldCore &w) noexcept : c(w) { for (auto &sb : c.soft_bodies.dense_span()) sb.begin_step_pin_reactions(); }
-		~SoftPinReactionGuard() noexcept { for (auto &sb : c.soft_bodies.dense_span()) sb.end_step_pin_reactions(); }
+		explicit SoftPinReactionGuard(WorldCore &w) noexcept : c(w) { for (auto &sb : c.soft_bodies.dense_span()) sb.begin_step_pin_reactions(); c.characters.begin_step(); }
+		~SoftPinReactionGuard() noexcept { for (auto &sb : c.soft_bodies.dense_span()) sb.end_step_pin_reactions(); c.characters.end_step(); }
 	} soft_pin_guard(core);
 	core.contact_events.clear();
 	clear_deferred_contact_events(core);

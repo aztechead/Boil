@@ -233,6 +233,11 @@ public:
 	[[nodiscard]] std::span<CharacterVirtual> characters() noexcept { return m_characters.dense_span(); }
 	[[nodiscard]] std::span<const CharacterVirtual> characters() const noexcept { return m_characters.dense_span(); }
 
+	/// Begins/ends a multi-substep world step so `pending_force` integrates across all substeps
+	/// and `hardest_impact_speed` / `reaction_impulse` / `walked_stairs_last_step` accumulate cleanly.
+	void begin_step() noexcept;
+	void end_step() noexcept;
+
 	/// Updates a single character read-only against BodyStore/ShapeStore/SpaceBroadphase.
 	/// Dynamic body push impulses are appended to `out_pushes` (up to `max_pushes`) for thread-safe reduction.
 	static uint32_t update_one(
@@ -245,7 +250,8 @@ public:
 		CharacterPushImpulse *out_pushes,
 		uint32_t max_pushes,
 		const matter::GravityField *gravity = nullptr,
-		const matter::ReferenceFrameTree *frames = nullptr) noexcept;
+		const matter::ReferenceFrameTree *frames = nullptr,
+		bool preserve_step_state = false) noexcept;
 
 	/// Updates all characters in parallel via `scheduler->parallel_for` (or inline when scheduler is null
 	/// or count < kParallelThreshold), then deterministically applies staged push impulses in index order.
@@ -267,6 +273,7 @@ private:
 	core::AlignedBuffer<CharacterPushImpulse> m_push_staging;
 	core::AlignedBuffer<uint32_t> m_push_counts;
 	core::AlignedBuffer<CharacterPushImpulse> m_last_pushes;
+	bool m_step_guard_active = false;
 };
 
 } // namespace boil::actors
