@@ -1521,4 +1521,292 @@ struct BoilWrapperTests {
 		let deactivatedDiag = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
 		#expect(!deactivatedDiag.valid)
 	}
+
+	@Test("Galilean fuel burn preserves velocity with zero phantom thrust and full 3x3 inertia")
+	func galileanFuelBurnAndFull3x3Inertia() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 32,
+			maxContacts: 128,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let shape = try world.createBoxShape(halfExtents: Vec3f(x: 1.0, y: 0.5, z: 2.0))
+		let body = try world.createBody(BodyDesc(
+			shape: shape,
+			position: WorldPos.meters(0.0, 100.0, 0.0),
+			linearVelocity: Vec3d(x: 300.0, y: 0.0, z: 0.0),
+			angularVelocity: Vec3d(x: 0.0, y: 1.5, z: 0.0),
+			motionType: .dynamic,
+			mass: 1_000.0,
+			inertiaDiag: Vec3f(x: 500.0, y: 500.0, z: 500.0),
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(body, canSleep: false)
+
+		try world.setBodyMassPropsEx(
+			body,
+			newMass: 900.0,
+			comShiftLocal: .zero,
+			ixx: 450.0, iyy: 450.0, izz: 450.0,
+			mode: .galileanFuelBurn
+		)
+		let afterBurn = try world.bodyVelocity(body)
+		#expect(afterBurn.linear.x == 300.0)
+		#expect(afterBurn.linear.y == 0.0)
+		#expect(afterBurn.linear.z == 0.0)
+		#expect(afterBurn.angular.x.isFinite && afterBurn.angular.y.isFinite && afterBurn.angular.z.isFinite)
+
+		try world.setBodyMassPropsEx(
+			body,
+			newMass: 900.0,
+			comShiftLocal: .zero,
+			ixx: 500.0, iyy: 400.0, izz: 350.0,
+			ixy: 25.0, ixz: -10.0, iyz: 15.0,
+			mode: .galileanConserveAngular
+		)
+		let afterAsym = try world.bodyVelocity(body)
+		#expect(afterAsym.linear.x == 300.0)
+		#expect(afterAsym.linear.y == 0.0)
+		#expect(afterAsym.linear.z == 0.0)
+		#expect(afterAsym.angular.x.isFinite && afterAsym.angular.y.isFinite && afterAsym.angular.z.isFinite)
+
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let steppedPose = try world.bodyPose(body)
+		#expect(steppedPose.position.localX > 3.0)
+	}
+
+	@Test("Collision group subgroup pair matrix and ignored subgroup filtering")
+	func collisionGroupSubgroupPairAndIgnoreFiltering() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 32,
+			maxContacts: 256,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let bouncyMat = try world.registerMaterial(MaterialDesc(
+			frictionStatic: 0.0,
+			frictionKinetic: 0.0,
+			restitution: 0.9
+		))
+		let sphere = try world.createSphereShape(radius: 0.5)
+		try world.configureCollisionGroup(42, enableSubgroups: true)
+
+		let bodyA = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(-1.5, 0.0, 0.0),
+			linearVelocity: Vec3d(x: 5.0, y: 0.0, z: 0.0),
+			materialId: bouncyMat,
+			motionType: .dynamic,
+			mass: 2.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		let bodyB = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(1.5, 0.0, 0.0),
+			linearVelocity: Vec3d(x: -5.0, y: 0.0, z: 0.0),
+			materialId: bouncyMat,
+			motionType: .dynamic,
+			mass: 2.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(bodyA, canSleep: false)
+		try world.setBodyCanSleep(bodyB, canSleep: false)
+		try world.setBodyCollisionGroup(bodyA, group: 42, subgroup: 1)
+		try world.setBodyCollisionGroup(bodyB, group: 42, subgroup: 2)
+		world.optimizeBroadphase()
+
+		// 1. Default enabled pair (1, 2) collides and bounces.
+		var sawContact = false
+		for _ in 0..<40 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+			if !(try world.drainContacts()).isEmpty {
+				sawContact = true
+			}
+		}
+		#expect(sawContact)
+		let bounceVelA = try world.bodyVelocity(bodyA)
+		let bounceVelB = try world.bodyVelocity(bodyB)
+		#expect(bounceVelA.linear.x < -1.0)
+		#expect(bounceVelB.linear.x > 1.0)
+
+		// 2. Disabling pair (1, 2) causes clean pass-through.
+		try world.setBodyPose(bodyA, pose: WorldPose(position: WorldPos.meters(-1.5, 0.0, 0.0)))
+		try world.setBodyPose(bodyB, pose: WorldPose(position: WorldPos.meters(1.5, 0.0, 0.0)))
+		try world.setBodyVelocity(bodyA, linear: Vec3d(x: 5.0, y: 0.0, z: 0.0), angular: .zero)
+		try world.setBodyVelocity(bodyB, linear: Vec3d(x: -5.0, y: 0.0, z: 0.0), angular: .zero)
+		try world.setCollisionGroupPair(42, subgroupA: 1, subgroupB: 2, collide: false)
+		var pairDisabledContact = false
+		for _ in 0..<40 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+			if !(try world.drainContacts()).isEmpty {
+				pairDisabledContact = true
+			}
+		}
+		#expect(!pairDisabledContact)
+		#expect(try world.bodyPose(bodyA).position.localX > 1.0)
+		#expect(try world.bodyPose(bodyB).position.localX < -1.0)
+		#expect(try world.bodyVelocity(bodyA).linear.x > 4.0)
+		#expect(try world.bodyVelocity(bodyB).linear.x < -4.0)
+
+		// 3. Re-enabling pair (1, 2) while ignoring subgroup 2 still passes through.
+		try world.setBodyPose(bodyA, pose: WorldPose(position: WorldPos.meters(-1.5, 0.0, 0.0)))
+		try world.setBodyPose(bodyB, pose: WorldPose(position: WorldPos.meters(1.5, 0.0, 0.0)))
+		try world.setBodyVelocity(bodyA, linear: Vec3d(x: 5.0, y: 0.0, z: 0.0), angular: .zero)
+		try world.setBodyVelocity(bodyB, linear: Vec3d(x: -5.0, y: 0.0, z: 0.0), angular: .zero)
+		try world.setCollisionGroupPair(42, subgroupA: 1, subgroupB: 2, collide: true)
+		try world.setCollisionGroupIgnoreSubgroup(42, subgroup: 2, ignored: true)
+		var ignoredContact = false
+		for _ in 0..<40 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+			if !(try world.drainContacts()).isEmpty {
+				ignoredContact = true
+			}
+		}
+		#expect(!ignoredContact)
+		#expect(try world.bodyPose(bodyA).position.localX > 1.0)
+		#expect(try world.bodyPose(bodyB).position.localX < -1.0)
+		#expect(try world.bodyVelocity(bodyA).linear.x > 4.0)
+		#expect(try world.bodyVelocity(bodyB).linear.x < -4.0)
+
+		try world.releaseCollisionGroup(42)
+	}
+
+	@Test("BCK1 checkpoint rewinds aero surface, 3D air wake, and collision group filter")
+	func checkpointRewindsAeroSurfaceWakeAndCollisionGroupFilter() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .balanced,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		try world.setAtmosphereEx(AtmosphereDesc(
+			spherical: false,
+			seaLevelY: 0.0,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffAltitude: 120_000.0,
+			ambientWind: .zero,
+			enable3DWakeGrid: true,
+			wakeOrigin: WorldPos.meters(-16.0, 0.0, -16.0),
+			wakeCellSize: 2.0,
+			wakeDim: 16
+		))
+
+		let wingShape = try world.createBoxShape(halfExtents: Vec3f(x: 1.0, y: 0.1, z: 2.0))
+		let craft = try world.createBody(BodyDesc(
+			shape: wingShape,
+			position: WorldPos.meters(0.0, 16.0, 0.0),
+			linearVelocity: Vec3d(x: 50.0, y: -5.0, z: 0.0),
+			motionType: .dynamic,
+			mass: 500.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(craft, canSleep: false)
+		let surfIdx = try world.addAeroSurfaceEx(AeroSurfaceExDesc(
+			body: craft,
+			localCp: .zero,
+			localNormal: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			localChord: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			area: 2.0,
+			clSlope: 5.5,
+			stallAngleRad: 0.26,
+			cd0: 0.02,
+			aspectRatio: 8.0,
+			oswaldEfficiency: 0.85,
+			chordLen: 0.5
+		))
+
+		let bouncyMat = try world.registerMaterial(MaterialDesc(
+			frictionStatic: 0.0,
+			frictionKinetic: 0.0,
+			restitution: 0.9
+		))
+		let sphere = try world.createSphereShape(radius: 0.5)
+		try world.configureCollisionGroup(42, enableSubgroups: true)
+		try world.setCollisionGroupPair(42, subgroupA: 1, subgroupB: 2, collide: false)
+		let pairA = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(-1.5, 40.0, 0.0),
+			linearVelocity: Vec3d(x: 5.0, y: 0.0, z: 0.0),
+			materialId: bouncyMat,
+			motionType: .dynamic,
+			mass: 2.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		let pairB = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(1.5, 40.0, 0.0),
+			linearVelocity: Vec3d(x: -5.0, y: 0.0, z: 0.0),
+			materialId: bouncyMat,
+			motionType: .dynamic,
+			mass: 2.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(pairA, canSleep: false)
+		try world.setBodyCanSleep(pairB, canSleep: false)
+		try world.setBodyCollisionGroup(pairA, group: 42, subgroup: 1)
+		try world.setBodyCollisionGroup(pairB, group: 42, subgroup: 2)
+		world.optimizeBroadphase()
+
+		let wakeProbe = WorldPos.meters(0.0, 16.0, 0.0)
+		try world.injectAirWakeImpulse(
+			at: wakeProbe,
+			deltaVelocity: Vec3f(x: -4.0, y: 0.0, z: 0.0),
+			radiusMeters: 4.0
+		)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let wakeBefore = try world.sampleAirEx(at: wakeProbe)
+		#expect(wakeBefore.windVelocity.x < -0.5)
+		let diagBefore = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
+		#expect(diagBefore.valid)
+		#expect(diagBefore.liftWorld.y > 0.0)
+
+		let checkpoint = try world.exportCheckpoint()
+		let hashAtCheckpoint = world.stateHash
+
+		// Mutate aero surface, wake grid, and collision group pair filter.
+		try world.deactivateAeroSurface(surfaceIndex: surfIdx)
+		try world.injectAirWakeImpulse(
+			at: wakeProbe,
+			deltaVelocity: Vec3f(x: 20.0, y: 0.0, z: 0.0),
+			radiusMeters: 6.0
+		)
+		let wakeMutated = try world.sampleAirEx(at: wakeProbe)
+		#expect(wakeMutated.windVelocity.x > 0.0)
+		try world.setCollisionGroupPair(42, subgroupA: 1, subgroupB: 2, collide: true)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		#expect(!(try world.aeroSurfaceDiag(surfaceIndex: surfIdx)).valid)
+
+		// Restore checkpoint and verify AER2, WAK1, and FLT1 all rewind cleanly.
+		try world.importCheckpoint(checkpoint)
+		#expect(world.stateHash == hashAtCheckpoint)
+
+		let wakeRestored = try world.sampleAirEx(at: wakeProbe)
+		#expect(abs(wakeRestored.windVelocity.x - wakeBefore.windVelocity.x) < 1.0e-2)
+		#expect(wakeRestored.windVelocity.x < -0.5)
+
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let diagRestored = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
+		#expect(diagRestored.valid)
+		#expect(diagRestored.liftWorld.y > 0.0)
+
+		for _ in 0..<39 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+		// Spheres pass through each other (FLT1 disabled pair restored); sea-level bluff air drag
+		// slows a 2 kg, r=0.5 m sphere from 5 m/s to ~3.4 m/s without reversing direction.
+		#expect(try world.bodyPose(pairA).position.localX > 1.0)
+		#expect(try world.bodyPose(pairB).position.localX < -1.0)
+		#expect(try world.bodyVelocity(pairA).linear.x > 2.0)
+		#expect(try world.bodyVelocity(pairB).linear.x < -2.0)
+	}
 }

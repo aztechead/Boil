@@ -934,9 +934,12 @@ public final class Metal4SceneRenderer {
 			{
 				let requiredBytes = UInt64(gpuBuf.activeDimX) * UInt64(gpuBuf.activeDimY) * UInt64(gpuBuf.activeDimZ) * 8
 				if gpuBuf.byteLength >= requiredBytes {
-					let key = (UInt64(GpuDomainKind.water3DVelocity.rawValue) << 56)
-						| (UInt64(overlay.waterHandle.generation) << 32)
-						| UInt64(overlay.waterHandle.index)
+					let key = Metal4ExternalBufferCache.CacheKey(
+						domainKind: GpuDomainKind.water3DVelocity.rawValue,
+						handleIndex: overlay.waterHandle.index,
+						handleGeneration: overlay.waterHandle.generation,
+						channel: 0
+					)
 					boundVelBuffer = externalBufferCache.register(gpuBuf, forKey: key, context: context)
 					water3DDims = SIMD4<UInt32>(gpuBuf.activeDimX, gpuBuf.activeDimY, gpuBuf.activeDimZ, 1)
 					usedDirectGpuBuffer = true

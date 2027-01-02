@@ -398,6 +398,7 @@ SpaceBroadphase::~SpaceBroadphase() noexcept {
 SpaceBroadphase::SpaceBroadphase(SpaceBroadphase &&other) noexcept
 	: m_static(std::exchange(other.m_static, nullptr)),
 	  m_dynamic(std::exchange(other.m_dynamic, nullptr)),
+	  m_group_filter(std::exchange(other.m_group_filter, nullptr)),
 	  m_records(std::move(other.m_records)),
 	  m_pair_chunks(std::move(other.m_pair_chunks)),
 	  m_unbounded_scratch(std::move(other.m_unbounded_scratch)),
@@ -420,6 +421,7 @@ SpaceBroadphase &SpaceBroadphase::operator=(SpaceBroadphase &&other) noexcept {
 		delete_grid_scratch(m_grid_scratch);
 		m_static = std::exchange(other.m_static, nullptr);
 		m_dynamic = std::exchange(other.m_dynamic, nullptr);
+		m_group_filter = std::exchange(other.m_group_filter, nullptr);
 		m_records = std::move(other.m_records);
 		m_pair_chunks = std::move(other.m_pair_chunks);
 		m_unbounded_scratch = std::move(other.m_unbounded_scratch);

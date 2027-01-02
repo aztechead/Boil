@@ -20,7 +20,7 @@ L7_api        (rank 8)  world_facade{,_ext,_v2}.cpp, boil_c_api{,_ext,_v2,_v3,_v
 ```
 
 - **Strict rank rule:** Higher layers may only include strictly lower layers (or same-module headers). Public core headers (`boil/{platform,types,version,handles,units,result,desc}.hpp`) sit at rank `0`; full public headers (`boil.hpp`, `world.hpp`, `boil_c.h`, `boil_c_ext.h`, `boil_c_gpu.h`) sit at rank `9` and are implemented by `L7_api`.
-- **Multi-header C11 ABI v2 (243 unique functions):** `boil_c.h` (`194` core) + `boil_c_ext.h` (`41` parity) + `boil_c_gpu.h` (`8` GPU interop), all exported by `module BoilC` in [include/boil/module.modulemap](../../../include/boil/module.modulemap) with 1:1 parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4}.cpp`.
+- **Multi-header C11 ABI v2 (254 unique functions):** `boil_c.h` (`194` core) + `boil_c_ext.h` (`52` parity) + `boil_c_gpu.h` (`8` GPU interop), all exported by `module BoilC` in [include/boil/module.modulemap](../../../include/boil/module.modulemap) with 1:1 parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4}.cpp`.
 - **Zero L5 cross-edges:** `L5_domains` ↔ `L5_actors` is forbidden in both directions.
 - **Zero sibling cross-edges:** Subdirectories inside `L5_domains/` (`rigid`, `soft`, `terrain`, `fluid`, `fields`) and inside `L5_actors/` (`character`, `vehicle`, `ragdoll`) cannot include each other.
 - **Shaders:** Files under `shaders/` may only include other `shaders/` or `include/` headers.

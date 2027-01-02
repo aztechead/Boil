@@ -3,6 +3,13 @@
 
 import BoilC
 
+/// Mass-property update mode mirroring `BoilMassUpdateMode`.
+public enum MassUpdateMode: UInt8, Sendable, Equatable {
+	case galileanFuelBurn = 0
+	case galileanConserveAngular = 1
+	case conserveLinearAndAngular = 2
+}
+
 /// Physical surface material descriptor mirroring `BoilMaterialDesc`.
 public struct MaterialDesc: Sendable {
 	public var frictionStatic: Float
@@ -466,6 +473,31 @@ public extension BoilWorld {
 		try BoilError.check(boil_body_set_collision_group(ptr, body.raw, group, subgroup))
 	}
 
+	func configureCollisionGroup(_ group: UInt32, enableSubgroups: Bool = true) throws(BoilError) {
+		try BoilError.check(boil_collision_group_configure(ptr, group, enableSubgroups))
+	}
+
+	func setCollisionGroupPair(
+		_ group: UInt32,
+		subgroupA: UInt32,
+		subgroupB: UInt32,
+		collide: Bool
+	) throws(BoilError) {
+		try BoilError.check(boil_collision_group_set_pair(ptr, group, subgroupA, subgroupB, collide))
+	}
+
+	func setCollisionGroupIgnoreSubgroup(
+		_ group: UInt32,
+		subgroup: UInt32,
+		ignored: Bool
+	) throws(BoilError) {
+		try BoilError.check(boil_collision_group_ignore_subgroup(ptr, group, subgroup, ignored))
+	}
+
+	func releaseCollisionGroup(_ group: UInt32) throws(BoilError) {
+		try BoilError.check(boil_collision_group_release(ptr, group))
+	}
+
 	func setBodyDofMask(_ body: Handle, mask: DofMask) throws(BoilError) {
 		try BoilError.check(boil_body_set_dof_mask(ptr, body.raw, mask.rawValue))
 	}
@@ -486,6 +518,23 @@ public extension BoilWorld {
 		comShiftLocal: Vec3d = .zero
 	) throws(BoilError) {
 		try BoilError.check(boil_body_set_mass_props_conserving(ptr, body.raw, newMass, newInertiaDiag.raw, comShiftLocal.raw))
+	}
+
+	func setBodyMassPropsEx(
+		_ body: Handle,
+		newMass: Float,
+		comShiftLocal: Vec3d = .zero,
+		ixx: Float,
+		iyy: Float,
+		izz: Float,
+		ixy: Float = 0,
+		ixz: Float = 0,
+		iyz: Float = 0,
+		mode: MassUpdateMode = .galileanFuelBurn
+	) throws(BoilError) {
+		try BoilError.check(boil_body_set_mass_props_ex(
+			ptr, body.raw, newMass, comShiftLocal.raw, ixx, iyy, izz, ixy, ixz, iyz, mode.rawValue
+		))
 	}
 
 	func setBodyInertiaTensor3x3(

@@ -165,6 +165,10 @@ std::size_t ThermalRadiationSolver::find_body_index(BodyHandle body) const noexc
 	return m_bodies.size();
 }
 
+bool ThermalRadiationSolver::has_body(BodyHandle body) const noexcept {
+	return find_body_index(body) < m_bodies.size();
+}
+
 bool ThermalRadiationSolver::set_body(const ThermalBodyDesc &desc) noexcept {
 	if (!desc.body.is_valid()) {
 		return false;

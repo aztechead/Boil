@@ -70,6 +70,7 @@ public:
 
 	bool set_body(const ThermalBodyDesc &desc) noexcept;
 	bool remove_body(BodyHandle body) noexcept;
+	[[nodiscard]] bool has_body(BodyHandle body) const noexcept;
 	[[nodiscard]] double get_temperature(BodyHandle body) const noexcept;
 
 	bool add_star(const RadiationStarDesc &star) noexcept;

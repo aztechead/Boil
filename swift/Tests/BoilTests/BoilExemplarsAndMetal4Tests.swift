@@ -585,7 +585,12 @@ struct BoilExemplarsAndMetal4Tests {
 		let domA = makeDomainBuffer(bufA, allocationID: 1)
 		let domB = makeDomainBuffer(bufB, allocationID: 2)
 		let domC = makeDomainBuffer(bufC, allocationID: 3)
-		let key: UInt64 = 42
+		let key = Metal4ExternalBufferCache.CacheKey(
+			domainKind: GpuDomainKind.water3DVelocity.rawValue,
+			handleIndex: 42,
+			handleGeneration: 1,
+			channel: 0
+		)
 
 		let firstA = cache.register(domA, forKey: key, context: context)
 		let firstB = cache.register(domB, forKey: key, context: context)
@@ -634,6 +639,35 @@ struct BoilExemplarsAndMetal4Tests {
 		#expect(ObjectIdentifier(hitB) == ObjectIdentifier(bufB))
 		#expect(!context.isResidencyDirty)
 		#expect(cache.retiredCount == 0)
+
+		// High-generation handles that differ only in the top 8 bits (which collided under the old 24-bit truncation) remain distinct.
+		let highGenKeyA = Metal4ExternalBufferCache.CacheKey(
+			domainKind: GpuDomainKind.water3DVelocity.rawValue,
+			handleIndex: 42,
+			handleGeneration: 0x0100_0001,
+			channel: 0
+		)
+		let highGenKeyB = Metal4ExternalBufferCache.CacheKey(
+			domainKind: GpuDomainKind.water3DVelocity.rawValue,
+			handleIndex: 42,
+			handleGeneration: 0x0200_0001,
+			channel: 0
+		)
+		let highGenChannelKey = Metal4ExternalBufferCache.CacheKey(
+			domainKind: GpuDomainKind.water3DVelocity.rawValue,
+			handleIndex: 42,
+			handleGeneration: 0x0100_0001,
+			channel: 1
+		)
+		#expect(highGenKeyA != highGenKeyB)
+		#expect(highGenKeyA != highGenChannelKey)
+		let resolvedHighA = cache.register(domA, forKey: highGenKeyA, context: context)
+		let resolvedHighB = cache.register(domB, forKey: highGenKeyB, context: context)
+		let resolvedHighCh1 = cache.register(domC, forKey: highGenChannelKey, context: context)
+		#expect(ObjectIdentifier(resolvedHighA) == ObjectIdentifier(bufA))
+		#expect(ObjectIdentifier(resolvedHighB) == ObjectIdentifier(bufB))
+		#expect(ObjectIdentifier(resolvedHighCh1) == ObjectIdentifier(bufC))
+		#expect(cache.count == 4)
 
 		cache.clear(context: context)
 		context.commitResidencyIfNeeded()

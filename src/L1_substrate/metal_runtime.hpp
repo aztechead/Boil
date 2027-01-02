@@ -134,8 +134,10 @@ public:
 	/// the returned monotonic sync value. Falls back synchronously on Metal 3 or empty batches.
 	[[nodiscard]] Result<uint64_t> flush_deferred_batch_async() noexcept;
 
-	/// Waits for any pending asynchronous GPU commit (propagating recorded async GPU errors)
-	/// and any registered external consumer read fence before returning control to the CPU.
+	/// Waits for both Boil's own pending asynchronous GPU commit (propagating recorded async GPU
+	/// errors) and any newer registered external consumer read fence before returning control to the
+	/// CPU. Buffer `externally_exported` flags stay set for persistent renderer buffer caches until
+	/// buffer destruction/recreation.
 	[[nodiscard]] Result<void> wait_pending_async() noexcept;
 
 	/// Waits ONLY for Boil's own pending asynchronous GPU commit, never CPU-blocking on
@@ -143,7 +145,8 @@ public:
 	[[nodiscard]] Result<void> wait_pending_async_only() noexcept;
 
 	/// If `handle` was exported to an external GPU consumer via retain_native_buffer(),
-	/// CPU-waits on any registered external read fence and clears its exported flag once satisfied.
+	/// CPU-waits on any registered external read fence. Its exported flag remains set for
+	/// persistent renderer buffer caches until buffer destruction/recreation.
 	void wait_if_buffer_externally_read(BufferHandle handle) noexcept;
 
 	/// Diagnostic counters for GPU-side [MTL4CommandQueue waitForEvent:] submissions.

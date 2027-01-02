@@ -142,6 +142,22 @@ BOIL_C_API BoilStatus boil_air_inject_wake_momentum(BoilWorld *world, BoilWorldP
 BOIL_C_API BoilStatus boil_aero_set_surface(BoilWorld *world, uint32_t surface_index, const BoilAeroSurfaceExDesc *surface);
 BOIL_C_API BoilStatus boil_aero_deactivate_surface(BoilWorld *world, uint32_t surface_index);
 
+/* Extended Mass Properties & Per-Group Collision Subgroup Filtering */
+typedef enum BoilMassUpdateMode {
+	BOIL_MASS_UPDATE_GALILEAN_FUEL_BURN = 0,
+	BOIL_MASS_UPDATE_GALILEAN_CONSERVE_ANGULAR = 1,
+	BOIL_MASS_UPDATE_CONSERVE_LINEAR_AND_ANGULAR = 2
+} BoilMassUpdateMode;
+
+BOIL_C_API BoilStatus boil_body_set_mass_props_ex(
+	BoilWorld *world, BoilHandle body, float new_mass, BoilVec3d com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode);
+
+BOIL_C_API BoilStatus boil_collision_group_configure(BoilWorld *world, uint32_t group, bool enable_subgroups);
+BOIL_C_API BoilStatus boil_collision_group_set_pair(BoilWorld *world, uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide);
+BOIL_C_API BoilStatus boil_collision_group_ignore_subgroup(BoilWorld *world, uint32_t group, uint32_t subgroup, bool ignored);
+BOIL_C_API BoilStatus boil_collision_group_release(BoilWorld *world, uint32_t group);
+
 #ifdef __cplusplus
 }
 #endif

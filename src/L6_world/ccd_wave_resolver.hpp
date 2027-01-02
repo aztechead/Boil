@@ -114,7 +114,11 @@ struct CcdWaveContext {
 	}
 	const auto groups = core.bodies.collision_groups();
 	if (slot_a < groups.size() && slot_b < groups.size() && groups[slot_a] != 0u && groups[slot_a] == groups[slot_b]) {
-		return false;
+		const auto subgroups = core.bodies.collision_subgroups();
+		if (slot_a >= subgroups.size() || slot_b >= subgroups.size() ||
+		    !core.collision_group_filter.can_collide_same_group(groups[slot_a], subgroups[slot_a], subgroups[slot_b])) {
+			return false;
+		}
 	}
 	if (!core.constraints.empty() && core.constraints.has_non_colliding_joint(slot_a, slot_b)) {
 		return false;

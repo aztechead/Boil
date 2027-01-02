@@ -109,9 +109,16 @@ public:
 	Result<void> set_body_can_sleep(BodyHandle body, bool can_sleep) noexcept;
 	Result<void> set_body_is_sensor(BodyHandle body, bool is_sensor) noexcept;
 	Result<void> set_body_collision_group(BodyHandle body, uint32_t group, uint32_t subgroup) noexcept;
+	Result<void> configure_collision_group(uint32_t group, bool enable_subgroups) noexcept;
+	Result<void> set_collision_group_pair(uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide) noexcept;
+	Result<void> ignore_collision_subgroup(uint32_t group, uint32_t subgroup, bool ignored) noexcept;
+	Result<void> release_collision_group(uint32_t group) noexcept;
 	Result<void> set_body_dof_mask(BodyHandle body, uint8_t dof_mask) noexcept;
 	Result<void> set_body_inertia_tensor_3x3(
 		BodyHandle body, float ixx, float iyy, float izz, float ixy, float ixz, float iyz) noexcept;
+	Result<void> set_body_mass_properties_ex(
+		BodyHandle body, float new_mass, Vec3d com_shift_local,
+		float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode = 0u) noexcept;
 	Result<void> set_body_thermal_ablation(
 		BodyHandle body, bool enabled, float nose_radius_m, float area_m2, float ablation_temp_k,
 		float heat_of_ablation, float specific_heat = 900.0f, float emissivity = 0.85f, float min_dry_mass_kg = 1.0f) noexcept;

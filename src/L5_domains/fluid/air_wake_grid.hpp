@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace boil::fluid {
 
@@ -134,6 +135,12 @@ public:
 
 	/// Scans the active wake grid buffer for max speed, max vorticity, and non-finite entries.
 	[[nodiscard]] WakeGridStats stats() const noexcept;
+
+	/// Compact lossless checkpoint codec for active wake grid state (0 bytes when inactive/unallocated).
+	[[nodiscard]] uint64_t checkpoint_byte_size() const noexcept;
+	[[nodiscard]] bool export_checkpoint(std::span<uint8_t> out_bytes) const noexcept;
+	[[nodiscard]] ErrorCode validate_checkpoint(std::span<const uint8_t> in_bytes) const noexcept;
+	[[nodiscard]] ErrorCode import_checkpoint(std::span<const uint8_t> in_bytes) noexcept;
 
 	[[nodiscard]] bool is_active() const noexcept { return m_active; }
 	[[nodiscard]] bool has_grid() const noexcept { return m_has_storage; }

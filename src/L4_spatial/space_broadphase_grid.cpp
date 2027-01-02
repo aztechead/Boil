@@ -85,20 +85,34 @@ struct StaticFlat {
 
 [[nodiscard]] BOIL_FORCE_INLINE bool can_collide_entries(
 	const bp_detail::ItemMeta &ma, const bp_detail::ItemEntry &ea,
-	const bp_detail::ItemMeta &mb, const bp_detail::ItemEntry &eb) noexcept {
+	const bp_detail::ItemMeta &mb, const bp_detail::ItemEntry &eb,
+	const matter::CollisionGroupFilter *gf,
+	std::span<const uint32_t> subgroups) noexcept {
 	if ((ma.mask & bp_detail::layer_bit(mb.layer)) == 0ull || (mb.mask & bp_detail::layer_bit(ma.layer)) == 0ull) {
 		return false;
 	}
-	return !(ea.collision_group != 0u && ea.collision_group == eb.collision_group);
+	if (ea.collision_group != 0u && ea.collision_group == eb.collision_group) {
+		return gf != nullptr && !gf->empty() &&
+		       ea.slot < subgroups.size() && eb.slot < subgroups.size() &&
+		       gf->can_collide_same_group(ea.collision_group, subgroups[ea.slot], subgroups[eb.slot]);
+	}
+	return true;
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE bool can_collide_dyn_static(
 	const bp_detail::ItemMeta &md, const bp_detail::ItemEntry &ed,
-	const bp_detail::ItemEntry &es) noexcept {
+	const bp_detail::ItemEntry &es,
+	const matter::CollisionGroupFilter *gf,
+	std::span<const uint32_t> subgroups) noexcept {
 	if ((md.mask & bp_detail::layer_bit(es.layer)) == 0ull || (es.mask & bp_detail::layer_bit(md.layer)) == 0ull) {
 		return false;
 	}
-	return !(ed.collision_group != 0u && ed.collision_group == es.collision_group);
+	if (ed.collision_group != 0u && ed.collision_group == es.collision_group) {
+		return gf != nullptr && !gf->empty() &&
+		       ed.slot < subgroups.size() && es.slot < subgroups.size() &&
+		       gf->can_collide_same_group(ed.collision_group, subgroups[ed.slot], subgroups[es.slot]);
+	}
+	return true;
 }
 
 } // namespace
@@ -182,6 +196,8 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 	const auto active_flags = bodies.active_flags();
 	const uint32_t active_flag_n = static_cast<uint32_t>(active_flags.size());
 	const uint8_t *active_ptr = active_flags.data();
+	const matter::CollisionGroupFilter *gf = m_group_filter;
+	const std::span<const uint32_t> subgroups = bodies.collision_subgroups();
 	const geom::LocalBounds *lbounds = sec.local_bounds.data();
 	const bp_detail::ItemMeta *metas = sec.metas.data();
 	const bp_detail::ItemEntry *entries = sec.entries.data();
@@ -316,7 +332,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 						for (uint32_t s = 0u; s < static_count; ++s) {
 							const StaticFlat &sf = static_items[s];
 							if (sf.use_local && !box_overlaps_static(a, sf.local_box)) continue;
-							if (!can_collide_dyn_static(ma, ea, *sf.entry)) continue;
+							if (!can_collide_dyn_static(ma, ea, *sf.entry, gf, subgroups)) continue;
 							if (sf.entry->is_unbounded != 0u || overlaps_f64_fast(ea.bounds, sf.entry->bounds)) {
 								if (out.try_push_back(BroadPhasePair{
 									std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)}) != ErrorCode::Ok) {
@@ -340,7 +356,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 						const bp_detail::ItemMeta &mb = metas[b.item_idx];
 						const bp_detail::ItemEntry &ea = entries[a.item_idx];
 						const bp_detail::ItemEntry &eb = entries[b.item_idx];
-						if (!can_collide_entries(ma, ea, mb, eb)) continue;
+						if (!can_collide_entries(ma, ea, mb, eb, gf, subgroups)) continue;
 						if (overlaps_f64_fast(ea.bounds, eb.bounds)) {
 							if (out.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)}) != ErrorCode::Ok) {
 								oom.store(true, std::memory_order_relaxed);
@@ -371,7 +387,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 			if (a_act) {
 				for (uint32_t s = 0u; s < static_count; ++s) {
 					const StaticFlat &sf = static_items[s];
-					if (!can_collide_dyn_static(ma, ea, *sf.entry)) continue;
+					if (!can_collide_dyn_static(ma, ea, *sf.entry, gf, subgroups)) continue;
 					if (sf.entry->is_unbounded != 0u || overlaps_f64_fast(ea.bounds, sf.entry->bounds)) {
 						if (out0.try_push_back(BroadPhasePair{
 							std::min(ma.slot, sf.entry->slot), std::max(ma.slot, sf.entry->slot)}) != ErrorCode::Ok) {
@@ -387,7 +403,7 @@ bool SpaceBroadphase::find_pairs_single_sector_grid(
 				if (!a_act && (pbb & (1u << 24u)) == 0u) continue;
 				const bp_detail::ItemMeta &mb = metas[j];
 				const bp_detail::ItemEntry &eb = entries[j];
-				if (!can_collide_entries(ma, ea, mb, eb)) continue;
+				if (!can_collide_entries(ma, ea, mb, eb, gf, subgroups)) continue;
 				if (overlaps_f64_fast(ea.bounds, eb.bounds)) {
 					if (out0.try_push_back(BroadPhasePair{std::min(ma.slot, mb.slot), std::max(ma.slot, mb.slot)}) != ErrorCode::Ok) {
 						return false;

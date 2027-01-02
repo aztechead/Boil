@@ -142,4 +142,33 @@ Result<void> World::deactivate_aero_surface(uint32_t surface_index) noexcept {
 	return world::core_deactivate_aero_surface(*m_impl->core, surface_index);
 }
 
+Result<void> World::set_body_mass_properties_ex(
+	BodyHandle body, float new_mass, Vec3d com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_body_mass_properties_ex(
+		*m_impl->core, body, new_mass, com_shift_local, ixx, iyy, izz, ixy, ixz, iyz, mode);
+}
+
+Result<void> World::configure_collision_group(uint32_t group, bool enable_subgroups) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_configure_collision_group(*m_impl->core, group, enable_subgroups);
+}
+
+Result<void> World::set_collision_group_pair(
+	uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_collision_group_pair(*m_impl->core, group, subgroup_a, subgroup_b, collide);
+}
+
+Result<void> World::ignore_collision_subgroup(uint32_t group, uint32_t subgroup, bool ignored) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_ignore_collision_subgroup(*m_impl->core, group, subgroup, ignored);
+}
+
+Result<void> World::release_collision_group(uint32_t group) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_release_collision_group(*m_impl->core, group);
+}
+
 } // namespace boil

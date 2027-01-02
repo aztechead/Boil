@@ -370,7 +370,7 @@ Result<void> World::measure_air_wake_divergence(float &out_pre_rms, float &out_p
 		out_post_rms = 0.0f;
 		return ErrorCode::InvalidState;
 	}
-	world::wait_if_pending_async(*m_impl->core);
+	world::wait_if_pending_async_only(*m_impl->core);
 	return world::core_measure_air_wake_divergence(*m_impl->core, out_pre_rms, out_post_rms);
 }
 

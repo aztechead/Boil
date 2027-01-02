@@ -75,4 +75,20 @@ inline void wait_if_pending_async_only(const WorldCore &core) noexcept {
 [[nodiscard]] Result<void> core_deactivate_aero_surface(
 	WorldCore &core, uint32_t surface_index) noexcept;
 
+[[nodiscard]] Result<void> core_set_body_mass_properties_ex(
+	WorldCore &core, BodyHandle body, float new_mass, Vec3d com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode) noexcept;
+
+[[nodiscard]] Result<void> core_configure_collision_group(
+	WorldCore &core, uint32_t group, bool enable_subgroups) noexcept;
+
+[[nodiscard]] Result<void> core_set_collision_group_pair(
+	WorldCore &core, uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide) noexcept;
+
+[[nodiscard]] Result<void> core_ignore_collision_subgroup(
+	WorldCore &core, uint32_t group, uint32_t subgroup, bool ignored) noexcept;
+
+[[nodiscard]] Result<void> core_release_collision_group(
+	WorldCore &core, uint32_t group) noexcept;
+
 } // namespace boil::world

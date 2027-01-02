@@ -13,6 +13,7 @@
 #include "L1_substrate/thermal_governor.hpp"
 #include "L2_geometry/shape_store.hpp"
 #include "L3_matter/body_store.hpp"
+#include "L3_matter/collision_group_filter.hpp"
 #include "L3_matter/exchange_buffers.hpp"
 #include "L3_matter/gravity_field.hpp"
 #include "L3_matter/material_table.hpp"
@@ -141,7 +142,9 @@ struct IslandScratch {
 
 struct WorldCore {
 	explicit WorldCore(const substrate::JobSchedulerConfig &sched_cfg) noexcept
-		: scheduler(sched_cfg) {}
+		: scheduler(sched_cfg) {
+		broadphase.set_collision_group_filter(&collision_group_filter);
+	}
 
 	WorldCore(const WorldCore &) = delete;
 	WorldCore &operator=(const WorldCore &) = delete;
@@ -167,6 +170,7 @@ struct WorldCore {
 	matter::ReferenceFrameTree frames;
 	matter::GravityField gravity;
 	matter::BodyStore bodies;
+	matter::CollisionGroupFilter collision_group_filter;
 
 	spatial::SpaceBroadphase broadphase;
 	spatial::ManifoldCache manifold_cache;
@@ -327,6 +331,9 @@ struct WorldCore {
 	core::AlignedBuffer<ConstraintHandle> scratch_broken_joints;
 	core::AlignedBuffer<math::SimdDVec3> scratch_user_forces;
 	core::AlignedBuffer<math::SimdDVec3> scratch_user_torques;
+	core::AlignedBuffer<math::SimdDVec3, BOIL_SIMD_ALIGN> scratch_pre_kick_lin_vel;
+	core::AlignedBuffer<math::SimdDVec3, BOIL_SIMD_ALIGN> scratch_pre_kick_ang_vel;
+	bool has_pre_kick_vels = false;
 	core::AlignedBuffer<math::SimdDVec3> scratch_verlet_grav;
 	core::AlignedBuffer<math::DQuat> scratch_prev_rot;
 	core::AlignedBuffer<float> scratch_submerged;

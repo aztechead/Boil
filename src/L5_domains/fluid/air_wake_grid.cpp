@@ -24,6 +24,19 @@ constexpr float kMaxDiffusionScale = 0.16f;
 constexpr float kSpongeRatePerSec = 3.0f;
 constexpr uint32_t kMaxJacobiIters = 128u;
 constexpr uint32_t kMaxDispatchBatch = 32u;
+constexpr uint64_t kWakeCheckpointHeaderBytes = 3u * sizeof(int64_t) + 3u * sizeof(double) + 4u * sizeof(uint32_t);
+
+[[nodiscard]] inline bool read_wake_header(
+	std::span<const uint8_t> in_bytes, matter::SpacePos &out_origin,
+	uint32_t &out_nx, uint32_t &out_ny, uint32_t &out_nz, uint32_t &out_buf_flag) noexcept {
+	if (in_bytes.size() < kWakeCheckpointHeaderBytes) return false;
+	const uint8_t *p = in_bytes.data();
+	auto rd = [&p](auto &v) noexcept { std::memcpy(&v, p, sizeof(v)); p += sizeof(v); };
+	rd(out_origin.cx); rd(out_origin.cy); rd(out_origin.cz);
+	rd(out_origin.lx); rd(out_origin.ly); rd(out_origin.lz);
+	rd(out_nx); rd(out_ny); rd(out_nz); rd(out_buf_flag);
+	return true;
+}
 
 [[nodiscard]] inline uint64_t cell_idx(uint32_t x, uint32_t y, uint32_t z, uint32_t nx, uint32_t ny) noexcept { return (static_cast<uint64_t>(z) * ny + y) * nx + x; }
 [[nodiscard]] inline bool is_border(uint32_t x, uint32_t y, uint32_t z, uint32_t nx, uint32_t ny, uint32_t nz) noexcept { return x == 0u || x + 1u == nx || y == 0u || y + 1u == ny || z == 0u || z + 1u == nz; }
@@ -585,6 +598,69 @@ WakeGridStats AirWakeGrid::stats() const noexcept {
 	}
 	s.max_speed = std::sqrt(max_sq);
 	return s;
+}
+
+uint64_t AirWakeGrid::checkpoint_byte_size() const noexcept {
+	if (!m_has_storage || !m_active || m_active_nx == 0u || m_active_ny == 0u || m_active_nz == 0u) return 0u;
+	const uint64_t cells = static_cast<uint64_t>(m_active_nx) * m_active_ny * m_active_nz;
+	return kWakeCheckpointHeaderBytes + cells * sizeof(AirWakeCell);
+}
+
+bool AirWakeGrid::export_checkpoint(std::span<uint8_t> out_bytes) const noexcept {
+	const uint64_t need = checkpoint_byte_size();
+	if (need == 0u) return true;
+	if (out_bytes.size() < need) return false;
+	if (m_metal != nullptr && m_metal->has_pending_async()) (void)m_metal->wait_pending_async_only();
+	const AirWakeCell *src = active_cells();
+	if (src == nullptr) return false;
+	uint8_t *p = out_bytes.data();
+	auto wr = [&p](const auto &v) noexcept { std::memcpy(p, &v, sizeof(v)); p += sizeof(v); };
+	wr(m_desc.origin.cx); wr(m_desc.origin.cy); wr(m_desc.origin.cz);
+	wr(m_desc.origin.lx); wr(m_desc.origin.ly); wr(m_desc.origin.lz);
+	const uint32_t buf_flag = 0u;
+	wr(m_active_nx); wr(m_active_ny); wr(m_active_nz); wr(buf_flag);
+	const std::size_t cell_bytes = static_cast<std::size_t>(need - kWakeCheckpointHeaderBytes);
+	std::memcpy(p, src, cell_bytes);
+	return true;
+}
+
+ErrorCode AirWakeGrid::validate_checkpoint(std::span<const uint8_t> in_bytes) const noexcept {
+	if (!m_has_storage) return ErrorCode::InvalidState;
+	matter::SpacePos origin{};
+	uint32_t nx = 0u, ny = 0u, nz = 0u, buf_flag = 0u;
+	if (!read_wake_header(in_bytes, origin, nx, ny, nz, buf_flag)) return ErrorCode::InvalidArgument;
+	if (!origin.is_finite() || buf_flag > 1u || nx < 3u || ny < 3u || nz < 3u) return ErrorCode::InvalidArgument;
+	if (nx > m_desc.nx || ny > m_desc.ny || nz > m_desc.nz) return ErrorCode::InvalidState;
+	const uint64_t cells = static_cast<uint64_t>(nx) * ny * nz;
+	const uint64_t expected = kWakeCheckpointHeaderBytes + cells * sizeof(AirWakeCell);
+	if (in_bytes.size() != expected) return ErrorCode::InvalidArgument;
+	const std::size_t half_count = static_cast<std::size_t>(cells) * 4u;
+	const uint8_t *p = in_bytes.data() + kWakeCheckpointHeaderBytes;
+	for (std::size_t i = 0u; i < half_count; ++i) {
+		uint16_t bits = 0u;
+		std::memcpy(&bits, p + i * sizeof(uint16_t), sizeof(bits));
+		if ((bits & 0x7C00u) == 0x7C00u) return ErrorCode::InvalidArgument;
+	}
+	return ErrorCode::Ok;
+}
+
+ErrorCode AirWakeGrid::import_checkpoint(std::span<const uint8_t> in_bytes) noexcept {
+	if (const ErrorCode err = validate_checkpoint(in_bytes); err != ErrorCode::Ok) return err;
+	if (active_cells_mut() == nullptr) return ErrorCode::InvalidState;
+	matter::SpacePos origin{};
+	uint32_t nx = 0u, ny = 0u, nz = 0u, buf_flag = 0u;
+	(void)read_wake_header(in_bytes, origin, nx, ny, nz, buf_flag);
+	if (m_metal != nullptr && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+	wait_gpu_before_write();
+	clear_storage();
+	const std::size_t cell_bytes = static_cast<std::size_t>(static_cast<uint64_t>(nx) * ny * nz * sizeof(AirWakeCell));
+	std::memcpy(active_cells_mut(), in_bytes.data() + kWakeCheckpointHeaderBytes, cell_bytes);
+	m_desc.origin = origin;
+	m_active_nx = nx; m_active_ny = ny; m_active_nz = nz;
+	m_active = true;
+	m_last_step_used_gpu = false;
+	m_has_projection_div = false;
+	return ErrorCode::Ok;
 }
 
 } // namespace boil::fluid

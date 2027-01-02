@@ -5,6 +5,7 @@
 
 #include "L3_matter/relativity.hpp"
 #include "L4_spatial/swept_ccd.hpp"
+#include "L5_domains/fluid/compressible_aero.hpp"
 #include "L5_domains/fluid/thermal_heating.hpp"
 
 #include <algorithm>
@@ -414,26 +415,10 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			if (have_exp) exp_span = core.scratch_surf_exposures.span();
 			if (have_clr) clr_span = core.scratch_surf_clearances.span();
 		}
-		auto body_has_aero = [&](uint32_t slot) noexcept -> bool {
-			if (!any_active_aero) return false;
-			for (const fluid::AeroSurface &sf : surfaces) {
-				if (sf.body_slot == slot && sf.area > 0.0f) return true;
-			}
-			return false;
-		};
 		core::AlignedBuffer<fluid::WakeReactionImpulse, 16> *rx_ptr =
 			core.air.atmosphere().enable_two_way_wake_reaction ? &core.scratch_wake_reactions : nullptr;
 		const std::span<const float> sub_span = have_submerged ? std::span<const float>(submerged) : std::span<const float>{};
 		if (core.air.compute_body_wrenches(core.bodies, core.shapes, core.scratch_wrenches, dt_f, &core.gravity, exp_span, clr_span, rx_ptr, sub_span).ok()) {
-			if (have_submerged) {
-				for (matter::FluidWrench &w : core.scratch_wrenches.span()) {
-					if (w.body_slot < submerged.size() && !body_has_aero(w.body_slot)) {
-						const float air_frac = 1.0f - submerged[w.body_slot];
-						w.force *= air_frac;
-						w.torque *= air_frac;
-					}
-				}
-			}
 			apply_fluid_wrenches(core.bodies, core.scratch_wrenches.span());
 			if (rx_ptr != nullptr && !core.scratch_wake_reactions.empty()) {
 				core.air.inject_wake_reactions(core.scratch_wake_reactions.span());
@@ -499,6 +484,16 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		auto total_ablated = core.bodies.total_ablated_kg();
 		const auto &atmo = core.air.atmosphere();
 		const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+		const double atmo_r = (std::isfinite(atmo.gas_constant_r) && atmo.gas_constant_r > 0.0) ? atmo.gas_constant_r : 287.058;
+		const double atmo_gamma = (std::isfinite(atmo.adiabatic_index) && atmo.adiabatic_index > 1.01) ? atmo.adiabatic_index : 1.4;
+		fluid::GasProperties gas = fluid::GasProperties::earth_air();
+		double rad_coeff = fluid::kTauberSuttonEarthRadiativeCoeff;
+		if (atmo_r > 1500.0) { gas = fluid::GasProperties::gas_giant_h2_he(); rad_coeff = 0.0; }
+		else if (atmo_r < 220.0) { gas = fluid::GasProperties::mars_co2(); rad_coeff = 0.0; }
+		else if (atmo_r >= 295.0 && atmo_r <= 340.0) { gas = fluid::GasProperties::titan_n2_ch4(); rad_coeff = 0.0; }
+		gas.gas_constant_r = atmo_r;
+		gas.gamma = atmo_gamma;
+		gas.molar_mass_kg_mol = 8.314462618 / std::max(atmo_r, 1.0);
 
 		for (const uint32_t slot : core.bodies.active_slots()) {
 			if (slot >= body_count || mt_col[slot] != kDynamic || thermal_enabled[slot] == 0u) continue;
@@ -506,6 +501,9 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			const double v_rel = (vel_col[slot] - math::SimdDVec3::from_vec3f(air.wind_velocity)).length();
 			const double q_dyn = 0.5 * static_cast<double>(air.density) * v_rel * v_rel;
 			dyn_pressures[slot] = static_cast<float>(std::isfinite(q_dyn) ? q_dyn : 0.0);
+			const bool is_vacuum = (air.density <= 0.0f);
+			const bool managed_by_thermal_rad = !core.thermal_rad.is_empty() &&
+				core.thermal_rad.has_body(core.bodies.handle_at_slot(slot));
 
 			fluid::ThermalHeatingDesc th_desc{};
 			th_desc.nose_radius_m = nose_radii[slot];
@@ -513,11 +511,13 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 			th_desc.ablation_temp_k = ablation_temps[slot];
 			th_desc.heat_of_ablation_j_kg = heats_of_ablation[slot];
 			th_desc.specific_heat_j_kg_k = specific_heats[slot];
-			th_desc.emissivity = emissivities[slot];
-			th_desc.ambient_temp_k = static_cast<double>(air.temperature_k);
-			th_desc.gamma = atmo.adiabatic_index;
-			th_desc.gas_constant_r = atmo.gas_constant_r;
-			th_desc.radiative_coeff = fluid::kTauberSuttonEarthRadiativeCoeff;
+			th_desc.emissivity = managed_by_thermal_rad ? 0.0f : emissivities[slot];
+			th_desc.ambient_temp_k = is_vacuum ? fields::ThermalRadiationSolver::kCmbTempK : static_cast<double>(air.temperature_k);
+			th_desc.gamma = gas.gamma;
+			th_desc.gas_constant_r = gas.gas_constant_r;
+			th_desc.sutton_graves_k = static_cast<float>(gas.sutton_graves_k);
+			th_desc.mean_free_path_m = is_vacuum ? 0.0 : fluid::mean_free_path(static_cast<double>(air.density), gas);
+			th_desc.radiative_coeff = rad_coeff;
 			th_desc.enable_ablation = (heats_of_ablation[slot] > 0.0f);
 
 			const matter::ThermalLoad load = fluid::evaluate_atmospheric_heating(
