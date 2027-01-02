@@ -204,6 +204,17 @@ Result<uint32_t> core_add_hydro_surface(
 	fluid::WaterSolver *ws = core.waters.find(water);
 	if (ws == nullptr) return ErrorCode::InvalidHandle;
 	if (!core.bodies.is_alive(surface.body)) return ErrorCode::InvalidHandle;
+	if (!is_finite3f(surface.local_cp) || !is_finite3f(surface.local_normal) || !is_finite3f(surface.local_chord)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const float vals[] = {
+		surface.area, surface.cl_slope, surface.stall_angle_rad, surface.cd0, surface.aspect_ratio,
+		surface.oswald_efficiency, surface.control_deflection_rad, surface.control_effectiveness,
+		surface.cm0, surface.chord_len, surface.cd_flat_plate, surface.alpha0_rad, surface.cmq, surface.downwash_factor};
+	for (const float v : vals) {
+		if (!std::isfinite(v)) return ErrorCode::InvalidArgument;
+	}
+	if (surface.area < 0.0f || surface.cd0 < 0.0f || surface.cd_flat_plate < 0.0f) return ErrorCode::InvalidArgument;
 	fluid::HydroSurface hs{};
 	hs.body = surface.body;
 	hs.spec.local_cp = to_vec3(surface.local_cp);
@@ -219,6 +230,10 @@ Result<uint32_t> core_add_hydro_surface(
 	hs.spec.control_effectiveness = surface.control_effectiveness;
 	hs.spec.cm0 = surface.cm0;
 	hs.spec.chord_len = surface.chord_len;
+	hs.spec.cd_flat_plate = surface.cd_flat_plate;
+	hs.spec.alpha0_rad = surface.alpha0_rad;
+	hs.spec.cmq = surface.cmq;
+	hs.spec.cl_slope_is_section_2d = surface.cl_slope_is_section_2d;
 	return ws->add_hydro_surface(hs);
 }
 

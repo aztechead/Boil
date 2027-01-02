@@ -80,6 +80,12 @@ struct BodyCreateDesc {
 	math::SimdQuat inertia_rot = math::SimdQuat::identity();
 };
 
+enum class MassUpdateMode : uint8_t {
+	GalileanFuelBurn = 0u,
+	GalileanConserveAngular = 1u,
+	ConserveLinearAndAngular = 2u,
+};
+
 struct MassTransferResult {
 	double new_mass = 0.0;
 	math::SimdDVec3 delta_linear_velocity = math::SimdDVec3::zero();
@@ -191,6 +197,17 @@ public:
 		float new_mass,
 		math::SimdVec3 new_inertia_diag,
 		math::SimdDVec3 com_shift_local = math::SimdDVec3::zero()) noexcept;
+
+	/// Atomically updates mass, body-local COM shift, and full symmetric 3x3 local inertia tensor
+	/// using `mode` to select Galilean fuel burn, Galilean angular conservation, or closed-system
+	/// linear+angular momentum conservation. Internal rotor L_int stays invariant.
+	[[nodiscard]] Result<MassTransferResult> set_mass_properties_ex(
+		BodyHandle h,
+		float new_mass,
+		math::SimdDVec3 com_shift_local,
+		float ixx, float iyy, float izz,
+		float ixy, float ixz, float iyz,
+		MassUpdateMode mode = MassUpdateMode::GalileanFuelBurn) noexcept;
 
 	/// Sets an arbitrary symmetric 3x3 local inertia tensor via FP64 cyclic Jacobi eigensolver,
 	/// storing exact principal moments and principal-axes rotation `m_inertia_rot`.

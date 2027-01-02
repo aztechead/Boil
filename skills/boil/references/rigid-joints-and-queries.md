@@ -149,15 +149,20 @@ try world.setBodyCanSleep(ball, canSleep: false)
 try world.setBodySolverOverrides(booster, minVelocityIters: 16, minPositionIters: 8, minSubsteps: 4)
 try world.setBodySolverOverrides(upperStage, minVelocityIters: 16, minPositionIters: 8, minSubsteps: 4)
 
-// Full symmetric 3×3 inertia tensor & gyroscope internal angular momentum (local frame)
+// Full symmetric 3×3 inertia tensor (or atomic mass + 3×3 inertia via setBodyMassPropsEx) & gyroscope internal angular momentum
+try world.setBodyMassPropsEx(
+	body, newMass: 900.0, comShiftLocal: .zero,
+	ixx: 450, iyy: 400, izz: 350, ixy: 25, ixz: -10, iyz: 15,
+	mode: .galileanFuelBurn
+)
 try world.setBodyInertiaTensor3x3(body, ixx: 4, iyy: 8, izz: 6, ixy: 0.5, ixz: 0, iyz: -0.2)
 try world.setBodyInternalAngularMomentum(gyro, localL: Vec3d(x: 0, y: 120.0, z: 0))
 let localL: Vec3d = try world.bodyInternalAngularMomentum(gyro)
 ```
 
-- **State, lifecycle & filtering:** `isBodyAlive(_:)`, `bodyPose`, `setBodyPose(_:pose:activate:)`, `bodyVelocity`, `setBodyVelocity(_:linear:angular:activate:)`, `applyForce`, `applyForceAtOffset(_:forceWorld:localOffset:)`, `applyTorque`, `applyImpulse`, `applyImpulseAtOffset`, `setBodyMotionType(_:motionType:massIfDynamic:inertiaIfDynamic:)`, `setBodyShape`, `setBodyActive`, `isBodyActive`, `setBodyCanSleep`, `setBodyIsSensor(_:isSensor:)`, `setBodyCollisionGroup(_:group:subgroup:)`, `setBodyDofMask`, `destroyBody`, `destroyBodiesBatch(_:quietNoWake:) -> UInt32`.
-  - **Force-at-offset vs mass-packet rule:** Use `applyForceAtOffset(_:forceWorld:localOffset:)` for continuous open-duct forces (air-breathing engine inlet ram & nozzle thrust, powered rotor thrust, thruster plumes) while subtracting **only consumed onboard fuel** via `setBodyMassPropsConserving` — reserve `captureBodyMass` / `ejectBodyMass` strictly for discrete solid mass accretion/ejection (rockets, debris capture, payload drop). See [terrain-and-fluids.md](terrain-and-fluids.md#first-principles-atmospheric-flight-air-breathing-engines--powered-rotors).
-  - **Collision group note:** In broadphase (`can_collide_entries` / `can_collide_dyn_static` in `src/L4_spatial/space_broadphase_grid.cpp`), any two bodies sharing the same **non-zero `group`** do **not** collide (`setBodyCollisionGroup` invalidates manifolds, syncs bounds, and optimizes broadphase). `subgroup` is stored in `BodyStore` (`m_collision_subgroup`) and preserved across splits/clones, but is **not** filtered by the broadphase.
+- **State, lifecycle & filtering:** `isBodyAlive(_:)`, `bodyPose`, `setBodyPose(_:pose:activate:)`, `bodyVelocity`, `setBodyVelocity(_:linear:angular:activate:)`, `applyForce`, `applyForceAtOffset(_:forceWorld:localOffset:)`, `applyTorque`, `applyImpulse`, `applyImpulseAtOffset`, `setBodyMotionType(_:motionType:massIfDynamic:inertiaIfDynamic:)`, `setBodyShape`, `setBodyActive`, `isBodyActive`, `setBodyCanSleep`, `setBodyIsSensor(_:isSensor:)`, `setBodyCollisionGroup(_:group:subgroup:)`, `configureCollisionGroup(_:enableSubgroups:)`, `setCollisionGroupPair(_:subgroupA:subgroupB:collide:)`, `setCollisionGroupIgnoreSubgroup(_:subgroup:ignored:)`, `releaseCollisionGroup(_:)`, `setBodyDofMask`, `destroyBody`, `destroyBodiesBatch(_:quietNoWake:) -> UInt32`.
+  - **Force-at-offset vs mass-packet rule:** Use `applyForceAtOffset(_:forceWorld:localOffset:)` for continuous open-duct forces (air-breathing engine inlet ram & nozzle thrust, powered rotor thrust, thruster plumes) while subtracting **only consumed onboard fuel** via `setBodyMassPropsEx(..., mode: .galileanFuelBurn)` — reserve `captureBodyMass` / `ejectBodyMass` strictly for discrete solid mass accretion/ejection (rockets, debris capture, payload drop). See [terrain-and-fluids.md](terrain-and-fluids.md#first-principles-atmospheric-flight-air-breathing-engines--powered-rotors).
+  - **Collision group & subgroup filtering:** By default, any two bodies sharing the same **non-zero `group`** do **not** collide (`setBodyCollisionGroup` invalidates manifolds, syncs bounds, and optimizes broadphase). To enable selective intra-group collisions (e.g., articulated craft parts, ragdoll limbs, multi-stage vehicles), call `configureCollisionGroup(_:enableSubgroups: true)` and configure rules via `setCollisionGroupPair(_:subgroupA:subgroupB:collide:)` and `setCollisionGroupIgnoreSubgroup(_:subgroup:ignored:)`; call `releaseCollisionGroup(_:)` to tear down a group's filter table. Subgroup pair and ignore filters are **enforced across both broadphase and CCD**.
 - **Auto-Mass:** When `motionType == .dynamic && mass == 0`, Boil computes `mass` from shape volume × `material.density` (fallback `1.0 kg` if degenerate). When `inertiaDiag == .zero`, it derives principal inertia and clamps `ix <= iy + iz` (etc.).
 - **Sleep Rule:** Dynamic bodies driven by joints, fields, motors, projectiles, or test probes should call `try world.setBodyCanSleep(h, canSleep: false)` immediately after creation so they never stall mid-motion.
 
@@ -165,16 +170,17 @@ let localL: Vec3d = try world.bodyInternalAngularMomentum(gyro)
 
 | Method | Signature & Exact Behavior |
 | --- | --- |
+| `setBodyMassPropsEx` | `(_ body: Handle, newMass: Float, comShiftLocal: Vec3d = .zero, ixx: Float, iyy: Float, izz: Float, ixy: Float = 0, ixz: Float = 0, iyz: Float = 0, mode: MassUpdateMode = .galileanFuelBurn)` |
 | `setBodyMassPropsConserving` | `(_ body: Handle, newMass: Float, newInertiaDiag: Vec3f, comShiftLocal: Vec3d = .zero)` |
 | `ejectBodyMass` | `(_ body: Handle, massKg: Double, localOffset: Vec3d, exhaustVelocityWorld: Vec3d)` |
 | `captureBodyMass` | `(_ body: Handle, massKg: Double, localOffset: Vec3d, packetVelocityWorld: Vec3d)` |
 | `splitBodyConserving` | `(_ parent: Handle, massFractionA: Double, localOffsetA: Vec3d, separationImpulseWorld: Vec3d, shapeA: Handle, shapeB: Handle) -> (childA: Handle, childB: Handle)` |
 | `weldBodiesConserving` | `(bodyA: Handle, bodyB: Handle, weldedShape: Handle)` |
 
-> **Gotcha — `setBodyMassPropsConserving` Branch Semantics:**
-> - `comShiftLocal == .zero`: scales linear velocity `v1 = v0 * (m0 / m1)` to conserve linear momentum `p = m·v`.
-> - `comShiftLocal != .zero`: rotates `r_shift = q * comShiftLocal`, transfers velocity kinematically `v1 = v0 + ω0 × r_shift`, and shifts body position by `r_shift`.
-> - Both branches compute `L0 = I0·ω0` and solve `ω1 = I1⁻¹·L0` to conserve angular momentum `L`, resetting internal inertia rotation to identity.
+> **Gotcha — `setBodyMassPropsEx` (`MassUpdateMode`) vs Legacy `setBodyMassPropsConserving`:**
+> - **`.galileanFuelBurn` (`0`, default):** Atomic full symmetric 3×3 inertia update with Galilean velocity transfer `v1 = v0 + ω0 × r_shift` (continuous at `r_shift == 0`, **zero phantom thrust**). Use for onboard fuel burn and tank drainage.
+> - **`.galileanConserveAngular` (`1`):** Galilean linear velocity (`v1 = v0 + ω0 × r_shift`, zero phantom thrust) while conserving angular momentum `L0 = I0·ω0` → `ω1 = I1⁻¹·L0`. Use for folding wings, retracting landing gear, or internal ballast shifts.
+> - **`.conserveLinearAndAngular` (`2`) / legacy `setBodyMassPropsConserving`:** Matches legacy branch behavior — when `comShiftLocal == .zero`, scales linear velocity `v1 = v0 * (m0 / m1)` to conserve `p = m·v` (which creates phantom thrust if used for fuel burn!); when `comShiftLocal != .zero`, transfers `v1 = v0 + ω0 × r_shift` and shifts position by `r_shift`. Both conserve `L` and reset internal inertia rotation to identity.
 
 > **Gotcha — `splitBodyConserving` Joint Order:** Always call `_ = world.destroyJoint(interstageJoint)` **before** calling `splitBodyConserving(parent, ...)` (see [AeroRocketThermalExemplar.swift](../../../swift/Sources/BoilExemplars/AeroRocketThermalExemplar.swift)).
 

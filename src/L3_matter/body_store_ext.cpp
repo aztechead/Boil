@@ -461,6 +461,70 @@ Result<MassTransferResult> BodyStore::set_mass_properties_conserving_momentum(
 	return MassTransferResult{static_cast<double>(new_mass), v1 - v0, w1 - w0, ke1 - ke0};
 }
 
+Result<MassTransferResult> BodyStore::set_mass_properties_ex(
+	BodyHandle h, float new_mass, math::SimdDVec3 com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz,
+	MassUpdateMode mode) noexcept {
+	const uint32_t s = slot_of(h);
+	if (s == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (static_cast<MotionType>(m_motion_type[s]) != MotionType::Dynamic) return ErrorCode::InvalidState;
+	if (!com_shift_local.is_finite() || !std::isfinite(new_mass) ||
+	    static_cast<uint8_t>(mode) > static_cast<uint8_t>(MassUpdateMode::ConserveLinearAndAngular)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const uint8_t dof = m_dof_mask[s], rd = static_cast<uint8_t>(dof & kDofRotationMask);
+	const bool has_lin = (dof & kDofTranslationMask) != 0u;
+	if (has_lin) {
+		if (new_mass < kMinPhysVal || !std::isfinite(1.0f / new_mass)) return ErrorCode::InvalidArgument;
+	} else if (new_mass < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	const SymMat3 sym{ixx, iyy, izz, ixy, ixz, iyz};
+	if (!sym.is_finite()) return ErrorCode::InvalidArgument;
+	math::SimdVec3 ii1 = math::SimdVec3::zero();
+	math::SimdQuat iq1 = math::SimdQuat::identity();
+	if (rd != 0u) {
+		math::SimdDVec3 ev; math::DQuat rq;
+		if (!jacobi_eigen_3x3(sym, ev, rq) || !try_ev_to_inv_i(ev, rd, ii1)) return ErrorCode::InvalidArgument;
+		iq1 = rq.to_quat_f32().normalized_or_identity();
+	}
+	const math::DQuat q = m_rot[s];
+	const math::SimdDVec3 v0 = m_lin_vel[s], w0 = m_ang_vel[s];
+	const double m0 = (m_inv_mass[s] > 0.0f) ? (1.0 / m_inv_mass[s]) : 0.0;
+	const double m1 = has_lin ? static_cast<double>(new_mass) : 0.0;
+	const bool has_shift = com_shift_local.length_sq() > 0.0;
+	const math::SimdDVec3 r_shift = has_shift ? q.rotate(com_shift_local) : math::SimdDVec3::zero();
+	const math::DQuat qe1 = eff_rot(q, iq1);
+	const math::SimdDVec3 l0_spin = world_ang_mom(eff_rot(q, m_inertia_rot[s]), m_inv_inertia_diag[s], w0);
+	math::SimdDVec3 v1 = v0, w1 = w0;
+	switch (mode) {
+	case MassUpdateMode::GalileanFuelBurn:
+		v1 = has_shift ? mask_lin(v0 + math::SimdDVec3::cross(w0, r_shift), dof) : v0;
+		w1 = w0;
+		break;
+	case MassUpdateMode::GalileanConserveAngular:
+		v1 = has_shift ? mask_lin(v0 + math::SimdDVec3::cross(w0, r_shift), dof) : v0;
+		w1 = apply_inv_i(qe1, ii1, l0_spin, dof);
+		break;
+	case MassUpdateMode::ConserveLinearAndAngular:
+		v1 = has_shift ? mask_lin(v0 + math::SimdDVec3::cross(w0, r_shift), dof)
+			: ((has_lin && m0 > 0.0) ? mask_lin(v0 * (m0 / m1), dof) : v0);
+		w1 = apply_inv_i(qe1, ii1, l0_spin, dof);
+		break;
+	}
+	if (!r_shift.is_finite() || !v1.is_finite() || !w1.is_finite()) return ErrorCode::InvalidArgument;
+	const double ke0 = 0.5 * m0 * v0.length_sq() + 0.5 * math::SimdDVec3::dot(w0, l0_spin);
+	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(qe1, ii1, w1));
+	if (has_shift) m_pos[s].advance(r_shift);
+	m_inv_mass[s] = has_lin ? (1.0f / new_mass) : 0.0f;
+	m_inv_inertia_diag[s] = ii1;
+	m_inertia_rot[s] = iq1;
+	m_lin_vel[s] = v1;
+	m_ang_vel[s] = w1;
+	(void)activate_slot(s);
+	return MassTransferResult{static_cast<double>(new_mass), v1 - v0, w1 - w0, ke1 - ke0};
+}
+
 Result<SplitBodyResult> BodyStore::split_body_conserving_momentum(
 	BodyHandle parent, double frac_a, math::SimdDVec3 off_a_local, math::SimdDVec3 sep_j_world,
 	ShapeHandle shape_a, ShapeHandle shape_b) noexcept {

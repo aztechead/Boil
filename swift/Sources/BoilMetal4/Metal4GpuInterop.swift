@@ -117,6 +117,21 @@ public struct Metal4DomainGpuBuffer {
 /// External buffers are not allocated through `Metal4DeviceContext.makeSharedBuffer`, so this cache
 /// owns their `residencySet` membership directly until `context.frameEvent` passes each retired fence value.
 public final class Metal4ExternalBufferCache {
+	/// Collision-free logical key identifying an imported external Boil domain buffer.
+	public struct CacheKey: Hashable, Sendable {
+		public var domainKind: UInt32
+		public var handleIndex: UInt32
+		public var handleGeneration: UInt32
+		public var channel: UInt32
+
+		public init(domainKind: UInt32, handleIndex: UInt32, handleGeneration: UInt32, channel: UInt32 = 0) {
+			self.domainKind = domainKind
+			self.handleIndex = handleIndex
+			self.handleGeneration = handleGeneration
+			self.channel = channel
+		}
+	}
+
 	/// Maximum resident external buffers kept per logical key (covers double-buffered ping-pong without churn).
 	public static let maxEntriesPerKey = 2
 
@@ -130,7 +145,7 @@ public final class Metal4ExternalBufferCache {
 		let afterEventValue: UInt64
 	}
 
-	private var entries: [UInt64: [CachedEntry]] = [:]
+	private var entries: [CacheKey: [CachedEntry]] = [:]
 	private var retired: [RetiredEntry] = []
 
 	public init() {}
@@ -157,7 +172,7 @@ public final class Metal4ExternalBufferCache {
 	@discardableResult
 	public func register(
 		_ gpuBuffer: Metal4DomainGpuBuffer,
-		forKey key: UInt64,
+		forKey key: CacheKey,
 		context: Metal4DeviceContext
 	) -> any MTLBuffer {
 		reclaim(context: context)
@@ -189,6 +204,25 @@ public final class Metal4ExternalBufferCache {
 			context.markResidencyDirty()
 		}
 		return gpuBuffer.buffer
+	}
+
+	/// Convenience overload accepting a packed 64-bit key (low 32 bits = index, high 32 bits = generation).
+	@discardableResult
+	public func register(
+		_ gpuBuffer: Metal4DomainGpuBuffer,
+		forKey key: UInt64,
+		context: Metal4DeviceContext
+	) -> any MTLBuffer {
+		register(
+			gpuBuffer,
+			forKey: CacheKey(
+				domainKind: 0,
+				handleIndex: UInt32(truncatingIfNeeded: key),
+				handleGeneration: UInt32(truncatingIfNeeded: key >> 32),
+				channel: 0
+			),
+			context: context
+		)
 	}
 
 	/// Removes retired external buffers whose fence values have completed on `context.frameEvent`,

@@ -115,9 +115,10 @@ void ensure_system_thermal_observer() noexcept {
 							publish_system_state();
 						}];
 
-			[queue addOperations:@[[NSBlockOperation blockOperationWithBlock:^{
-				publish_system_state();
-			}]] waitUntilFinished:YES];
+			// Capture the initial snapshot directly on the initializing thread after registering
+			// observers. Never block on another NSOperationQueue inside dispatch_once, which can
+			// deadlock when Swift Concurrency cooperative threads initialize BoilWorld concurrently.
+			publish_system_state();
 		}
 	});
 }

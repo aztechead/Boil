@@ -17,6 +17,10 @@ inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kExtHeaderBytes = 6u * sizeof(uint32_t);
 inline constexpr uint32_t kExtMetaMagic = 0x4D455431u; // "MET1" optional v5 metadata trailer
+inline constexpr uint32_t kExtAeroMagic = 0x41455232u; // "AER2" optional full AeroSurface + aero_meta trailer
+inline constexpr uint32_t kExtWakeMagic = 0x57414B31u; // "WAK1" optional lossless AirWakeGrid trailer
+inline constexpr uint32_t kExtFilterMagic = 0x464C5431u; // "FLT1" optional CollisionGroupFilter trailer
+inline constexpr uint64_t kAeroSurfaceBytes = kHandleBytes + 2u * sizeof(uint32_t) + 23u * sizeof(float) + sizeof(uint8_t);
 inline constexpr uint64_t kV5TrailerHeaderBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kV5SectionEntryHeaderBytes = kHandleBytes + sizeof(uint64_t);
 inline constexpr uint64_t kMetaGravitySourceBytes = kSpacePosBytes + sizeof(uint8_t);
@@ -314,6 +318,32 @@ template <bool Apply>
 		w.u8(b.motion_types()[s]); w.u8(flags); w.h(b.shapes()[s]);
 		w.u32(b.collision_groups()[s]); w.u32(b.collision_subgroups()[s]); w.u32(b.solver_overrides()[s]);
 	}
+	if (const auto &aeros = core.air.aero_surfaces(); !aeros.empty()) {
+		w.u32(kExtAeroMagic); w.u32(static_cast<uint32_t>(aeros.size()));
+		for (uint32_t i = 0u; i < aeros.size(); ++i) {
+			const fluid::AeroSurface &s = aeros[i];
+			BodyHandle mb = BodyHandle::invalid();
+			for (const AeroSurfaceMeta &m : core.aero_meta.span()) if (m.index == i) { mb = m.body; break; }
+			w.h(mb); w.u32(s.body_slot); w.v3(s.local_cp); w.v3(s.local_normal); w.v3(s.local_chord_axis);
+			for (float x : {s.area, s.cl_slope, s.stall_angle_rad, s.cd0, s.aspect_ratio, s.oswald_efficiency, s.cd_flat_plate,
+			                s.control_deflection_rad, s.control_effectiveness, s.cm0, s.chord_len, s.alpha0_rad, s.cmq, s.downwash_factor}) w.f32(x);
+			w.u8(s.cl_slope_is_section_2d ? 1u : 0u); w.u32(s.downwash_source_surface);
+		}
+	}
+	if (const uint64_t wb = (core.has_atmosphere && core.air.has_wake_grid()) ? core.air.wake_grid().checkpoint_byte_size() : 0u; wb > 0u) {
+		w.u32(kExtWakeMagic); w.u32(static_cast<uint32_t>(wb));
+		if (!w.ok || wb > w.cap - w.pos || !core.air.wake_grid().export_checkpoint(std::span<uint8_t>(w.dst + w.pos, static_cast<std::size_t>(wb)))) { w.ok = false; return false; }
+		w.pos += static_cast<std::size_t>(wb);
+	}
+	if (const auto gs = core.collision_group_filter.groups(); !gs.empty()) {
+		w.u32(kExtFilterMagic); w.u32(static_cast<uint32_t>(gs.size()));
+		for (const auto &g : gs) {
+			w.u32(g.group_id); w.u64(g.ignored_mask_lo); w.u32(static_cast<uint32_t>(g.ignored_hi.size()));
+			for (uint32_t sg : g.ignored_hi.span()) w.u32(sg);
+			w.u32(static_cast<uint32_t>(g.disabled_pairs.size()));
+			for (uint64_t pk : g.disabled_pairs.span()) w.u64(pk);
+		}
+	}
 	return w.ok;
 }
 
@@ -401,6 +431,73 @@ template <bool Apply>
 	return ErrorCode::Ok;
 }
 
+template <bool Apply>
+[[nodiscard]] ErrorCode process_trailing_tags(WorldCore &core, ExtReader &r) noexcept {
+	uint32_t seen = 0u;
+	while (r.pos < r.size) {
+		uint32_t tag = 0u;
+		if (!r.u32(tag)) return ErrorCode::InvalidArgument;
+		if (tag == kExtAeroMagic) {
+			if (seen & 1u) return ErrorCode::InvalidArgument;
+			seen |= 1u;
+			uint32_t n = 0u;
+			if (!r.u32(n)) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) { if (n != static_cast<uint32_t>(core.air.aero_surfaces().size())) return ErrorCode::InvalidState; }
+			for (uint32_t i = 0u; i < n; ++i) {
+				BodyHandle mb{}; fluid::AeroSurface s{}; float fv[14]{}; uint8_t sec2d = 0u;
+				if (!r.h(mb) || !r.u32(s.body_slot) || !r.v3(s.local_cp) || !r.v3(s.local_normal) || !r.v3(s.local_chord_axis)) return ErrorCode::InvalidArgument;
+				for (float &x : fv) if (!r.f32(x)) return ErrorCode::InvalidArgument;
+				if (!r.u8(sec2d) || !r.u32(s.downwash_source_surface)) return ErrorCode::InvalidArgument;
+				if constexpr (!Apply) {
+					if (sec2d > 1u || !fin_v3(s.local_cp) || !fin_v3(s.local_normal) || !fin_v3(s.local_chord_axis) || fv[0] < 0.0f || fv[3] < 0.0f || fv[6] < 0.0f) return ErrorCode::InvalidArgument;
+					for (float x : fv) if (!fin_f(x)) return ErrorCode::InvalidArgument;
+					if (mb.is_valid() && !core.bodies.is_alive(mb)) return ErrorCode::InvalidState;
+				} else {
+					s.area = fv[0]; s.cl_slope = fv[1]; s.stall_angle_rad = fv[2]; s.cd0 = fv[3]; s.aspect_ratio = fv[4]; s.oswald_efficiency = fv[5]; s.cd_flat_plate = fv[6];
+					s.control_deflection_rad = fv[7]; s.control_effectiveness = fv[8]; s.cm0 = fv[9]; s.chord_len = fv[10]; s.alpha0_rad = fv[11]; s.cmq = fv[12]; s.downwash_factor = fv[13];
+					s.cl_slope_is_section_2d = (sec2d != 0u);
+					s.body_slot = mb.is_valid() ? core.bodies.slot_of(mb) : kInvalidIndex;
+					(void)core.air.set_aero_surface(i, s);
+					AeroSurfaceMeta *fm = nullptr;
+					for (AeroSurfaceMeta &m : core.aero_meta.span()) if (m.index == i) { fm = &m; break; }
+					if (fm != nullptr) fm->body = mb; else if (mb.is_valid()) (void)core.aero_meta.try_push_back(AeroSurfaceMeta{i, mb});
+				}
+			}
+		} else if (tag == kExtWakeMagic) {
+			if (seen & 2u) return ErrorCode::InvalidArgument;
+			seen |= 2u; uint32_t wb = 0u;
+			if (!r.u32(wb) || wb > r.size - r.pos) return ErrorCode::InvalidArgument;
+			const std::span<const uint8_t> payload(r.src + r.pos, wb);
+			if constexpr (!Apply) {
+				if (!core.has_atmosphere || !core.air.has_wake_grid()) return ErrorCode::InvalidState;
+				if (const ErrorCode err = core.air.wake_grid().validate_checkpoint(payload); err != ErrorCode::Ok) return err;
+			} else {
+				if (const ErrorCode err = core.air.wake_grid_mut().import_checkpoint(payload); err != ErrorCode::Ok) return err;
+				core.air.set_wake_grid_origin(core.air.wake_grid().origin());
+			}
+			r.pos += wb;
+		} else if (tag == kExtFilterMagic) {
+			if (seen & 4u) return ErrorCode::InvalidArgument;
+			seen |= 4u; uint32_t gn = 0u;
+			if (!r.u32(gn)) return ErrorCode::InvalidArgument;
+			for (uint32_t i = 0u; i < gn; ++i) {
+				uint32_t gid = 0u, hn = 0u, pn = 0u; uint64_t lo = 0ull;
+				if (!r.u32(gid) || !r.u64(lo) || !r.u32(hn) || hn > (r.size - r.pos) / 4u) return ErrorCode::InvalidArgument;
+				if constexpr (!Apply) { if (gid == 0u) return ErrorCode::InvalidArgument; r.pos += std::size_t{hn} * 4u; }
+				else {
+					if (!core.collision_group_filter.configure_group(gid, true).ok()) return ErrorCode::OutOfMemory;
+					for (uint32_t b = 0u; b < 64u; ++b) if ((lo >> b) & 1ull) (void)core.collision_group_filter.set_ignore_subgroup(gid, b, true);
+					for (uint32_t h = 0u; h < hn; ++h) { uint32_t sg = 0u; (void)r.u32(sg); if (!core.collision_group_filter.set_ignore_subgroup(gid, sg, true).ok()) return ErrorCode::OutOfMemory; }
+				}
+				if (!r.u32(pn) || pn > (r.size - r.pos) / 8u) return ErrorCode::InvalidArgument;
+				if constexpr (!Apply) { r.pos += std::size_t{pn} * 8u; }
+				else for (uint32_t p = 0u; p < pn; ++p) { uint64_t pk = 0ull; (void)r.u64(pk); if (!core.collision_group_filter.set_pair(gid, uint32_t(pk >> 32u), uint32_t(pk), false).ok()) return ErrorCode::OutOfMemory; }
+			}
+		} else { return ErrorCode::InvalidArgument; }
+	}
+	return ErrorCode::Ok;
+}
+
 } // namespace
 
 Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
@@ -462,6 +559,14 @@ Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
 	if (!checked_add(total, sizeof(uint32_t), total) ||
 	    !checked_mul(core.bodies.size(), kMetaBodyOverrideBytes, prod) || !checked_add(total, prod, total)) {
 		return ErrorCode::OutOfCapacity;
+	}
+	if (!core.air.aero_surfaces().empty() &&
+	    (!checked_add(total, 2u * sizeof(uint32_t), total) || !checked_mul(core.air.aero_surfaces().size(), kAeroSurfaceBytes, prod) || !checked_add(total, prod, total))) return ErrorCode::OutOfCapacity;
+	if (const uint64_t wb = (core.has_atmosphere && core.air.has_wake_grid()) ? core.air.wake_grid().checkpoint_byte_size() : 0u;
+	    wb > 0u && (wb > std::numeric_limits<uint32_t>::max() || !checked_add(total, 2u * sizeof(uint32_t), total) || !checked_add(total, wb, total))) return ErrorCode::OutOfCapacity;
+	if (const auto gs = core.collision_group_filter.groups(); !gs.empty()) {
+		if (!checked_add(total, 2u * sizeof(uint32_t), total)) return ErrorCode::OutOfCapacity;
+		for (const auto &g : gs) if (!checked_add(total, 20u, total) || !checked_mul(g.ignored_hi.size(), 4u, prod) || !checked_add(total, prod, total) || !checked_mul(g.disabled_pairs.size(), 8u, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
 	return total;
 }
@@ -628,9 +733,8 @@ ErrorCode validate_checkpoint_ext(
 			const std::size_t meta_off = r.pos;
 			uint32_t magic = 0u;
 			if (!r.u32(magic) || magic != kExtMetaMagic) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
-			if (const ErrorCode err = process_ext_meta<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) {
-				io_pos = r.pos; return err;
-			}
+			if (const ErrorCode err = process_ext_meta<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) { io_pos = r.pos; return err; }
+			if (const ErrorCode err = process_trailing_tags<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) { io_pos = r.pos; return err; }
 			if (out_plans != nullptr) { out_plans->has_meta = true; out_plans->meta_offset = meta_off; }
 		}
 	}
@@ -647,7 +751,7 @@ ErrorCode reserve_checkpoint_ext(WorldCore &core, const CheckpointExtPlans &plan
 		if (sdf == nullptr) return ErrorCode::InvalidState;
 		if (const ErrorCode err = geom::reserve_sdf_checkpoint(*sdf, e.plan); err != ErrorCode::Ok) return err;
 	}
-	return ErrorCode::Ok;
+	return core.aero_meta.try_reserve(core.air.aero_surface_count());
 }
 
 ErrorCode apply_checkpoint_ext(
@@ -679,9 +783,9 @@ ErrorCode apply_checkpoint_ext(
 			ExtReader mr{src, size, plans->meta_offset};
 			uint32_t magic = 0u;
 			if (!mr.u32(magic) || magic != kExtMetaMagic) { io_pos = mr.pos; return ErrorCode::InvalidArgument; }
-			if (const ErrorCode merr = process_ext_meta<true>(core, mr); merr != ErrorCode::Ok) {
-				io_pos = mr.pos; return merr;
-			}
+			if (const ErrorCode merr = process_ext_meta<true>(core, mr); merr != ErrorCode::Ok) { io_pos = mr.pos; return merr; }
+			core.collision_group_filter.clear();
+			if (const ErrorCode terr = process_trailing_tags<true>(core, mr); terr != ErrorCode::Ok) { io_pos = mr.pos; return terr; }
 		}
 		io_pos = plans->end_pos;
 		return ErrorCode::Ok;

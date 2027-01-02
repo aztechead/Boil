@@ -387,4 +387,65 @@ Result<void> core_deactivate_aero_surface(WorldCore &core, uint32_t surface_inde
 	return Result<void>::success();
 }
 
+namespace {
+
+void invalidate_group_manifolds(WorldCore &core, uint32_t group) noexcept {
+	const auto groups = core.bodies.collision_groups();
+	for (uint32_t s = 0u; s < static_cast<uint32_t>(groups.size()); ++s) {
+		if (groups[s] == group) core.manifold_cache.invalidate_slot(s);
+	}
+}
+
+} // namespace
+
+Result<void> core_set_body_mass_properties_ex(
+	WorldCore &core, BodyHandle body, float new_mass, Vec3d com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode) noexcept {
+	if (mode > 2u) return ErrorCode::InvalidArgument;
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const Result<matter::MassTransferResult> res = core.bodies.set_mass_properties_ex(
+		body, new_mass, to_dvec3(com_shift_local), ixx, iyy, izz, ixy, ixz, iyz,
+		static_cast<matter::MassUpdateMode>(mode));
+	if (!res.ok()) return res.error();
+	if (com_shift_local.x != 0.0 || com_shift_local.y != 0.0 || com_shift_local.z != 0.0) {
+		sync_single_body_bounds(core, slot);
+	}
+	return Result<void>::success();
+}
+
+Result<void> core_configure_collision_group(
+	WorldCore &core, uint32_t group, bool enable_subgroups) noexcept {
+	if (group == 0u) return ErrorCode::InvalidArgument;
+	const Result<void> res = core.collision_group_filter.configure_group(group, enable_subgroups);
+	if (!res.ok()) return res;
+	invalidate_group_manifolds(core, group);
+	return Result<void>::success();
+}
+
+Result<void> core_set_collision_group_pair(
+	WorldCore &core, uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide) noexcept {
+	if (group == 0u) return ErrorCode::InvalidArgument;
+	const Result<void> res = core.collision_group_filter.set_pair(group, subgroup_a, subgroup_b, collide);
+	if (!res.ok()) return res;
+	invalidate_group_manifolds(core, group);
+	return Result<void>::success();
+}
+
+Result<void> core_ignore_collision_subgroup(
+	WorldCore &core, uint32_t group, uint32_t subgroup, bool ignored) noexcept {
+	if (group == 0u) return ErrorCode::InvalidArgument;
+	const Result<void> res = core.collision_group_filter.set_ignore_subgroup(group, subgroup, ignored);
+	if (!res.ok()) return res;
+	invalidate_group_manifolds(core, group);
+	return Result<void>::success();
+}
+
+Result<void> core_release_collision_group(WorldCore &core, uint32_t group) noexcept {
+	if (group == 0u) return ErrorCode::InvalidArgument;
+	core.collision_group_filter.release_group(group);
+	invalidate_group_manifolds(core, group);
+	return Result<void>::success();
+}
+
 } // namespace boil::world

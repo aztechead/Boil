@@ -186,6 +186,18 @@ void solve_single_island(
 		}
 	};
 
+	auto body_rotations = core.bodies.rotations();
+	auto body_lin_vels = core.bodies.linear_velocities(); auto body_ang_vels = core.bodies.angular_velocities();
+	const auto body_inv_masses = core.bodies.inv_masses(); const auto body_inv_inertias = core.bodies.inv_inertia_diags();
+	const auto body_inertia_rots = core.bodies.inertia_rots(); const auto body_internal_ang_moms = core.bodies.internal_ang_moms();
+	const auto body_dofs = core.bodies.dof_masks(); const auto body_mtypes = core.bodies.motion_types();
+	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
+	core::AlignedBuffer<math::DQuat, BOIL_SIMD_ALIGN> sub_rot;
+	core::AlignedBuffer<math::SimdDVec3, BOIL_SIMD_ALIGN> sub_omega;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> w_before;
+	core::AlignedBuffer<math::SimdQuat, BOIL_SIMD_ALIGN> r_before;
+	bool have_fp64_sub = false;
+
 	if (local_substeps == 1u) {
 		work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 		rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_f);
@@ -207,25 +219,53 @@ void solve_single_island(
 			work.solver.write_back_impulses_and_impacts(lb_span, lm_span, work.compiled_contacts, imp_thr, work.impacts, island.origin_pos, nullptr, core.bodies.materials());
 		}
 	} else {
-		const double dt_mini = dt_sub / static_cast<double>(local_substeps);
+		const double dt_mini = dt_sub / static_cast<double>(local_substeps), inv_sub = 1.0 / static_cast<double>(local_substeps);
 		const float dt_mini_f = static_cast<float>(dt_mini);
+		have_fp64_sub = (sub_rot.try_resize(dyn_count) == ErrorCode::Ok && sub_omega.try_resize(dyn_count) == ErrorCode::Ok &&
+			w_before.try_resize(dyn_count) == ErrorCode::Ok && r_before.try_resize(dyn_count) == ErrorCode::Ok);
+		core::AlignedBuffer<math::SimdDVec3, BOIL_SIMD_ALIGN> dv_mini, dw_mini;
+		const bool have_kick_split = core.has_pre_kick_vels &&
+			dv_mini.try_resize(dyn_count, math::SimdDVec3::zero()) == ErrorCode::Ok &&
+			dw_mini.try_resize(dyn_count, math::SimdDVec3::zero()) == ErrorCode::Ok;
+		const auto pre_lv = core.scratch_pre_kick_lin_vel.span(), pre_av = core.scratch_pre_kick_ang_vel.span();
+		for (uint32_t b = 0u; b < dyn_count; ++b) {
+			const uint32_t slot = lb_span[b].body_slot;
+			const bool dyn = (slot < body_slot_count && body_mtypes[slot] == kDynamic);
+			if (have_kick_split && dyn && slot < pre_lv.size() && slot < pre_av.size()) {
+				dv_mini[b] = (body_lin_vels[slot] - pre_lv[slot]) * inv_sub;
+				dw_mini[b] = (body_ang_vels[slot] - pre_av[slot]) * inv_sub;
+				lb_span[b].vel = (pre_lv[slot] - proj_island.origin_vel).to_vec3f();
+				lb_span[b].omega = pre_av[slot].to_vec3f();
+			}
+			if (have_fp64_sub) {
+				sub_rot[b] = dyn ? body_rotations[slot] : math::DQuat::from_quat_f32(lb_span[b].rot);
+				sub_omega[b] = (have_kick_split && dyn && slot < pre_av.size()) ? pre_av[slot]
+					: (dyn ? body_ang_vels[slot] : math::SimdDVec3::from_vec3f(lb_span[b].omega));
+			}
+		}
 		for (uint32_t s = 0u; s < local_substeps; ++s) {
+			if (have_kick_split) {
+				for (uint32_t b = 0u; b < dyn_count; ++b) {
+					if (!lb_span[b].is_dynamic()) continue;
+					lb_span[b].vel += dv_mini[b].to_vec3f();
+					if (have_fp64_sub) { sub_omega[b] += dw_mini[b]; lb_span[b].omega = sub_omega[b].to_vec3f(); }
+					else lb_span[b].omega += dw_mini[b].to_vec3f();
+				}
+			}
 			for (uint32_t b = 0u; b < real_body_count; ++b) work.pos_deltas[b] = lb_span[b].pos;
+			if (have_fp64_sub) for (uint32_t b = 0u; b < dyn_count; ++b) { w_before[b] = lb_span[b].omega; r_before[b] = lb_span[b].rot; }
 			work.solver.compile(lb_span, lm_span, work.compiled_contacts, island.origin_pos, cs_cfg, inner_scheduler, cs_cfg.parallel_threshold, &work.splitter);
 			rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_mini_f);
 			const bool par_ok = use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold;
 			const bool fuse_ws = (s == 0u) && lc_span.empty() && par_ok;
-			if (s == 0u && !fuse_ws) {
-				work.solver.warm_start(lb_span, work.compiled_contacts);
-				rigid::ConstraintSolver::warm_start(lb_span, lc_span);
-			} else if (s > 0u) {
+			if (s == 0u && !fuse_ws) { work.solver.warm_start(lb_span, work.compiled_contacts); }
+			else if (s > 0u) {
 				for (rigid::CompiledContactConstraint &cc : work.compiled_contacts) {
 					for (uint32_t p = 0u; p < cc.point_count; ++p) cc.normal_impulse[p] = 0.0f;
-					cc.tangent1_impulse = 0.0f;
-					cc.tangent2_impulse = 0.0f;
-					cc.twist_impulse = 0.0f;
+					cc.tangent1_impulse = cc.tangent2_impulse = cc.twist_impulse = 0.0f;
 				}
 			}
+			rigid::ConstraintSolver::warm_start(lb_span, lc_span);
 			run_solver_iters(par_ok, fuse_ws);
 			const bool is_last = (s + 1u == local_substeps);
 			if (s == 0u) {
@@ -247,11 +287,24 @@ void solve_single_island(
 						lb.vel = v_step;
 					}
 				}
-				const math::SimdVec3 w_step = lb.is_dynamic() ? mask_ang_f32(lb.omega, lb.dof_mask) : lb.omega;
 				lb.pos += v_step * dt_mini_f;
-				if (w_step.length_sq() > 0.0f) {
-					lb.rot = lb.rot.integrate_angular_velocity(w_step, dt_mini_f);
-					if (lb.is_dynamic()) rigid::ContactSolver::update_world_inv_inertia(lb);
+				if (have_fp64_sub && b < dyn_count && lb.is_dynamic() && lb.body_slot < body_slot_count && body_mtypes[lb.body_slot] == kDynamic) {
+					const uint32_t slot = lb.body_slot;
+					const math::SimdVec3 dw = lb.omega - w_before[b];
+					if (dw.length_sq() > 0.0f) sub_omega[b] += math::SimdDVec3::from_vec3f(dw);
+					const math::SimdQuat drot_pos = lb.rot * r_before[b].conjugate();
+					if (1.0f - std::abs(drot_pos.w()) > 1.0e-9f) sub_rot[b] = (math::DQuat::from_quat_f32(drot_pos) * sub_rot[b]).normalized();
+					const math::SimdDVec3 l_int = (slot < body_internal_ang_moms.size()) ? body_internal_ang_moms[slot] : math::SimdDVec3::zero();
+					integrate_rotation_with_rotor(sub_rot[b], sub_omega[b], body_inv_inertias[slot], body_dofs[slot], dt_mini, l_int, body_inertia_rots[slot]);
+					lb.rot = sub_rot[b].to_quat_f32();
+					lb.omega = sub_omega[b].to_vec3f();
+					rigid::ContactSolver::update_world_inv_inertia(lb);
+				} else {
+					const math::SimdVec3 w_step = lb.is_dynamic() ? mask_ang_f32(lb.omega, lb.dof_mask) : lb.omega;
+					if (w_step.length_sq() > 0.0f) {
+						lb.rot = lb.rot.integrate_angular_velocity(w_step, dt_mini_f);
+						if (lb.is_dynamic()) rigid::ContactSolver::update_world_inv_inertia(lb);
+					}
 				}
 			}
 			if (!is_last) {
@@ -270,14 +323,8 @@ void solve_single_island(
 		}
 	}
 
-	auto body_rotations = core.bodies.rotations();
-	auto body_lin_vels = core.bodies.linear_velocities(); auto body_ang_vels = core.bodies.angular_velocities();
-	const auto body_inv_masses = core.bodies.inv_masses(); const auto body_inv_inertias = core.bodies.inv_inertia_diags();
-	const auto body_inertia_rots = core.bodies.inertia_rots(); const auto body_internal_ang_moms = core.bodies.internal_ang_moms();
-	const auto body_dofs = core.bodies.dof_masks(); const auto body_mtypes = core.bodies.motion_types();
 	const auto staged_deltas = core.scratch_pos_deltas.span(); const auto staged_flags = core.scratch_has_pos_delta.span();
 	const uint8_t pd_gen = core.pos_delta_gen_cur;
-	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
 	const bool rel_on = core.enable_relativity; const double c_light = core.speed_of_light;
 
 	for (uint32_t b = 0u; b < dyn_count; ++b) {
@@ -286,7 +333,6 @@ void solve_single_island(
 		if (slot >= core.bodies.size() || body_mtypes[slot] != kDynamic) continue;
 		const uint8_t dof = body_dofs[slot];
 		const math::SimdVec3 dv_f32 = local.vel - (body_lin_vels[slot] - proj_island.origin_vel).to_vec3f();
-		const math::SimdVec3 dw_f32 = local.omega - body_ang_vels[slot].to_vec3f();
 		math::SimdDVec3 raw_vel = body_lin_vels[slot];
 		if (dv_f32.length_sq() > 0.0f) {
 			const math::SimdDVec3 dv = math::SimdDVec3::from_vec3f(dv_f32);
@@ -298,10 +344,8 @@ void solve_single_island(
 			}
 		}
 		const math::SimdDVec3 new_vel = mask_linear_dof(raw_vel, dof);
-		const math::SimdDVec3 new_omega = mask_angular_dof(dw_f32.length_sq() > 0.0f ? (body_ang_vels[slot] + math::SimdDVec3::from_vec3f(dw_f32)) : body_ang_vels[slot], dof);
 		const math::SimdVec3 pos_corr_f32 = local.pos - work.init_pos[b];
 		body_lin_vels[slot] = new_vel;
-		body_ang_vels[slot] = new_omega;
 		work.pos_deltas[b] = (local_substeps > 1u) ? (proj_island.origin_vel.to_vec3f() * dt_f + pos_corr_f32) : (local.vel * dt_f + pos_corr_f32);
 		if (slot < staged_deltas.size() && slot < staged_flags.size()) {
 			math::SimdDVec3 delta = (local_substeps > 1u)
@@ -314,12 +358,19 @@ void solve_single_island(
 			staged_deltas[slot] = delta;
 			staged_flags[slot] = pd_gen;
 		}
-		if (local_substeps == 1u) {
-			const math::SimdDVec3 l_int = (slot < body_internal_ang_moms.size()) ? body_internal_ang_moms[slot] : math::SimdDVec3::zero();
-			integrate_rotation_with_rotor(body_rotations[slot], body_ang_vels[slot], body_inv_inertias[slot], dof, dt_sub, l_int, body_inertia_rots[slot]);
+		if (local_substeps > 1u && have_fp64_sub) {
+			body_ang_vels[slot] = mask_angular_dof(sub_omega[b], dof);
+			body_rotations[slot] = sub_rot[b];
+		} else {
+			const math::SimdVec3 dw_f32 = local.omega - body_ang_vels[slot].to_vec3f();
+			body_ang_vels[slot] = mask_angular_dof(dw_f32.length_sq() > 0.0f ? (body_ang_vels[slot] + math::SimdDVec3::from_vec3f(dw_f32)) : body_ang_vels[slot], dof);
+			if (local_substeps == 1u) {
+				const math::SimdDVec3 l_int = (slot < body_internal_ang_moms.size()) ? body_internal_ang_moms[slot] : math::SimdDVec3::zero();
+				integrate_rotation_with_rotor(body_rotations[slot], body_ang_vels[slot], body_inv_inertias[slot], dof, dt_sub, l_int, body_inertia_rots[slot]);
+			}
+			const math::SimdQuat drot = local.rot * work.init_rot[b].conjugate();
+			if (1.0f - std::abs(drot.w()) > 1.0e-9f) body_rotations[slot] = (math::DQuat::from_quat_f32(drot) * body_rotations[slot]).normalized();
 		}
-		const math::SimdQuat drot = local.rot * work.init_rot[b].conjugate();
-		if (1.0f - std::abs(drot.w()) > 1.0e-9f) body_rotations[slot] = (math::DQuat::from_quat_f32(drot) * body_rotations[slot]).normalized();
 	}
 
 	auto store_contact = [&](uint32_t k) noexcept {
@@ -344,24 +395,9 @@ void solve_single_island(
 	}
 }
 
-[[nodiscard]] math::DQuat slerp_dquat(const math::DQuat &a, const math::DQuat &b, double t) noexcept {
-	if (t <= 0.0) return a;
-	if (t >= 1.0) return b;
-	double cos_t = math::DQuat::dot(a, b);
-	const math::DQuat b_adj = (cos_t < 0.0) ? math::DQuat(vnegq_f64(b.lo), vnegq_f64(b.hi)) : b;
-	if (cos_t < 0.0) cos_t = -cos_t;
-	if (cos_t > 0.999995) {
-		const float64x2_t w0 = vdupq_n_f64(1.0 - t), w1 = vdupq_n_f64(t);
-		return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
-	}
-	const double theta = std::acos(std::clamp(cos_t, -1.0, 1.0));
-	const double inv_sin = 1.0 / std::sin(theta);
-	const float64x2_t w0 = vdupq_n_f64(std::sin((1.0 - t) * theta) * inv_sin);
-	const float64x2_t w1 = vdupq_n_f64(std::sin(t * theta) * inv_sin);
-	return math::DQuat(vfmaq_f64(vmulq_f64(a.lo, w0), b_adj.lo, w1), vfmaq_f64(vmulq_f64(a.hi, w0), b_adj.hi, w1)).normalized_or_identity();
-}
-
 } // namespace
+
+[[nodiscard]] math::DQuat slerp_dquat(const math::DQuat &a, const math::DQuat &b, double t) noexcept;
 
 Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	if (!std::isfinite(dt) || dt < 0.0 || substeps == 0u) return ErrorCode::InvalidArgument;
@@ -393,6 +429,20 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 		core.telemetry.set_low_power_mode(last_budget.low_power_mode);
 
 		sync_frame_attached_bodies(core);
+		core.has_pre_kick_vels = false;
+		const auto ovs = core.bodies.solver_overrides();
+		for (const uint32_t s : core.bodies.active_slots()) {
+			if (s < ovs.size() && ((ovs[s] >> 16u) & 0xFFu) > 1u) {
+				const std::size_t bn = core.bodies.size();
+				if (core.scratch_pre_kick_lin_vel.try_resize(bn) == ErrorCode::Ok &&
+				    core.scratch_pre_kick_ang_vel.try_resize(bn) == ErrorCode::Ok) {
+					std::copy_n(core.bodies.linear_velocities().data(), bn, core.scratch_pre_kick_lin_vel.data());
+					std::copy_n(core.bodies.angular_velocities().data(), bn, core.scratch_pre_kick_ang_vel.data());
+					core.has_pre_kick_vels = true;
+				}
+				break;
+			}
+		}
 		pre_integrate_and_kick_verlet(core, dt_sub);
 		if (core.bodies.active_count() < core.bodies.nonstatic_count()) {
 			(void)propagate_wake_flood_fill(core.bodies, core.shapes, core.broadphase, core.scratch_wake_queue, core.bodies.active_slots(), 0.05);

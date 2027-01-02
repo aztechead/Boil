@@ -537,9 +537,10 @@ void update_yield_work(const LocalSolverBody &a, const LocalSolverBody &b, Const
 bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
 	if (!e.desc.enabled || e.reaction.broken || dt <= 0.0f) return false;
 	update_reaction(e);
-	const float inv_dt = 1.0f / dt;
-	const float peak_force = std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_dt;
-	const float inst_torque = e.reaction.angular_impulse * inv_dt;
+	const float imp_dt = (e.last_dt > 0.0f && std::isfinite(e.last_dt)) ? e.last_dt : dt;
+	const float inv_imp_dt = 1.0f / imp_dt;
+	const float peak_force = std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_imp_dt;
+	const float inst_torque = e.reaction.angular_impulse * inv_imp_dt;
 	if (e.desc.fatigue_threshold_n > 0.0f) {
 		const float excess = (peak_force - e.desc.fatigue_threshold_n) / e.desc.fatigue_threshold_n;
 		if (excess > 0.0f) e.reaction.overload_fraction = std::min(1.0f, e.reaction.overload_fraction + excess * dt);

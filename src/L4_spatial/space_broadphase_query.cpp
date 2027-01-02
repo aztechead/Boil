@@ -479,6 +479,10 @@ void SpaceBroadphase::collect_pairs_for_slot(
 	const CollisionMask bit_a = layer_bit(rec_a.layer);
 	const uint32_t grp_a = rec_a.collision_group;
 	const bool has_group = (grp_a != 0u);
+	const matter::CollisionGroupFilter *gf = m_group_filter;
+	const std::span<const uint32_t> subgroups = bodies.collision_subgroups();
+	const uint32_t sub_a = (slot_a < subgroups.size()) ? subgroups[slot_a] : 0u;
+	const bool allow_group_lookup = has_group && gf != nullptr && !gf->empty() && slot_a < subgroups.size();
 
 	auto scan_layer = [&](const TreeLayer *tl, bool dynamic_target) noexcept {
 		if (tl == nullptr || (tl->sectors.empty() && tl->overflow.empty())) return;
@@ -496,7 +500,12 @@ void SpaceBroadphase::collect_pairs_for_slot(
 						if (b.slot == slot_a) continue;
 					}
 					if ((mask_a & layer_bit(b.layer)) == 0ull || (b.mask & bit_a) == 0ull) continue;
-					if (has_group && grp_a == b.collision_group) continue;
+					if (has_group && grp_a == b.collision_group) {
+						if (!allow_group_lookup || b.slot >= subgroups.size() ||
+						    !gf->can_collide_same_group(grp_a, sub_a, subgroups[b.slot])) {
+							continue;
+						}
+					}
 					if constexpr (kDyn) {
 						if (slot_a > b.slot && b.slot < active_flag_count && active_ptr[b.slot] != 0u) continue;
 					}
@@ -515,7 +524,9 @@ void SpaceBroadphase::collect_pairs_for_slot(
 				return true;
 			};
 			auto entry_ok = [&](const ItemEntry &e) noexcept -> bool {
-				return !has_group || grp_a != e.collision_group;
+				if (!has_group || grp_a != e.collision_group) return true;
+				return allow_group_lookup && e.slot < subgroups.size() &&
+				       gf->can_collide_same_group(grp_a, sub_a, subgroups[e.slot]);
 			};
 			if (unb_a) {
 				for (const Sector &sec : tl->sectors) {

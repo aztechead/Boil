@@ -242,6 +242,7 @@ public:
 	[[nodiscard]] double simulation_time() const noexcept { return m_time_sec; }
 	void set_simulation_time(double t) noexcept { if (std::isfinite(t) && t >= 0.0) m_time_sec = t; }
 	[[nodiscard]] const AirWakeGrid &wake_grid() const noexcept { return m_wake; }
+	[[nodiscard]] AirWakeGrid &wake_grid_mut() noexcept { return m_wake; }
 
 private:
 	struct AirBodyEntry {

@@ -7,6 +7,7 @@
 #include "L1_substrate/job_scheduler.hpp"
 #include "L2_geometry/bvh4.hpp"
 #include "L3_matter/body_store.hpp"
+#include "L3_matter/collision_group_filter.hpp"
 #include "L4_spatial/spatial_types.hpp"
 
 #include <boil/handles.hpp>
@@ -358,6 +359,9 @@ public:
 	}
 
 	// Diagnostics & step pacing hints
+	void set_collision_group_filter(const matter::CollisionGroupFilter *filter) noexcept {
+		m_group_filter = filter;
+	}
 	void set_step_hints(float dt_s, uint32_t rotation_budget) noexcept {
 		m_step_dt_s = (std::isfinite(dt_s) && dt_s > 0.0f) ? dt_s : (1.0f / 120.0f);
 		m_rotation_budget = rotation_budget;
@@ -483,6 +487,7 @@ private:
 
 	TreeLayer *m_static = nullptr;
 	TreeLayer *m_dynamic = nullptr;
+	const matter::CollisionGroupFilter *m_group_filter = nullptr;
 	core::AlignedBuffer<BodyRecord, BOIL_SIMD_ALIGN> m_records;
 	core::AlignedBuffer<core::AlignedBuffer<BroadPhasePair>, BOIL_SIMD_ALIGN> m_pair_chunks;
 	core::AlignedBuffer<uint8_t, BOIL_SIMD_ALIGN> m_unbounded_scratch;

@@ -675,4 +675,36 @@ BOIL_C_API BoilStatus boil_aero_deactivate_surface(BoilWorld *world, uint32_t su
 	return to_status(world->world->deactivate_aero_surface(surface_index));
 }
 
+/* Extended Mass Properties & Per-Group Collision Subgroup Filtering */
+BOIL_C_API BoilStatus boil_body_set_mass_props_ex(
+	BoilWorld *world, BoilHandle body, float new_mass, BoilVec3d com_shift_local,
+	float ixx, float iyy, float izz, float ixy, float ixz, float iyz, uint8_t mode) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_body_mass_properties_ex(
+		from_c_handle<boil::BodyTag>(body), new_mass, from_c_vec3d(com_shift_local),
+		ixx, iyy, izz, ixy, ixz, iyz, mode));
+}
+
+BOIL_C_API BoilStatus boil_collision_group_configure(BoilWorld *world, uint32_t group, bool enable_subgroups) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->configure_collision_group(group, enable_subgroups));
+}
+
+BOIL_C_API BoilStatus boil_collision_group_set_pair(
+	BoilWorld *world, uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_collision_group_pair(group, subgroup_a, subgroup_b, collide));
+}
+
+BOIL_C_API BoilStatus boil_collision_group_ignore_subgroup(
+	BoilWorld *world, uint32_t group, uint32_t subgroup, bool ignored) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->ignore_collision_subgroup(group, subgroup, ignored));
+}
+
+BOIL_C_API BoilStatus boil_collision_group_release(BoilWorld *world, uint32_t group) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->release_collision_group(group));
+}
+
 } // extern "C"

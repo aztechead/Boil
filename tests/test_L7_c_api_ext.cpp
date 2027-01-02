@@ -1327,4 +1327,560 @@ TEST_CASE("FirstPrinciples_AeroSurfaceMutationAndDeactivation") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR9_GalileanMassPropsExAnd3x3Inertia") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 1000.0f;
+	bd.inertia_diag = BoilVec3f{200.0f, 300.0f, 400.0f};
+	bd.linear_velocity = BoilVec3d{300.0, 0.0, 0.0};
+	bd.angular_velocity = BoilVec3d{0.2, -0.5, 0.3};
+	BoilHandle rocket{};
+	REQUIRE(boil_body_create(w, &bd, &rocket) == BOIL_OK);
+
+	// Invalid mode rejected
+	CHECK(boil_body_set_mass_props_ex(
+		w, rocket, 900.0f, BoilVec3d{0.0, 0.0, 0.0},
+		180.0f, 270.0f, 360.0f, 0.0f, 0.0f, 0.0f, 3u) == BOIL_ERR_INVALID_ARGUMENT);
+
+	// Galilean fuel burn with zero COM shift: velocity stays EXACTLY (300, 0, 0)
+	REQUIRE(boil_body_set_mass_props_ex(
+		w, rocket, 900.0f, BoilVec3d{0.0, 0.0, 0.0},
+		180.0f, 270.0f, 360.0f, 0.0f, 0.0f, 0.0f, BOIL_MASS_UPDATE_GALILEAN_FUEL_BURN) == BOIL_OK);
+	BoilVec3d lv{}, av{};
+	REQUIRE(boil_body_get_velocity(w, rocket, &lv, &av) == BOIL_OK);
+	CHECK(lv.x == doctest::Approx(300.0).epsilon(1e-12));
+	CHECK(lv.y == doctest::Approx(0.0).epsilon(1e-12));
+	CHECK(lv.z == doctest::Approx(0.0).epsilon(1e-12));
+
+	// Tiny COM shift is continuous (no discontinuity jump)
+	REQUIRE(boil_body_set_mass_props_ex(
+		w, rocket, 900.0f, BoilVec3d{1.0e-9, 0.0, 0.0},
+		180.0f, 270.0f, 360.0f, 0.0f, 0.0f, 0.0f, BOIL_MASS_UPDATE_GALILEAN_FUEL_BURN) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, rocket, &lv, &av) == BOIL_OK);
+	CHECK(lv.x == doctest::Approx(300.0).epsilon(1e-8));
+	CHECK(std::abs(lv.y) < 1e-6);
+	CHECK(std::abs(lv.z) < 1e-6);
+
+	// Asymmetric 3x3 inertia tensor (ixy != 0) under GALILEAN_CONSERVE_ANGULAR conserves L_world = R * I_local * R^T * w
+	const double th = 0.7;
+	const BoilWorldPose pose{make_pos(0.0, 0.0, 0.0), BoilQuatd{0.0, 0.0, std::sin(0.5 * th), std::cos(0.5 * th)}};
+	REQUIRE(boil_body_set_pose(w, rocket, pose, true) == BOIL_OK);
+	const BoilVec3d w0{1.2, -0.7, 0.5};
+	REQUIRE(boil_body_set_velocity(w, rocket, BoilVec3d{100.0, 0.0, 0.0}, w0, true) == BOIL_OK);
+	const double ixx0 = 180.0, iyy0 = 270.0, izz0 = 360.0, ixy0 = 0.0, ixz0 = 0.0, iyz0 = 0.0;
+	REQUIRE(boil_body_set_mass_props_ex(
+		w, rocket, 900.0f, BoilVec3d{0.0, 0.0, 0.0},
+		static_cast<float>(ixx0), static_cast<float>(iyy0), static_cast<float>(izz0),
+		static_cast<float>(ixy0), static_cast<float>(ixz0), static_cast<float>(iyz0),
+		BOIL_MASS_UPDATE_GALILEAN_CONSERVE_ANGULAR) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, rocket, &lv, &av) == BOIL_OK);
+	auto rot_vec = [](BoilQuatd q, BoilVec3d v) {
+		const BoilVec3d t{2.0 * (q.y * v.z - q.z * v.y), 2.0 * (q.z * v.x - q.x * v.z), 2.0 * (q.x * v.y - q.y * v.x)};
+		return BoilVec3d{
+			v.x + q.w * t.x + (q.y * t.z - q.z * t.y),
+			v.y + q.w * t.y + (q.z * t.x - q.x * t.z),
+			v.z + q.w * t.z + (q.x * t.y - q.y * t.x)};
+	};
+	auto inv_rot_vec = [&](BoilQuatd q, BoilVec3d v) {
+		return rot_vec(BoilQuatd{-q.x, -q.y, -q.z, q.w}, v);
+	};
+	auto compute_L = [&](BoilQuatd q, BoilVec3d w_w, double xx, double yy, double zz, double xy, double xz, double yz) {
+		const BoilVec3d wl = inv_rot_vec(q, w_w);
+		const BoilVec3d ll{xx * wl.x + xy * wl.y + xz * wl.z, xy * wl.x + yy * wl.y + yz * wl.z, xz * wl.x + yz * wl.y + zz * wl.z};
+		return rot_vec(q, ll);
+	};
+	const BoilVec3d L_before = compute_L(pose.rotation, av, ixx0, iyy0, izz0, ixy0, ixz0, iyz0);
+	const double ixx1 = 220.0, iyy1 = 310.0, izz1 = 420.0, ixy1 = 35.0, ixz1 = -12.0, iyz1 = 18.0;
+	REQUIRE(boil_body_set_mass_props_ex(
+		w, rocket, 900.0f, BoilVec3d{0.0, 0.0, 0.0},
+		static_cast<float>(ixx1), static_cast<float>(iyy1), static_cast<float>(izz1),
+		static_cast<float>(ixy1), static_cast<float>(ixz1), static_cast<float>(iyz1),
+		BOIL_MASS_UPDATE_GALILEAN_CONSERVE_ANGULAR) == BOIL_OK);
+	BoilVec3d lv1{}, av1{};
+	REQUIRE(boil_body_get_velocity(w, rocket, &lv1, &av1) == BOIL_OK);
+	const BoilVec3d L_after = compute_L(pose.rotation, av1, ixx1, iyy1, izz1, ixy1, ixz1, iyz1);
+	CHECK(lv1.x == doctest::Approx(100.0).epsilon(1e-12));
+	CHECK(L_after.x == doctest::Approx(L_before.x).epsilon(1e-4));
+	CHECK(L_after.y == doctest::Approx(L_before.y).epsilon(1e-4));
+	CHECK(L_after.z == doctest::Approx(L_before.z).epsilon(1e-4));
+
+	// ConserveLinearAndAngular mode doubles linear velocity when mass halves
+	REQUIRE(boil_body_set_mass_props_ex(
+		w, rocket, 450.0f, BoilVec3d{0.0, 0.0, 0.0},
+		static_cast<float>(ixx1), static_cast<float>(iyy1), static_cast<float>(izz1),
+		static_cast<float>(ixy1), static_cast<float>(ixz1), static_cast<float>(iyz1),
+		BOIL_MASS_UPDATE_CONSERVE_LINEAR_AND_ANGULAR) == BOIL_OK);
+	BoilVec3d lv2{}, av2{};
+	REQUIRE(boil_body_get_velocity(w, rocket, &lv2, &av2) == BOIL_OK);
+	CHECK(lv2.x == doctest::Approx(200.0).epsilon(1e-6));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR9_LocalSubstepsGyrostatAndJointBreakInvariance") {
+	// 1. Gyrostat precession matches across min_substeps=1 vs min_substeps=4
+	auto run_gyro = [](uint8_t min_sub, BoilWorldPose &out_pose, BoilVec3d &out_av) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle sph{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 10.0f;
+		bd.inertia_diag = BoilVec3f{2.0f, 3.0f, 4.0f};
+		bd.angular_velocity = BoilVec3d{0.0, 2.0, 0.5};
+		BoilHandle b{};
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, b, false) == BOIL_OK);
+		REQUIRE(boil_body_set_internal_angular_momentum(w, b, BoilVec3d{20.0, 0.0, 0.0}) == BOIL_OK);
+		REQUIRE(boil_body_set_solver_overrides(w, b, 0u, 0u, min_sub) == BOIL_OK);
+		for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilVec3d lv{};
+		REQUIRE(boil_body_get_pose(w, b, &out_pose) == BOIL_OK);
+		REQUIRE(boil_body_get_velocity(w, b, &lv, &out_av) == BOIL_OK);
+		boil_world_destroy(w);
+	};
+	BoilWorldPose gp1{}, gp4{};
+	BoilVec3d gav1{}, gav4{};
+	run_gyro(1u, gp1, gav1);
+	run_gyro(4u, gp4, gav4);
+	// Check non-trivial precession occurred and agrees closely across min_substeps=1 and 4
+	CHECK(std::abs(gav1.z - 0.5) > 0.1);
+	const double qdot = std::abs(
+		gp1.rotation.x * gp4.rotation.x + gp1.rotation.y * gp4.rotation.y +
+		gp1.rotation.z * gp4.rotation.z + gp1.rotation.w * gp4.rotation.w);
+	CHECK(qdot > 0.999);
+	CHECK(gav4.x == doctest::Approx(gav1.x).epsilon(0.05).scale(1.0));
+	CHECK(gav4.y == doctest::Approx(gav1.y).epsilon(0.05).scale(1.0));
+	CHECK(gav4.z == doctest::Approx(gav1.z).epsilon(0.05).scale(1.0));
+
+	// 2. Hanging weight m=10 kg, g=-10 m/s^2 (F=100 N) on Fixed joint: break invariance across min_substeps=1 vs 4
+	auto run_hanging = [](uint8_t min_sub, float break_force, bool &out_broken, float &out_peak_force) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -10.0, 0.0});
+		BoilHandle box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = box;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 10.0f;
+		bd.inertia_diag = BoilVec3f{2.0f, 2.0f, 2.0f};
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		BoilHandle weight{};
+		REQUIRE(boil_body_create(w, &bd, &weight) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, weight, false) == BOIL_OK);
+		REQUIRE(boil_body_set_solver_overrides(w, weight, 0u, 0u, min_sub) == BOIL_OK);
+
+		BoilJointDesc jd = boil_joint_desc_default();
+		jd.kind = 0u; /* Fixed */
+		jd.body_a = BoilHandle{0xFFFFFFFFu, 0u};
+		jd.body_b = weight;
+		jd.has_world_anchor = true;
+		jd.world_anchor = make_pos(0.0, 0.0, 0.0);
+		jd.break_force = break_force;
+		jd.break_torque = 1.0e9f;
+		BoilHandle joint{};
+		REQUIRE(boil_joint_create(w, &jd, &joint) == BOIL_OK);
+		const double dt = 1.0 / 60.0;
+		for (int i = 0; i < 6; ++i) REQUIRE(boil_world_step(w, dt, 1u) == BOIL_OK);
+		out_broken = boil_joint_is_broken(w, joint);
+		BoilJointReactionEx rx{};
+		REQUIRE(boil_joint_get_reaction_ex(w, joint, &rx) == BOIL_OK);
+		const double dt_eff = dt / static_cast<double>(min_sub);
+		out_peak_force = static_cast<float>(std::max(rx.linear_impulse, rx.peak_substep_impulse) / dt_eff);
+		boil_world_destroy(w);
+	};
+	bool brk1_hi = true, brk4_hi = true, brk1_lo = false, brk4_lo = false;
+	float pf1_hi = 0.0f, pf4_hi = 0.0f, pf1_lo = 0.0f, pf4_lo = 0.0f;
+	run_hanging(1u, 150.0f, brk1_hi, pf1_hi);
+	run_hanging(4u, 150.0f, brk4_hi, pf4_hi);
+	run_hanging(1u, 80.0f, brk1_lo, pf1_lo);
+	run_hanging(4u, 80.0f, brk4_lo, pf4_lo);
+	CHECK_FALSE(brk1_hi);
+	CHECK_FALSE(brk4_hi);
+	CHECK(pf1_hi == doctest::Approx(100.0f).epsilon(0.05));
+	CHECK(pf4_hi == doctest::Approx(100.0f).epsilon(0.05));
+	CHECK(brk1_lo);
+	CHECK(brk4_lo);
+}
+
+TEST_CASE("PR9_SubmergedBluffDragNoDoubleAttenuation") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{30.0f, 0.0f, 0.0f};
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	BoilWaterDescEx wd = boil_water_desc_ex_default();
+	wd.origin = make_pos(0.0, -10.0, 0.0);
+	wd.cell_size = 1.0f;
+	wd.dim_x = 40u; wd.dim_y = 12u; wd.dim_z = 40u;
+	wd.surface_y = 10.0f; // local to origin.y=-10 -> world y=0
+	wd.rest_depth = 10.0f;
+	wd.density = 1000.0f;
+	wd.enable_3d_gpu = false;
+	BoilHandle water{};
+	REQUIRE(boil_water_create_ex(w, &wd, &water) == BOIL_OK);
+
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 1.0f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.inertia_diag = BoilVec3f{40.0f, 40.0f, 40.0f};
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+
+	BoilHandle air_sph{}, half_sph{};
+	bd.position = make_pos(-5.0, 5.0, 0.0); // 0% submerged
+	REQUIRE(boil_body_create(w, &bd, &air_sph) == BOIL_OK);
+	bd.position = make_pos(5.0, 0.0, 0.0);  // 50% submerged at y=0
+	REQUIRE(boil_body_create(w, &bd, &half_sph) == BOIL_OK);
+
+	REQUIRE(boil_world_step(w, 1.0 / 120.0, 1u) == BOIL_OK);
+	BoilVec3d lv_air{}, lv_half{}, av_tmp{};
+	REQUIRE(boil_body_get_velocity(w, air_sph, &lv_air, &av_tmp) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, half_sph, &lv_half, &av_tmp) == BOIL_OK);
+	REQUIRE(lv_air.x > 0.0);
+	const double ratio = lv_half.x / lv_air.x;
+	CHECK(ratio >= 0.42);
+	CHECK(ratio <= 0.58);
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR9_CollisionSubgroupPairAndIgnoreFiltering") {
+	auto check_pair_collides = [](bool configure, uint32_t grp, uint32_t sub_a, uint32_t sub_b,
+	                              bool disable_pair, bool ignore_b, BoilMotionQuality mq,
+	                              bool &out_collided) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		if (configure) {
+			REQUIRE(boil_collision_group_configure(w, grp, true) == BOIL_OK);
+			if (disable_pair) REQUIRE(boil_collision_group_set_pair(w, grp, sub_a, sub_b, false) == BOIL_OK);
+			if (ignore_b) REQUIRE(boil_collision_group_ignore_subgroup(w, grp, sub_b, true) == BOIL_OK);
+		}
+		BoilHandle sph{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.motion_quality = mq;
+		bd.mass = 1.0f;
+		bd.linear_damping = 0.0f;
+		const double speed = (mq == BOIL_QUALITY_LINEAR_CAST) ? 200.0 : 4.0;
+		const double dt = (mq == BOIL_QUALITY_LINEAR_CAST) ? (1.0 / 60.0) : (1.0 / 60.0);
+		const int steps = (mq == BOIL_QUALITY_LINEAR_CAST) ? 2 : 30;
+		BoilHandle a{}, b{};
+		bd.position = make_pos(-1.0, 0.0, 0.0);
+		bd.linear_velocity = BoilVec3d{speed, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &a) == BOIL_OK);
+		bd.position = make_pos(1.0, 0.0, 0.0);
+		bd.linear_velocity = BoilVec3d{-speed, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, a, grp, sub_a) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, b, grp, sub_b) == BOIL_OK);
+		for (int i = 0; i < steps; ++i) REQUIRE(boil_world_step(w, dt, 1u) == BOIL_OK);
+		BoilWorldPose pa{}, pb{};
+		REQUIRE(boil_body_get_pose(w, a, &pa) == BOIL_OK);
+		REQUIRE(boil_body_get_pose(w, b, &pb) == BOIL_OK);
+		out_collided = (pa.position.local_x < pb.position.local_x);
+		boil_world_destroy(w);
+	};
+
+	// Validation: group 0 rejected
+	BoilWorld *wv = make_cpu_world();
+	CHECK(boil_collision_group_configure(wv, 0u, true) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_collision_group_set_pair(wv, 0u, 1u, 2u, false) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_collision_group_ignore_subgroup(wv, 0u, 1u, true) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_collision_group_release(wv, 0u) == BOIL_ERR_INVALID_ARGUMENT);
+	boil_world_destroy(wv);
+
+	for (BoilMotionQuality mq : {BOIL_QUALITY_DISCRETE, BOIL_QUALITY_LINEAR_CAST}) {
+		bool col = false;
+		check_pair_collides(false, 7u, 1u, 2u, false, false, mq, col);
+		CHECK_FALSE(col); // Unconfigured group 7 passes through (backward-compat)
+		check_pair_collides(true, 8u, 1u, 1u, false, false, mq, col);
+		CHECK_FALSE(col); // Same subgroup passes through
+		check_pair_collides(true, 8u, 1u, 2u, false, false, mq, col);
+		CHECK(col);       // Configured group 8, distinct subgroups collide
+		check_pair_collides(true, 8u, 1u, 2u, true, false, mq, col);
+		CHECK_FALSE(col); // Disabled pair (1,2) passes through
+		check_pair_collides(true, 8u, 1u, 2u, false, true, mq, col);
+		CHECK_FALSE(col); // Ignored subgroup 2 passes through
+	}
+	// Release resets configured group 8 back to pass-through
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		REQUIRE(boil_collision_group_configure(w, 8u, true) == BOIL_OK);
+		REQUIRE(boil_collision_group_release(w, 8u) == BOIL_OK);
+		BoilHandle sph{}, a{}, b{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 1.0f;
+		bd.position = make_pos(-1.0, 0.0, 0.0); bd.linear_velocity = BoilVec3d{4.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &a) == BOIL_OK);
+		bd.position = make_pos(1.0, 0.0, 0.0); bd.linear_velocity = BoilVec3d{-4.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, a, 8u, 1u) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, b, 8u, 2u) == BOIL_OK);
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilWorldPose pa{}, pb{};
+		REQUIRE(boil_body_get_pose(w, a, &pa) == BOIL_OK);
+		REQUIRE(boil_body_get_pose(w, b, &pb) == BOIL_OK);
+		CHECK(pa.position.local_x > pb.position.local_x);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR9_AerothermalVacuumCmbNoDoubleCoolingAndMarsGas") {
+	// 1. Cold body in vacuum cools below 100 K toward 2.725 K CMB (never warms toward 288.15 K)
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilAtmosphereDesc ad{};
+		ad.sea_level_density = 1.225; ad.scale_height = 8500.0; ad.vacuum_cutoff_altitude = 1000.0;
+		REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+		BoilHandle sph{}, b{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 1.0f;
+		bd.position = make_pos(0.0, 50000.0, 0.0); // Deep vacuum
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_thermal_ablation(w, b, true, 0.5f, 10.0f, 3000.0f, 0.0f, 10.0f, 1.0f, 0.5f) == BOIL_OK);
+		BoilBodyThermalState ts{};
+		for (int i = 0; i < 60 && (ts.surface_temp_k == 0.0f || ts.surface_temp_k > 100.0f); ++i) {
+			REQUIRE(boil_world_step(w, 20.0, 1u) == BOIL_OK);
+			REQUIRE(boil_body_get_thermal_state(w, b, &ts) == BOIL_OK);
+		}
+		REQUIRE(ts.surface_temp_k < 100.0f);
+		const float t_cold = ts.surface_temp_k;
+		for (int i = 0; i < 20; ++i) REQUIRE(boil_world_step(w, 20.0, 1u) == BOIL_OK);
+		BoilBodyThermalState ts_after{};
+		REQUIRE(boil_body_get_thermal_state(w, b, &ts_after) == BOIL_OK);
+		CHECK(ts_after.surface_temp_k < t_cold);
+		CHECK(ts_after.surface_temp_k >= 2.724f);
+		boil_world_destroy(w);
+	}
+	// 2. No double Stefan-Boltzmann cooling when both ablation and thermal_rad are attached
+	auto run_rad_cool = [](bool attach_ablation) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilAtmosphereDesc ad{};
+		ad.sea_level_density = 1.225; ad.scale_height = 8500.0; ad.vacuum_cutoff_altitude = 1000.0;
+		REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+		BoilHandle sph{}, b{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 10.0f;
+		bd.position = make_pos(0.0, 50000.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		if (attach_ablation) {
+			REQUIRE(boil_body_set_thermal_ablation(w, b, true, 0.5f, 2.0f, 3000.0f, 0.0f, 900.0f, 0.9f, 1.0f) == BOIL_OK);
+		}
+		BoilThermalBodyDesc td = boil_thermal_body_desc_default();
+		td.body = b;
+		td.heat_capacity_j_k = 9000.0;
+		td.emissivity = 0.9;
+		td.radiative_area_m2 = 2.0;
+		td.temperature_k = 293.15;
+		REQUIRE(boil_thermal_set_body(w, &td) == BOIL_OK);
+		for (int i = 0; i < 20; ++i) REQUIRE(boil_world_step(w, 1.0, 1u) == BOIL_OK);
+		const double temp_k = boil_thermal_get_temperature(w, b);
+		boil_world_destroy(w);
+		return temp_k;
+	};
+	const double t_rad_only = run_rad_cool(false);
+	const double t_rad_both = run_rad_cool(true);
+	CHECK(t_rad_only < 292.0);
+	CHECK(t_rad_both == doctest::Approx(t_rad_only).epsilon(1e-4));
+
+	// 3. Mars CO2 atmosphere hypersonic heating produces valid non-Earth Sutton-Graves heat dose
+	auto run_hypersonic = [](double r_gas, double gamma, double rho0) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilAtmosphereDesc ad{};
+		ad.sea_level_density = rho0; ad.scale_height = 11100.0; ad.vacuum_cutoff_altitude = 120000.0;
+		REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+		REQUIRE(boil_atmosphere_set_gas_and_gusts(w, 610.0, r_gas, 210.0, gamma, 0.0f, 0.0f, 8u, 0.0f) == BOIL_OK);
+		BoilHandle sph{}, b{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 100.0f;
+		bd.position = make_pos(0.0, 20000.0, 0.0);
+		bd.linear_velocity = BoilVec3d{4000.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_thermal_ablation(w, b, true, 0.5f, 1.0f, 2500.0f, 1.0e6f, 900.0f, 0.85f, 10.0f) == BOIL_OK);
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilBodyThermalState ts{};
+		REQUIRE(boil_body_get_thermal_state(w, b, &ts) == BOIL_OK);
+		boil_world_destroy(w);
+		return ts.heat_dose_j_m2;
+	};
+	const float dose_mars = run_hypersonic(188.92, 1.29, 0.02);
+	const float dose_earth = run_hypersonic(287.05, 1.40, 0.02);
+	CHECK(std::isfinite(dose_mars));
+	CHECK(dose_mars > 1000.0f);
+	CHECK(dose_mars != doctest::Approx(dose_earth).epsilon(1e-3));
+}
+
+TEST_CASE("PR9_ReadOnlyQueriesDoNotStallOnExternalReadFence") {
+	BoilWorld *w = make_gpu_world(true);
+	if (boil_world_get_metal_device(w) == nullptr) { boil_world_destroy(w); return; }
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 1.225; ad.scale_height = 8500.0; ad.vacuum_cutoff_altitude = 120000.0;
+	ad.enable_3d_wake_grid = true; ad.wake_origin = make_pos(-8.0, -4.0, -8.0); ad.wake_cell_size = 1.0f; ad.wake_dim = 16u;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+	REQUIRE(boil_air_configure_physics(w, 0u, 0.0065, 11000.0, 9.81, true, false, false, false) == BOIL_OK);
+
+	BoilHandle water{}, sb{}, hair{};
+	REQUIRE(boil_water_create(w, make_pos(-8.0, -4.0, -8.0), 1.0f, 16u, 8u, 16u, 0.0f, 1000.0f, true, &water) == BOIL_OK);
+	REQUIRE(boil_soft_create_cloth(w, make_pos(0.0, 4.0, 0.0), 4u, 4u, 0.5f, 1.0f, true, true, &sb) == BOIL_OK);
+	REQUIRE(boil_hair_create_grid(w, make_pos(0.0, 6.0, 0.0), 8u, 8u, 0.1f, 0.01f, &hair) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	void *sync_ev = nullptr;
+	uint64_t sync_val = 0u;
+	REQUIRE(boil_world_get_gpu_sync_event(w, &sync_ev, &sync_val) == BOIL_OK);
+	REQUIRE(sync_ev != nullptr);
+	// Install an unsignaled future external read fence
+	REQUIRE(boil_world_set_gpu_read_fence(w, sync_ev, sync_val + 999999u) == BOIL_OK);
+
+	const auto t0 = std::chrono::steady_clock::now();
+	BoilAirSampleEx as{}; BoilWaterSampleEx ws{};
+	BoilVec3f sverts[32]{}, hverts[128]{};
+	uint32_t sc = 0u, hc = 0u;
+	float pre_div = 0.0f, post_div = 0.0f;
+	CHECK(boil_air_sample_ex(w, make_pos(0.0, 1.0, 0.0), &as) == BOIL_OK);
+	CHECK(boil_water_sample_ex(w, water, make_pos(0.0, -1.0, 0.0), &ws) == BOIL_OK);
+	CHECK(boil_soft_get_vertices(w, sb, sverts, 32u, &sc) == BOIL_OK);
+	CHECK(boil_hair_get_vertices(w, hair, hverts, 128u, &hc) == BOIL_OK);
+	CHECK(boil_air_measure_wake_divergence(w, &pre_div, &post_div) == BOIL_OK);
+	const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	CHECK(elapsed_ms < 50.0);
+	CHECK(sc == 16u);
+	CHECK(hc == 64u);
+
+	REQUIRE(boil_world_set_gpu_read_fence(w, nullptr, 0u) == BOIL_OK);
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR9_CheckpointAer2Wak1Flt1AndHydroSurfaceParity") {
+	// 1. Checkpoint round-trip restores AER2, WAK1, FLT1, and clears FLT1 on rewind to pre-filter checkpoint
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilAtmosphereDesc ad{};
+		ad.sea_level_density = 1.225; ad.scale_height = 8500.0; ad.vacuum_cutoff_altitude = 120000.0;
+		ad.enable_3d_wake_grid = true; ad.wake_origin = make_pos(-8.0, -4.0, -8.0); ad.wake_cell_size = 2.0f; ad.wake_dim = 8u;
+		REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+		BoilHandle sph{}, wing{}, a{}, b{};
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = sph; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 10.0f; bd.linear_damping = 0.0f;
+		bd.position = make_pos(0.0, 20.0, 0.0); bd.linear_velocity = BoilVec3d{30.0, 0.0, 0.0};
+		const double half_a = 0.5 * (8.0 * 3.14159265358979323846 / 180.0);
+		bd.rotation = BoilQuatd{0.0, 0.0, std::sin(half_a), std::cos(half_a)};
+		REQUIRE(boil_body_create(w, &bd, &wing) == BOIL_OK);
+		bd.rotation = BoilQuatd{0.0, 0.0, 0.0, 1.0};
+		bd.position = make_pos(-1.0, 0.0, 0.0); bd.linear_velocity = BoilVec3d{4.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &a) == BOIL_OK);
+		bd.position = make_pos(1.0, 0.0, 0.0); bd.linear_velocity = BoilVec3d{-4.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &b) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, a, 9u, 1u) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, b, 9u, 4u) == BOIL_OK);
+
+		BoilAeroSurfaceExDesc surf = boil_aero_surface_ex_desc_default();
+		surf.body = wing; surf.area = 2.0f;
+		uint32_t sidx = 0u;
+		REQUIRE(boil_aero_add_surface_ex(w, &surf, &sidx) == BOIL_OK);
+		REQUIRE(boil_air_inject_wake_impulse(w, make_pos(0.0, 0.0, 0.0), BoilVec3f{9.0f, 0.0f, 0.0f}, 3.0f) == BOIL_OK);
+
+		uint32_t sz_empty = 0u;
+		REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &sz_empty) == BOIL_OK);
+		std::vector<uint8_t> cp_empty(sz_empty);
+		REQUIRE(boil_world_export_checkpoint(w, cp_empty.data(), sz_empty, &sz_empty) == BOIL_OK);
+
+		// Configure group 9 filter (disable (1,2), ignore 3 and 100), keeping (1,4) collidable
+		REQUIRE(boil_collision_group_configure(w, 9u, true) == BOIL_OK);
+		REQUIRE(boil_collision_group_set_pair(w, 9u, 1u, 2u, false) == BOIL_OK);
+		REQUIRE(boil_collision_group_ignore_subgroup(w, 9u, 3u, true) == BOIL_OK);
+		REQUIRE(boil_collision_group_ignore_subgroup(w, 9u, 100u, true) == BOIL_OK);
+		uint32_t sz_flt = 0u;
+		REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &sz_flt) == BOIL_OK);
+		std::vector<uint8_t> cp_flt(sz_flt);
+		REQUIRE(boil_world_export_checkpoint(w, cp_flt.data(), sz_flt, &sz_flt) == BOIL_OK);
+		CHECK(sz_flt > sz_empty);
+
+		// Mutate wake origin + velocity, deactivate aero surface, release filter
+		REQUIRE(boil_air_set_wake_origin(w, make_pos(4.0, -4.0, -8.0)) == BOIL_OK);
+		REQUIRE(boil_aero_deactivate_surface(w, sidx) == BOIL_OK);
+		REQUIRE(boil_collision_group_release(w, 9u) == BOIL_OK);
+
+		// Rewind to cp_flt: restores AER2, WAK1, and FLT1 ((1,4) collides, (1,2) & 100 filtered)
+		REQUIRE(boil_world_import_checkpoint(w, cp_flt.data(), sz_flt) == BOIL_OK);
+		BoilAirSampleEx ws{};
+		REQUIRE(boil_air_sample_ex(w, make_pos(0.0, 0.0, 0.0), &ws) == BOIL_OK);
+		CHECK(ws.wind_velocity.x > 4.0f);
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilAeroSurfaceDiag diag{};
+		REQUIRE(boil_aero_get_surface_diag(w, sidx, &diag) == BOIL_OK);
+		CHECK(diag.valid);
+		CHECK(diag.lift_world.y > 0.0);
+		for (int i = 0; i < 29; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilWorldPose pa{}, pb{};
+		REQUIRE(boil_body_get_pose(w, a, &pa) == BOIL_OK);
+		REQUIRE(boil_body_get_pose(w, b, &pb) == BOIL_OK);
+		CHECK(pa.position.local_x < pb.position.local_x); // (1,4) collided under restored FLT1!
+
+		// Rewind to cp_empty: FLT1 is absent so filter clears -> (1,4) now passes through!
+		REQUIRE(boil_world_import_checkpoint(w, cp_empty.data(), sz_empty) == BOIL_OK);
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		REQUIRE(boil_body_get_pose(w, a, &pa) == BOIL_OK);
+		REQUIRE(boil_body_get_pose(w, b, &pb) == BOIL_OK);
+		CHECK(pa.position.local_x > pb.position.local_x);
+		boil_world_destroy(w);
+	}
+
+	// 2. boil_water_add_hydro_surface honors alpha0_rad (cambered foil at zero geometric AoA produces hydro lift)
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilWaterDescEx wd = boil_water_desc_ex_default();
+		wd.origin = make_pos(0.0, -10.0, 0.0);
+		wd.cell_size = 1.0f; wd.dim_x = 40u; wd.dim_y = 12u; wd.dim_z = 40u;
+		wd.surface_y = 15.0f; wd.rest_depth = 15.0f; wd.density = 1000.0f; wd.enable_3d_gpu = false;
+		BoilHandle water{}, box{}, foil{};
+		REQUIRE(boil_water_create_ex(w, &wd, &water) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.05f, 1.0f}, 0.01f, &box) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = box; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 200.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		bd.linear_velocity = BoilVec3d{5.0, 0.0, 0.0};
+		REQUIRE(boil_body_create(w, &bd, &foil) == BOIL_OK);
+		BoilAeroSurfaceExDesc hs = boil_aero_surface_ex_desc_default();
+		hs.body = foil; hs.area = 1.0f; hs.alpha0_rad = -0.08f; // Cambered foil -> positive lift at AoA = 0
+		uint32_t hidx = 0u;
+		REQUIRE(boil_water_add_hydro_surface(w, water, &hs, &hidx) == BOIL_OK);
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilVec3d lv{}, av{};
+		REQUIRE(boil_body_get_velocity(w, foil, &lv, &av) == BOIL_OK);
+		CHECK(lv.y > 0.01);
+		boil_world_destroy(w);
+	}
+}
+
 } // TEST_SUITE("L7_C_API_EXT")
