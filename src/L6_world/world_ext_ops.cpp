@@ -368,7 +368,11 @@ Result<void> core_eject_body_mass(
 	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(to_dvec3(local_offset));
 	const Result<matter::MassTransferResult> res = core.bodies.eject_mass_packet(
 		body, mass_kg, to_dvec3(exhaust_vel_world), world_off);
-	return res.ok() ? Result<void>::success() : Result<void>(res.error());
+	if (!res.ok()) return res.error();
+	if (local_offset.x != 0.0 || local_offset.y != 0.0 || local_offset.z != 0.0) {
+		sync_single_body_bounds(core, slot); core.broadphase.optimize();
+	}
+	return Result<void>::success();
 }
 
 Result<void> core_capture_body_mass(
@@ -381,7 +385,11 @@ Result<void> core_capture_body_mass(
 	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(to_dvec3(local_offset));
 	const Result<matter::MassTransferResult> res = core.bodies.capture_mass_packet(
 		body, mass_kg, to_dvec3(packet_vel_world), world_off);
-	return res.ok() ? Result<void>::success() : Result<void>(res.error());
+	if (!res.ok()) return res.error();
+	if (local_offset.x != 0.0 || local_offset.y != 0.0 || local_offset.z != 0.0) {
+		sync_single_body_bounds(core, slot); core.broadphase.optimize();
+	}
+	return Result<void>::success();
 }
 
 Result<SplitBodyReport> core_split_body_conserving(

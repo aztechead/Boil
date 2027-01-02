@@ -47,6 +47,7 @@ void cleanup_ragdoll_resources(WorldCore &core, std::span<const ConstraintHandle
 Result<void> core_destroy_frame(WorldCore &core, FrameHandle frame) noexcept {
 	if (!frame.is_valid() || !core.frames.is_alive(frame)) return ErrorCode::InvalidHandle;
 	if (const Result<void> res = core.frames.destroy_frame(frame, false); !res.ok()) return res.error();
+	if (core.has_atmosphere && core.air.desc().planet_frame == frame) core.air.bind_frame(FrameHandle::invalid());
 	for (FrameHandle &bf : core.bodies.frames()) if (bf == frame) bf = FrameHandle::invalid();
 	for (std::size_t i = core.frame_attachments.size(); i > 0u; ) {
 		--i;

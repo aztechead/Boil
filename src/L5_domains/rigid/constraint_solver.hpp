@@ -147,6 +147,7 @@ struct ConstraintEntry {
 	bool initialized = false;
 	bool has_unwrapped_angle = false;
 	bool reaction_accumulating = false;
+	bool substep_solved = false;
 	bool yielded = false;
 	void reset_impulses() noexcept;
 };

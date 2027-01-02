@@ -688,7 +688,7 @@ void ConstraintEntry::reset_impulses() noexcept {
 	reaction.linear_impulse_vec = SimdVec3::zero(); reaction.angular_impulse_vec = SimdVec3::zero();
 	reaction.linear_impulse = 0.0f; reaction.angular_impulse = 0.0f;
 	reaction.motor_work_joules = 0.0f; reaction.positive_motor_work_joules = 0.0f;
-	reaction.peak_substep_impulse = 0.0f; reaction.solved = false;
+	reaction.peak_substep_impulse = 0.0f; reaction.solved = false; substep_solved = false;
 	lin_imp_base = SimdVec3::zero(); ang_imp_base = SimdVec3::zero();
 	lin_mag_base = 0.0f; ang_mag_base = 0.0f; peak_force_n = 0.0f; peak_torque_nm = 0.0f;
 	substep_motor_work = 0.0f; yielded = false; detail::reset_dof_motor_telemetry(*this);

@@ -520,7 +520,7 @@ void update_reaction(ConstraintEntry &e) noexcept {
 		e.peak_force_n = std::max(e.peak_force_n, lin_mag * inv_dt);
 		e.peak_torque_nm = std::max(e.peak_torque_nm, ang_mag * inv_dt);
 	}
-	e.reaction.solved = true; write_back_dof_motor_telemetry(e);
+	e.reaction.solved = true; e.substep_solved = true; write_back_dof_motor_telemetry(e);
 }
 
 void apply_yield_setup(ConstraintEntry &e, float dt) noexcept {
@@ -575,9 +575,9 @@ bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
 	if (!e.desc.enabled || e.reaction.broken || !e.reaction.solved || dt <= 0.0f) return false;
 	const float imp_dt = (e.last_dt > 0.0f && std::isfinite(e.last_dt)) ? e.last_dt : dt;
 	const float inv_imp_dt = 1.0f / imp_dt;
-	const float peak_force = (e.peak_force_n > 0.0f) ? e.peak_force_n : (std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_imp_dt);
-	const float inst_torque = (e.peak_torque_nm > 0.0f) ? e.peak_torque_nm : (e.reaction.angular_impulse * inv_imp_dt);
-	e.peak_force_n = 0.0f; e.peak_torque_nm = 0.0f;
+	const float peak_force = e.reaction_accumulating ? (e.substep_solved ? e.peak_force_n : 0.0f) : ((e.peak_force_n > 0.0f) ? e.peak_force_n : (std::max(e.reaction.linear_impulse, e.reaction.peak_substep_impulse) * inv_imp_dt));
+	const float inst_torque = e.reaction_accumulating ? (e.substep_solved ? e.peak_torque_nm : 0.0f) : ((e.peak_torque_nm > 0.0f) ? e.peak_torque_nm : (e.reaction.angular_impulse * inv_imp_dt));
+	e.peak_force_n = 0.0f; e.peak_torque_nm = 0.0f; e.substep_solved = false;
 	if (e.desc.fatigue_threshold_n > 0.0f) {
 		const float excess = (peak_force - e.desc.fatigue_threshold_n) / e.desc.fatigue_threshold_n;
 		if (excess > 0.0f) e.reaction.overload_fraction = std::min(1.0f, e.reaction.overload_fraction + excess * dt);
@@ -599,7 +599,7 @@ bool update_fatigue_and_break(ConstraintEntry &e, float dt) noexcept {
 void ConstraintSolver::begin_step_reactions(std::span<ConstraintEntry> entries) noexcept {
 	for (ConstraintEntry &e : entries) {
 		if (e.reaction.broken) continue;
-		e.reaction_accumulating = true; e.yielded = false;
+		e.reaction_accumulating = true; e.substep_solved = false; e.yielded = false;
 		e.motor_work_base = 0.0f; e.pos_motor_work_base = 0.0f; e.substep_motor_work = 0.0f; e.yield_work_base = 0.0f;
 		e.lin_imp_base = SimdVec3::zero(); e.ang_imp_base = SimdVec3::zero();
 		e.lin_mag_base = 0.0f; e.ang_mag_base = 0.0f; e.peak_force_n = 0.0f; e.peak_torque_nm = 0.0f;
