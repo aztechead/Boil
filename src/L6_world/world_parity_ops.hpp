@@ -1,0 +1,44 @@
+// Boil Physics Engine — Layer 6 Wave 2A Parity & Domain GPU Interop Ops
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "L6_world/world_impl.hpp"
+
+#include <boil/desc.hpp>
+#include <boil/handles.hpp>
+#include <boil/result.hpp>
+
+#include <cstdint>
+
+namespace boil::world {
+
+inline void wait_if_pending_async(const WorldCore &core) noexcept {
+	if (core.metal != nullptr && core.metal->has_pending_async()) {
+		(void)core.metal->wait_pending_async();
+	}
+}
+
+[[nodiscard]] Result<void> core_set_body_is_sensor(
+	WorldCore &core, BodyHandle body, bool is_sensor) noexcept;
+
+[[nodiscard]] Result<void> core_set_body_collision_group(
+	WorldCore &core, BodyHandle body, uint32_t group, uint32_t subgroup) noexcept;
+
+[[nodiscard]] Result<void> core_set_joint_fatigue_yield(
+	WorldCore &core, ConstraintHandle joint,
+	float fatigue_threshold_n, float fatigue_decay_rate, float yield_force_n) noexcept;
+
+[[nodiscard]] Result<void> core_set_joint_collide_connected(
+	WorldCore &core, ConstraintHandle joint, bool collide_connected) noexcept;
+
+[[nodiscard]] Result<void> core_set_joint_six_dof_limits(
+	WorldCore &core, ConstraintHandle joint,
+	uint8_t dof_limited_mask, const float dof_min[6], const float dof_max[6]) noexcept;
+
+[[nodiscard]] Result<void> core_get_domain_gpu_buffer(
+	const WorldCore &core, uint32_t domain_kind,
+	uint32_t handle_index, uint32_t handle_gen, uint32_t channel,
+	DomainGpuBufferReport &out_report) noexcept;
+
+} // namespace boil::world

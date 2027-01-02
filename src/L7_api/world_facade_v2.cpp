@@ -1,0 +1,95 @@
+// Boil Physics Engine — Layer 7 Hermetic Public World Facade (Wave 2A Parity & Metal 4 Interop)
+// SPDX-License-Identifier: MIT
+
+#include "L6_world/world_parity_ops.hpp"
+#include "world_impl_private.hpp"
+
+namespace boil {
+
+Result<void> World::set_body_is_sensor(BodyHandle body, bool is_sensor) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_body_is_sensor(*m_impl->core, body, is_sensor);
+}
+
+Result<void> World::set_body_collision_group(BodyHandle body, uint32_t group, uint32_t subgroup) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_body_collision_group(*m_impl->core, body, group, subgroup);
+}
+
+Result<void> World::set_joint_fatigue_yield(
+	ConstraintHandle joint, float fatigue_threshold_n, float fatigue_decay_rate, float yield_force_n) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_joint_fatigue_yield(
+		*m_impl->core, joint, fatigue_threshold_n, fatigue_decay_rate, yield_force_n);
+}
+
+Result<void> World::set_joint_collide_connected(ConstraintHandle joint, bool collide_connected) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_joint_collide_connected(*m_impl->core, joint, collide_connected);
+}
+
+Result<void> World::set_joint_six_dof_limits(
+	ConstraintHandle joint, uint8_t dof_limited_mask, const float dof_min[6], const float dof_max[6]) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_joint_six_dof_limits(*m_impl->core, joint, dof_limited_mask, dof_min, dof_max);
+}
+
+void World::set_async_gpu_step(bool enabled) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return;
+	m_impl->core->async_gpu_step = enabled;
+	if (!enabled) {
+		world::wait_if_pending_async(*m_impl->core);
+	}
+}
+
+bool World::async_gpu_step() const noexcept {
+	return (m_impl != nullptr && m_impl->core != nullptr) ? m_impl->core->async_gpu_step : false;
+}
+
+Result<void> World::wait_gpu_idle() noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	if (m_impl->core->metal == nullptr) return Result<void>::success();
+	return m_impl->core->metal->wait_pending_async();
+}
+
+void *World::get_metal_device_unretained() const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr || m_impl->core->metal == nullptr) return nullptr;
+	return m_impl->core->metal->native_device_unretained();
+}
+
+Result<void> World::get_gpu_sync_event(
+	void *&out_mtl_shared_event_unretained, uint64_t &out_last_value) const noexcept {
+	out_mtl_shared_event_unretained = nullptr;
+	out_last_value = 0u;
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	gpu::MetalRuntime *metal = m_impl->core->metal;
+	if (metal == nullptr) return ErrorCode::MetalUnavailable;
+	void *ev = metal->native_sync_event_unretained();
+	if (ev == nullptr) return ErrorCode::MetalUnavailable;
+	out_mtl_shared_event_unretained = ev;
+	out_last_value = metal->last_signaled_sync_value();
+	return Result<void>::success();
+}
+
+Result<void> World::set_gpu_read_fence(void *mtl_shared_event_unretained, uint64_t value) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	if (m_impl->core->metal == nullptr) return ErrorCode::MetalUnavailable;
+	m_impl->core->metal->set_external_read_fence(mtl_shared_event_unretained, value);
+	return Result<void>::success();
+}
+
+Result<DomainGpuBufferReport> World::get_domain_gpu_buffer(
+	uint32_t domain_kind, uint32_t handle_index, uint32_t handle_gen, uint32_t channel) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	DomainGpuBufferReport report{};
+	const Result<void> res = world::core_get_domain_gpu_buffer(
+		*m_impl->core, domain_kind, handle_index, handle_gen, channel, report);
+	if (!res.ok()) return res.error();
+	return report;
+}
+
+void World::release_native_gpu_object(void *obj) noexcept {
+	gpu::MetalRuntime::release_native_object(obj);
+}
+
+} // namespace boil

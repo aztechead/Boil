@@ -456,6 +456,7 @@ struct QueryFilterDesc {
 	bool include_static = true;
 	bool include_dynamic = true;
 	bool include_kinematic = true;
+	bool include_sensors = true;
 };
 
 struct RayHitReport {
@@ -646,6 +647,74 @@ struct SubmergedVolumeReport {
 	double total_volume_m3 = 0.0;
 	double submerged_volume_m3 = 0.0;
 	Vec3d center_of_buoyancy_rel{}; // World-axis offset from shape/body origin (COM)
+};
+
+// ---- Zero-Copy GPU Rendering Interop ----
+
+struct GpuDeviceInfoReport {
+	char device_name[128] = {};
+	uint64_t recommended_max_working_set_bytes = 0u;
+	uint32_t max_threads_per_threadgroup = 0u;
+	bool unified_memory = false;
+	bool supports_metal4 = false;
+	bool using_metal4_path = false;
+	bool supports_apple9 = false;
+	bool library_loaded = false;
+};
+
+struct BodyRenderInstance {
+	Vec3f position_rel{};
+	float param0 = 0.0f;
+	Quatf rotation = Quatf::identity();
+	Vec3f half_extents{};
+	float param1 = 0.0f;
+	BodyHandle body = BodyHandle::invalid();
+	uint32_t shape_kind = 0u;
+	uint32_t material_id = 0u;
+	uint64_t user_data = 0u;
+	uint8_t motion_type = 0u;
+	uint8_t active = 0u;
+	uint16_t flags = 0u;
+	uint32_t reserved = 0u;
+};
+
+struct TerrainGridInfoReport {
+	WorldPos origin{};
+	Vec3f cell_scale{};
+	uint32_t width = 0u;
+	uint32_t height = 0u;
+	uint64_t revision = 0u;
+	bool has_sdf_layer = false;
+};
+
+struct WaterGridInfoReport {
+	WorldPos origin{};
+	float surface_y = 0.0f;
+	float shallow_origin_x = 0.0f;
+	float shallow_origin_z = 0.0f;
+	float cell_size = 0.0f;
+	uint32_t dim_x = 0u;
+	uint32_t dim_z = 0u;
+	uint32_t active_3d_dim_x = 0u;
+	uint32_t active_3d_dim_y = 0u;
+	uint32_t active_3d_dim_z = 0u;
+	bool gpu_3d_ready = false;
+};
+
+struct DomainGpuBufferReport {
+	void *mtl_buffer_retained = nullptr;
+	uint64_t gpu_address = 0u;
+	uint64_t byte_length = 0u;
+	uint64_t allocation_id = 0u;
+	uint32_t active_dim_x = 0u;
+	uint32_t active_dim_y = 0u;
+	uint32_t active_dim_z = 0u;
+	uint32_t alloc_dim_x = 0u;
+	uint32_t alloc_dim_y = 0u;
+	uint32_t alloc_dim_z = 0u;
+	uint32_t element_format = 0u;
+	uint32_t channel = 0u;
+	bool gpu_ready = false;
 };
 
 } // namespace boil

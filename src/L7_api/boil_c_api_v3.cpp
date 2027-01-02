@@ -4,12 +4,12 @@
 #include "boil_c_internal.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 
 using namespace boil::c_api;
 
 namespace {
-
-constexpr uint32_t kMaxFemVertQuery = 1u << 20u;
 
 constexpr bool valid_world(const BoilWorld *world) noexcept {
 	return world && world->world;
@@ -282,15 +282,11 @@ BOIL_C_API BoilStatus boil_fem_get_vertices(
 	if (!valid_world(world) || !out_count || (!out_local_pos && max_verts > 0u)) {
 		return BOIL_ERR_INVALID_ARGUMENT;
 	}
-	const uint32_t alloc_cap = std::min(max_verts, kMaxFemVertQuery);
-	TempBuffer<boil::Vec3f, 256u> buf;
-	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
-	const auto res = world->world->fem_get_vertices(from_c_handle<boil::FemSolidTag>(fem), buf.span());
+	const std::span<boil::Vec3f> dst = (out_local_pos && max_verts > 0u)
+		? std::span<boil::Vec3f>(reinterpret_cast<boil::Vec3f *>(out_local_pos), max_verts)
+		: std::span<boil::Vec3f>{};
+	const auto res = world->world->fem_get_vertices(from_c_handle<boil::FemSolidTag>(fem), dst);
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), alloc_cap);
-	for (uint32_t i = 0u; i < written; ++i) {
-		out_local_pos[i] = to_c_vec3f(buf.data()[i]);
-	}
 	*out_count = res.value();
 	return BOIL_OK;
 }
@@ -447,6 +443,188 @@ BOIL_C_API BoilStatus boil_body_submerged_volume(
 	const boil::SubmergedVolumeReport &r = res.value();
 	*out_report = BoilSubmergedVolumeReport{
 		r.total_volume_m3, r.submerged_volume_m3, to_c_vec3d(r.center_of_buoyancy_rel)};
+	return BOIL_OK;
+}
+
+static_assert(std::is_standard_layout_v<BoilQuatf> && std::is_standard_layout_v<boil::Quatf>);
+static_assert(sizeof(BoilQuatf) == sizeof(boil::Quatf) && alignof(BoilQuatf) == alignof(boil::Quatf));
+static_assert(offsetof(BoilQuatf, x) == offsetof(boil::Quatf, x) && offsetof(BoilQuatf, y) == offsetof(boil::Quatf, y));
+static_assert(offsetof(BoilQuatf, z) == offsetof(boil::Quatf, z) && offsetof(BoilQuatf, w) == offsetof(boil::Quatf, w));
+static_assert(std::is_standard_layout_v<BoilHandle> && std::is_standard_layout_v<boil::BodyHandle>);
+static_assert(sizeof(BoilHandle) == sizeof(boil::BodyHandle) && alignof(BoilHandle) == alignof(boil::BodyHandle));
+static_assert(offsetof(BoilHandle, index) == offsetof(boil::BodyHandle, index));
+static_assert(offsetof(BoilHandle, generation) == offsetof(boil::BodyHandle, generation));
+static_assert(std::is_standard_layout_v<BoilBodyRenderInstance> && std::is_standard_layout_v<boil::BodyRenderInstance>);
+static_assert(sizeof(BoilBodyRenderInstance) == 80u, "BoilBodyRenderInstance must be exactly 80 bytes");
+static_assert(sizeof(boil::BodyRenderInstance) == sizeof(BoilBodyRenderInstance));
+static_assert(alignof(boil::BodyRenderInstance) == alignof(BoilBodyRenderInstance));
+static_assert(offsetof(BoilBodyRenderInstance, position_rel) == 0u);
+static_assert(offsetof(BoilBodyRenderInstance, param0) == 12u);
+static_assert(offsetof(BoilBodyRenderInstance, rotation) == 16u);
+static_assert(offsetof(BoilBodyRenderInstance, half_extents) == 32u);
+static_assert(offsetof(BoilBodyRenderInstance, param1) == 44u);
+static_assert(offsetof(BoilBodyRenderInstance, body) == 48u);
+static_assert(offsetof(BoilBodyRenderInstance, shape_kind) == 56u);
+static_assert(offsetof(BoilBodyRenderInstance, material_id) == 60u);
+static_assert(offsetof(BoilBodyRenderInstance, user_data) == 64u);
+static_assert(offsetof(BoilBodyRenderInstance, motion_type) == 72u);
+static_assert(offsetof(BoilBodyRenderInstance, active) == 73u);
+static_assert(offsetof(BoilBodyRenderInstance, flags) == 74u);
+static_assert(offsetof(BoilBodyRenderInstance, reserved) == 76u);
+static_assert(offsetof(boil::BodyRenderInstance, position_rel) == offsetof(BoilBodyRenderInstance, position_rel));
+static_assert(offsetof(boil::BodyRenderInstance, param0) == offsetof(BoilBodyRenderInstance, param0));
+static_assert(offsetof(boil::BodyRenderInstance, rotation) == offsetof(BoilBodyRenderInstance, rotation));
+static_assert(offsetof(boil::BodyRenderInstance, half_extents) == offsetof(BoilBodyRenderInstance, half_extents));
+static_assert(offsetof(boil::BodyRenderInstance, param1) == offsetof(BoilBodyRenderInstance, param1));
+static_assert(offsetof(boil::BodyRenderInstance, body) == offsetof(BoilBodyRenderInstance, body));
+static_assert(offsetof(boil::BodyRenderInstance, shape_kind) == offsetof(BoilBodyRenderInstance, shape_kind));
+static_assert(offsetof(boil::BodyRenderInstance, material_id) == offsetof(BoilBodyRenderInstance, material_id));
+static_assert(offsetof(boil::BodyRenderInstance, user_data) == offsetof(BoilBodyRenderInstance, user_data));
+static_assert(offsetof(boil::BodyRenderInstance, motion_type) == offsetof(BoilBodyRenderInstance, motion_type));
+static_assert(offsetof(boil::BodyRenderInstance, active) == offsetof(BoilBodyRenderInstance, active));
+static_assert(offsetof(boil::BodyRenderInstance, flags) == offsetof(BoilBodyRenderInstance, flags));
+static_assert(offsetof(boil::BodyRenderInstance, reserved) == offsetof(BoilBodyRenderInstance, reserved));
+
+/* Zero-Copy Swift + Metal 4 GPU Rendering Interop */
+BOIL_C_API BoilStatus boil_world_get_gpu_info(const BoilWorld *world, BoilGpuDeviceInfo *out_info) {
+	if (out_info) *out_info = BoilGpuDeviceInfo{};
+	if (!valid_world(world) || !out_info) return BOIL_ERR_INVALID_ARGUMENT;
+	boil::GpuDeviceInfoReport info{};
+	const auto res = world->world->get_gpu_device_info(info);
+	if (!res.ok()) return to_status(res.error());
+	std::memcpy(out_info->device_name, info.device_name, sizeof(out_info->device_name));
+	out_info->recommended_max_working_set_bytes = info.recommended_max_working_set_bytes;
+	out_info->max_threads_per_threadgroup = info.max_threads_per_threadgroup;
+	out_info->unified_memory = info.unified_memory;
+	out_info->supports_metal4 = info.supports_metal4;
+	out_info->using_metal4_path = info.using_metal4_path;
+	out_info->supports_apple9 = info.supports_apple9;
+	out_info->library_loaded = info.library_loaded;
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_world_snapshot_render_instances(
+	const BoilWorld *world, BoilWorldPos camera_origin, bool active_only,
+	BoilBodyRenderInstance *out_instances, uint32_t max_instances, uint32_t *out_count) {
+	if (out_count) *out_count = 0u;
+	if (!valid_world(world) || !out_count || (!out_instances && max_instances > 0u)) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
+	const std::span<boil::BodyRenderInstance> dst = (!out_instances && max_instances == 0u)
+		? std::span<boil::BodyRenderInstance>{}
+		: std::span<boil::BodyRenderInstance>(reinterpret_cast<boil::BodyRenderInstance *>(out_instances), max_instances);
+	const auto res = world->world->snapshot_render_instances(from_c_pos(camera_origin), active_only, dst);
+	if (!res.ok()) return to_status(res.error());
+	*out_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_terrain_get_grid_info(
+	const BoilWorld *world, BoilHandle terrain, BoilTerrainGridInfo *out_info) {
+	if (out_info) *out_info = BoilTerrainGridInfo{};
+	if (!valid_world(world) || !out_info) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_terrain_grid_info(from_c_handle<boil::TerrainTag>(terrain));
+	if (!res.ok()) return to_status(res.error());
+	const boil::TerrainGridInfoReport &r = res.value();
+	*out_info = BoilTerrainGridInfo{
+		to_c_pos(r.origin), to_c_vec3f(r.cell_scale), r.width, r.height, r.revision, r.has_sdf_layer};
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_terrain_copy_heights(
+	const BoilWorld *world, BoilHandle terrain, float *out_heights, uint32_t max_samples, uint32_t *out_count) {
+	if (out_count) *out_count = 0u;
+	if (!valid_world(world) || !out_count || (!out_heights && max_samples > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->copy_terrain_heights(
+		from_c_handle<boil::TerrainTag>(terrain), std::span<float>(out_heights, max_samples));
+	if (!res.ok()) return to_status(res.error());
+	*out_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_water_get_grid_info(
+	const BoilWorld *world, BoilHandle water, BoilWaterGridInfo *out_info) {
+	if (out_info) *out_info = BoilWaterGridInfo{};
+	if (!valid_world(world) || !out_info) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_water_grid_info(from_c_handle<boil::FluidTag>(water));
+	if (!res.ok()) return to_status(res.error());
+	const boil::WaterGridInfoReport &r = res.value();
+	*out_info = BoilWaterGridInfo{
+		to_c_pos(r.origin), r.surface_y, r.shallow_origin_x, r.shallow_origin_z, r.cell_size,
+		r.dim_x, r.dim_z, r.active_3d_dim_x, r.active_3d_dim_y, r.active_3d_dim_z, r.gpu_3d_ready};
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_water_copy_surface(
+	const BoilWorld *world, BoilHandle water, float *out_eta, uint32_t max_samples, uint32_t *out_count) {
+	if (out_count) *out_count = 0u;
+	if (!valid_world(world) || !out_count || (!out_eta && max_samples > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->copy_water_surface(
+		from_c_handle<boil::FluidTag>(water), std::span<float>(out_eta, max_samples));
+	if (!res.ok()) return to_status(res.error());
+	*out_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_soft_get_triangles(
+	const BoilWorld *world, BoilHandle sb, uint32_t *out_indices, uint32_t max_indices, uint32_t *out_index_count) {
+	if (out_index_count) *out_index_count = 0u;
+	if (!valid_world(world) || !out_index_count || (!out_indices && max_indices > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_soft_body_triangles(
+		from_c_handle<boil::SoftBodyTag>(sb), std::span<uint32_t>(out_indices, max_indices));
+	if (!res.ok()) return to_status(res.error());
+	*out_index_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_soft_get_edges(
+	const BoilWorld *world, BoilHandle sb, uint32_t *out_indices, uint32_t max_indices, uint32_t *out_index_count) {
+	if (out_index_count) *out_index_count = 0u;
+	if (!valid_world(world) || !out_index_count || (!out_indices && max_indices > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_soft_body_edges(
+		from_c_handle<boil::SoftBodyTag>(sb), std::span<uint32_t>(out_indices, max_indices));
+	if (!res.ok()) return to_status(res.error());
+	*out_index_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_fem_get_origin(const BoilWorld *world, BoilHandle fem, BoilWorldPos *out_origin) {
+	if (out_origin) *out_origin = BoilWorldPos{};
+	if (!valid_world(world) || !out_origin) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_fem_origin(from_c_handle<boil::FemSolidTag>(fem));
+	if (!res.ok()) return to_status(res.error());
+	*out_origin = to_c_pos(res.value());
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_fem_get_surface_triangles(
+	const BoilWorld *world, BoilHandle fem, uint32_t *out_indices, uint32_t max_indices, uint32_t *out_index_count) {
+	if (out_index_count) *out_index_count = 0u;
+	if (!valid_world(world) || !out_index_count || (!out_indices && max_indices > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_fem_surface_triangles(
+		from_c_handle<boil::FemSolidTag>(fem), std::span<uint32_t>(out_indices, max_indices));
+	if (!res.ok()) return to_status(res.error());
+	*out_index_count = res.value();
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_hair_get_origin(const BoilWorld *world, BoilHandle hair, BoilWorldPos *out_origin) {
+	if (out_origin) *out_origin = BoilWorldPos{};
+	if (!valid_world(world) || !out_origin) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_hair_origin(from_c_handle<boil::HairTag>(hair));
+	if (!res.ok()) return to_status(res.error());
+	*out_origin = to_c_pos(res.value());
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_hair_get_strand_offsets(
+	const BoilWorld *world, BoilHandle hair, uint32_t *out_offsets, uint32_t max_offsets, uint32_t *out_count) {
+	if (out_count) *out_count = 0u;
+	if (!valid_world(world) || !out_count || (!out_offsets && max_offsets > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_hair_strand_offsets(
+		from_c_handle<boil::HairTag>(hair), std::span<uint32_t>(out_offsets, max_offsets));
+	if (!res.ok()) return to_status(res.error());
+	*out_count = res.value();
 	return BOIL_OK;
 }
 

@@ -1,78 +1,14 @@
 // Boil Physics Engine — Layer 1 Native Metal 4 / Metal 3.2 Compute Runtime
 // SPDX-License-Identifier: MIT
 
-#include "metal_runtime.hpp"
+#include "metal_runtime_internal.hpp"
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-#include <TargetConditionals.h>
-#include <dispatch/dispatch.h>
-
-#if !TARGET_OS_SIMULATOR
-	#define BOIL_HAS_METAL4_SDK 1
-#else
-	#define BOIL_HAS_METAL4_SDK 0
-#endif
-
-#include <cstdio>
-#include <cstring>
 #include <limits>
-#include <mutex>
 #include <new>
 #include <unistd.h>
-#include <vector>
 
 namespace boil::gpu {
 namespace {
-
-inline constexpr uint32_t kSlotBits = 20u;
-inline constexpr uint32_t kSlotMask = (1u << kSlotBits) - 1u;
-inline constexpr uint32_t kGenMask = (1u << (32u - kSlotBits)) - 1u;
-inline constexpr uint64_t kPushAlign = 256u;
-inline constexpr uint64_t kInitialPushBytes = 1024u * 1024u;
-[[maybe_unused]] inline constexpr NSUInteger kResidencyInitCap = 128u;
-
-[[nodiscard]] constexpr uint32_t pack_handle(uint32_t slot, uint32_t gen) noexcept {
-	return (gen << kSlotBits) | (slot & kSlotMask);
-}
-[[nodiscard]] constexpr uint32_t handle_slot(uint32_t id) noexcept { return id & kSlotMask; }
-[[nodiscard]] constexpr uint32_t handle_gen(uint32_t id) noexcept { return id >> kSlotBits; }
-[[nodiscard]] constexpr uint32_t next_gen(uint32_t cur) noexcept {
-	const uint32_t nxt = (cur + 1u) & kGenMask;
-	return (nxt == 0u) ? 1u : nxt;
-}
-[[nodiscard]] constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept {
-	return (v + (a - 1u)) & ~(a - 1u);
-}
-
-struct BufferSlot {
-	id<MTLBuffer> buffer = nil;
-	void *contents = nullptr;
-	uint64_t size = 0u;
-	uint32_t generation = 1u;
-	bool alive = false;
-};
-
-struct PipelineSlot {
-	id<MTLComputePipelineState> state = nil;
-	uint32_t max_threads_per_threadgroup = 0u;
-	uint32_t generation = 1u;
-	bool alive = false;
-};
-
-template <typename Vec, typename Handle>
-[[nodiscard]] auto *lookup_slot(Vec &slots, Handle h) noexcept {
-	using SlotPtr = decltype(&slots[0]);
-	if (!h.is_valid()) {
-		return static_cast<SlotPtr>(nullptr);
-	}
-	const uint32_t idx = handle_slot(h.id);
-	if (idx >= slots.size()) {
-		return static_cast<SlotPtr>(nullptr);
-	}
-	auto &s = slots[idx];
-	return (s.alive && s.generation == handle_gen(h.id)) ? &s : static_cast<SlotPtr>(nullptr);
-}
 
 std::mutex g_destroy_hook_mutex;
 MetalRuntime::DestroyHook g_destroy_hooks[4] = {};
@@ -80,397 +16,421 @@ uint32_t g_destroy_hook_count = 0u;
 
 } // namespace
 
-struct MetalRuntime::Impl {
-	id<MTLDevice> device = nil;
-	id<MTLCommandQueue> mtl3_queue = nil;
-	id<MTLLibrary> library = nil;
-
+MetalRuntime::Impl::~Impl() noexcept {
+	@autoreleasepool {
+		(void)wait_all_slots_and_external();
+		{
+			std::lock_guard<std::mutex> lock(fence_mutex);
+			external_read_event = nil;
+			external_read_value = 0u;
+			external_read_gpu_waited_value = 0u;
+			has_external_read_fence.store(false, std::memory_order_release);
+		}
 #if BOIL_HAS_METAL4_SDK
-	id<MTL4CommandQueue> mtl4_queue API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
-	id<MTL4CommandAllocator> mtl4_allocator API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
-	id<MTL4CommandBuffer> mtl4_cmd_buffer API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
-	id<MTL4ArgumentTable> mtl4_arg_table API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
-	id<MTL4Compiler> mtl4_compiler API_AVAILABLE(macos(26.0), ios(26.0)) = nil;
-	id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0), ios(18.0)) = nil;
-#endif
-	bool residency_dirty = false;
-	bool use_metal4 = false;
-
-	id<MTLBuffer> push_buffer = nil;
-	uint64_t push_capacity = 0u;
-	DeviceInfo info{};
-	char error_buf[512] = {};
-	std::vector<BufferSlot> buffers;
-	std::vector<uint32_t> free_buffers;
-	std::vector<PipelineSlot> pipelines;
-	bool deferred_active = false;
-	std::vector<DispatchDesc> deferred_descs;
-	std::vector<BufferBinding> deferred_bindings;
-	std::vector<uint8_t> deferred_push_bytes;
-	std::vector<uint32_t> deferred_bind_offsets;
-	std::vector<uint32_t> deferred_push_offsets;
-	std::vector<uint32_t> deferred_seen_buffers;
-
-	void clear_deferred() noexcept {
-		deferred_descs.clear();
-		deferred_bindings.clear();
-		deferred_push_bytes.clear();
-		deferred_bind_offsets.clear();
-		deferred_push_offsets.clear();
-		deferred_seen_buffers.clear();
-	}
-
-	[[nodiscard]] bool deferred_uses_buffer(uint32_t buf_id) const noexcept {
-		for (uint32_t seen : deferred_seen_buffers) {
-			if (seen == buf_id) {
-				return true;
+		if (@available(macOS 26.0, iOS 26.0, *)) {
+			if (mtl4_queue != nil && residency_set != nil) {
+				[mtl4_queue removeResidencySet:residency_set];
 			}
 		}
-		return false;
-	}
-
-	void deferred_record_buffer(uint32_t buf_id) noexcept {
-		if (!deferred_uses_buffer(buf_id)) {
-			deferred_seen_buffers.push_back(buf_id);
-		}
-	}
-
-	~Impl() noexcept {
-		@autoreleasepool {
-#if BOIL_HAS_METAL4_SDK
-			if (@available(macOS 26.0, iOS 26.0, *)) {
-				if (mtl4_queue != nil && residency_set != nil) {
-					[mtl4_queue removeResidencySet:residency_set];
-				}
-			}
-			if (@available(macOS 15.0, iOS 18.0, *)) {
-				if (residency_set != nil) {
-					[residency_set removeAllAllocations];
-					[residency_set commit];
-					residency_set = nil;
-				}
-			}
-#endif
-			push_buffer = nil;
-			pipelines.clear();
-			buffers.clear();
-			library = nil;
-#if BOIL_HAS_METAL4_SDK
-			if (@available(macOS 26.0, iOS 26.0, *)) {
-				mtl4_compiler = nil;
-				mtl4_arg_table = nil;
-				mtl4_cmd_buffer = nil;
-				mtl4_allocator = nil;
-				mtl4_queue = nil;
-			}
-#endif
-			mtl3_queue = nil;
-			device = nil;
-		}
-	}
-
-	void clear_error() noexcept { error_buf[0] = '\0'; }
-
-	void set_error(const char *msg) noexcept {
-		if (msg == nullptr) {
-			error_buf[0] = '\0';
-			return;
-		}
-		std::strncpy(error_buf, msg, sizeof(error_buf) - 1u);
-		error_buf[sizeof(error_buf) - 1u] = '\0';
-	}
-
-	void set_nserror(const char *prefix, NSError *err) noexcept {
-		const char *desc = (err != nil) ? [[err localizedDescription] UTF8String] : nullptr;
-		if (desc == nullptr) {
-			set_error(prefix);
-			return;
-		}
-		std::snprintf(error_buf, sizeof(error_buf), "%s: %s", prefix, desc);
-	}
-
-	void set_residency(id<MTLAllocation> alloc, bool add) noexcept {
-#if BOIL_HAS_METAL4_SDK
-		if (!use_metal4 || alloc == nil) { return; }
-		if (@available(macOS 15.0, iOS 18.0, *)) {
-			if (residency_set == nil) { return; }
-			if (add) { [residency_set addAllocation:alloc]; } else { [residency_set removeAllocation:alloc]; }
-			residency_dirty = true;
-		}
-#else
-		(void)alloc;
-		(void)add;
-#endif
-	}
-
-	void commit_residency_if_dirty() noexcept {
-#if BOIL_HAS_METAL4_SDK
-		if (!use_metal4 || !residency_dirty) { return; }
 		if (@available(macOS 15.0, iOS 18.0, *)) {
 			if (residency_set != nil) {
+				[residency_set removeAllAllocations];
 				[residency_set commit];
-				residency_dirty = false;
+				residency_set = nil;
 			}
 		}
 #endif
+		for (uint32_t s = 0u; s < kInFlightSlots; ++s) {
+			push_buffers[s] = nil;
+			push_capacities[s] = 0u;
+			slot_signal_values[s] = 0u;
+		}
+		pipelines.clear();
+		buffers.clear();
+		library = nil;
+		feedback_state = nil;
+		sync_event = nil;
+#if BOIL_HAS_METAL4_SDK
+		if (@available(macOS 26.0, iOS 26.0, *)) {
+			mtl4_compiler = nil;
+			mtl4_arg_table = nil;
+			mtl4_cmd_buffer = nil;
+			for (uint32_t s = 0u; s < kInFlightSlots; ++s) {
+				mtl4_allocators[s] = nil;
+			}
+			mtl4_queue = nil;
+		}
+#endif
+		mtl3_queue = nil;
+		device = nil;
 	}
+}
 
-	[[nodiscard]] bool ensure_push_buffer(uint64_t required) noexcept {
-		if (required == 0u || (push_buffer != nil && push_capacity >= required)) { return true; }
-		uint64_t cap = (push_capacity > 0u) ? push_capacity : kInitialPushBytes;
-		while (cap < required) {
-			cap = (cap > std::numeric_limits<uint64_t>::max() / 2u) ? required : cap * 2u;
+void MetalRuntime::Impl::set_residency(id<MTLAllocation> alloc, bool add) noexcept {
+#if BOIL_HAS_METAL4_SDK
+	if (!use_metal4 || alloc == nil) { return; }
+	if (@available(macOS 15.0, iOS 18.0, *)) {
+		if (residency_set == nil) { return; }
+		if (add) { [residency_set addAllocation:alloc]; } else { [residency_set removeAllocation:alloc]; }
+		residency_dirty = true;
+	}
+#else
+	(void)alloc;
+	(void)add;
+#endif
+}
+
+void MetalRuntime::Impl::commit_residency_if_dirty() noexcept {
+#if BOIL_HAS_METAL4_SDK
+	if (!use_metal4 || !residency_dirty) { return; }
+	if (@available(macOS 15.0, iOS 18.0, *)) {
+		if (residency_set != nil) {
+			[residency_set commit];
+			residency_dirty = false;
 		}
-		if (cap > [device maxBufferLength]) {
-			set_error("Push constant buffer exceeds device maxBufferLength");
-			return false;
-		}
-		id<MTLBuffer> next = [device newBufferWithLength:static_cast<NSUInteger>(cap)
-												 options:MTLResourceStorageModeShared];
-		if (next == nil) {
-			set_error("Failed to allocate shared push constant buffer");
-			return false;
-		}
-		next.label = @"BoilPushConstants";
-		if (push_buffer != nil) { set_residency(push_buffer, false); }
-		push_buffer = next;
-		push_capacity = cap;
-		set_residency(push_buffer, true);
+	}
+#endif
+}
+
+bool MetalRuntime::Impl::ensure_push_buffer(uint32_t slot, uint64_t required) noexcept {
+	if (required == 0u || (push_buffers[slot] != nil && push_capacities[slot] >= required)) {
 		return true;
 	}
-
-	void init_metal4() noexcept {
-#if BOIL_HAS_METAL4_SDK
-		if (!info.supports_metal4) { return; }
-		if (@available(macOS 26.0, iOS 26.0, *)) {
-			NSError *err = nil;
-			MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
-			rdesc.label = @"BoilResidencySet";
-			rdesc.initialCapacity = kResidencyInitCap;
-			id<MTLResidencySet> rset = [device newResidencySetWithDescriptor:rdesc error:&err];
-			MTL4CommandQueueDescriptor *qdesc = [[MTL4CommandQueueDescriptor alloc] init];
-			qdesc.label = @"BoilMTL4Queue";
-			id<MTL4CommandQueue> q = (rset != nil) ? [device newMTL4CommandQueueWithDescriptor:qdesc error:&err] : nil;
-			MTL4CommandAllocatorDescriptor *adesc = [[MTL4CommandAllocatorDescriptor alloc] init];
-			adesc.label = @"BoilMTL4Allocator";
-			id<MTL4CommandAllocator> alloc = (q != nil) ? [device newCommandAllocatorWithDescriptor:adesc error:&err] : nil;
-			id<MTL4CommandBuffer> cb = (alloc != nil) ? [device newCommandBuffer] : nil;
-			MTL4ArgumentTableDescriptor *tdesc = [[MTL4ArgumentTableDescriptor alloc] init];
-			tdesc.maxBufferBindCount = kMaxBufferBindings;
-			tdesc.initializeBindings = YES;
-			tdesc.label = @"BoilMTL4ArgumentTable";
-			id<MTL4ArgumentTable> tbl = (cb != nil) ? [device newArgumentTableWithDescriptor:tdesc error:&err] : nil;
-			MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor alloc] init];
-			cdesc.label = @"BoilMTL4Compiler";
-			id<MTL4Compiler> comp = (tbl != nil) ? [device newCompilerWithDescriptor:cdesc error:&err] : nil;
-			if (comp == nil) { return; }
-			cb.label = @"BoilMTL4CommandBuffer";
-			residency_set = rset;
-			mtl4_queue = q;
-			mtl4_allocator = alloc;
-			mtl4_cmd_buffer = cb;
-			mtl4_arg_table = tbl;
-			mtl4_compiler = comp;
-			[mtl4_queue addResidencySet:residency_set];
-			use_metal4 = true;
-			clear_error();
-		}
-#endif
+	uint64_t cap = (push_capacities[slot] > 0u) ? push_capacities[slot] : kInitialPushBytes;
+	while (cap < required) {
+		cap = (cap > std::numeric_limits<uint64_t>::max() / 2u) ? required : cap * 2u;
 	}
+	if (cap > [device maxBufferLength]) {
+		set_error("Push constant buffer exceeds device maxBufferLength");
+		return false;
+	}
+	id<MTLBuffer> next = [device newBufferWithLength:static_cast<NSUInteger>(cap)
+											 options:MTLResourceStorageModeShared];
+	if (next == nil) {
+		set_error("Failed to allocate shared push constant buffer");
+		return false;
+	}
+	next.label = [NSString stringWithFormat:@"BoilPushConstants_%u", slot];
+	if (push_buffers[slot] != nil) {
+		set_residency(push_buffers[slot], false);
+	}
+	push_buffers[slot] = next;
+	push_capacities[slot] = cap;
+	set_residency(push_buffers[slot], true);
+	return true;
+}
 
-	[[nodiscard]] Result<void> validate_batch(
-		const DispatchDesc *descs, uint32_t count, uint64_t &out_push_bytes) noexcept {
-		out_push_bytes = 0u;
-		if (count == 0u) { return Result<void>::success(); }
-		if (descs == nullptr) {
-			set_error("dispatch_batch_sync called with null descriptor array");
+void MetalRuntime::Impl::init_metal4() noexcept {
+#if BOIL_HAS_METAL4_SDK
+	if (!info.supports_metal4) { return; }
+	if (@available(macOS 26.0, iOS 26.0, *)) {
+		NSError *err = nil;
+		id<MTLSharedEvent> evt = [device newSharedEvent];
+		if (evt == nil) { return; }
+		evt.label = @"BoilSyncEvent";
+		BoilFeedbackState *fb = [[BoilFeedbackState alloc] init];
+		if (fb == nil) { return; }
+		MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
+		rdesc.label = @"BoilResidencySet";
+		rdesc.initialCapacity = kResidencyInitCap;
+		id<MTLResidencySet> rset = [device newResidencySetWithDescriptor:rdesc error:&err];
+		MTL4CommandQueueDescriptor *qdesc = [[MTL4CommandQueueDescriptor alloc] init];
+		qdesc.label = @"BoilMTL4Queue";
+		id<MTL4CommandQueue> q = (rset != nil) ? [device newMTL4CommandQueueWithDescriptor:qdesc error:&err] : nil;
+		id<MTL4CommandAllocator> allocs[kInFlightSlots] = {nil, nil, nil};
+		bool allocs_ok = (q != nil);
+		for (uint32_t s = 0u; allocs_ok && s < kInFlightSlots; ++s) {
+			MTL4CommandAllocatorDescriptor *adesc = [[MTL4CommandAllocatorDescriptor alloc] init];
+			adesc.label = [NSString stringWithFormat:@"BoilMTL4Allocator_%u", s];
+			allocs[s] = [device newCommandAllocatorWithDescriptor:adesc error:&err];
+			allocs_ok = (allocs[s] != nil);
+		}
+		id<MTL4CommandBuffer> cb = allocs_ok ? [device newCommandBuffer] : nil;
+		MTL4ArgumentTableDescriptor *tdesc = [[MTL4ArgumentTableDescriptor alloc] init];
+		tdesc.maxBufferBindCount = kMaxBufferBindings;
+		tdesc.initializeBindings = YES;
+		tdesc.label = @"BoilMTL4ArgumentTable";
+		id<MTL4ArgumentTable> tbl = (cb != nil) ? [device newArgumentTableWithDescriptor:tdesc error:&err] : nil;
+		MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor alloc] init];
+		cdesc.label = @"BoilMTL4Compiler";
+		id<MTL4Compiler> comp = (tbl != nil) ? [device newCompilerWithDescriptor:cdesc error:&err] : nil;
+		if (comp == nil) { return; }
+		cb.label = @"BoilMTL4CommandBuffer";
+		sync_event = evt;
+		feedback_state = fb;
+		residency_set = rset;
+		mtl4_queue = q;
+		for (uint32_t s = 0u; s < kInFlightSlots; ++s) {
+			mtl4_allocators[s] = allocs[s];
+		}
+		mtl4_cmd_buffer = cb;
+		mtl4_arg_table = tbl;
+		mtl4_compiler = comp;
+		[mtl4_queue addResidencySet:residency_set];
+		use_metal4 = true;
+		clear_error();
+	}
+#endif
+}
+
+Result<void> MetalRuntime::Impl::validate_batch(
+	const DispatchDesc *descs, uint32_t count, uint64_t &out_push_bytes) noexcept {
+	out_push_bytes = 0u;
+	if (count == 0u) { return Result<void>::success(); }
+	if (descs == nullptr) {
+		set_error("dispatch_batch_sync called with null descriptor array");
+		return ErrorCode::InvalidArgument;
+	}
+	for (uint32_t i = 0u; i < count; ++i) {
+		const DispatchDesc &d = descs[i];
+		const PipelineSlot *pso = lookup_slot(pipelines, d.pipeline);
+		if (pso == nullptr) {
+			set_error("Invalid pipeline handle in dispatch batch");
+			return ErrorCode::InvalidHandle;
+		}
+		if (!d.grid_x || !d.grid_y || !d.grid_z || !d.group_x || !d.group_y || !d.group_z) {
+			set_error("Zero grid or threadgroup dimension in dispatch batch");
 			return ErrorCode::InvalidArgument;
 		}
-		for (uint32_t i = 0u; i < count; ++i) {
-			const DispatchDesc &d = descs[i];
-			const PipelineSlot *pso = lookup_slot(pipelines, d.pipeline);
-			if (pso == nullptr) {
-				set_error("Invalid pipeline handle in dispatch batch");
+		const uint64_t tg = uint64_t(d.group_x) * uint64_t(d.group_y) * uint64_t(d.group_z);
+		if (tg > pso->max_threads_per_threadgroup) {
+			set_error("Threadgroup size exceeds pipeline maxTotalThreadsPerThreadgroup");
+			return ErrorCode::InvalidArgument;
+		}
+		if (d.buffer_count > kMaxBufferBindings || (d.buffer_count > 0u && d.buffers == nullptr)) {
+			set_error("Invalid buffer binding array in dispatch batch");
+			return ErrorCode::InvalidArgument;
+		}
+		uint32_t used_mask = 0u;
+		for (uint32_t b = 0u; b < d.buffer_count; ++b) {
+			const BufferBinding &bind = d.buffers[b];
+			if (bind.index >= kMaxBufferBindings) {
+				set_error("Buffer binding index exceeds kMaxBufferBindings");
+				return ErrorCode::InvalidArgument;
+			}
+			const BufferSlot *buf = lookup_slot(buffers, bind.buffer);
+			if (buf == nullptr) {
+				set_error("Invalid buffer handle in dispatch batch");
 				return ErrorCode::InvalidHandle;
 			}
-			if (!d.grid_x || !d.grid_y || !d.grid_z || !d.group_x || !d.group_y || !d.group_z) {
-				set_error("Zero grid or threadgroup dimension in dispatch batch");
+			if (bind.offset >= buf->size) {
+				set_error("Buffer binding offset out of bounds");
 				return ErrorCode::InvalidArgument;
 			}
-			const uint64_t tg = uint64_t(d.group_x) * uint64_t(d.group_y) * uint64_t(d.group_z);
-			if (tg > pso->max_threads_per_threadgroup) {
-				set_error("Threadgroup size exceeds pipeline maxTotalThreadsPerThreadgroup");
-				return ErrorCode::InvalidArgument;
-			}
-			if (d.buffer_count > kMaxBufferBindings || (d.buffer_count > 0u && d.buffers == nullptr)) {
-				set_error("Invalid buffer binding array in dispatch batch");
-				return ErrorCode::InvalidArgument;
-			}
-			uint32_t used_mask = 0u;
-			for (uint32_t b = 0u; b < d.buffer_count; ++b) {
-				const BufferBinding &bind = d.buffers[b];
-				if (bind.index >= kMaxBufferBindings) {
-					set_error("Buffer binding index exceeds kMaxBufferBindings");
-					return ErrorCode::InvalidArgument;
-				}
-				const BufferSlot *buf = lookup_slot(buffers, bind.buffer);
-				if (buf == nullptr) {
-					set_error("Invalid buffer handle in dispatch batch");
-					return ErrorCode::InvalidHandle;
-				}
-				if (bind.offset >= buf->size) {
-					set_error("Buffer binding offset out of bounds");
-					return ErrorCode::InvalidArgument;
-				}
-				used_mask |= (1u << bind.index);
-			}
-			if (d.push_size > 0u) {
-				if (d.push_bytes == nullptr || d.push_index >= kMaxBufferBindings) {
-					set_error("Invalid push constant payload or slot index");
-					return ErrorCode::InvalidArgument;
-				}
-				if ((used_mask & (1u << d.push_index)) != 0u) {
-					set_error("Push constant slot collides with a bound buffer slot");
-					return ErrorCode::InvalidArgument;
-				}
-				const uint64_t aligned = align_up(d.push_size, kPushAlign);
-				if (out_push_bytes > std::numeric_limits<uint64_t>::max() - aligned) {
-					set_error("Push constant byte total overflow");
-					return ErrorCode::OutOfCapacity;
-				}
-				out_push_bytes += aligned;
-			}
+			used_mask |= (1u << bind.index);
 		}
-		return Result<void>::success();
+		if (d.push_size > 0u) {
+			if (d.push_bytes == nullptr || d.push_index >= kMaxBufferBindings) {
+				set_error("Invalid push constant payload or slot index");
+				return ErrorCode::InvalidArgument;
+			}
+			if ((used_mask & (1u << d.push_index)) != 0u) {
+				set_error("Push constant slot collides with a bound buffer slot");
+				return ErrorCode::InvalidArgument;
+			}
+			const uint64_t aligned = align_up(d.push_size, kPushAlign);
+			if (out_push_bytes > std::numeric_limits<uint64_t>::max() - aligned) {
+				set_error("Push constant byte total overflow");
+				return ErrorCode::OutOfCapacity;
+			}
+			out_push_bytes += aligned;
+		}
 	}
+	return Result<void>::success();
+}
 
-	[[nodiscard]] Result<void> dispatch_metal4(
-		const DispatchDesc *descs, uint32_t count, double *out_gpu_ms) noexcept {
+Result<uint64_t> MetalRuntime::Impl::dispatch_metal4(
+	const DispatchDesc *descs, uint32_t count, bool is_async, double *out_gpu_ms) noexcept {
 #if BOIL_HAS_METAL4_SDK
-		if (@available(macOS 26.0, iOS 26.0, *)) {
-			commit_residency_if_dirty();
-			[mtl4_allocator reset];
-			[mtl4_cmd_buffer beginCommandBufferWithAllocator:mtl4_allocator];
-			[mtl4_cmd_buffer useResidencySet:residency_set];
-			id<MTL4ComputeCommandEncoder> enc = [mtl4_cmd_buffer computeCommandEncoder];
-			if (enc == nil) {
-				[mtl4_cmd_buffer endCommandBuffer];
-				set_error("Failed to create MTL4ComputeCommandEncoder");
-				return ErrorCode::InvalidState;
-			}
-			enc.label = @"BoilBatchCompute";
-
-			uint8_t *push_dst = (push_buffer != nil) ? static_cast<uint8_t *>([push_buffer contents]) : nullptr;
-			const MTLGPUAddress push_gpu = (push_buffer != nil) ? [push_buffer gpuAddress] : 0u;
-			uint64_t cursor = 0u;
-
-			for (uint32_t i = 0u; i < count; ++i) {
-				const DispatchDesc &d = descs[i];
-				if (i > 0u && d.barrier_before) {
-					[enc barrierAfterEncoderStages:MTLStageDispatch
-							   beforeEncoderStages:MTLStageDispatch
-								 visibilityOptions:MTL4VisibilityOptionDevice];
-				}
-				[enc setComputePipelineState:lookup_slot(pipelines, d.pipeline)->state];
-				for (uint32_t b = 0u; b < d.buffer_count; ++b) {
-					const BufferBinding &bind = d.buffers[b];
-					const BufferSlot *buf = lookup_slot(buffers, bind.buffer);
-					[mtl4_arg_table setAddress:([buf->buffer gpuAddress] + bind.offset) atIndex:bind.index];
-				}
-				if (d.push_size > 0u) {
-					std::memcpy(push_dst + cursor, d.push_bytes, d.push_size);
-					[mtl4_arg_table setAddress:(push_gpu + cursor) atIndex:d.push_index];
-					cursor += align_up(d.push_size, kPushAlign);
-				}
-				[enc setArgumentTable:mtl4_arg_table];
-				[enc dispatchThreads:MTLSizeMake(d.grid_x, d.grid_y, d.grid_z)
-				threadsPerThreadgroup:MTLSizeMake(d.group_x, d.group_y, d.group_z)];
-			}
-			[enc endEncoding];
-			[mtl4_cmd_buffer endCommandBuffer];
-
-			dispatch_semaphore_t done = dispatch_semaphore_create(0);
-			__block double gpu_ms = 0.0;
-			__block bool failed = false;
-			__block NSError *feedback_err = nil;
-			MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
-			[opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-				if (fb.error != nil) {
-					failed = true;
-					feedback_err = fb.error;
-				}
-				const double dt = fb.GPUEndTime - fb.GPUStartTime;
-				gpu_ms = (dt > 0.0) ? (dt * 1000.0) : 0.0;
-				dispatch_semaphore_signal(done);
-			}];
-			id<MTL4CommandBuffer> batch[1] = { mtl4_cmd_buffer };
-			[mtl4_queue commit:batch count:1 options:opts];
-			dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-
-			if (failed) {
-				set_nserror("Metal 4 GPU execution failed", feedback_err);
-				return ErrorCode::InvalidState;
-			}
-			if (out_gpu_ms != nullptr) { *out_gpu_ms = gpu_ms; }
-			clear_error();
-			return Result<void>::success();
+	if (@available(macOS 26.0, iOS 26.0, *)) {
+		uint32_t slot = 0u;
+		if (const Result<void> sr = acquire_ring_slot(slot); !sr.ok()) {
+			return sr.error();
 		}
-#else
-		(void)descs;
-		(void)count;
-		(void)out_gpu_ms;
-#endif
-		set_error("Metal 4 unavailable on this target");
-		return ErrorCode::MetalUnavailable;
-	}
-
-	[[nodiscard]] Result<void> dispatch_metal3(
-		const DispatchDesc *descs, uint32_t count, double *out_gpu_ms) noexcept {
-		id<MTLCommandBuffer> cmd = [mtl3_queue commandBuffer];
-		id<MTLComputeCommandEncoder> enc = (cmd != nil) ? [cmd computeCommandEncoder] : nil;
+		uint64_t push_bytes = 0u;
+		for (uint32_t i = 0u; i < count; ++i) {
+			if (descs[i].push_size > 0u) { push_bytes += align_up(descs[i].push_size, kPushAlign); }
+		}
+		if (!ensure_push_buffer(slot, push_bytes)) {
+			return ErrorCode::OutOfMemory;
+		}
+		commit_residency_if_dirty();
+		id<MTL4CommandAllocator> allocator = mtl4_allocators[slot];
+		id<MTLBuffer> push_buf = push_buffers[slot];
+		[allocator reset];
+		[mtl4_cmd_buffer beginCommandBufferWithAllocator:allocator];
+		[mtl4_cmd_buffer useResidencySet:residency_set];
+		id<MTL4ComputeCommandEncoder> enc = [mtl4_cmd_buffer computeCommandEncoder];
 		if (enc == nil) {
-			set_error("Failed to create Metal 3.2 command buffer or encoder");
+			[mtl4_cmd_buffer endCommandBuffer];
+			set_error("Failed to create MTL4ComputeCommandEncoder");
 			return ErrorCode::InvalidState;
 		}
-		cmd.label = @"BoilBatchCompute";
 		enc.label = @"BoilBatchCompute";
 
-		uint8_t *push_dst = (push_buffer != nil) ? static_cast<uint8_t *>([push_buffer contents]) : nullptr;
+		uint8_t *push_dst = (push_buf != nil) ? static_cast<uint8_t *>([push_buf contents]) : nullptr;
+		const MTLGPUAddress push_gpu = (push_buf != nil) ? [push_buf gpuAddress] : 0u;
 		uint64_t cursor = 0u;
+		const uint64_t sig = sync_value.load(std::memory_order_relaxed) + 1u;
 
 		for (uint32_t i = 0u; i < count; ++i) {
 			const DispatchDesc &d = descs[i];
-			if (i > 0u && d.barrier_before) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+			if (i > 0u && d.barrier_before) {
+				[enc barrierAfterEncoderStages:MTLStageDispatch
+						   beforeEncoderStages:MTLStageDispatch
+							 visibilityOptions:MTL4VisibilityOptionDevice];
+			}
 			[enc setComputePipelineState:lookup_slot(pipelines, d.pipeline)->state];
 			for (uint32_t b = 0u; b < d.buffer_count; ++b) {
 				const BufferBinding &bind = d.buffers[b];
-				const BufferSlot *buf = lookup_slot(buffers, bind.buffer);
-				[enc setBuffer:buf->buffer offset:static_cast<NSUInteger>(bind.offset) atIndex:bind.index];
+				BufferSlot *buf = lookup_slot(buffers, bind.buffer);
+				buf->last_gpu_sync_value = sig;
+				[mtl4_arg_table setAddress:([buf->buffer gpuAddress] + bind.offset) atIndex:bind.index];
 			}
 			if (d.push_size > 0u) {
 				std::memcpy(push_dst + cursor, d.push_bytes, d.push_size);
-				[enc setBuffer:push_buffer offset:static_cast<NSUInteger>(cursor) atIndex:d.push_index];
+				[mtl4_arg_table setAddress:(push_gpu + cursor) atIndex:d.push_index];
 				cursor += align_up(d.push_size, kPushAlign);
 			}
+			[enc setArgumentTable:mtl4_arg_table];
 			[enc dispatchThreads:MTLSizeMake(d.grid_x, d.grid_y, d.grid_z)
-			threadsPerThreadgroup:MTLSizeMake(d.group_x, d.group_y, d.group_z)];
+		   threadsPerThreadgroup:MTLSizeMake(d.group_x, d.group_y, d.group_z)];
 		}
 		[enc endEncoding];
-		[cmd commit];
-		[cmd waitUntilCompleted];
+		[mtl4_cmd_buffer endCommandBuffer];
 
-		if (cmd.status != MTLCommandBufferStatusCompleted || cmd.error != nil) {
-			set_nserror("Metal 3.2 GPU execution failed", cmd.error);
+		id<MTLSharedEvent> ext_ev = nil;
+		uint64_t ext_val = 0u;
+		bool need_ext_wait = false;
+		if (has_external_read_fence.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> lock(fence_mutex);
+			if (external_read_event != nil && external_read_value > external_read_gpu_waited_value) {
+				ext_ev = external_read_event;
+				ext_val = external_read_value;
+				external_read_gpu_waited_value = ext_val;
+				need_ext_wait = true;
+			}
+		}
+		if (need_ext_wait) {
+			[mtl4_queue waitForEvent:ext_ev value:ext_val];
+		}
+
+		BoilFeedbackState *fb_state = feedback_state;
+		MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+		[opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+			const double dt = fb.GPUEndTime - fb.GPUStartTime;
+			const double ms = (dt > 0.0) ? (dt * 1000.0) : 0.0;
+			[fb_state recordCompletionForSlot:slot syncValue:sig gpuMs:ms error:fb.error];
+		}];
+
+		sync_value.store(sig, std::memory_order_release);
+		slot_signal_values[slot] = sig;
+		next_slot = (slot + 1u) % kInFlightSlots;
+		id<MTL4CommandBuffer> batch[1] = { mtl4_cmd_buffer };
+		[mtl4_queue commit:batch count:1 options:opts];
+		[mtl4_queue signalEvent:sync_event value:sig];
+
+		if (is_async) {
+			pending_async_value.store(sig, std::memory_order_release);
+			clear_error();
+			return sig;
+		}
+
+		if (const Result<void> wr = wait_event_checked(sync_event, sig, "sync_event"); !wr.ok()) {
+			pending_async_value.store(sig, std::memory_order_release);
+			return wr.error();
+		}
+		bool had_err = false;
+		char fb_err[256] = {};
+		double gpu_ms = 0.0;
+		if (![fb_state waitForSlot:slot
+						 syncValue:sig
+						 timeoutMS:kEventWaitTimeoutMS
+						  outGpuMs:&gpu_ms
+					   outHadError:&had_err
+					   outErrorBuf:fb_err
+				   outErrorBufSize:sizeof(fb_err)]) {
+			pending_async_value.store(sig, std::memory_order_release);
+			set_error("Timed out waiting for Metal 4 commit feedback");
 			return ErrorCode::InvalidState;
 		}
-		if (out_gpu_ms != nullptr) {
-			const double dt = cmd.GPUEndTime - cmd.GPUStartTime;
-			*out_gpu_ms = (dt > 0.0) ? (dt * 1000.0) : 0.0;
+		clear_pending_up_to(sig);
+		if (had_err) {
+			std::snprintf(error_buf, sizeof(error_buf), "Metal 4 GPU execution failed: %s", fb_err);
+			return ErrorCode::InvalidState;
 		}
+		if (const Result<void> ext_res = wait_external_read_fence(); !ext_res.ok()) {
+			return ext_res.error();
+		}
+		if (out_gpu_ms != nullptr) { *out_gpu_ms = gpu_ms; }
 		clear_error();
-		return Result<void>::success();
+		return sig;
 	}
-};
+#else
+	(void)descs;
+	(void)count;
+	(void)is_async;
+	(void)out_gpu_ms;
+#endif
+	set_error("Metal 4 unavailable on this target");
+	return ErrorCode::MetalUnavailable;
+}
+
+Result<void> MetalRuntime::Impl::dispatch_metal3(
+	const DispatchDesc *descs, uint32_t count, double *out_gpu_ms) noexcept {
+	if (const Result<void> ext_res = wait_external_read_fence(); !ext_res.ok()) {
+		return ext_res;
+	}
+	uint64_t push_bytes = 0u;
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (descs[i].push_size > 0u) { push_bytes += align_up(descs[i].push_size, kPushAlign); }
+	}
+	if (!ensure_push_buffer(0u, push_bytes)) { return ErrorCode::OutOfMemory; }
+	id<MTLBuffer> push_buf = push_buffers[0u];
+	id<MTLCommandBuffer> cmd = [mtl3_queue commandBuffer];
+	id<MTLComputeCommandEncoder> enc = (cmd != nil) ? [cmd computeCommandEncoder] : nil;
+	if (enc == nil) {
+		set_error("Failed to create Metal 3.2 command buffer or encoder");
+		return ErrorCode::InvalidState;
+	}
+	cmd.label = @"BoilBatchCompute";
+	enc.label = @"BoilBatchCompute";
+
+	uint8_t *push_dst = (push_buf != nil) ? static_cast<uint8_t *>([push_buf contents]) : nullptr;
+	uint64_t cursor = 0u;
+
+	for (uint32_t i = 0u; i < count; ++i) {
+		const DispatchDesc &d = descs[i];
+		if (i > 0u && d.barrier_before) { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+		[enc setComputePipelineState:lookup_slot(pipelines, d.pipeline)->state];
+		for (uint32_t b = 0u; b < d.buffer_count; ++b) {
+			const BufferBinding &bind = d.buffers[b];
+			const BufferSlot *buf = lookup_slot(buffers, bind.buffer);
+			[enc setBuffer:buf->buffer offset:static_cast<NSUInteger>(bind.offset) atIndex:bind.index];
+		}
+		if (d.push_size > 0u) {
+			std::memcpy(push_dst + cursor, d.push_bytes, d.push_size);
+			[enc setBuffer:push_buf offset:static_cast<NSUInteger>(cursor) atIndex:d.push_index];
+			cursor += align_up(d.push_size, kPushAlign);
+		}
+		[enc dispatchThreads:MTLSizeMake(d.grid_x, d.grid_y, d.grid_z)
+	   threadsPerThreadgroup:MTLSizeMake(d.group_x, d.group_y, d.group_z)];
+	}
+	[enc endEncoding];
+	[cmd commit];
+	[cmd waitUntilCompleted];
+
+	if (cmd.status != MTLCommandBufferStatusCompleted || cmd.error != nil) {
+		set_nserror("Metal 3.2 GPU execution failed", cmd.error);
+		return ErrorCode::InvalidState;
+	}
+	if (out_gpu_ms != nullptr) {
+		const double dt = cmd.GPUEndTime - cmd.GPUStartTime;
+		*out_gpu_ms = (dt > 0.0) ? (dt * 1000.0) : 0.0;
+	}
+	clear_error();
+	return Result<void>::success();
+}
 
 void MetalRuntime::register_destroy_hook(DestroyHook hook) noexcept {
 	if (hook == nullptr) { return; }
@@ -481,7 +441,11 @@ void MetalRuntime::register_destroy_hook(DestroyHook hook) noexcept {
 
 MetalRuntime::~MetalRuntime() noexcept {
 	DestroyHook hooks[4] = {}; uint32_t n = 0u;
-	{ std::lock_guard<std::mutex> lock(g_destroy_hook_mutex); n = g_destroy_hook_count; for (uint32_t i = 0u; i < n; ++i) hooks[i] = g_destroy_hooks[i]; }
+	{
+		std::lock_guard<std::mutex> lock(g_destroy_hook_mutex);
+		n = g_destroy_hook_count;
+		for (uint32_t i = 0u; i < n; ++i) hooks[i] = g_destroy_hooks[i];
+	}
 	for (uint32_t i = 0u; i < n; ++i) { hooks[i](this); }
 	delete m_impl;
 	m_impl = nullptr;
@@ -591,16 +555,12 @@ Result<void> MetalRuntime::load_library_from_source(const char *msl_source) noex
 
 Result<PipelineHandle> MetalRuntime::create_pipeline(const char *function_name) noexcept {
 	@autoreleasepool {
-		if (function_name == nullptr || function_name[0] == '\0') {
-			return ErrorCode::InvalidArgument;
-		}
+		if (function_name == nullptr || function_name[0] == '\0') { return ErrorCode::InvalidArgument; }
 		if (m_impl->library == nil) {
 			m_impl->set_error("create_pipeline called before loading a Metal library");
 			return ErrorCode::InvalidState;
 		}
-		if (m_impl->pipelines.size() > kSlotMask) {
-			return ErrorCode::OutOfCapacity;
-		}
+		if (m_impl->pipelines.size() > kSlotMask) { return ErrorCode::OutOfCapacity; }
 		NSString *ns_name = [NSString stringWithUTF8String:function_name];
 		id<MTLFunction> fn = (ns_name != nil) ? [m_impl->library newFunctionWithName:ns_name] : nil;
 		if (fn == nil) {
@@ -657,6 +617,8 @@ Result<BufferHandle> MetalRuntime::create_shared_buffer(uint64_t bytes) noexcept
 		slot.buffer = buf;
 		slot.contents = [buf contents];
 		slot.size = bytes;
+		slot.allocation_id = ++m_impl->next_allocation_id;
+		slot.last_gpu_sync_value = 0u;
 		slot.alive = true;
 		m_impl->set_residency(buf, true);
 		m_impl->clear_error();
@@ -668,10 +630,13 @@ void MetalRuntime::destroy_buffer(BufferHandle handle) noexcept {
 	@autoreleasepool {
 		BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
 		if (slot == nullptr) { return; }
+		(void)m_impl->wait_pending_async_impl(true);
 		m_impl->set_residency(slot->buffer, false);
 		slot->buffer = nil;
 		slot->contents = nullptr;
 		slot->size = 0u;
+		slot->allocation_id = 0u;
+		slot->last_gpu_sync_value = 0u;
 		slot->alive = false;
 		slot->generation = next_gen(slot->generation);
 		m_impl->free_buffers.push_back(handle_slot(handle.id));
@@ -680,12 +645,21 @@ void MetalRuntime::destroy_buffer(BufferHandle handle) noexcept {
 
 void *MetalRuntime::buffer_contents(BufferHandle handle) noexcept {
 	BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
-	return (slot != nullptr) ? slot->contents : nullptr;
+	if (slot == nullptr) { return nullptr; }
+	if ((slot->last_gpu_sync_value != 0u && m_impl->pending_async_value.load(std::memory_order_acquire) != 0u) ||
+		m_impl->has_external_read_fence.load(std::memory_order_acquire)) {
+		@autoreleasepool { (void)m_impl->wait_pending_async_impl(true); }
+	}
+	return slot->contents;
 }
 
 const void *MetalRuntime::buffer_contents(BufferHandle handle) const noexcept {
 	const BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
-	return (slot != nullptr) ? slot->contents : nullptr;
+	if (slot == nullptr) { return nullptr; }
+	if (slot->last_gpu_sync_value != 0u && m_impl->pending_async_value.load(std::memory_order_acquire) != 0u) {
+		@autoreleasepool { (void)m_impl->wait_pending_async_impl(false); }
+	}
+	return slot->contents;
 }
 
 uint64_t MetalRuntime::buffer_size(BufferHandle handle) const noexcept {
@@ -694,9 +668,7 @@ uint64_t MetalRuntime::buffer_size(BufferHandle handle) const noexcept {
 }
 
 void MetalRuntime::begin_deferred_batch() noexcept {
-	if (!m_impl->deferred_active) {
-		m_impl->clear_deferred();
-	}
+	if (!m_impl->deferred_active) { m_impl->clear_deferred(); }
 	m_impl->deferred_active = true;
 }
 
@@ -722,11 +694,12 @@ Result<void> MetalRuntime::flush_deferred_batch(double *out_gpu_ms) noexcept {
 		uint64_t push_bytes = 0u;
 		Result<void> res = m_impl->validate_batch(m_impl->deferred_descs.data(), count, push_bytes);
 		if (res) {
-			res = m_impl->ensure_push_buffer(push_bytes)
-				? (m_impl->use_metal4
-					? m_impl->dispatch_metal4(m_impl->deferred_descs.data(), count, out_gpu_ms)
-					: m_impl->dispatch_metal3(m_impl->deferred_descs.data(), count, out_gpu_ms))
-				: ErrorCode::OutOfMemory;
+			if (m_impl->use_metal4) {
+				const Result<uint64_t> dr = m_impl->dispatch_metal4(m_impl->deferred_descs.data(), count, false, out_gpu_ms);
+				res = dr.ok() ? Result<void>::success() : Result<void>(dr.error());
+			} else {
+				res = m_impl->dispatch_metal3(m_impl->deferred_descs.data(), count, out_gpu_ms);
+			}
 		}
 		m_impl->clear_deferred();
 		return res;
@@ -750,9 +723,7 @@ Result<void> MetalRuntime::dispatch_batch_sync(
 			if (base_desc > 0u) {
 				// Any pass from pass 0 up to the first intra-batch barrier can race prior queued passes.
 				for (uint32_t k = 0u; k < count && !overlaps_prior; ++k) {
-					if (k > 0u && descs[k].barrier_before) {
-						break;
-					}
+					if (k > 0u && descs[k].barrier_before) { break; }
 					for (uint32_t b = 0u; b < descs[k].buffer_count; ++b) {
 						if (m_impl->deferred_uses_buffer(descs[k].buffers[b].buffer.id)) {
 							overlaps_prior = true;
@@ -785,10 +756,11 @@ Result<void> MetalRuntime::dispatch_batch_sync(
 			m_impl->clear_error();
 			return Result<void>::success();
 		}
-		if (!m_impl->ensure_push_buffer(push_bytes)) { return ErrorCode::OutOfMemory; }
-		return m_impl->use_metal4
-			? m_impl->dispatch_metal4(descs, count, out_gpu_ms)
-			: m_impl->dispatch_metal3(descs, count, out_gpu_ms);
+		if (m_impl->use_metal4) {
+			const Result<uint64_t> dr = m_impl->dispatch_metal4(descs, count, false, out_gpu_ms);
+			return dr.ok() ? Result<void>::success() : Result<void>(dr.error());
+		}
+		return m_impl->dispatch_metal3(descs, count, out_gpu_ms);
 	}
 }
 

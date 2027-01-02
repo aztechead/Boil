@@ -1,0 +1,89 @@
+/* Boil Physics Engine — Stable C11 ABI Extended World Parity Surface
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef BOIL_C_EXT_H
+#define BOIL_C_EXT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct BoilFrameWorldState {
+	BoilWorldPos origin;
+	BoilVec3d linear_velocity;
+	BoilVec3d linear_acceleration;
+	BoilQuatd rotation;
+	BoilVec3d angular_velocity;
+	BoilVec3d angular_acceleration;
+} BoilFrameWorldState;
+
+typedef struct BoilQueryFilter {
+	uint64_t layer_mask;
+	BoilHandle ignore_body;
+	bool include_static;
+	bool include_kinematic;
+	bool include_dynamic;
+	bool include_sensors;
+} BoilQueryFilter;
+
+/* Defaults & Simulation Counters */
+BOIL_C_API BoilQueryFilter boil_query_filter_default(void);
+BOIL_C_API uint64_t boil_world_step_count(const BoilWorld *world);
+
+/* Shape Decorators */
+BOIL_C_API BoilStatus boil_shape_create_scaled(BoilWorld *world, BoilHandle child, BoilVec3f scale, BoilHandle *out_shape);
+BOIL_C_API BoilStatus boil_shape_create_transformed(BoilWorld *world, BoilHandle child, BoilVec3f local_pos, BoilQuatf local_rot, BoilHandle *out_shape);
+
+/* Rigid Body Parity Controls */
+BOIL_C_API bool boil_body_is_alive(const BoilWorld *world, BoilHandle body);
+BOIL_C_API BoilStatus boil_body_capture_mass(BoilWorld *world, BoilHandle body, double mass_kg, BoilVec3d local_offset, BoilVec3d packet_vel_world);
+BOIL_C_API BoilStatus boil_body_destroy_batch(BoilWorld *world, const BoilHandle *bodies, uint32_t count, bool quiet_no_wake, uint32_t *out_destroyed);
+BOIL_C_API BoilStatus boil_body_set_is_sensor(BoilWorld *world, BoilHandle body, bool is_sensor);
+BOIL_C_API BoilStatus boil_body_set_collision_group(BoilWorld *world, BoilHandle body, uint32_t group, uint32_t subgroup);
+
+/* Reference Frames & Gravity Field Controls */
+BOIL_C_API BoilStatus boil_frame_reparent(BoilWorld *world, BoilHandle child, BoilHandle new_parent);
+BOIL_C_API BoilStatus boil_frame_get_world_state(const BoilWorld *world, BoilHandle frame, BoilFrameWorldState *out_state);
+BOIL_C_API BoilStatus boil_frame_set_kinematics(BoilWorld *world, BoilHandle frame, BoilVec3d linear_velocity, BoilVec3d linear_acceleration, BoilVec3d angular_velocity, BoilVec3d angular_acceleration);
+BOIL_C_API BoilStatus boil_gravity_set_source_active(BoilWorld *world, uint32_t source_id, bool active);
+BOIL_C_API BoilStatus boil_gravity_set_source_center(BoilWorld *world, uint32_t source_id, BoilWorldPos center);
+
+/* Joint Fatigue, Yield, Collision & Per-Axis SixDof Limits */
+BOIL_C_API BoilStatus boil_joint_set_fatigue_yield(BoilWorld *world, BoilHandle joint, float fatigue_threshold_n, float fatigue_decay_rate, float yield_force_n);
+BOIL_C_API BoilStatus boil_joint_set_collide_connected(BoilWorld *world, BoilHandle joint, bool collide_connected);
+BOIL_C_API BoilStatus boil_joint_set_six_dof_limits(BoilWorld *world, BoilHandle joint, uint8_t dof_limited_mask, const float dof_min[6], const float dof_max[6]);
+
+/* Terrain Deterministic Edit Log */
+BOIL_C_API BoilStatus boil_terrain_export_edit_log(const BoilWorld *world, BoilHandle terrain, uint8_t *out_bytes, uint32_t max_bytes, uint32_t *out_size);
+BOIL_C_API BoilStatus boil_terrain_replay_edit_log(BoilWorld *world, BoilHandle terrain, const uint8_t *in_bytes, uint32_t byte_count);
+
+/* Hydrodynamic Surfaces & Per-Body Buoyancy */
+BOIL_C_API BoilStatus boil_water_add_hydro_surface(BoilWorld *world, BoilHandle water, const BoilAeroSurfaceExDesc *surface, uint32_t *out_surface_index);
+BOIL_C_API BoilStatus boil_water_set_hydro_surface_deflection(BoilWorld *world, BoilHandle water, uint32_t surface_index, float deflection_rad);
+BOIL_C_API BoilStatus boil_water_set_body_buoyancy_params(BoilWorld *world, BoilHandle water, BoilHandle body, float displaced_volume_m3, float ballast_mass_kg, BoilVec3f cob_offset_local, BoilVec3f added_mass_diag);
+
+/* Soft Body & Character Parity Controls */
+BOIL_C_API BoilStatus boil_soft_vertex_count(const BoilWorld *world, BoilHandle sb, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_soft_set_sleeping(BoilWorld *world, BoilHandle sb, bool sleeping);
+BOIL_C_API bool boil_soft_is_sleeping(const BoilWorld *world, BoilHandle sb);
+BOIL_C_API BoilStatus boil_soft_add_ignored_body(BoilWorld *world, BoilHandle sb, BoilHandle body);
+
+BOIL_C_API BoilStatus boil_character_apply_force(BoilWorld *world, BoilHandle ch, BoilVec3d force);
+BOIL_C_API BoilStatus boil_character_set_mass(BoilWorld *world, BoilHandle ch, float mass_kg);
+BOIL_C_API BoilStatus boil_character_set_ignored_bodies(BoilWorld *world, BoilHandle ch, const BoilHandle *bodies, uint32_t count);
+
+/* Filtered & Multi-Hit Spatial Queries (supports NULL, 0 sizing probe) */
+BOIL_C_API BoilStatus boil_query_ray_filtered(const BoilWorld *world, BoilWorldPos origin, BoilVec3d direction, double max_distance, const BoilQueryFilter *filter, BoilRayHit *out_hit);
+BOIL_C_API BoilStatus boil_query_ray_all(const BoilWorld *world, BoilWorldPos origin, BoilVec3d direction, double max_distance, const BoilQueryFilter *filter, BoilRayHit *out_hits, uint32_t max_hits, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_query_overlap_sphere_detailed(const BoilWorld *world, BoilWorldPos center, double radius, const BoilQueryFilter *filter, BoilOverlapHit *out_hits, uint32_t max_hits, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_query_overlap_capsule(const BoilWorld *world, BoilWorldPos point_a, BoilWorldPos point_b, double radius, const BoilQueryFilter *filter, BoilOverlapHit *out_hits, uint32_t max_hits, uint32_t *out_count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BOIL_C_EXT_H */

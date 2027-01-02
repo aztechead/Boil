@@ -366,6 +366,11 @@ void solve_single_island(
 Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	if (!std::isfinite(dt) || dt < 0.0 || substeps == 0u) return ErrorCode::InvalidArgument;
 	if (dt == 0.0) return Result<void>::success();
+	if (core.metal != nullptr) {
+		if (const Result<void> wait_res = core.metal->wait_pending_async(); !wait_res.ok()) {
+			return wait_res.error();
+		}
+	}
 
 	core.telemetry.begin_step();
 	core.constraints.begin_step_reactions();
@@ -697,7 +702,13 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 			process_auto_ablation(core, core.scratch_ablation_events.span(), core.scratch_ccd_impacts.span());
 		}
 		{ core::ScopedTimer timer(core.telemetry, core::StepPhase::Broadphase); sync_active_body_bounds(core); }
-		step_domains_and_actors(core, dt_sub, last_budget);
+		const bool is_final_substep = (sub + 1u == substeps);
+		if (const Result<void> dom_res = step_domains_and_actors(
+				core, dt_sub, last_budget, core.async_gpu_step && is_final_substep);
+			!dom_res.ok()) {
+			clear_user_wrenches(core);
+			return dom_res.error();
+		}
 	}
 
 	clear_user_wrenches(core);

@@ -198,10 +198,11 @@ void route_terrain_impacts(
 	}
 }
 
-void step_domains_and_actors(
+Result<void> step_domains_and_actors(
 	WorldCore &core,
 	double dt_sub,
-	const substrate::AdaptiveBudget &budget) noexcept {
+	const substrate::AdaptiveBudget &budget,
+	bool allow_async_flush) noexcept {
 	const float dt_sub_f = static_cast<float>(dt_sub);
 
 	if (core.characters.count() > 0u) {
@@ -454,9 +455,22 @@ void step_domains_and_actors(
 			}
 		}
 		if (defer_gpu) {
-			(void)core.metal->flush_deferred_batch();
+			if (allow_async_flush && core.metal->using_metal4_path()) {
+				const Result<uint64_t> flush_res = core.metal->flush_deferred_batch_async();
+				if (!flush_res.ok()) {
+					return flush_res.error();
+				}
+				core.last_gpu_sync_value = flush_res.value();
+			} else {
+				const Result<void> flush_res = core.metal->flush_deferred_batch();
+				if (!flush_res.ok()) {
+					return flush_res.error();
+				}
+				core.last_gpu_sync_value = core.metal->last_signaled_sync_value();
+			}
 		}
 	}
+	return Result<void>::success();
 }
 
 } // namespace boil::world

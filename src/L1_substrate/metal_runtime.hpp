@@ -129,7 +129,43 @@ public:
 	/// Returns total GPU execution time in milliseconds (via out_gpu_ms if non-null).
 	[[nodiscard]] Result<void> flush_deferred_batch(double *out_gpu_ms = nullptr) noexcept;
 
+	/// Submits all dispatches accumulated since begin_deferred_batch() asynchronously on the
+	/// native Metal 4 queue without blocking the CPU. Signals the internal MTLSharedEvent with
+	/// the returned monotonic sync value. Falls back synchronously on Metal 3 or empty batches.
+	[[nodiscard]] Result<uint64_t> flush_deferred_batch_async() noexcept;
+
+	/// Waits for any pending asynchronous GPU commit (propagating recorded async GPU errors)
+	/// and any registered external consumer read fence before returning control to the CPU.
+	[[nodiscard]] Result<void> wait_pending_async() noexcept;
+
 	[[nodiscard]] bool is_deferred_batch_active() const noexcept;
+
+	/// Returns the unretained native MTLDevice pointer (void * for header hermeticity), or nullptr.
+	[[nodiscard]] void *native_device_unretained() const noexcept;
+
+	/// Returns the unretained native MTLSharedEvent signaled on every GPU commit, or nullptr.
+	[[nodiscard]] void *native_sync_event_unretained() const noexcept;
+
+	/// Returns the highest monotonic MTLSharedEvent value submitted on this runtime's queue.
+	[[nodiscard]] uint64_t last_signaled_sync_value() const noexcept;
+
+	/// Returns true when an asynchronous GPU submission has not yet been waited on by the CPU.
+	[[nodiscard]] bool has_pending_async() const noexcept;
+
+	/// Retains (+1 CF ownership) the native MTLBuffer backing handle and reports its GPU metadata.
+	/// Caller owns the returned object and must release it via takeRetainedValue() or release_native_object().
+	[[nodiscard]] void *retain_native_buffer(
+		BufferHandle h,
+		uint64_t *out_gpu_address,
+		uint64_t *out_byte_length,
+		uint64_t *out_allocation_id) const noexcept;
+
+	/// Releases a CF-retained native object returned by retain_native_buffer().
+	static void release_native_object(void *cf_obj) noexcept;
+
+	/// Registers a reverse consumer->producer MTLSharedEvent fence (unretained) that this runtime
+	/// waits on before mutating or destroying shared buffers on the GPU or CPU.
+	void set_external_read_fence(void *mtl_shared_event_unretained, uint64_t value) noexcept;
 
 	/// Encodes all dispatches into a single command buffer / compute encoder with explicit
 	/// memory barriers between consecutive dispatches, commits, and waits for completion.

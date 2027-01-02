@@ -709,6 +709,7 @@ template <bool Apply>
 } // namespace
 
 Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t> out_bytes) noexcept {
+	if (core.metal != nullptr) (void)core.metal->wait_pending_async();
 	core::AlignedBuffer<spatial::SerializedManifoldEntry> manifolds;
 	core.manifold_cache.export_read_entries(manifolds);
 	if (manifolds.size() != core.manifold_cache.read_count()) return ErrorCode::OutOfMemory;
@@ -746,6 +747,7 @@ Result<uint32_t> core_export_checkpoint(const WorldCore &core, std::span<uint8_t
 }
 
 Result<void> core_import_checkpoint(WorldCore &core, std::span<const uint8_t> in_bytes) noexcept {
+	if (core.metal != nullptr) (void)core.metal->wait_pending_async();
 	if (in_bytes.size() < kHeaderBytes) return ErrorCode::InvalidArgument;
 	ByteReader hr{in_bytes.data(), in_bytes.size(), 0u};
 	CheckpointHeader h{};

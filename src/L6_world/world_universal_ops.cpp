@@ -286,6 +286,7 @@ Result<FemSolidHandle> core_create_fem_box(
 	    !r.ok()) {
 		return r.error();
 	}
+	sim.ensure_surface_tris();
 	return core.fem_solids.insert(std::move(sim));
 }
 
@@ -305,6 +306,7 @@ Result<uint32_t> core_fem_get_vertices(
 	const soft::FemSolidSim *sim = core.fem_solids.find(fem);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
 	const auto px = sim->pos_x(), py = sim->pos_y(), pz = sim->pos_z();
+	if (out_local_pos.empty()) return static_cast<uint32_t>(px.size());
 	const uint32_t n = static_cast<uint32_t>(std::min<std::size_t>(px.size(), out_local_pos.size()));
 	for (uint32_t i = 0u; i < n; ++i) {
 		out_local_pos[i] = Vec3f{px[i], py[i], pz[i]};

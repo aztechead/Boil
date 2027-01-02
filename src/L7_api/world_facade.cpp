@@ -5,6 +5,7 @@
 
 #include "L6_world/step_pipeline.hpp"
 #include "L6_world/world_impl.hpp"
+#include "L6_world/world_parity_ops.hpp"
 #include "world_impl_private.hpp"
 
 #include <algorithm>
@@ -390,6 +391,7 @@ Result<FluidHandle> World::create_water_volume(const WaterDesc &desc) noexcept {
 }
 
 Result<WaterSampleReport> World::sample_water(FluidHandle water, const WorldPos &pos) const noexcept {
+	world::wait_if_pending_async(*m_impl->core);
 	const fluid::WaterSolver *ws = m_impl->core->waters.find(water);
 	if (ws == nullptr) {
 		return ErrorCode::InvalidHandle;
@@ -435,6 +437,7 @@ AirSampleReport World::sample_air(const WorldPos &pos) const noexcept {
 	if (!m_impl->core->has_atmosphere) {
 		return AirSampleReport{};
 	}
+	world::wait_if_pending_async(*m_impl->core);
 	const fluid::AirSample s = m_impl->core->air.sample_air(world::to_space_pos(pos));
 	return AirSampleReport{s.altitude, s.density, s.pressure, s.speed_of_sound, world::to_vec3f(s.wind_velocity), s.temperature_k};
 }
@@ -488,6 +491,7 @@ Result<WorldPos> World::get_soft_body_origin(SoftBodyHandle sb) const noexcept {
 }
 
 Result<uint32_t> World::get_soft_body_vertices(SoftBodyHandle sb, std::span<Vec3f> out_local_pos) const noexcept {
+	world::wait_if_pending_async(*m_impl->core);
 	return world::core_get_soft_body_vertices(*m_impl->core, sb, out_local_pos);
 }
 
@@ -508,6 +512,7 @@ Result<void> World::set_hair_head_collider(HairHandle hair, Vec3f local_center, 
 }
 
 Result<uint32_t> World::get_hair_vertices(HairHandle hair, std::span<Vec3f> out_local_pos) const noexcept {
+	world::wait_if_pending_async(*m_impl->core);
 	return world::core_get_hair_vertices(*m_impl->core, hair, out_local_pos);
 }
 

@@ -155,6 +155,8 @@ struct WorldCore {
 	bool has_metallib_path = false;
 	PowerProfile power_profile = PowerProfile::Balanced;
 	bool enable_metal_gpu = true;
+	bool async_gpu_step = false;
+	uint64_t last_gpu_sync_value = 0u;
 	bool gpu_render_active = false;
 	bool step_allow_all_cores = false;
 	bool enable_relativity = false;
