@@ -14,11 +14,13 @@ inline constexpr uint32_t kChr1Magic = 0x43485231u; // "CHR1"
 inline constexpr uint32_t kJnt1Magic = 0x4A4E5431u; // "JNT1"
 inline constexpr uint32_t kSft1Magic = 0x53465431u; // "SFT1"
 inline constexpr uint32_t kAux1Magic = 0x41555831u; // "AUX1"
+inline constexpr uint32_t kSfc1Magic = 0x53464331u; // "SFC1"
 
 inline constexpr uint32_t kSeenChr1 = 1u << 3u;
 inline constexpr uint32_t kSeenJnt1 = 1u << 4u;
 inline constexpr uint32_t kSeenSft1 = 1u << 5u;
 inline constexpr uint32_t kSeenAux1 = 1u << 6u;
+inline constexpr uint32_t kSeenSfc1 = 1u << 7u;
 
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
@@ -598,7 +600,7 @@ ErrorCode add_checkpoint_trailer_bytes(const WorldCore &core, uint64_t &io_total
 			return ErrorCode::OutOfCapacity;
 		}
 	}
-	return ErrorCode::Ok;
+	return add_soft_config_trailer_bytes(core, io_total);
 }
 
 bool write_checkpoint_trailers(
@@ -737,7 +739,7 @@ bool write_checkpoint_trailers(
 		}
 	}
 	io_pos = w.pos;
-	return w.ok;
+	return w.ok && write_soft_config_trailer(core, dst, cap, io_pos);
 }
 
 ErrorCode process_checkpoint_trailer_tag(
@@ -761,6 +763,10 @@ ErrorCode process_checkpoint_trailer_tag(
 		if ((io_seen & kSeenAux1) != 0u) return ErrorCode::InvalidArgument;
 		io_seen |= kSeenAux1;
 		err = apply ? process_aux1<true>(core, r) : process_aux1<false>(core, r);
+	} else if (tag == kSfc1Magic) {
+		if ((io_seen & kSeenSfc1) != 0u) return ErrorCode::InvalidArgument;
+		io_seen |= kSeenSfc1;
+		return process_soft_config_trailer(core, src, size, io_pos, apply);
 	}
 	io_pos = r.pos;
 	return err;

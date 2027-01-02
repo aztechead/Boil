@@ -312,4 +312,72 @@ Result<void> SoftBodySim::restore_edge_params(
 	return Result<void>::success();
 }
 
+void SoftBodySim::restore_origin_compensating_local_colliders(const matter::SpacePos &new_origin) noexcept {
+	if (!new_origin.is_finite()) {
+		return;
+	}
+	const math::SimdDVec3 delta = m_origin - new_origin;
+	if (m_config.has_floor) {
+		m_config.floor_y += static_cast<float>(delta.y());
+	}
+	if (m_config.has_water_surface) {
+		m_config.water_surface_y_local += static_cast<float>(delta.y());
+	}
+	if (!m_spheres.empty()) {
+		const math::SimdVec3 shift = delta.to_vec3f();
+		for (SphereCollider &s : m_spheres.span()) {
+			s.center += shift;
+		}
+	}
+	m_origin = new_origin;
+	m_gpu.dirty_spheres = true;
+}
+
+Result<void> SoftBodySim::restore_sphere_colliders(std::span<const SphereCollider> spheres) noexcept {
+	for (const SphereCollider &s : spheres) {
+		if (!s.center.is_finite() || !std::isfinite(s.radius) || s.radius < 0.0f) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+	core::AlignedBuffer<SphereCollider, 16> tmp;
+	if (!spheres.empty()) {
+		if (tmp.try_reserve(spheres.size()) != ErrorCode::Ok) {
+			return ErrorCode::OutOfMemory;
+		}
+		for (const SphereCollider &s : spheres) {
+			(void)tmp.try_push_back(s);
+		}
+	}
+	m_spheres = std::move(tmp);
+	m_gpu.dirty_spheres = true;
+	return Result<void>::success();
+}
+
+Result<void> SoftBodySim::restore_bend_compliances(std::span<const float> compliances) noexcept {
+	const std::size_t nb = m_bends.size();
+	if (compliances.size() != nb) {
+		return ErrorCode::InvalidArgument;
+	}
+	for (const float c : compliances) {
+		if (!std::isfinite(c) || c < 0.0f) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+	const bool has_map = !m_bend_colors_dirty &&
+	                     m_bend_raw_to_colored.size() == nb &&
+	                     m_bends_colored.size() == nb;
+	for (std::size_t i = 0u; i < nb; ++i) {
+		const float c = compliances[i];
+		m_bends[i].compliance = c;
+		if (has_map) {
+			const uint32_t cidx = m_bend_raw_to_colored[i];
+			if (cidx < m_bends_colored.size()) {
+				m_bends_colored[cidx].compliance = c;
+			}
+		}
+	}
+	m_gpu.dirty_bends = true;
+	return Result<void>::success();
+}
+
 } // namespace boil::soft

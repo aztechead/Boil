@@ -308,8 +308,9 @@ void AirWakeGrid::set_origin(const matter::SpacePos &new_origin) noexcept {
 	const AirWakeCell *src = active_cells(); AirWakeCell *dst = scratch_cells_mut();
 	if (!src || !dst) return;
 	for_each_cell(nx, ny, nz, [&](uint32_t x, uint32_t y, uint32_t z, uint64_t idx) noexcept {
+		if (is_border(x, y, z, nx, ny, nz)) { dst[idx] = AirWakeCell{}; return; }
 		const int64_t ox = static_cast<int64_t>(x) + sdx, oy = static_cast<int64_t>(y) + sdy, oz = static_cast<int64_t>(z) + sdz;
-		dst[idx] = (ox >= 0 && ox < nx && oy >= 0 && oy < ny && oz >= 0 && oz < nz)
+		dst[idx] = (ox > 0 && ox + 1 < nx && oy > 0 && oy + 1 < ny && oz > 0 && oz + 1 < nz)
 			? src[cell_idx(static_cast<uint32_t>(ox), static_cast<uint32_t>(oy), static_cast<uint32_t>(oz), nx, ny)]
 			: AirWakeCell{};
 	});

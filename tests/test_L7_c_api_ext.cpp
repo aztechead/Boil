@@ -3553,4 +3553,342 @@ TEST_CASE("PR14_BroadphaseGenerationSync") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR15_SixDofMotorWarmStartAndCheckpoint") {
+	BoilWorld *w = make_cpu_world();
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.02f, &box) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 2.0f;
+	bd.inertia_diag = BoilVec3f{1.0f, 1.0f, 1.0f};
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	BoilHandle ba{}, bb{};
+	bd.position = make_pos(0.0, 5.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &ba) == BOIL_OK);
+	bd.position = make_pos(2.0, 5.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &bb) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, ba, false) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, bb, false) == BOIL_OK);
+
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = 7u; /* SixDof */
+	jd.body_a = ba;
+	jd.body_b = bb;
+	jd.local_pos_a = BoilVec3f{1.0f, 0.0f, 0.0f};
+	jd.local_pos_b = BoilVec3f{-1.0f, 0.0f, 0.0f};
+	jd.dof_locked_mask = static_cast<uint8_t>(1u << 2u); /* lock Z translation */
+	BoilHandle joint{};
+	REQUIRE(boil_joint_create(w, &jd, &joint) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, joint, 0u, 2u /* Position */, 0.4f, 150.0f, 80.0f, 12.0f) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, joint, 1u, 1u /* Velocity */, 1.5f, 120.0f, 0.0f, 0.0f) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, joint, 3u, 1u /* Velocity */, 2.0f, 100.0f, 0.0f, 0.0f) == BOIL_OK);
+
+	constexpr double kDt = 1.0 / 60.0;
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	BoilJointReactionEx rx_pre{};
+	REQUIRE(boil_joint_get_reaction_ex(w, joint, &rx_pre) == BOIL_OK);
+	CHECK(rx_pre.solved);
+	CHECK(rx_pre.linear_impulse > 0.0f);
+	CHECK(rx_pre.angular_impulse > 0.0f);
+
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	REQUIRE(ck_sz > 0u);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+	for (int i = 0; i < 20; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	const uint64_t expected_hash = boil_world_state_hash(w);
+	BoilWorldPose pa_exp{}, pb_exp{};
+	BoilVec3d lva_exp{}, ava_exp{}, lvb_exp{}, avb_exp{};
+	BoilJointReactionEx rx_exp{};
+	REQUIRE(boil_body_get_pose(w, ba, &pa_exp) == BOIL_OK);
+	REQUIRE(boil_body_get_pose(w, bb, &pb_exp) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, ba, &lva_exp, &ava_exp) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, bb, &lvb_exp, &avb_exp) == BOIL_OK);
+	REQUIRE(boil_joint_get_reaction_ex(w, joint, &rx_exp) == BOIL_OK);
+
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	for (int i = 0; i < 20; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+	CHECK(boil_world_state_hash(w) == expected_hash);
+	BoilWorldPose pa_got{}, pb_got{};
+	BoilVec3d lva_got{}, ava_got{}, lvb_got{}, avb_got{};
+	BoilJointReactionEx rx_got{};
+	REQUIRE(boil_body_get_pose(w, ba, &pa_got) == BOIL_OK);
+	REQUIRE(boil_body_get_pose(w, bb, &pb_got) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, ba, &lva_got, &ava_got) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, bb, &lvb_got, &avb_got) == BOIL_OK);
+	REQUIRE(boil_joint_get_reaction_ex(w, joint, &rx_got) == BOIL_OK);
+
+	CHECK(pa_got.position.local_x == pa_exp.position.local_x);
+	CHECK(pa_got.position.local_y == pa_exp.position.local_y);
+	CHECK(pa_got.position.local_z == pa_exp.position.local_z);
+	CHECK(pb_got.position.local_x == pb_exp.position.local_x);
+	CHECK(pb_got.position.local_y == pb_exp.position.local_y);
+	CHECK(pb_got.position.local_z == pb_exp.position.local_z);
+	CHECK(lva_got.x == lva_exp.x);
+	CHECK(lva_got.y == lva_exp.y);
+	CHECK(lva_got.z == lva_exp.z);
+	CHECK(ava_got.x == ava_exp.x);
+	CHECK(ava_got.y == ava_exp.y);
+	CHECK(ava_got.z == ava_exp.z);
+	CHECK(lvb_got.x == lvb_exp.x);
+	CHECK(lvb_got.y == lvb_exp.y);
+	CHECK(lvb_got.z == lvb_exp.z);
+	CHECK(avb_got.x == avb_exp.x);
+	CHECK(avb_got.y == avb_exp.y);
+	CHECK(avb_got.z == avb_exp.z);
+	CHECK(rx_got.linear_impulse == rx_exp.linear_impulse);
+	CHECK(rx_got.angular_impulse == rx_exp.angular_impulse);
+	CHECK(rx_got.linear_impulse_vec.x == rx_exp.linear_impulse_vec.x);
+	CHECK(rx_got.linear_impulse_vec.y == rx_exp.linear_impulse_vec.y);
+	CHECK(rx_got.linear_impulse_vec.z == rx_exp.linear_impulse_vec.z);
+	CHECK(rx_got.angular_impulse_vec.x == rx_exp.angular_impulse_vec.x);
+	CHECK(rx_got.angular_impulse_vec.y == rx_exp.angular_impulse_vec.y);
+	CHECK(rx_got.angular_impulse_vec.z == rx_exp.angular_impulse_vec.z);
+	CHECK(rx_got.motor_work_joules == rx_exp.motor_work_joules);
+	CHECK(rx_got.positive_motor_work_joules == rx_exp.positive_motor_work_joules);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR15_CharacterGroundMaterialCompoundAndMesh") {
+	BoilWorld *w = make_cpu_world();
+	BoilMaterialDesc md{0.6f, 0.5f, 0.1f, 1000.0f, 1.0f, 0.0f, 0.6f, 1.0f};
+	uint32_t mat_body = 0u, mat_a = 0u, mat_b = 0u, tri_mat = 0u;
+	REQUIRE(boil_material_register(w, &md, &mat_body) == BOIL_OK);
+	md.friction_static = 0.8f;
+	REQUIRE(boil_material_register(w, &md, &mat_a) == BOIL_OK);
+	md.friction_static = 0.4f;
+	REQUIRE(boil_material_register(w, &md, &mat_b) == BOIL_OK);
+	md.friction_static = 0.9f;
+	REQUIRE(boil_material_register(w, &md, &tri_mat) == BOIL_OK);
+	REQUIRE(mat_a != mat_body);
+	REQUIRE(mat_b != mat_body);
+	REQUIRE(mat_a != mat_b);
+	REQUIRE(tri_mat != mat_body);
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 0.5f, 2.0f}, 0.02f, &box) == BOIL_OK);
+	BoilCompoundChildExDesc kids[2]{};
+	kids[0] = BoilCompoundChildExDesc{
+		box, BoilVec3f{-5.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}, mat_a, 101u};
+	kids[1] = BoilCompoundChildExDesc{
+		box, BoilVec3f{5.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}, mat_b, 102u};
+	BoilHandle comp{};
+	REQUIRE(boil_shape_create_compound_ex(w, kids, 2u, &comp) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = comp;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.material_id = mat_body;
+	bd.position = make_pos(0.0, -0.5, 0.0);
+	BoilHandle comp_body{};
+	REQUIRE(boil_body_create(w, &bd, &comp_body) == BOIL_OK);
+
+	const BoilVec3f mverts[4] = {
+		{15.0f, 0.0f, -5.0f},
+		{15.0f, 0.0f, 5.0f},
+		{25.0f, 0.0f, 5.0f},
+		{25.0f, 0.0f, -5.0f},
+	};
+	const uint32_t midx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+	const uint32_t mmats[2] = {tri_mat, tri_mat};
+	BoilHandle mesh_sh{};
+	REQUIRE(boil_shape_create_mesh_ex(w, mverts, 4u, midx, 6u, mmats, &mesh_sh) == BOIL_OK);
+	bd.shape = mesh_sh;
+	bd.material_id = mat_body;
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	BoilHandle mesh_body{};
+	REQUIRE(boil_body_create(w, &bd, &mesh_body) == BOIL_OK);
+
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.apply_gravity = true;
+	const double start_y = static_cast<double>(cd.half_height + cd.radius) + 0.05;
+	cd.position = make_pos(-5.0, start_y, 0.0);
+	BoilHandle ch{};
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+	auto check_ground_mat = [&](double x, uint32_t expected_mat) {
+		REQUIRE(boil_character_set_pose(w, ch, make_pos(x, start_y, 0.0), BoilVec3d{0.0, 0.0, 0.0}) == BOIL_OK);
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilCharacterStateEx st{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &st) == BOIL_OK);
+		CHECK(st.ground_state == 0u /* OnGround */);
+		CHECK(st.ground_material == expected_mat);
+	};
+	check_ground_mat(-5.0, mat_a);
+	check_ground_mat(5.0, mat_b);
+	check_ground_mat(20.0, tri_mat);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR15_SoftBodyCheckpointAcrossOriginRecenterAndConfig") {
+	BoilWorld *w = make_cpu_world();
+	const BoilVec3f verts[4] = {
+		{0.0f, 0.0f, 0.0f},
+		{1.0f, 0.0f, 0.0f},
+		{0.0f, 0.0f, 1.0f},
+		{1.0f, 0.0f, 1.0f},
+	};
+	const float im[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+	const uint32_t edges[10] = {0u, 1u, 1u, 3u, 3u, 2u, 2u, 0u, 1u, 2u};
+	const float ecomp[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+	const uint32_t tris[6] = {0u, 2u, 1u, 1u, 2u, 3u};
+	BoilSoftMeshDesc desc{1.0e-4f, 2.5f, 0.0f, 3u, 6u, false};
+	BoilHandle sb{};
+	REQUIRE(boil_soft_create_mesh_ex(
+		w, make_pos(0.0, 0.0, 0.0), verts, im, 4u, edges, ecomp, nullptr, 5u, tris, 2u, &desc, &sb) == BOIL_OK);
+	REQUIRE(boil_soft_set_floor(w, sb, true, -400.0f) == BOIL_OK);
+	REQUIRE(boil_soft_set_velocity(w, sb, BoilVec3f{0.0f, -600.0f, 0.0f}) == BOIL_OK);
+
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	REQUIRE(ck_sz > 0u);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+	auto world_y_of = [](const BoilWorldPos &o, float ly) {
+		return static_cast<double>(o.cell_y) * 4096.0 + o.local_y + static_cast<double>(ly);
+	};
+
+	constexpr double kDt = 1.0 / 60.0;
+	for (int i = 0; i < 45; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+	BoilWorldPos exp_origin{};
+	REQUIRE(boil_soft_get_origin(w, sb, &exp_origin) == BOIL_OK);
+	CHECK(world_y_of(exp_origin, 0.0f) < -256.0);
+	uint32_t vc = 0u;
+	BoilVec3f exp_verts[4]{};
+	REQUIRE(boil_soft_get_vertices(w, sb, exp_verts, 4u, &vc) == BOIL_OK);
+	REQUIRE(vc == 4u);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const double wy = world_y_of(exp_origin, exp_verts[i].y);
+		CHECK(wy >= -400.0 - 1.0e-3);
+		CHECK(wy <= -399.0);
+	}
+	const uint64_t expected_hash = boil_world_state_hash(w);
+
+	// Mutate floor and soft-body solver params after recentering.
+	REQUIRE(boil_soft_set_floor(w, sb, false, 123.0f) == BOIL_OK);
+	REQUIRE(boil_soft_set_params(w, sb, 0.5f, 0.5f, 0.1f, 0.9f, 1u, 1u) == BOIL_OK);
+
+	// Full SFC1 checkpoint restore must reset origin to (0,0,0), floor to -400 m, and replay bit-for-bit.
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	BoilWorldPos rest_origin{};
+	REQUIRE(boil_soft_get_origin(w, sb, &rest_origin) == BOIL_OK);
+	CHECK(rest_origin.cell_x == 0);
+	CHECK(rest_origin.cell_y == 0);
+	CHECK(rest_origin.cell_z == 0);
+	CHECK(rest_origin.local_x == 0.0);
+	CHECK(rest_origin.local_y == 0.0);
+	CHECK(rest_origin.local_z == 0.0);
+
+	for (int i = 0; i < 45; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	CHECK(boil_world_state_hash(w) == expected_hash);
+	BoilWorldPos got_origin{};
+	REQUIRE(boil_soft_get_origin(w, sb, &got_origin) == BOIL_OK);
+	CHECK(got_origin.cell_y == exp_origin.cell_y);
+	CHECK(got_origin.local_y == exp_origin.local_y);
+	BoilVec3f got_verts[4]{};
+	REQUIRE(boil_soft_get_vertices(w, sb, got_verts, 4u, &vc) == BOIL_OK);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		CHECK(got_verts[i].x == exp_verts[i].x);
+		CHECK(got_verts[i].y == exp_verts[i].y);
+		CHECK(got_verts[i].z == exp_verts[i].z);
+	}
+
+	// Legacy fallback: strip SFC1 trailer and confirm origin compensation still keeps floor at world Y = -400 m.
+	constexpr uint32_t kSfc1Magic = 0x53464331u;
+	constexpr std::size_t kExpectedSfc1Bytes = 8u + 91u + 4u; // header + 1 soft body (0 spheres) + 1 bend compliance
+	REQUIRE(ck.size() > 64u + kExpectedSfc1Bytes);
+	const std::size_t sfc_off = ck.size() - kExpectedSfc1Bytes;
+	uint32_t tag = 0u;
+	std::memcpy(&tag, ck.data() + sfc_off, 4u);
+	REQUIRE(tag == kSfc1Magic);
+
+	std::vector<uint8_t> ck_nosfc(ck.begin(), ck.begin() + static_cast<std::ptrdiff_t>(sfc_off));
+	const uint64_t new_pay = ck_nosfc.size() - 64u;
+	const uint32_t pay_lo = static_cast<uint32_t>(new_pay & 0xFFFFFFFFull);
+	const uint32_t rsv = static_cast<uint32_t>((new_pay >> 32u) & 0xFFFFu);
+	const uint64_t cs = boil::core::xxh3_64(std::span<const uint8_t>(ck_nosfc.data() + 64u, static_cast<std::size_t>(new_pay)));
+	std::memcpy(ck_nosfc.data() + 8u, &pay_lo, 4u);
+	std::memcpy(ck_nosfc.data() + 12u, &cs, 8u);
+	std::memcpy(ck_nosfc.data() + 60u, &rsv, 4u);
+
+	REQUIRE(boil_world_import_checkpoint(w, ck_nosfc.data(), static_cast<uint32_t>(ck_nosfc.size())) == BOIL_OK);
+	REQUIRE(boil_soft_get_origin(w, sb, &rest_origin) == BOIL_OK);
+	CHECK(rest_origin.local_y == 0.0);
+	for (int i = 0; i < 45; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	REQUIRE(boil_soft_get_origin(w, sb, &got_origin) == BOIL_OK);
+	REQUIRE(boil_soft_get_vertices(w, sb, got_verts, 4u, &vc) == BOIL_OK);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const double wy = world_y_of(got_origin, got_verts[i].y);
+		CHECK(wy >= -400.0 - 1.0e-3);
+		CHECK(wy <= -399.0);
+	}
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR15_AirWakeOriginScrollZerosBorderCells") {
+	BoilWorld *w = make_cpu_world();
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{0.0f, 0.0f, 0.0f};
+	ad.enable_3d_wake_grid = true;
+	ad.wake_origin = make_pos(0.0, 0.0, 0.0);
+	ad.wake_cell_size = 1.0f;
+	ad.wake_dim = 8u;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	REQUIRE(boil_air_inject_wake_impulse(w, make_pos(2.0, 4.0, 4.0), BoilVec3f{20.0f, 5.0f, -3.0f}, 1.5f) == BOIL_OK);
+	BoilAirSampleEx before{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(2.0, 4.0, 4.0), &before) == BOIL_OK);
+	CHECK(before.wind_velocity.x > 5.0f);
+
+	auto check_borders_zero = [&](double ox) {
+		for (int y = 0; y < 8; ++y) {
+			for (int z = 0; z < 8; ++z) {
+				BoilAirSampleEx lo{}, hi{};
+				REQUIRE(boil_air_sample_ex(w, make_pos(ox, static_cast<double>(y), static_cast<double>(z)), &lo) == BOIL_OK);
+				REQUIRE(boil_air_sample_ex(w, make_pos(ox + 7.0, static_cast<double>(y), static_cast<double>(z)), &hi) == BOIL_OK);
+				CHECK(std::isfinite(lo.wind_velocity.x));
+				CHECK(std::isfinite(lo.wind_velocity.y));
+				CHECK(std::isfinite(lo.wind_velocity.z));
+				CHECK(std::isfinite(hi.wind_velocity.x));
+				CHECK(std::isfinite(hi.wind_velocity.y));
+				CHECK(std::isfinite(hi.wind_velocity.z));
+				CHECK(lo.wind_velocity.x == 0.0f);
+				CHECK(lo.wind_velocity.y == 0.0f);
+				CHECK(lo.wind_velocity.z == 0.0f);
+				CHECK(hi.wind_velocity.x == 0.0f);
+				CHECK(hi.wind_velocity.y == 0.0f);
+				CHECK(hi.wind_velocity.z == 0.0f);
+			}
+		}
+	};
+
+	// Scroll +1 cell: previously interior x=1 becomes border face x=0, while x=2 stays interior at grid x=1.
+	REQUIRE(boil_air_set_wake_origin(w, make_pos(1.0, 0.0, 0.0)) == BOIL_OK);
+	check_borders_zero(1.0);
+	BoilAirSampleEx shifted{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(2.0, 4.0, 4.0), &shifted) == BOIL_OK);
+	CHECK(std::isfinite(shifted.wind_velocity.x));
+	CHECK(shifted.wind_velocity.x == doctest::Approx(before.wind_velocity.x).epsilon(1.0e-2));
+
+	// Scroll +2 more cells (origin.x = 3.0): peak shifts past border face; borders stay strictly zero.
+	REQUIRE(boil_air_set_wake_origin(w, make_pos(3.0, 0.0, 0.0)) == BOIL_OK);
+	check_borders_zero(3.0);
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

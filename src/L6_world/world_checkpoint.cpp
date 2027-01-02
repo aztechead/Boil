@@ -515,7 +515,7 @@ template <bool Apply>
 			}
 		} else {
 			sb.sync_from_gpu(); sb.mark_dirty_for_gpu();
-			sb.set_origin(origin); sb.set_origin_velocity(ovel); sb.set_sleeping(slp != 0u);
+			sb.restore_origin_compensating_local_colliders(origin); sb.set_origin_velocity(ovel); sb.set_sleeping(slp != 0u);
 			auto px = sb.pos_x_mut(), py = sb.pos_y_mut(), pz = sb.pos_z_mut();
 			auto vx = sb.vel_x_mut(), vy = sb.vel_y_mut(), vz = sb.vel_z_mut();
 			for (uint32_t v = 0u; v < vc; ++v) {

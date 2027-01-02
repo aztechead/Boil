@@ -91,7 +91,7 @@ struct CharacterVirtual {
 	bool walked_stairs_last_step = false;
 
 	// Spacecraft / non-inertial reference frame attachment, orientation override, zero-g, and ignore list
-	static constexpr uint32_t kMaxIgnoredBodies = 16u;
+	static constexpr uint32_t kMaxIgnoredBodies = 64u;
 	CharacterFrameAttachment frame{};
 	bool up_override = false;
 	bool zero_g = false;
