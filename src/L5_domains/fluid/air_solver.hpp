@@ -176,9 +176,16 @@ public:
 	void set_body_angular_damping(float coeff) noexcept { m_angular_drag_coeff = (coeff >= 0.0f) ? coeff : 0.0f; }
 	[[nodiscard]] float body_angular_damping() const noexcept { return m_angular_drag_coeff; }
 
+	struct AirBodyEntry {
+		BodyHandle body{};
+		AirBodyParams params{};
+	};
+
 	Result<void> set_body_air_params(BodyHandle body, const AirBodyParams &params) noexcept;
 	void remove_body_air_params(BodyHandle body) noexcept;
 	[[nodiscard]] const AirBodyParams *body_air_params(BodyHandle body) const noexcept;
+	[[nodiscard]] std::span<const AirBodyEntry> body_air_params_entries() const noexcept { return m_body_air_params.span(); }
+	void clear_body_air_params() noexcept { m_body_air_params.clear(); }
 
 	[[nodiscard]] Result<uint32_t> add_aero_surface(const AeroSurface &surface) noexcept;
 	[[nodiscard]] Result<void> set_aero_surface(uint32_t index, const AeroSurface &surface) noexcept;
@@ -245,11 +252,6 @@ public:
 	[[nodiscard]] AirWakeGrid &wake_grid_mut() noexcept { return m_wake; }
 
 private:
-	struct AirBodyEntry {
-		BodyHandle body{};
-		AirBodyParams params{};
-	};
-
 	[[nodiscard]] math::SimdVec3 sample_gust(const matter::SpacePos &world_pos) const noexcept;
 	[[nodiscard]] float evaluate_downwash_rad(
 		uint32_t surf_idx,

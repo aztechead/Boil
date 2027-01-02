@@ -39,14 +39,25 @@ SHADERS=(
 
 compile_metallib() {
 	local sdk="$1"
-	local out_dir="$2"
+	local deploy_target="$2"
+	local out_dir="$3"
+	local min_flag=""
+	case "${sdk}" in
+		macosx) min_flag="-mmacosx-version-min=${deploy_target}" ;;
+		iphoneos) min_flag="-mios-version-min=${deploy_target}" ;;
+		iphonesimulator) min_flag="-miphonesimulator-version-min=${deploy_target}" ;;
+		*)
+			echo "Unsupported Metal SDK: ${sdk}" >&2
+			exit 1
+			;;
+	esac
 	local air_dir="${out_dir}/air"
 	local air_files=()
 	mkdir -p "${air_dir}"
 	for name in "${SHADERS[@]}"; do
 		local src="${ROOT_DIR}/shaders/${name}.metal"
 		local air="${air_dir}/${name}.air"
-		xcrun -sdk "${sdk}" metal -std=metal3.2 -O2 \
+		xcrun -sdk "${sdk}" metal -std=metal3.2 "${min_flag}" -O2 \
 			-I "${ROOT_DIR}/include" -I "${ROOT_DIR}/shaders" \
 			-c "${src}" -o "${air}"
 		air_files+=("${air}")
@@ -88,7 +99,7 @@ build_slice() {
 		-DBOIL_BUILD_BENCHMARKS=OFF
 	cmake --build "${build_dir}" --target boil -j "$(sysctl -n hw.ncpu)"
 
-	compile_metallib "${sdk}" "${metallib_dir}"
+	compile_metallib "${sdk}" "${deploy_target}" "${metallib_dir}"
 	stage_headers "${headers_dir}"
 
 	XCF_ARGS+=(-library "${build_dir}/libboil.a" -headers "${headers_dir}")

@@ -167,7 +167,7 @@ Result<void> core_tether_soft_body_vertex(WorldCore &core, SoftBodyHandle sb, ui
 Result<void> core_set_soft_body_params(WorldCore &core, SoftBodyHandle sb, float bend_compliance, float stretch_compliance, float drag_coeff, float linear_damping, uint32_t substeps, uint32_t iterations) noexcept {
 	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
-	if (!std::isfinite(bend_compliance) || bend_compliance < 0.0f || !std::isfinite(stretch_compliance) || stretch_compliance < 0.0f ||
+	if (!std::isfinite(bend_compliance) || !std::isfinite(stretch_compliance) ||
 	    !std::isfinite(drag_coeff) || drag_coeff < 0.0f || !std::isfinite(linear_damping) || linear_damping < 0.0f ||
 	    substeps > 16u || iterations > 32u) return ErrorCode::InvalidArgument;
 	soft::SoftBodyConfig cfg = sim->config();

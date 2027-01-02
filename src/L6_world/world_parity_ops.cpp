@@ -703,4 +703,63 @@ Result<void> core_set_soft_body_velocities(
 	return sim->set_velocities(verts.span());
 }
 
+Result<SoftBodyHandle> core_create_soft_mesh_ex(
+	WorldCore &core, const WorldPos &origin,
+	std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint8_t> edge_tension_only, std::span<const uint32_t> tri_indices,
+	const SoftMeshDesc &desc) noexcept {
+	const matter::SpacePos orig = to_space_pos(origin);
+	if (!orig.is_finite() || vertices.size() < 2u || inv_masses.size() != vertices.size() ||
+	    (edge_indices.size() % 2u) != 0u || (tri_indices.size() % 3u) != 0u ||
+	    (!edge_compliances.empty() && edge_compliances.size() != edge_indices.size() / 2u) ||
+	    (!edge_tension_only.empty() && edge_tension_only.size() != edge_indices.size() / 2u) ||
+	    !std::isfinite(desc.bend_compliance) ||
+	    !std::isfinite(desc.drag_coeff) || desc.drag_coeff < 0.0f ||
+	    !std::isfinite(desc.linear_damping) || desc.linear_damping < 0.0f ||
+	    desc.substeps > 16u || desc.iterations > 32u) {
+		return ErrorCode::InvalidArgument;
+	}
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
+	if (const ErrorCode err = verts.try_reserve(vertices.size()); err != ErrorCode::Ok) return err;
+	for (const Vec3f &v : vertices) {
+		if (!is_finite3f_parity(v)) return ErrorCode::InvalidArgument;
+		(void)verts.try_push_back(to_vec3(v));
+	}
+	soft::SoftBodySim sim;
+	soft::SoftBodyConfig cfg{};
+	cfg.drag_coeff = desc.drag_coeff;
+	cfg.linear_damping = desc.linear_damping;
+	cfg.substeps = (desc.substeps == 0u) ? 2u : desc.substeps;
+	cfg.iterations = (desc.iterations == 0u) ? 4u : desc.iterations;
+	if (const Result<void> r = sim.build_custom_mesh_ex(
+		    orig, verts.span(), inv_masses, edge_indices, edge_compliances, edge_tension_only,
+		    tri_indices, desc.bend_compliance, desc.default_tension_only, cfg); !r.ok()) {
+		return r.error();
+	}
+	return core.soft_bodies.insert(std::move(sim));
+}
+
+Result<void> core_set_soft_body_edge_rest_lengths(
+	WorldCore &core, SoftBodyHandle sb,
+	std::span<const uint32_t> edge_indices, std::span<const float> rest_lengths) noexcept {
+	wait_if_pending_async_only(core);
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	return sim->set_edge_rest_lengths(edge_indices, rest_lengths);
+}
+
+Result<SoftPinReaction> core_get_soft_body_pin_reaction(
+	const WorldCore &core, SoftBodyHandle sb, BodyHandle body_filter) noexcept {
+	wait_if_pending_async_only(core);
+	const soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (body_filter.is_valid() && !core.bodies.is_alive(body_filter)) return ErrorCode::InvalidHandle;
+	const soft::SoftPinReaction r = sim->pin_reaction(body_filter);
+	return SoftPinReaction{
+		to_vec3d(r.force_n), to_vec3d(r.torque_nm),
+		to_vec3d(r.impulse_ns), to_vec3d(r.angular_impulse_nms),
+		r.max_pin_force_n, r.active_pin_count, r.taut_pin_count};
+}
+
 } // namespace boil::world

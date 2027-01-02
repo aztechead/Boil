@@ -143,6 +143,18 @@ fi
 cmake -S "${ROOT_DIR}" -B "${CMAKE_BUILD_DIR}" "${GENERATOR_ARGS[@]}" \
 	-DCMAKE_BUILD_TYPE=Release
 cmake --build "${CMAKE_BUILD_DIR}" -j "$(sysctl -n hw.ncpu)"
+python3 - "${CMAKE_BUILD_DIR}/boil.metallib" <<'EOF'
+import pathlib, struct, sys
+p = pathlib.Path(sys.argv[1])
+b = p.read_bytes()
+if len(b) < 20 or b[:4] != b"MTLB":
+    raise SystemExit(f"Invalid MTLB header in {p}")
+u16 = struct.unpack_from("<8H", b, 4)
+plat, os_ver = u16[3], (u16[4], u16[5])
+if plat != 0x8100 or os_ver > (15, 0):
+    raise SystemExit(f"Unexpected metallib header in {p}: plat=0x{plat:04x}, os_ver={os_ver} (expected plat=0x8100, os_ver<=(15, 0))")
+print(f"    Verified {p}: plat=0x{plat:04x}, os_ver={os_ver[0]}.{os_ver[1]}")
+EOF
 ctest --test-dir "${CMAKE_BUILD_DIR}" --output-on-failure
 end_stage 3
 
@@ -155,6 +167,34 @@ else
 	echo "    Building macos-arm64 slice only (--macos-only / no iphoneos SDK)."
 	./tools/build_xcframework.sh
 fi
+python3 - "${ROOT_DIR}/dist/Boil.xcframework" <<'EOF'
+import pathlib, struct, sys
+xcf = pathlib.Path(sys.argv[1])
+expected = {
+    "macos-arm64": (0x8100, (15, 0)),
+    "ios-arm64": (0x8200, (18, 0)),
+    "ios-arm64-simulator": (0x8700, (18, 0)),
+}
+libs = sorted(xcf.glob("*/boil.metallib"))
+if not libs:
+    raise SystemExit(f"No boil.metallib slices found under {xcf}")
+for p in libs:
+    slice_name = p.parent.name
+    if slice_name not in expected:
+        raise SystemExit(f"Unexpected XCFramework slice for metallib check: {slice_name}")
+    exp_plat, max_os = expected[slice_name]
+    b = p.read_bytes()
+    if len(b) < 20 or b[:4] != b"MTLB":
+        raise SystemExit(f"Invalid MTLB header in {p}")
+    u16 = struct.unpack_from("<8H", b, 4)
+    plat, os_ver = u16[3], (u16[4], u16[5])
+    if plat != exp_plat or os_ver > max_os:
+        raise SystemExit(
+            f"Unexpected metallib header in {p}: plat=0x{plat:04x}, os_ver={os_ver} "
+            f"(expected plat=0x{exp_plat:04x}, os_ver<={max_os})"
+        )
+    print(f"    Verified {slice_name}/boil.metallib: plat=0x{plat:04x}, os_ver={os_ver[0]}.{os_ver[1]}")
+EOF
 if [[ -n "${DEVICE_UDID}" ]]; then
 	echo "    Verifying physical iOS device build for UDID ${DEVICE_UDID}"
 	xcodebuild -scheme Boil-Package \

@@ -403,6 +403,11 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 
 	core.telemetry.begin_step();
 	core.constraints.begin_step_reactions();
+	struct SoftPinReactionGuard {
+		WorldCore &c;
+		explicit SoftPinReactionGuard(WorldCore &w) noexcept : c(w) { for (auto &sb : c.soft_bodies.dense_span()) sb.begin_step_pin_reactions(); }
+		~SoftPinReactionGuard() noexcept { for (auto &sb : c.soft_bodies.dense_span()) sb.end_step_pin_reactions(); }
+	} soft_pin_guard(core);
 	core.contact_events.clear();
 	clear_deferred_contact_events(core);
 	const double dt_sub = dt / static_cast<double>(substeps);

@@ -31,10 +31,28 @@ let customSoft = try world.createSoftMesh(
 	triangleIndices: triIndices
 )
 
+// Extended custom mesh: per-edge or default tensionOnly + auto dihedral bends (`bendCompliance < 0` disables)
+let canopy = try world.createSoftMeshEx(
+	origin: evaCenter,
+	vertices: verts,
+	invMasses: invMasses,
+	edgeIndices: edgePairs,
+	edgeCompliances: edgeCompliances,
+	edgeTensionOnly: edgeTensionFlags, // nil falls back to desc.defaultTensionOnly
+	triangleIndices: triIndices,
+	desc: SoftMeshDesc(
+		bendCompliance: 1e-4, dragCoeff: 1.0, linearDamping: 0.05,
+		substeps: 2, iterations: 4, defaultTensionOnly: true
+	)
+)
+
+// Pass bendCompliance < 0 or stretchCompliance < 0 to preserve heterogeneous per-edge / per-bend compliances
 try world.setSoftParams(
 	cloth, bendCompliance: 2e-4, stretchCompliance: 1e-5,
 	dragCoeff: 0.45, linearDamping: 0.04, substeps: 4, iterations: 4
 )
+try world.setSoftEdgeRestLengths(canopy, restLengths: allRestLengths)                     // full update
+try world.setSoftEdgeRestLengths(canopy, edgeIndices: [0, 2], restLengths: [1.5, 1.8])    // indexed subset
 try world.pinSoftVertex(cloth, vertex: 0, body: barBody, localAnchor: .zero, compliance: 0.0)
 try world.tetherSoftVertex(
 	canopy, vertex: v, body: payload, localAnchor: anchor,
@@ -42,6 +60,9 @@ try world.tetherSoftVertex(
 )
 try world.setSoftTetherLength(canopy, pinIndex: 0, newRestLength: 2.0)
 let removed: UInt32 = try world.detachSoftPins(canopy, from: payload)
+// Aggregate (bodyFilter: .invalid) or per-body pin reaction force/torque/impulse/taut telemetry
+let rxn: SoftPinReaction = try world.softPinReaction(canopy, bodyFilter: payload)
+// rxn: forceN, torqueNm, impulseNs, angularImpulseNms, maxPinForceN, activePinCount, tautPinCount
 
 try world.setSoftVelocity(cloth, velocity: Vec3f(x: 0, y: -1, z: 0))
 try world.setSoftVelocities(customSoft, velocities: perVertexVels)

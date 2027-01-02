@@ -192,6 +192,30 @@ BOIL_C_API BoilStatus boil_soft_set_vertex_inv_mass(BoilWorld *world, BoilHandle
 BOIL_C_API BoilStatus boil_soft_get_velocities(const BoilWorld *world, BoilHandle sb, BoilVec3f *out_vel, uint32_t max_verts, uint32_t *out_count);
 BOIL_C_API BoilStatus boil_soft_set_velocities(BoilWorld *world, BoilHandle sb, const BoilVec3f *in_vel, uint32_t count);
 
+/* PR14 Extended Soft Mesh, In-Place Edge Rest Lengths & Pin Reaction Readout */
+typedef struct BoilSoftMeshDesc {
+	float bend_compliance;      /* < 0 disables auto dihedral bends; >= 0 auto-generates interior triangle bends */
+	float drag_coeff;           /* aerodynamic face drag coefficient (>= 0, default 1.0) */
+	float linear_damping;       /* linear velocity damping (1/s, >= 0, default 0.05) */
+	uint32_t substeps;          /* XPBD substeps (0 = default 2, max 16) */
+	uint32_t iterations;        /* XPBD iterations (0 = default 4, max 32) */
+	bool default_tension_only;  /* fallback when edge_tension_only == NULL */
+} BoilSoftMeshDesc;
+
+typedef struct BoilSoftPinReaction {
+	BoilVec3d force_n;
+	BoilVec3d torque_nm;
+	BoilVec3d impulse_ns;
+	BoilVec3d angular_impulse_nms;
+	float max_pin_force_n;
+	uint32_t active_pin_count;
+	uint32_t taut_pin_count;
+} BoilSoftPinReaction;
+
+BOIL_C_API BoilStatus boil_soft_create_mesh_ex(BoilWorld *world, BoilWorldPos origin, const BoilVec3f *vertices, const float *inv_masses, uint32_t vertex_count, const uint32_t *edge_indices, const float *edge_compliances, const uint8_t *edge_tension_only, uint32_t edge_count, const uint32_t *tri_indices, uint32_t tri_count, const BoilSoftMeshDesc *desc, BoilHandle *out_sb);
+BOIL_C_API BoilStatus boil_soft_set_edge_rest_lengths(BoilWorld *world, BoilHandle sb, const uint32_t *edge_indices, const float *rest_lengths, uint32_t count);
+BOIL_C_API BoilStatus boil_soft_get_pin_reaction(const BoilWorld *world, BoilHandle sb, BoilHandle body_filter, BoilSoftPinReaction *out_reaction);
+
 #ifdef __cplusplus
 }
 #endif

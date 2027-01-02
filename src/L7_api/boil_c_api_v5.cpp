@@ -219,4 +219,82 @@ BOIL_C_API BoilStatus boil_soft_set_velocities(
 		std::span<const boil::Vec3f>(cpp_vels, count)));
 }
 
+BOIL_C_API BoilStatus boil_soft_create_mesh_ex(
+	BoilWorld *world, BoilWorldPos origin, const BoilVec3f *vertices, const float *inv_masses,
+	uint32_t vertex_count, const uint32_t *edge_indices, const float *edge_compliances,
+	const uint8_t *edge_tension_only, uint32_t edge_count, const uint32_t *tri_indices,
+	uint32_t tri_count, const BoilSoftMeshDesc *desc, BoilHandle *out_sb) {
+	if (out_sb) *out_sb = invalid_c_handle();
+	if (!valid_world(world) || !out_sb || !vertices || !inv_masses ||
+	    vertex_count < 2u || vertex_count > kMaxSoftVerts ||
+	    edge_count > kMaxSoftEdges || tri_count > kMaxSoftTris ||
+	    (edge_count > 0u && !edge_indices) || (tri_count > 0u && !tri_indices)) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
+	boil::SoftMeshDesc cpp_desc{};
+	if (desc != nullptr) {
+		cpp_desc.bend_compliance = desc->bend_compliance;
+		cpp_desc.drag_coeff = desc->drag_coeff;
+		cpp_desc.linear_damping = desc->linear_damping;
+		cpp_desc.substeps = desc->substeps;
+		cpp_desc.iterations = desc->iterations;
+		cpp_desc.default_tension_only = desc->default_tension_only;
+	}
+	const auto *cpp_verts = reinterpret_cast<const boil::Vec3f *>(vertices);
+	const std::span<const uint32_t> edges = (edge_count > 0u)
+		? std::span<const uint32_t>(edge_indices, static_cast<size_t>(edge_count) * 2u)
+		: std::span<const uint32_t>{};
+	const std::span<const float> compliances = (edge_count > 0u && edge_compliances != nullptr)
+		? std::span<const float>(edge_compliances, edge_count)
+		: std::span<const float>{};
+	const std::span<const uint8_t> tension_flags = (edge_count > 0u && edge_tension_only != nullptr)
+		? std::span<const uint8_t>(edge_tension_only, edge_count)
+		: std::span<const uint8_t>{};
+	const std::span<const uint32_t> tris = (tri_count > 0u)
+		? std::span<const uint32_t>(tri_indices, static_cast<size_t>(tri_count) * 3u)
+		: std::span<const uint32_t>{};
+	return finish_handle(
+		world->world->create_soft_mesh_ex(
+			from_c_pos(origin),
+			std::span<const boil::Vec3f>(cpp_verts, vertex_count),
+			std::span<const float>(inv_masses, vertex_count),
+			edges, compliances, tension_flags, tris, cpp_desc),
+		out_sb);
+}
+
+BOIL_C_API BoilStatus boil_soft_set_edge_rest_lengths(
+	BoilWorld *world, BoilHandle sb, const uint32_t *edge_indices, const float *rest_lengths, uint32_t count) {
+	if (!valid_world(world) || !rest_lengths || count == 0u || count > kMaxSoftEdges) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
+	const std::span<const uint32_t> indices = (edge_indices != nullptr)
+		? std::span<const uint32_t>(edge_indices, count)
+		: std::span<const uint32_t>{};
+	return to_status(world->world->set_soft_body_edge_rest_lengths(
+		from_c_handle<boil::SoftBodyTag>(sb),
+		indices,
+		std::span<const float>(rest_lengths, count)));
+}
+
+BOIL_C_API BoilStatus boil_soft_get_pin_reaction(
+	const BoilWorld *world, BoilHandle sb, BoilHandle body_filter, BoilSoftPinReaction *out_reaction) {
+	if (out_reaction) *out_reaction = BoilSoftPinReaction{};
+	if (!valid_world(world) || !out_reaction) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->get_soft_body_pin_reaction(
+		from_c_handle<boil::SoftBodyTag>(sb),
+		from_c_handle<boil::BodyTag>(body_filter));
+	if (!res.ok()) return to_status(res.error());
+	const boil::SoftPinReaction &r = res.value();
+	*out_reaction = BoilSoftPinReaction{
+		to_c_vec3d(r.force_n),
+		to_c_vec3d(r.torque_nm),
+		to_c_vec3d(r.impulse_ns),
+		to_c_vec3d(r.angular_impulse_nms),
+		r.max_pin_force_n,
+		r.active_pin_count,
+		r.taut_pin_count,
+	};
+	return BOIL_OK;
+}
+
 } // extern "C"

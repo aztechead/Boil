@@ -500,17 +500,18 @@ void SpaceBroadphase::remove_body(uint32_t slot) noexcept {
 void SpaceBroadphase::update_body(
 	uint32_t slot, const SpaceBounds &bounds, bool is_static,
 	CollisionLayer layer, CollisionMask mask, bool is_kinematic,
-	bool is_unbounded, uint32_t handle_index, uint32_t collision_group) noexcept {
+	bool is_unbounded, uint32_t handle_index, uint32_t collision_group,
+	uint32_t handle_generation) noexcept {
 	uint32_t h_idx = (handle_index != kInvalidIndex) ? handle_index : slot;
-	uint32_t h_gen = 0u;
+	uint32_t h_gen = (handle_generation != kInvalidIndex) ? handle_generation : 0u;
 	uint32_t c_grp = collision_group;
 	if (slot < m_records.size() && m_records[slot].in_use != 0u) {
 		const BodyRecord &rec = m_records[slot];
 		if (handle_index == kInvalidIndex) {
 			h_idx = rec.handle_index;
-			h_gen = rec.handle_generation;
+			if (handle_generation == kInvalidIndex) { h_gen = rec.handle_generation; }
 			if (collision_group == 0u) { c_grp = rec.collision_group; }
-		} else if (handle_index == rec.handle_index) {
+		} else if (handle_index == rec.handle_index && handle_generation == kInvalidIndex) {
 			h_gen = rec.handle_generation;
 		}
 	}

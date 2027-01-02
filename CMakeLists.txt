@@ -60,6 +60,23 @@ function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
 	elseif(_boil_sysroot_lower MATCHES "iphoneos")
 		set(BOIL_METAL_SDK "iphoneos")
 	endif()
+	set(_boil_metal_deploy "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+	if(BOIL_METAL_SDK STREQUAL "macosx")
+		if(NOT _boil_metal_deploy)
+			set(_boil_metal_deploy "15.0")
+		endif()
+		set(_boil_metal_min_flag "-mmacosx-version-min=${_boil_metal_deploy}")
+	elseif(BOIL_METAL_SDK STREQUAL "iphoneos")
+		if(NOT _boil_metal_deploy)
+			set(_boil_metal_deploy "18.0")
+		endif()
+		set(_boil_metal_min_flag "-mios-version-min=${_boil_metal_deploy}")
+	elseif(BOIL_METAL_SDK STREQUAL "iphonesimulator")
+		if(NOT _boil_metal_deploy)
+			set(_boil_metal_deploy "18.0")
+		endif()
+		set(_boil_metal_min_flag "-miphonesimulator-version-min=${_boil_metal_deploy}")
+	endif()
 	set(AIR_FILES "")
 	foreach(SHADER ${SHADER_FILES})
 		get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
@@ -67,7 +84,7 @@ function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
 		add_custom_command(
 			OUTPUT "${AIR_OUT}"
 			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-			COMMAND ${XCRUN_EXECUTABLE} -sdk ${BOIL_METAL_SDK} metal -std=metal3.2 -O2 -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -c "${SHADER}" -o "${AIR_OUT}"
+			COMMAND ${XCRUN_EXECUTABLE} -sdk ${BOIL_METAL_SDK} metal -std=metal3.2 ${_boil_metal_min_flag} -O2 -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -c "${SHADER}" -o "${AIR_OUT}"
 			DEPENDS "${SHADER}"
 			COMMENT "Compiling Metal shader ${SHADER_NAME}.metal"
 			VERBATIM
@@ -150,6 +167,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/constraint_joints_ext.cpp
 	src/L5_domains/soft/soft_body.cpp
 	src/L5_domains/soft/soft_body_ext.cpp
+	src/L5_domains/soft/soft_body_mesh.cpp
 	src/L5_domains/soft/soft_body_gpu.cpp
 	src/L5_domains/soft/soft_collision.cpp
 	src/L5_domains/soft/soft_triangle_mesh.cpp

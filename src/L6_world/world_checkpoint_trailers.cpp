@@ -1,4 +1,4 @@
-// Boil Physics Engine — Layer 6 Checkpoint v5 Optional Trailing Codecs (CHR1/JNT1/SFT1)
+// Boil Physics Engine — Layer 6 Checkpoint v5 Optional Trailing Codecs (CHR1/JNT1/SFT1/AUX1)
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_checkpoint_trailers.hpp"
@@ -13,10 +13,12 @@ namespace {
 inline constexpr uint32_t kChr1Magic = 0x43485231u; // "CHR1"
 inline constexpr uint32_t kJnt1Magic = 0x4A4E5431u; // "JNT1"
 inline constexpr uint32_t kSft1Magic = 0x53465431u; // "SFT1"
+inline constexpr uint32_t kAux1Magic = 0x41555831u; // "AUX1"
 
 inline constexpr uint32_t kSeenChr1 = 1u << 3u;
 inline constexpr uint32_t kSeenJnt1 = 1u << 4u;
 inline constexpr uint32_t kSeenSft1 = 1u << 5u;
+inline constexpr uint32_t kSeenAux1 = 1u << 6u;
 
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
@@ -26,9 +28,16 @@ inline constexpr uint64_t kChrRecordBaseBytes =
 inline constexpr uint64_t kJntRecordBytes =
 	2u * kHandleBytes + 6u * (3u * sizeof(float)) + 4u * sizeof(float) + 3u * sizeof(float) +
 	sizeof(uint8_t) + sizeof(uint8_t) + kSpacePosBytes;
-inline constexpr uint64_t kSftHeaderBytes = 2u * sizeof(uint32_t);
+inline constexpr uint64_t kSftHeaderBytes = 3u * sizeof(uint32_t);
 inline constexpr uint64_t kSftPinBytes =
 	sizeof(uint32_t) + kHandleBytes + 3u * sizeof(float) + 2u * sizeof(float) + sizeof(uint8_t);
+inline constexpr uint64_t kSftEdgeBytes = 2u * sizeof(float) + sizeof(uint8_t);
+inline constexpr uint64_t kAuxHeaderBytes = 2u * sizeof(uint32_t) + 3u * sizeof(uint32_t);
+inline constexpr uint64_t kAuxCompHeaderBytes = kHandleBytes + sizeof(uint32_t);
+inline constexpr uint64_t kAuxAttachBytes = 2u * kHandleBytes + kSpacePosBytes + 4u * sizeof(double);
+inline constexpr uint64_t kAuxAirBytes = kHandleBytes + 3u * sizeof(float) + sizeof(uint8_t);
+inline constexpr uint64_t kAuxBuoyBytes =
+	kHandleBytes + 2u * sizeof(float) + 3u * (3u * sizeof(float)) + sizeof(uint8_t);
 
 [[nodiscard]] bool checked_add(uint64_t a, uint64_t b, uint64_t &out) noexcept {
 	if (b > std::numeric_limits<uint64_t>::max() - a) return false;
@@ -43,9 +52,41 @@ inline constexpr uint64_t kSftPinBytes =
 }
 
 [[nodiscard]] bool fin_f(float v) noexcept { return std::isfinite(v); }
+[[nodiscard]] bool fin_d(double v) noexcept { return std::isfinite(v); }
 [[nodiscard]] bool fin_v3(const math::SimdVec3 &v) noexcept { return fin_f(v.x()) && fin_f(v.y()) && fin_f(v.z()); }
 [[nodiscard]] bool valid_q4(const math::SimdQuat &q) noexcept {
 	return fin_f(q.x()) && fin_f(q.y()) && fin_f(q.z()) && fin_f(q.w()) && q.length_sq() > 1.0e-12f;
+}
+[[nodiscard]] bool valid_dq(const math::DQuat &q) noexcept {
+	return fin_d(q.x()) && fin_d(q.y()) && fin_d(q.z()) && fin_d(q.w()) && q.length_sq() > 1.0e-24;
+}
+
+[[nodiscard]] bool shape_tree_contains(
+	const geom::ShapeStore &shapes, ShapeHandle root, ShapeHandle target, uint32_t depth = 0u) noexcept {
+	if (!root.is_valid() || depth >= 16u) return false;
+	if (root == target) return true;
+	const geom::ShapeRecord *rec = shapes.find(root);
+	if (rec == nullptr) return false;
+	if (rec->kind == geom::ShapeKind::Scaled || rec->kind == geom::ShapeKind::Transformed ||
+	    rec->kind == geom::ShapeKind::OffsetCom) {
+		return shape_tree_contains(shapes, rec->decorator.child, target, depth + 1u);
+	}
+	if (rec->kind == geom::ShapeKind::Compound) {
+		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
+		if (comp == nullptr) return false;
+		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
+			if (shape_tree_contains(shapes, comp->child(i).shape, target, depth + 1u)) return true;
+		}
+	}
+	return false;
+}
+
+[[nodiscard]] uint32_t count_live_compounds(const geom::ShapeStore &shapes) noexcept {
+	uint32_t n = 0u;
+	for (const geom::ShapeRecord &rec : shapes.records()) {
+		if (rec.kind == geom::ShapeKind::Compound && shapes.compound(rec.payload_index) != nullptr) ++n;
+	}
+	return n;
 }
 
 struct TrailerWriter {
@@ -66,8 +107,9 @@ struct TrailerWriter {
 	void f64(double v) noexcept { put(&v, 8u); }
 	void v3(const math::SimdVec3 &v) noexcept { f32(v.x()); f32(v.y()); f32(v.z()); }
 	void q4(const math::SimdQuat &q) noexcept { f32(q.x()); f32(q.y()); f32(q.z()); f32(q.w()); }
+	void dq(const math::DQuat &q) noexcept { f64(q.x()); f64(q.y()); f64(q.z()); f64(q.w()); }
 	void spos(const matter::SpacePos &p) noexcept { i64(p.cx); i64(p.cy); i64(p.cz); f64(p.lx); f64(p.ly); f64(p.lz); }
-	void handle(BodyHandle h) noexcept { u32(h.index); u32(h.generation); }
+	template <typename H> void handle(H h) noexcept { u32(h.index); u32(h.generation); }
 };
 
 struct TrailerReader {
@@ -105,10 +147,16 @@ struct TrailerReader {
 		q = math::SimdQuat(x, y, z, w);
 		return true;
 	}
-	[[nodiscard]] bool handle(BodyHandle &out) noexcept {
+	[[nodiscard]] bool dq(math::DQuat &q) noexcept {
+		double x = 0.0, y = 0.0, z = 0.0, w = 1.0;
+		if (!f64(x) || !f64(y) || !f64(z) || !f64(w)) return false;
+		q = math::DQuat(x, y, z, w);
+		return true;
+	}
+	template <typename H> [[nodiscard]] bool handle(H &out) noexcept {
 		uint32_t idx = 0u, gen = 0u;
 		if (!u32(idx) || !u32(gen)) return false;
-		out = BodyHandle::make(idx, gen);
+		out = H::make(idx, gen);
 		return true;
 	}
 };
@@ -246,9 +294,11 @@ template <bool Apply>
 	auto sbs = core.soft_bodies.dense_span();
 	core::AlignedBuffer<soft::PinConstraint, 16> pins;
 	core::AlignedBuffer<BodyHandle, 16> ignored;
+	core::AlignedBuffer<float, 16> rest_lens, compliances;
+	core::AlignedBuffer<uint8_t, 16> tension_flags;
 	for (uint32_t i = 0u; i < count; ++i) {
 		soft::SoftBodySim &sb = sbs[i];
-		uint32_t pin_n = 0u, ign_n = 0u;
+		uint32_t pin_n = 0u, ign_n = 0u, edge_n = 0u;
 		if (!r.u32(pin_n) || pin_n > (r.size - r.pos) / kSftPinBytes) return ErrorCode::InvalidArgument;
 		if constexpr (Apply) {
 			pins.clear();
@@ -290,9 +340,200 @@ template <bool Apply>
 				(void)ignored.try_push_back(bh);
 			}
 		}
+		if (!r.u32(edge_n) || edge_n > (r.size - r.pos) / kSftEdgeBytes) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (edge_n != sb.edge_count()) return ErrorCode::InvalidState;
+		} else {
+			rest_lens.clear(); compliances.clear(); tension_flags.clear();
+			if (edge_n > 0u && (rest_lens.try_reserve(edge_n) != ErrorCode::Ok ||
+			    compliances.try_reserve(edge_n) != ErrorCode::Ok ||
+			    tension_flags.try_reserve(edge_n) != ErrorCode::Ok)) {
+				return ErrorCode::OutOfMemory;
+			}
+		}
+		for (uint32_t e = 0u; e < edge_n; ++e) {
+			float rl = 0.0f, comp = 0.0f;
+			uint8_t t_only = 0u;
+			if (!r.f32(rl) || !r.f32(comp) || !r.u8(t_only)) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) {
+				if (!fin_f(rl) || rl < 0.0f || !fin_f(comp) || comp < 0.0f || t_only > 1u) {
+					return ErrorCode::InvalidArgument;
+				}
+			} else {
+				(void)rest_lens.try_push_back(rl);
+				(void)compliances.try_push_back(comp);
+				(void)tension_flags.try_push_back(t_only);
+			}
+		}
 		if constexpr (Apply) {
 			const Result<void> res = sb.restore_pins_and_ignored(pins.span(), ignored.span());
 			if (!res.ok()) return res.error();
+			const Result<void> eres = sb.restore_edge_params(
+				rest_lens.span(), compliances.span(), tension_flags.span());
+			if (!eres.ok()) return eres.error();
+		}
+	}
+	return ErrorCode::Ok;
+}
+
+template <bool Apply>
+[[nodiscard]] ErrorCode process_aux1(WorldCore &core, TrailerReader &r) noexcept {
+	uint32_t comp_n = 0u;
+	if (!r.u32(comp_n)) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<ShapeHandle, 16> seen_comps;
+	core::AlignedBuffer<ShapeHandle, 16> dirty_comps;
+	if constexpr (!Apply) {
+		if (comp_n != count_live_compounds(core.shapes)) return ErrorCode::InvalidState;
+		if (comp_n > 0u && seen_comps.try_reserve(comp_n) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	}
+	for (uint32_t i = 0u; i < comp_n; ++i) {
+		ShapeHandle sh{};
+		uint32_t cc = 0u;
+		if (!r.handle(sh) || !r.u32(cc)) return ErrorCode::InvalidArgument;
+		const uint64_t byte_n64 = (static_cast<uint64_t>(cc) + 7u) >> 3u;
+		if (byte_n64 > r.size - r.pos) return ErrorCode::InvalidArgument;
+		const std::size_t byte_n = static_cast<std::size_t>(byte_n64);
+		if constexpr (!Apply) {
+			const geom::ShapeRecord *rec = core.shapes.find(sh);
+			if (rec == nullptr || rec->kind != geom::ShapeKind::Compound) return ErrorCode::InvalidState;
+			const geom::CompoundLayout *comp = core.shapes.compound(rec->payload_index);
+			if (comp == nullptr || cc != comp->child_count()) return ErrorCode::InvalidState;
+			if ((cc & 7u) != 0u && byte_n > 0u && (r.src[r.pos + byte_n - 1u] >> (cc & 7u)) != 0u) {
+				return ErrorCode::InvalidArgument;
+			}
+			for (const ShapeHandle prev : seen_comps.span()) {
+				if (prev == sh) return ErrorCode::InvalidArgument;
+			}
+			(void)seen_comps.try_push_back(sh);
+		} else {
+			geom::ShapeRecord *rec = core.shapes.find_mut(sh);
+			geom::CompoundLayout *comp = core.shapes.compound_mut(rec->payload_index);
+			bool changed = false;
+			for (uint32_t c = 0u; c < cc; ++c) {
+				const bool en = ((r.src[r.pos + (c >> 3u)] >> (c & 7u)) & 1u) != 0u;
+				if (comp->is_child_enabled(c) != en) {
+					(void)comp->set_child_enabled(c, en);
+					changed = true;
+				}
+			}
+			if (changed) {
+				rec->local_bounds = comp->bounds();
+				(void)dirty_comps.try_push_back(sh);
+			}
+		}
+		r.pos += byte_n;
+	}
+	if constexpr (Apply) {
+		if (!dirty_comps.empty()) {
+			const auto body_shapes = core.bodies.shapes();
+			for (uint32_t s = 0u, bn = static_cast<uint32_t>(core.bodies.size()); s < bn; ++s) {
+				bool hit = false;
+				for (const ShapeHandle dh : dirty_comps.span()) {
+					if (shape_tree_contains(core.shapes, body_shapes[s], dh)) { hit = true; break; }
+				}
+				if (!hit) continue;
+				core.shapes.refresh_bounds(body_shapes[s]);
+				core.manifold_cache.invalidate_slot(s);
+				sync_single_body_bounds(core, s);
+			}
+		}
+	}
+
+	uint32_t att_n = 0u;
+	if (!r.u32(att_n) || att_n > (r.size - r.pos) / kAuxAttachBytes) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<FrameBodyAttach> tmp_att;
+	if constexpr (Apply) {
+		if (att_n > 0u && tmp_att.try_reserve(att_n) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	}
+	for (uint32_t i = 0u; i < att_n; ++i) {
+		FrameBodyAttach fa{};
+		if (!r.handle(fa.body) || !r.handle(fa.frame) || !r.spos(fa.local_pos) || !r.dq(fa.local_rot)) {
+			return ErrorCode::InvalidArgument;
+		}
+		if constexpr (!Apply) {
+			if (!fa.body.is_valid() || !core.bodies.is_alive(fa.body) ||
+			    !fa.frame.is_valid() || !core.frames.is_alive(fa.frame)) return ErrorCode::InvalidState;
+			if (!fa.local_pos.is_finite() || !valid_dq(fa.local_rot)) return ErrorCode::InvalidArgument;
+		} else {
+			(void)tmp_att.try_push_back(fa);
+		}
+	}
+	if constexpr (Apply) core.frame_attachments = std::move(tmp_att);
+
+	uint32_t air_n = 0u;
+	if (!r.u32(air_n) || air_n > (r.size - r.pos) / kAuxAirBytes) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<fluid::AirSolver::AirBodyEntry, 16> tmp_air;
+	if constexpr (Apply) {
+		if (air_n > 0u && tmp_air.try_reserve(air_n) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	}
+	for (uint32_t i = 0u; i < air_n; ++i) {
+		BodyHandle bh{};
+		float drag = 0.0f, mag = 0.0f, buoy = 0.0f;
+		uint8_t comp_drag = 0u;
+		if (!r.handle(bh) || !r.f32(drag) || !r.f32(mag) || !r.f32(buoy) || !r.u8(comp_drag)) {
+			return ErrorCode::InvalidArgument;
+		}
+		if constexpr (!Apply) {
+			if (!bh.is_valid() || !core.bodies.is_alive(bh)) return ErrorCode::InvalidState;
+			if (!fin_f(drag) || drag < 0.0f || !fin_f(mag) || mag < 0.0f ||
+			    !fin_f(buoy) || buoy < 0.0f || comp_drag > 1u) return ErrorCode::InvalidArgument;
+		} else {
+			(void)tmp_air.try_push_back(fluid::AirSolver::AirBodyEntry{
+				bh, fluid::AirBodyParams{drag, mag, buoy, comp_drag != 0u}});
+		}
+	}
+	if constexpr (Apply) {
+		core.air.clear_body_air_params();
+		for (const auto &ae : tmp_air.span()) {
+			const Result<void> res = core.air.set_body_air_params(ae.body, ae.params);
+			if (!res.ok()) return res.error();
+		}
+	}
+
+	uint32_t water_n = 0u;
+	if (!r.u32(water_n)) return ErrorCode::InvalidArgument;
+	if constexpr (!Apply) {
+		if (water_n != core.waters.size()) return ErrorCode::InvalidState;
+	}
+	auto waters = core.waters.dense_span();
+	core::AlignedBuffer<fluid::WaterSolver::BuoyancyBodyEntry, 16> tmp_buoy;
+	for (uint32_t wi = 0u; wi < water_n; ++wi) {
+		uint32_t entry_n = 0u;
+		if (!r.u32(entry_n) || entry_n > (r.size - r.pos) / kAuxBuoyBytes) return ErrorCode::InvalidArgument;
+		if constexpr (Apply) {
+			tmp_buoy.clear();
+			if (entry_n > 0u && tmp_buoy.try_reserve(entry_n) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+		}
+		for (uint32_t ei = 0u; ei < entry_n; ++ei) {
+			BodyHandle bh{};
+			fluid::BuoyancyBodyParams bp{};
+			if (!r.handle(bh) || !r.f32(bp.displaced_volume_m3) || !r.f32(bp.ballast_mass_kg) ||
+			    !r.v3(bp.cob_offset_local) || !r.v3(bp.added_mass_diag) || !r.v3(bp.added_inertia_diag) ||
+			    !r.u8(bp.auto_added_mass_mode)) {
+				return ErrorCode::InvalidArgument;
+			}
+			if constexpr (!Apply) {
+				if (!bh.is_valid() || !core.bodies.is_alive(bh)) return ErrorCode::InvalidState;
+				if (!fin_f(bp.displaced_volume_m3) || bp.displaced_volume_m3 < 0.0f ||
+				    !fin_f(bp.ballast_mass_kg) || bp.ballast_mass_kg < 0.0f ||
+				    !fin_v3(bp.cob_offset_local) ||
+				    !fin_v3(bp.added_mass_diag) || bp.added_mass_diag.x() < 0.0f ||
+				    bp.added_mass_diag.y() < 0.0f || bp.added_mass_diag.z() < 0.0f ||
+				    !fin_v3(bp.added_inertia_diag) || bp.added_inertia_diag.x() < 0.0f ||
+				    bp.added_inertia_diag.y() < 0.0f || bp.added_inertia_diag.z() < 0.0f ||
+				    bp.auto_added_mass_mode > 2u) {
+					return ErrorCode::InvalidArgument;
+				}
+			} else {
+				(void)tmp_buoy.try_push_back(fluid::WaterSolver::BuoyancyBodyEntry{bh, bp});
+			}
+		}
+		if constexpr (Apply) {
+			waters[wi].clear_buoyancy_params();
+			for (const auto &be : tmp_buoy.span()) {
+				const Result<void> res = waters[wi].set_body_buoyancy_params(be.body, be.params);
+				if (!res.ok()) return res.error();
+			}
 		}
 	}
 	return ErrorCode::Ok;
@@ -326,9 +567,35 @@ ErrorCode add_checkpoint_trailer_bytes(const WorldCore &core, uint64_t &io_total
 			    !checked_mul(sb.pin_count(), kSftPinBytes, prod) ||
 			    !checked_add(io_total, prod, io_total) ||
 			    !checked_mul(sb.ignored_bodies().size(), kHandleBytes, prod) ||
+			    !checked_add(io_total, prod, io_total) ||
+			    !checked_mul(sb.edge_count(), kSftEdgeBytes, prod) ||
 			    !checked_add(io_total, prod, io_total)) {
 				return ErrorCode::OutOfCapacity;
 			}
+		}
+	}
+	if (!checked_add(io_total, kAuxHeaderBytes, io_total)) return ErrorCode::OutOfCapacity;
+	for (const geom::ShapeRecord &rec : core.shapes.records()) {
+		if (rec.kind != geom::ShapeKind::Compound) continue;
+		const geom::CompoundLayout *comp = core.shapes.compound(rec.payload_index);
+		if (comp == nullptr) continue;
+		const uint64_t bit_bytes = (static_cast<uint64_t>(comp->child_count()) + 7u) >> 3u;
+		if (!checked_add(io_total, kAuxCompHeaderBytes, io_total) ||
+		    !checked_add(io_total, bit_bytes, io_total)) {
+			return ErrorCode::OutOfCapacity;
+		}
+	}
+	if (!checked_mul(core.frame_attachments.size(), kAuxAttachBytes, prod) ||
+	    !checked_add(io_total, prod, io_total) ||
+	    !checked_mul(core.air.body_air_params_entries().size(), kAuxAirBytes, prod) ||
+	    !checked_add(io_total, prod, io_total)) {
+		return ErrorCode::OutOfCapacity;
+	}
+	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+		if (!checked_add(io_total, sizeof(uint32_t), io_total) ||
+		    !checked_mul(ws.buoyancy_params_entries().size(), kAuxBuoyBytes, prod) ||
+		    !checked_add(io_total, prod, io_total)) {
+			return ErrorCode::OutOfCapacity;
 		}
 	}
 	return ErrorCode::Ok;
@@ -409,6 +676,64 @@ bool write_checkpoint_trailers(
 			const auto ignored = sb.ignored_bodies();
 			w.u32(static_cast<uint32_t>(ignored.size()));
 			for (const BodyHandle bh : ignored) w.handle(bh);
+			const auto edges = sb.edges_raw();
+			w.u32(static_cast<uint32_t>(edges.size()));
+			for (const soft::EdgeConstraint &ed : edges) {
+				w.f32(ed.rest_len);
+				w.f32(ed.compliance);
+				w.u8(ed.tension_only ? 1u : 0u);
+			}
+		}
+	}
+	w.u32(kAux1Magic);
+	w.u32(count_live_compounds(core.shapes));
+	const auto recs = core.shapes.records();
+	for (std::size_t idx = 0u; idx < recs.size(); ++idx) {
+		if (recs[idx].kind != geom::ShapeKind::Compound) continue;
+		const geom::CompoundLayout *comp = core.shapes.compound(recs[idx].payload_index);
+		if (comp == nullptr) continue;
+		const uint32_t cc = comp->child_count();
+		const std::size_t byte_n = static_cast<std::size_t>((static_cast<uint64_t>(cc) + 7u) >> 3u);
+		w.handle(core.shapes.handle_at(idx));
+		w.u32(cc);
+		if (!w.ok || byte_n > w.cap - w.pos) { w.ok = false; break; }
+		if (byte_n > 0u) {
+			std::memset(w.dst + w.pos, 0, byte_n);
+			for (uint32_t c = 0u; c < cc; ++c) {
+				if (comp->is_child_enabled(c)) w.dst[w.pos + (c >> 3u)] |= static_cast<uint8_t>(1u << (c & 7u));
+			}
+			w.pos += byte_n;
+		}
+	}
+	w.u32(static_cast<uint32_t>(core.frame_attachments.size()));
+	for (const FrameBodyAttach &fa : core.frame_attachments.span()) {
+		w.handle(fa.body);
+		w.handle(fa.frame);
+		w.spos(fa.local_pos);
+		w.dq(fa.local_rot);
+	}
+	const auto air_entries = core.air.body_air_params_entries();
+	w.u32(static_cast<uint32_t>(air_entries.size()));
+	for (const auto &ae : air_entries) {
+		w.handle(ae.body);
+		w.f32(ae.params.fuselage_bluff_drag_scale);
+		w.f32(ae.params.magnus_coeff);
+		w.f32(ae.params.buoyancy_volume_m3);
+		w.u8(ae.params.use_compressible_drag ? 1u : 0u);
+	}
+	const auto waters = core.waters.dense_span();
+	w.u32(static_cast<uint32_t>(waters.size()));
+	for (const fluid::WaterSolver &ws : waters) {
+		const auto buoy_entries = ws.buoyancy_params_entries();
+		w.u32(static_cast<uint32_t>(buoy_entries.size()));
+		for (const auto &be : buoy_entries) {
+			w.handle(be.body);
+			w.f32(be.params.displaced_volume_m3);
+			w.f32(be.params.ballast_mass_kg);
+			w.v3(be.params.cob_offset_local);
+			w.v3(be.params.added_mass_diag);
+			w.v3(be.params.added_inertia_diag);
+			w.u8(be.params.auto_added_mass_mode);
 		}
 	}
 	io_pos = w.pos;
@@ -432,6 +757,10 @@ ErrorCode process_checkpoint_trailer_tag(
 		if ((io_seen & kSeenSft1) != 0u) return ErrorCode::InvalidArgument;
 		io_seen |= kSeenSft1;
 		err = apply ? process_sft1<true>(core, r) : process_sft1<false>(core, r);
+	} else if (tag == kAux1Magic) {
+		if ((io_seen & kSeenAux1) != 0u) return ErrorCode::InvalidArgument;
+		io_seen |= kSeenAux1;
+		err = apply ? process_aux1<true>(core, r) : process_aux1<false>(core, r);
 	}
 	io_pos = r.pos;
 	return err;
