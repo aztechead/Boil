@@ -222,6 +222,8 @@ struct alignas(16) CompoundChild {
 	math::SimdQuat rot = math::SimdQuat::identity();
 	math::SimdVec3 scale = math::SimdVec3(1.0f, 1.0f, 1.0f);
 	LocalBounds child_bounds = LocalBounds::empty(); // in compound-local space
+	MaterialId material_id = kInvalidIndex; // kInvalidIndex => inherit owning body's material
+	uint32_t part_tag = 0u;
 };
 
 /// O(1) incremental FP64 parallel-axis mass, center-of-mass, and inertia accumulator about body origin.
@@ -303,6 +305,12 @@ public:
 	[[nodiscard]] uint32_t decode_child_sub_shape(
 		SubShapeId id,
 		SubShapeId *out_leaf_sub_shape = nullptr) const noexcept;
+
+	/// Reverses `encode_child_sub_shape` using `m_child_id_bits`, returning false if empty or out of bounds.
+	[[nodiscard]] bool decode_child_sub_shape(
+		uint64_t sub_shape_id,
+		uint32_t &out_child_index,
+		uint64_t *out_remainder = nullptr) const noexcept;
 
 	template <typename Visitor>
 	void query_aabb(const LocalBounds &box, Visitor &&on_child) const noexcept {

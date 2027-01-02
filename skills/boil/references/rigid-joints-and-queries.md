@@ -53,8 +53,8 @@ try world.setMaterialRollingSpin(materialId: matId, frictionRolling: 0.08, frict
 | `7` | `.triangle` | Internal primitive (no standalone constructor) |
 | `8` | `.plane` | `createPlaneShape(normal: Vec3f, constant: Float)` |
 | `9` | `.convexHull` | `createConvexHullShape(points: [Vec3f], convexRadius: Float = 0.02)` |
-| `10` | `.triangleMesh` | `createMeshShape(vertices: [Vec3f], indices: [UInt32], materialId: UInt32 = 0)` |
-| `11` | `.compound` | `createCompoundShape(children: [CompoundChildDesc])` |
+| `10` | `.triangleMesh` | `createMeshShape(vertices: [Vec3f], indices: [UInt32], materialId: UInt32 = 0)` / `createMeshShapeEx(vertices:indices:triangleMaterials:)` |
+| `11` | `.compound` | `createCompoundShape(children: [CompoundChildDesc])` / `createCompoundShapeEx(_ children: [CompoundChildExDesc])` |
 | `12` | `.heightField` | Created via `createTerrain` / `createTerrainEx` |
 | `13` | `.sdfVolume` | Attached via `TerrainDesc(attachSdfLayer: true)` |
 | `14` | `.scaled` | `createScaledShape(child: Handle, scale: Vec3f)` (or `CompoundChildDesc.localScale`) |
@@ -70,6 +70,10 @@ let floor = try world.createPlaneShape(normal: Vec3f(x: 0, y: 1, z: 0), constant
 
 // Triangle mesh: active-edge & vertex pseudonormals prevent ghost internal-edge bumps
 let ramp = try world.createMeshShape(vertices: rampVerts, indices: rampIndices, materialId: matId)
+// Per-triangle materials (count == indices.count / 3 when non-nil)
+let multiMatRamp = try world.createMeshShapeEx(
+	vertices: rampVerts, indices: rampIndices, triangleMaterials: [matA, matB]
+)
 
 // Mutable compound: toggle sub-shape collision at runtime without rebuilding
 let cmp = try world.createCompoundShape(children: [
@@ -77,6 +81,14 @@ let cmp = try world.createCompoundShape(children: [
 	CompoundChildDesc(shape: subCyl, localPos: Vec3f(x: -0.72, y: 0.18, z: 0)),
 ])
 try world.setCompoundChildEnabled(cmp, childIndex: 1, enabled: false)
+
+// Per-child material & part tag compound (leaf material reported in hits & ContactEvent)
+let cmpEx = try world.createCompoundShapeEx([
+	CompoundChildExDesc(shape: subBox, localPos: .zero, materialId: matA, partTag: 101),
+	CompoundChildExDesc(shape: subCyl, localPos: Vec3f(x: -0.72, y: 0.18, z: 0), materialId: matB, partTag: 202),
+])
+let decoded: SubShapeDecodeReport = try world.decodeSubShape(cmpEx, subShapeId: hit.subShapeId)
+// decoded: childIndex, partTag, materialId
 
 // Offset center of mass (e.g., low-CG rover, roly-poly tumbler) & decorators
 let tumbler = try world.createOffsetComShape(child: subBox, comOffset: Vec3f(x: 0.42, y: -0.32, z: 0))
@@ -235,6 +247,12 @@ try world.setJointSixDofLimits(
 	dofMax: (0.5, 0, 0, 0, 0.8, 0)
 )
 try world.rebindJoint(j, newA: hubB, newLocalPosA: .zero, newB: carriage, newLocalPosB: .zero, preserveWarmStart: true)
+try world.rebindJointEx(
+	j,
+	newA: hubB, newLocalPosA: .zero, newLocalAxisA: Vec3f(x: 0, y: 0, z: 1), newLocalNormalA: Vec3f(x: 1, y: 0, z: 0),
+	newB: carriage, newLocalPosB: .zero, newLocalAxisB: Vec3f(x: 0, y: 0, z: 1), newLocalNormalB: Vec3f(x: 1, y: 0, z: 0),
+	newRefRelRot: .identity, preserveWarmStart: true
+)
 
 let broken: Bool = world.isJointBroken(j)
 let rx: JointReaction = try world.jointReaction(j)          // linearImpulse, angularImpulse

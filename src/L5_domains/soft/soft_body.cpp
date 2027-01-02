@@ -586,10 +586,11 @@ Result<void> SoftBodySim::step_cpu_impl(
 		matter::SpacePos orig_pos = matter::SpacePos::origin();
 		math::SimdDVec3 pos_rel{}, pos_start{}, vel{}, vel_init{}, omega{}, omega_init{};
 		math::DQuat orig_rot = math::DQuat::identity(), q = math::DQuat::identity(), q_start = math::DQuat::identity();
+		math::DQuat inertia_q = math::DQuat::identity(), eff_q = math::DQuat::identity();
 		math::SimdVec3 inv_i = math::SimdVec3::zero();
 		float inv_m = 0.0f;
 		uint8_t dof = 0u;
-		bool dynamic = false, changed = false;
+		bool dynamic = false, changed = false, has_irot = false;
 	};
 	struct PinLink { uint32_t shared_idx = kInvalidIndex; math::SimdDVec3 r_world{}, lambda{}; double lambda_s = 0.0; };
 	constexpr uint32_t kStackBodies = 8u, kStackLinks = 32u;
@@ -617,6 +618,10 @@ Result<void> SoftBodySim::step_cpu_impl(
 				sb.dynamic = static_cast<matter::MotionType>(bodies_ro->motion_types()[slot]) == matter::MotionType::Dynamic;
 				sb.vel = sb.vel_init = bodies_ro->linear_velocities()[slot]; sb.omega = sb.omega_init = bodies_ro->angular_velocities()[slot];
 				sb.q = sb.dynamic ? sb.orig_rot.integrate_angular_velocity(-mask_ang_dof(sb.omega, sb.dof), dt_d) : sb.orig_rot;
+				const math::SimdQuat irot = bodies_ro->inertia_rots()[slot];
+				sb.has_irot = irot.is_finite() && (irot.x() != 0.0f || irot.y() != 0.0f || irot.z() != 0.0f);
+				sb.inertia_q = sb.has_irot ? math::DQuat::from_quat_f32(irot).normalized_or_identity() : math::DQuat::identity();
+				sb.eff_q = sb.has_irot ? (sb.q * sb.inertia_q).normalized() : sb.q;
 				const math::SimdDVec3 rel_pos = sb.orig_pos - m_origin;
 				sb.pos_rel = sb.dynamic ? (rel_pos - mask_lin_dof(sb.vel, sb.dof) * dt_d) : rel_pos;
 				const float share_f = (bodies_rw == nullptr && slot < pin_share_counts.size() && pin_share_counts[slot] > 0u)
@@ -682,7 +687,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 		const double back_dt = (s + 1u == substeps) ? 0.0 : (1.0 - static_cast<double>(s + 1u) / static_cast<double>(substeps)) * dt_d;
 		for (SharedPinBody &sb : s_bodies) {
 			sb.pos_start = sb.pos_rel; sb.q_start = sb.q;
-			if (sb.dynamic) { sb.pos_rel += mask_lin_dof(sb.vel * dt_sub_d, sb.dof); sb.q = sb.q.integrate_angular_velocity(mask_ang_dof(sb.omega, sb.dof), dt_sub_d); }
+			if (sb.dynamic) { sb.pos_rel += mask_lin_dof(sb.vel * dt_sub_d, sb.dof); sb.q = sb.q.integrate_angular_velocity(mask_ang_dof(sb.omega, sb.dof), dt_sub_d); sb.eff_q = sb.has_irot ? (sb.q * sb.inertia_q).normalized() : sb.q; }
 			else {
 				const math::DQuat q_end = bodies_ro->rotations()[sb.slot];
 				sb.q = (back_dt > 0.0) ? q_end.integrate_angular_velocity(-bodies_ro->angular_velocities()[sb.slot], back_dt) : q_end;
@@ -712,7 +717,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 				if (is_tether && pin.tension_only && c_err <= 0.0 && pl.lambda_s >= 0.0) continue;
 				const math::SimdDVec3 n = (d > 1e-12) ? (c_vec / d) : math::SimdDVec3::unit_y(), rxn = math::SimdDVec3::cross(pl.r_world, n);
 				const double wb_lin = sb.dynamic ? static_cast<double>(sb.inv_m) * mask_lin_dof(n, sb.dof).length_sq() : 0.0;
-				const double wb_ang = sb.dynamic ? math::SimdDVec3::dot(rxn, apply_body_inv_inertia(sb.q, sb.inv_i, rxn, sb.dof)) : 0.0;
+				const double wb_ang = sb.dynamic ? math::SimdDVec3::dot(rxn, apply_body_inv_inertia(sb.eff_q, sb.inv_i, rxn, sb.dof)) : 0.0;
 				const double alpha = static_cast<double>(pin.compliance) * static_cast<double>(inv_dt_sq), denom = static_cast<double>(wv) + wb_lin + wb_ang + alpha;
 				if (denom <= 1e-16) continue;
 				math::SimdDVec3 jd = math::SimdDVec3::zero();
@@ -722,7 +727,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 					pl.lambda_s = ln; if (dl == 0.0) continue; jd = n * dl;
 				} else { jd = n * (-(d + alpha * math::SimdDVec3::dot(pl.lambda, n)) / denom); pl.lambda += jd; }
 				if (wv > 0.0f) { const math::SimdDVec3 dpv = jd * static_cast<double>(wv); m_pos_x[pin.vertex] += static_cast<float>(dpv.x()); m_pos_y[pin.vertex] += static_cast<float>(dpv.y()); m_pos_z[pin.vertex] += static_cast<float>(dpv.z()); }
-				if (sb.dynamic) { sb.pos_rel -= mask_lin_dof(jd, sb.dof) * static_cast<double>(sb.inv_m); sb.q = sb.q.integrate_angular_velocity(-apply_body_inv_inertia(sb.q, sb.inv_i, math::SimdDVec3::cross(pl.r_world, jd), sb.dof), 1.0); sb.changed = true; }
+				if (sb.dynamic) { sb.pos_rel -= mask_lin_dof(jd, sb.dof) * static_cast<double>(sb.inv_m); sb.q = sb.q.integrate_angular_velocity(-apply_body_inv_inertia(sb.eff_q, sb.inv_i, math::SimdDVec3::cross(pl.r_world, jd), sb.dof), 1.0); sb.eff_q = sb.has_irot ? (sb.q * sb.inertia_q).normalized() : sb.q; sb.changed = true; }
 			}
 		}
 

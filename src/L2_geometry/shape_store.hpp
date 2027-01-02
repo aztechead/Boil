@@ -17,6 +17,7 @@
 #include "L2_geometry/triangle_mesh.hpp"
 
 #include <cstdint>
+#include <span>
 #include <utility>
 
 namespace boil::geom {
@@ -68,6 +69,27 @@ public:
 		rec.local_bounds = mesh.bounds();
 		rec.inner_radius = 0.0f;
 		return insert_payload_shape(m_meshes, m_free_meshes, rec, std::move(mesh));
+	}
+
+	[[nodiscard]] Result<ShapeHandle> add_triangle_mesh(
+		std::span<const math::SimdVec3> vertices,
+		std::span<const uint32_t> indices,
+		std::span<const MaterialId> triangle_materials,
+		MaterialId default_material = kDefaultMaterialId) noexcept {
+		if ((indices.size() % 3u) != 0u) {
+			return ErrorCode::InvalidArgument;
+		}
+		const std::size_t tri_count = indices.size() / 3u;
+		core::AlignedBuffer<IndexedTriangle, BOIL_SIMD_ALIGN> tris;
+		if (tris.try_resize(tri_count) != ErrorCode::Ok) {
+			return ErrorCode::OutOfMemory;
+		}
+		for (std::size_t t = 0u; t < tri_count; ++t) {
+			const MaterialId mat = (t < triangle_materials.size()) ? triangle_materials[t] : default_material;
+			tris[t] = IndexedTriangle{indices[t * 3u], indices[t * 3u + 1u], indices[t * 3u + 2u], mat, 0x07u};
+		}
+		Result<TriangleMesh> mesh = TriangleMesh::build(vertices, tris.span());
+		return mesh.ok() ? add_triangle_mesh(std::move(mesh.value())) : Result<ShapeHandle>(mesh.error());
 	}
 
 	[[nodiscard]] Result<ShapeHandle> add_compound(CompoundLayout &&compound) noexcept {

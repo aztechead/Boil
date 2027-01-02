@@ -91,4 +91,47 @@ inline void wait_if_pending_async_only(const WorldCore &core) noexcept {
 [[nodiscard]] Result<void> core_release_collision_group(
 	WorldCore &core, uint32_t group) noexcept;
 
+[[nodiscard]] Result<void> core_set_character_pose(
+	WorldCore &core, CharacterHandle ch, const WorldPos &position, Vec3d velocity) noexcept;
+
+[[nodiscard]] Result<void> core_set_character_frame_ex(
+	WorldCore &core, CharacterHandle ch, const CharacterFrameDesc &frame, bool preserve_world_pose) noexcept;
+
+[[nodiscard]] Result<CharacterFrameDesc> core_get_character_frame(
+	const WorldCore &core, CharacterHandle ch) noexcept;
+
+[[nodiscard]] Result<ShapeHandle> core_create_compound_shape_ex(
+	WorldCore &core, std::span<const CompoundChildExDesc> children) noexcept;
+
+[[nodiscard]] Result<SubShapeDecodeReport> core_decode_shape_sub_shape(
+	const WorldCore &core, ShapeHandle shape, uint64_t sub_shape_id) noexcept;
+
+[[nodiscard]] Result<ShapeHandle> core_create_triangle_mesh_shape_ex(
+	WorldCore &core, std::span<const Vec3f> vertices, std::span<const uint32_t> indices,
+	std::span<const MaterialId> triangle_materials) noexcept;
+
+[[nodiscard]] Result<void> core_rebind_joint_ex(
+	WorldCore &core, ConstraintHandle joint,
+	BodyHandle new_a, Vec3f new_local_pos_a, Vec3f new_local_axis_a, Vec3f new_local_normal_a,
+	BodyHandle new_b, Vec3f new_local_pos_b, Vec3f new_local_axis_b, Vec3f new_local_normal_b,
+	Quatf new_ref_rel_rot, bool preserve_warm_start) noexcept;
+
+[[nodiscard]] Result<SoftBodyHandle> core_create_soft_mesh(
+	WorldCore &core, const WorldPos &origin,
+	std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint32_t> tri_indices) noexcept;
+
+[[nodiscard]] Result<void> core_clear_soft_body_ignored_bodies(
+	WorldCore &core, SoftBodyHandle sb) noexcept;
+
+[[nodiscard]] Result<void> core_set_soft_body_vertex_inv_mass(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, float inv_mass) noexcept;
+
+[[nodiscard]] Result<uint32_t> core_get_soft_body_velocities(
+	const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_vel) noexcept;
+
+[[nodiscard]] Result<void> core_set_soft_body_velocities(
+	WorldCore &core, SoftBodyHandle sb, std::span<const Vec3f> in_vel) noexcept;
+
 } // namespace boil::world

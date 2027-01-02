@@ -84,6 +84,56 @@ public struct CompoundChildDesc: Sendable {
 	}
 }
 
+/// Extended child entry for compound shape construction mirroring `BoilCompoundChildExDesc`.
+public struct CompoundChildExDesc: Sendable, Equatable {
+	public var shape: Handle
+	public var localPos: Vec3f
+	public var localRot: Quatf
+	public var localScale: Vec3f
+	public var materialId: UInt32
+	public var partTag: UInt32
+
+	public init(
+		shape: Handle,
+		localPos: Vec3f = .zero,
+		localRot: Quatf = .identity,
+		localScale: Vec3f = Vec3f(x: 1, y: 1, z: 1),
+		materialId: UInt32 = .max,
+		partTag: UInt32 = 0
+	) {
+		self.shape = shape
+		self.localPos = localPos
+		self.localRot = localRot
+		self.localScale = localScale
+		self.materialId = materialId
+		self.partTag = partTag
+	}
+
+	var raw: BoilCompoundChildExDesc {
+		BoilCompoundChildExDesc(
+			shape: shape.raw,
+			local_pos: localPos.raw,
+			local_rot: localRot.raw,
+			local_scale: localScale.raw,
+			material_id: materialId,
+			part_tag: partTag
+		)
+	}
+}
+
+/// Decoded compound sub-shape metadata returned by `BoilWorld.decodeSubShape(_:subShapeId:)`.
+public struct SubShapeDecodeReport: Sendable, Equatable {
+	public let childIndex: UInt32
+	public let partTag: UInt32
+	public let materialId: UInt32
+
+	public init(childIndex: UInt32, partTag: UInt32, materialId: UInt32) {
+		self.childIndex = childIndex
+		self.partTag = partTag
+		self.materialId = materialId
+	}
+}
+
 /// Rigid body creation descriptor mirroring `BoilBodyDesc`.
 public struct BodyDesc: Sendable {
 	public var position: WorldPos
@@ -296,6 +346,34 @@ public extension BoilWorld {
 		return Handle(h)
 	}
 
+	func createMeshShapeEx(
+		vertices: [Vec3f], indices: [UInt32], triangleMaterials: [UInt32]? = nil
+	) throws(BoilError) -> Handle {
+		if let triangleMaterials {
+			guard indices.count % 3 == 0, triangleMaterials.count == indices.count / 3 else {
+				throw .invalidArgument
+			}
+		}
+		let rawVerts = vertices.map(\.raw)
+		var h = BoilHandle()
+		let st = rawVerts.withUnsafeBufferPointer { vBuf in
+			indices.withUnsafeBufferPointer { iBuf in
+				if let triangleMaterials {
+					return triangleMaterials.withUnsafeBufferPointer { mBuf in
+						boil_shape_create_mesh_ex(
+							ptr, vBuf.baseAddress, vBuf.count, iBuf.baseAddress, iBuf.count, mBuf.baseAddress, &h
+						)
+					}
+				}
+				return boil_shape_create_mesh_ex(
+					ptr, vBuf.baseAddress, vBuf.count, iBuf.baseAddress, iBuf.count, nil, &h
+				)
+			}
+		}
+		try BoilError.check(st)
+		return Handle(h)
+	}
+
 	func createCompoundShape(children: [CompoundChildDesc]) throws(BoilError) -> Handle {
 		guard children.count <= Int(UInt32.max) else { throw .invalidArgument }
 		let rawChildren = children.map(\.raw)
@@ -305,6 +383,27 @@ public extension BoilWorld {
 		}
 		try BoilError.check(st)
 		return Handle(h)
+	}
+
+	func createCompoundShapeEx(_ children: [CompoundChildExDesc]) throws(BoilError) -> Handle {
+		guard children.count <= Int(UInt32.max) else { throw .invalidArgument }
+		let rawChildren = children.map(\.raw)
+		var h = BoilHandle()
+		let st = rawChildren.withUnsafeBufferPointer { buf in
+			boil_shape_create_compound_ex(ptr, buf.baseAddress, UInt32(buf.count), &h)
+		}
+		try BoilError.check(st)
+		return Handle(h)
+	}
+
+	func decodeSubShape(_ shape: Handle, subShapeId: UInt64) throws(BoilError) -> SubShapeDecodeReport {
+		var childIndex: UInt32 = 0
+		var partTag: UInt32 = 0
+		var materialId: UInt32 = 0
+		try BoilError.check(boil_shape_decode_sub_shape(
+			ptr, shape.raw, subShapeId, &childIndex, &partTag, &materialId
+		))
+		return SubShapeDecodeReport(childIndex: childIndex, partTag: partTag, materialId: materialId)
 	}
 
 	func setCompoundChildEnabled(

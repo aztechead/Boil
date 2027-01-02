@@ -135,7 +135,8 @@ BOIL_EXPORT void clamp_passive_wrench_6dof(
 	const math::SimdVec3 &inv_i,
 	double dt,
 	math::SimdDVec3 &io_f,
-	math::SimdDVec3 &io_tau) noexcept;
+	math::SimdDVec3 &io_tau,
+	const math::SimdQuat &inertia_rot = math::SimdQuat::identity()) noexcept;
 
 /// Evaluates raw (unclamped) aerodynamic/hydrodynamic forces, moments, and linearized
 /// drag/lift/pitch-damping coefficients with spanwise-flow decomposition and Mach scaling.
@@ -161,7 +162,8 @@ BOIL_EXPORT void clamp_passive_wrench_6dof(
 	double speed_of_sound,
 	double inv_mass,
 	const math::SimdVec3 &inv_inertia_diag,
-	double dt) noexcept;
+	double dt,
+	const math::SimdQuat &inertia_rot = math::SimdQuat::identity()) noexcept;
 
 /// Coupled body-level 6x6 implicit aerodynamic/hydrodynamic solver assembling exact skew-symmetric
 /// gyroscopic lift, PSD drag, and pitch-rate damping across all surfaces simultaneously.

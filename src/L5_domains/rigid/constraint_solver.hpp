@@ -152,6 +152,13 @@ public:
 	bool set_dof_motor(ConstraintHandle h, uint32_t dof_index, MotorMode mode, float target, float max_effort, float kp = 200.0f, float kd = 25.0f) noexcept;
 	bool set_limits(ConstraintHandle h, bool has_limits, float min_limit, float max_limit) noexcept;
 	bool rebind(ConstraintHandle h, uint32_t new_a, math::SimdVec3 new_local_pos_a, uint32_t new_b, math::SimdVec3 new_local_pos_b, bool preserve_warm_start) noexcept;
+	bool rebind_ex(
+		ConstraintHandle h,
+		uint32_t new_body_a, math::SimdVec3 new_local_pos_a,
+		math::SimdVec3 new_local_axis_a, math::SimdVec3 new_local_normal_a,
+		uint32_t new_body_b, math::SimdVec3 new_local_pos_b,
+		math::SimdVec3 new_local_axis_b, math::SimdVec3 new_local_normal_b,
+		math::SimdQuat new_ref_rel_rot, bool preserve_warm_start = true) noexcept;
 	[[nodiscard]] bool has_non_colliding_joint(uint32_t slot_a, uint32_t slot_b) const noexcept;
 	[[nodiscard]] ConstraintEntry *find(ConstraintHandle handle) noexcept { return m_entries.find(handle); }
 	[[nodiscard]] const ConstraintEntry *find(ConstraintHandle handle) const noexcept { return m_entries.find(handle); }

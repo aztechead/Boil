@@ -449,4 +449,258 @@ Result<void> core_release_collision_group(WorldCore &core, uint32_t group) noexc
 	return Result<void>::success();
 }
 
+namespace {
+
+[[nodiscard]] inline bool is_finite_quatf_parity(Quatf q) noexcept {
+	return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w);
+}
+
+[[nodiscard]] inline bool is_finite3d_parity(Vec3d v) noexcept {
+	return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+} // namespace
+
+Result<void> core_set_character_pose(
+	WorldCore &core, CharacterHandle ch, const WorldPos &position, Vec3d velocity) noexcept {
+	const matter::SpacePos pos = to_space_pos(position);
+	if (!pos.is_finite() || !is_finite3d_parity(velocity)) return ErrorCode::InvalidArgument;
+	return core.characters.set_pose(ch, pos, to_dvec3(velocity), &core.bodies);
+}
+
+Result<void> core_set_character_frame_ex(
+	WorldCore &core, CharacterHandle ch, const CharacterFrameDesc &frame, bool preserve_world_pose) noexcept {
+	if (!frame.attached) {
+		if (const Result<void> r = core.characters.detach_frame(ch, core.bodies); !r.ok()) return r;
+		return core.characters.set_zero_g(ch, frame.zero_g);
+	}
+	if (!is_finite3f_parity(frame.local_pos) || !is_finite_quatf_parity(frame.local_rot) ||
+	    !is_finite3f_parity(frame.local_vel)) {
+		return ErrorCode::InvalidArgument;
+	}
+	return core.characters.set_frame_ex(
+		ch, frame.ref_body, to_vec3(frame.local_pos), to_quat(frame.local_rot), to_vec3(frame.local_vel),
+		frame.seated, frame.zero_g, preserve_world_pose, core.bodies);
+}
+
+Result<CharacterFrameDesc> core_get_character_frame(
+	const WorldCore &core, CharacterHandle ch) noexcept {
+	bool zero_g = false;
+	const Result<actors::CharacterFrameAttachment> res = core.characters.get_frame(ch, &zero_g);
+	if (!res.ok()) return res.error();
+	const actors::CharacterFrameAttachment &att = res.value();
+	return CharacterFrameDesc{
+		att.ref_body,
+		to_vec3f(att.local_pos),
+		Quatf{att.local_rot.x(), att.local_rot.y(), att.local_rot.z(), att.local_rot.w()},
+		to_vec3f(att.local_vel),
+		att.attached,
+		att.seated,
+		zero_g};
+}
+
+Result<ShapeHandle> core_create_compound_shape_ex(
+	WorldCore &core, std::span<const CompoundChildExDesc> children) noexcept {
+	if (children.empty()) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<geom::CompoundChild, BOIL_SIMD_ALIGN> items;
+	if (const ErrorCode err = items.try_reserve(children.size()); err != ErrorCode::Ok) return err;
+	for (const CompoundChildExDesc &cd : children) {
+		const geom::ShapeRecord *rec = core.shapes.find(cd.shape);
+		if (rec == nullptr) return ErrorCode::InvalidHandle;
+		if (!is_finite3f_parity(cd.local_pos) || !is_finite3f_parity(cd.local_scale) ||
+		    !is_finite_quatf_parity(cd.local_rot) ||
+		    std::abs(cd.local_scale.x) <= 1.0e-6f || std::abs(cd.local_scale.y) <= 1.0e-6f ||
+		    std::abs(cd.local_scale.z) <= 1.0e-6f) {
+			return ErrorCode::InvalidArgument;
+		}
+		const math::SimdQuat raw_q = to_quat(cd.local_rot);
+		if (raw_q.length_sq() <= 1.0e-12f) return ErrorCode::InvalidArgument;
+		if (cd.material_id != kInvalidIndex && !core.materials.is_valid(cd.material_id)) {
+			return ErrorCode::InvalidArgument;
+		}
+		const math::SimdVec3 p = to_vec3(cd.local_pos), s = to_vec3(cd.local_scale);
+		const math::SimdQuat q = raw_q.normalized();
+		(void)items.try_push_back(geom::CompoundChild{
+			cd.shape, p, q, s, geom::transform_bounds(rec->local_bounds, p, q, s),
+			cd.material_id, cd.part_tag});
+	}
+	auto comp = geom::CompoundLayout::build(items.span());
+	return comp.ok() ? core.shapes.add_compound(std::move(comp.value())) : Result<ShapeHandle>(comp.error());
+}
+
+Result<SubShapeDecodeReport> core_decode_shape_sub_shape(
+	const WorldCore &core, ShapeHandle shape, uint64_t sub_shape_id) noexcept {
+	const geom::ShapeRecord *rec = core.shapes.find(shape);
+	uint32_t depth = 0u;
+	while (rec != nullptr && depth < 16u &&
+	       (rec->kind == geom::ShapeKind::OffsetCom ||
+	        rec->kind == geom::ShapeKind::Scaled ||
+	        rec->kind == geom::ShapeKind::Transformed)) {
+		rec = core.shapes.find(rec->decorator.child);
+		++depth;
+	}
+	if (rec == nullptr) return ErrorCode::InvalidHandle;
+	if (rec->kind != geom::ShapeKind::Compound) return ErrorCode::InvalidArgument;
+	const geom::CompoundLayout *comp = core.shapes.compound(rec->payload_index);
+	if (comp == nullptr) return ErrorCode::InvalidState;
+	uint32_t child_idx = kInvalidIndex;
+	if (!comp->decode_child_sub_shape(sub_shape_id, child_idx)) return ErrorCode::NotFound;
+	const geom::CompoundChild &child = comp->child(child_idx);
+	return SubShapeDecodeReport{child_idx, child.part_tag, child.material_id};
+}
+
+Result<ShapeHandle> core_create_triangle_mesh_shape_ex(
+	WorldCore &core, std::span<const Vec3f> vertices, std::span<const uint32_t> indices,
+	std::span<const MaterialId> triangle_materials) noexcept {
+	if (vertices.size() < 3u || indices.size() < 3u || (indices.size() % 3u) != 0u) {
+		return ErrorCode::InvalidArgument;
+	}
+	const std::size_t tri_count = indices.size() / 3u;
+	if (!triangle_materials.empty()) {
+		if (triangle_materials.size() != tri_count) return ErrorCode::InvalidArgument;
+		for (const MaterialId mat : triangle_materials) {
+			if (mat != kDefaultMaterialId && !core.materials.is_valid(mat)) {
+				return ErrorCode::InvalidArgument;
+			}
+		}
+	}
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
+	if (const ErrorCode err = verts.try_reserve(vertices.size()); err != ErrorCode::Ok) return err;
+	for (const Vec3f &v : vertices) {
+		if (!is_finite3f_parity(v)) return ErrorCode::InvalidArgument;
+		(void)verts.try_push_back(to_vec3(v));
+	}
+	for (const uint32_t idx : indices) {
+		if (idx >= vertices.size()) return ErrorCode::InvalidArgument;
+	}
+	return core.shapes.add_triangle_mesh(verts.span(), indices, triangle_materials, kDefaultMaterialId);
+}
+
+Result<void> core_rebind_joint_ex(
+	WorldCore &core, ConstraintHandle joint,
+	BodyHandle new_a, Vec3f new_local_pos_a, Vec3f new_local_axis_a, Vec3f new_local_normal_a,
+	BodyHandle new_b, Vec3f new_local_pos_b, Vec3f new_local_axis_b, Vec3f new_local_normal_b,
+	Quatf new_ref_rel_rot, bool preserve_warm_start) noexcept {
+	if (!new_a.is_valid() && !new_b.is_valid()) return ErrorCode::InvalidArgument;
+	if (new_a.is_valid() && new_a == new_b) return ErrorCode::InvalidArgument;
+	if (!is_finite3f_parity(new_local_pos_a) || !is_finite3f_parity(new_local_axis_a) ||
+	    !is_finite3f_parity(new_local_normal_a) || !is_finite3f_parity(new_local_pos_b) ||
+	    !is_finite3f_parity(new_local_axis_b) || !is_finite3f_parity(new_local_normal_b) ||
+	    !is_finite_quatf_parity(new_ref_rel_rot)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdVec3 axis_a = to_vec3(new_local_axis_a), axis_b = to_vec3(new_local_axis_b);
+	const math::SimdQuat rel_rot = to_quat(new_ref_rel_rot);
+	if (axis_a.length_sq() <= 1.0e-12f || axis_b.length_sq() <= 1.0e-12f || rel_rot.length_sq() <= 1.0e-12f) {
+		return ErrorCode::InvalidArgument;
+	}
+	const uint32_t sa = new_a.is_valid() ? core.bodies.slot_of(new_a) : kInvalidIndex;
+	const uint32_t sb = new_b.is_valid() ? core.bodies.slot_of(new_b) : kInvalidIndex;
+	if ((new_a.is_valid() && sa == kInvalidIndex) || (new_b.is_valid() && sb == kInvalidIndex)) {
+		return ErrorCode::InvalidHandle;
+	}
+	if (!core.constraints.rebind_ex(
+		    joint, sa, to_vec3(new_local_pos_a), axis_a, to_vec3(new_local_normal_a),
+		    sb, to_vec3(new_local_pos_b), axis_b, to_vec3(new_local_normal_b),
+		    rel_rot, preserve_warm_start)) {
+		return ErrorCode::InvalidHandle;
+	}
+	const rigid::ConstraintEntry *ce = core.constraints.find(joint);
+	for (JointMeta &jm : core.joint_meta.span()) {
+		if (jm.handle != joint) continue;
+		if (jm.body_a.is_valid() && jm.body_a != new_a && jm.body_a != new_b) (void)core.bodies.activate(jm.body_a);
+		if (jm.body_b.is_valid() && jm.body_b != new_a && jm.body_b != new_b) (void)core.bodies.activate(jm.body_b);
+		jm.body_a = new_a;
+		jm.body_b = new_b;
+		if (ce != nullptr && ce->desc.kind != rigid::ConstraintKind::Pulley) {
+			if ((sa == kInvalidIndex) != (sb == kInvalidIndex)) {
+				const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
+				const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f(
+					to_vec3((sa != kInvalidIndex) ? new_local_pos_a : new_local_pos_b));
+				jm.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
+				jm.has_world_anchor = true;
+			} else {
+				jm.has_world_anchor = false;
+			}
+		}
+		break;
+	}
+	if (ce != nullptr && !ce->desc.collide_connected) {
+		if (sa != kInvalidIndex) core.manifold_cache.invalidate_slot(sa);
+		if (sb != kInvalidIndex) core.manifold_cache.invalidate_slot(sb);
+	}
+	if (new_a.is_valid()) (void)core.bodies.activate(new_a);
+	if (new_b.is_valid()) (void)core.bodies.activate(new_b);
+	return Result<void>::success();
+}
+
+Result<SoftBodyHandle> core_create_soft_mesh(
+	WorldCore &core, const WorldPos &origin,
+	std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint32_t> tri_indices) noexcept {
+	const matter::SpacePos orig = to_space_pos(origin);
+	if (!orig.is_finite() || vertices.size() < 2u || inv_masses.size() != vertices.size() ||
+	    (edge_indices.size() % 2u) != 0u || (tri_indices.size() % 3u) != 0u ||
+	    (!edge_compliances.empty() && edge_compliances.size() != edge_indices.size() / 2u)) {
+		return ErrorCode::InvalidArgument;
+	}
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
+	if (const ErrorCode err = verts.try_reserve(vertices.size()); err != ErrorCode::Ok) return err;
+	for (const Vec3f &v : vertices) {
+		if (!is_finite3f_parity(v)) return ErrorCode::InvalidArgument;
+		(void)verts.try_push_back(to_vec3(v));
+	}
+	soft::SoftBodySim sim;
+	soft::SoftBodyConfig cfg{};
+	cfg.substeps = 2u;
+	cfg.iterations = 4u;
+	if (const Result<void> r = sim.build_custom_mesh(
+		    orig, verts.span(), inv_masses, edge_indices, edge_compliances, tri_indices, cfg); !r.ok()) {
+		return r.error();
+	}
+	return core.soft_bodies.insert(std::move(sim));
+}
+
+Result<void> core_clear_soft_body_ignored_bodies(WorldCore &core, SoftBodyHandle sb) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	sim->clear_ignored_bodies();
+	return Result<void>::success();
+}
+
+Result<void> core_set_soft_body_vertex_inv_mass(
+	WorldCore &core, SoftBodyHandle sb, uint32_t vertex, float inv_mass) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	return sim->set_vertex_inv_mass_checked(vertex, inv_mass);
+}
+
+Result<uint32_t> core_get_soft_body_velocities(
+	const WorldCore &core, SoftBodyHandle sb, std::span<Vec3f> out_vel) noexcept {
+	wait_if_pending_async_only(core);
+	const soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	const uint32_t vc = sim->vertex_count();
+	if (out_vel.empty()) return vc;
+	const auto vx = sim->vel_x(), vy = sim->vel_y(), vz = sim->vel_z();
+	const uint32_t n = std::min(vc, static_cast<uint32_t>(out_vel.size()));
+	for (uint32_t i = 0u; i < n; ++i) out_vel[i] = Vec3f{vx[i], vy[i], vz[i]};
+	return n;
+}
+
+Result<void> core_set_soft_body_velocities(
+	WorldCore &core, SoftBodyHandle sb, std::span<const Vec3f> in_vel) noexcept {
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (in_vel.size() != static_cast<std::size_t>(sim->vertex_count())) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
+	if (const ErrorCode err = verts.try_reserve(in_vel.size()); err != ErrorCode::Ok) return err;
+	for (const Vec3f &v : in_vel) {
+		if (!is_finite3f_parity(v)) return ErrorCode::InvalidArgument;
+		(void)verts.try_push_back(to_vec3(v));
+	}
+	return sim->set_velocities(verts.span());
+}
+
 } // namespace boil::world

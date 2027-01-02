@@ -746,24 +746,45 @@ SubShapeId CompoundLayout::encode_child_sub_shape(
 	return SubShapeId{(leaf_sub_shape.bits << m_child_id_bits) | (static_cast<uint64_t>(child_index) & mask)};
 }
 
+bool CompoundLayout::decode_child_sub_shape(
+	uint64_t sub_shape_id,
+	uint32_t &out_child_index,
+	uint64_t *out_remainder) const noexcept {
+	if (sub_shape_id == kEmptySubShapeId || m_children.empty() ||
+	    m_child_id_bits == 0u || m_child_id_bits >= 64u) {
+		out_child_index = kInvalidIndex;
+		if (out_remainder != nullptr) {
+			*out_remainder = kEmptySubShapeId;
+		}
+		return false;
+	}
+	const uint64_t mask = (1ull << m_child_id_bits) - 1ull;
+	const uint32_t child_idx = static_cast<uint32_t>(sub_shape_id & mask);
+	if (child_idx >= static_cast<uint32_t>(m_children.size())) {
+		out_child_index = kInvalidIndex;
+		if (out_remainder != nullptr) {
+			*out_remainder = kEmptySubShapeId;
+		}
+		return false;
+	}
+	out_child_index = child_idx;
+	if (out_remainder != nullptr) {
+		const uint64_t sign_fill = ((sub_shape_id >> 63u) != 0ull) ? (~0ull << (64u - m_child_id_bits)) : 0ull;
+		*out_remainder = (sub_shape_id >> m_child_id_bits) | sign_fill;
+	}
+	return true;
+}
+
 uint32_t CompoundLayout::decode_child_sub_shape(
 	SubShapeId id,
 	SubShapeId *out_leaf_sub_shape) const noexcept {
-	if (id.is_empty() || m_children.empty()) {
-		if (out_leaf_sub_shape != nullptr) {
-			*out_leaf_sub_shape = SubShapeId::empty();
-		}
-		return kInvalidIndex;
-	}
-	SubShapeIdReader reader{id.bits};
-	const uint32_t child_idx = reader.pop(m_child_id_bits);
+	uint32_t child_idx = kInvalidIndex;
+	uint64_t remainder = kEmptySubShapeId;
+	const bool ok = decode_child_sub_shape(id.bits, child_idx, out_leaf_sub_shape != nullptr ? &remainder : nullptr);
 	if (out_leaf_sub_shape != nullptr) {
-		*out_leaf_sub_shape = SubShapeId{reader.bits};
+		*out_leaf_sub_shape = SubShapeId{remainder};
 	}
-	if (child_idx >= static_cast<uint32_t>(m_children.size())) {
-		return kInvalidIndex;
-	}
-	return child_idx;
+	return ok ? child_idx : kInvalidIndex;
 }
 
 } // namespace boil::geom

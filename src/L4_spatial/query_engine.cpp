@@ -275,7 +275,7 @@ template <typename LeafRayFn>
 			if (ch_hit.hit && (!out.hit ? ch_hit.t <= best_t : ch_hit.t < best_t)) {
 				best_t = ch_hit.t;
 				io_best_dist = static_cast<float>(std::max(0.0, best_t * dir_len - d_shift));
-				out = ch_hit;
+				out = ch_hit; if (out.material_id == kDefaultMaterialId && ch.material_id != kInvalidIndex) out.material_id = ch.material_id;
 				out.sub_shape = comp->encode_child_sub_shape(idx, ch_hit.sub_shape);
 				out.point = orig + dir * best_t;
 				out.normal = rot.rotate((ch_hit.normal / s).normalized_or(ch_hit.normal));
@@ -468,7 +468,7 @@ struct ScaledConvexSupport {
 			const double metric = for_overlap ? ch_hit.t : (p - pt_p).length();
 			if (for_overlap ? (!found || metric > out.t) : (metric <= best_d)) {
 				found = true; best_d = metric;
-				out = LocalQueryHit{true, metric, comp->encode_child_sub_shape(idx, ch_hit.sub_shape), ch_hit.material_id, pt_p, rot.rotate(ch_hit.normal).normalized_or(SimdDVec3::unit_y())};
+				out = LocalQueryHit{true, metric, comp->encode_child_sub_shape(idx, ch_hit.sub_shape), (ch_hit.material_id != kDefaultMaterialId) ? ch_hit.material_id : ((ch.material_id != kInvalidIndex) ? ch.material_id : kDefaultMaterialId), pt_p, rot.rotate(ch_hit.normal).normalized_or(SimdDVec3::unit_y())};
 				if (for_overlap && !want_deepest) return false;
 			}
 			return true;
@@ -641,7 +641,7 @@ struct ScaledConvexSupport {
 			if (!capsule_overlap_scaled_d(ch.shape, shapes, rot.inv_rotate(la - pos), rot.inv_rotate(lb - pos), radius, SimdDVec3::from_vec3f(ch.scale), ch_hit, depth + 1u)) return;
 			ch_hit.point = rot.rotate(ch_hit.point) + pos;
 			ch_hit.normal = rot.rotate(ch_hit.normal).normalized_or(ch_hit.normal);
-			ch_hit.sub_shape = comp->encode_child_sub_shape(idx, ch_hit.sub_shape);
+			ch_hit.sub_shape = comp->encode_child_sub_shape(idx, ch_hit.sub_shape); if (ch_hit.material_id == kDefaultMaterialId && ch.material_id != kInvalidIndex) ch_hit.material_id = ch.material_id;
 			if (!found || ch_hit.t > out.t) { found = true; out = ch_hit; }
 		});
 		return found;

@@ -638,7 +638,7 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 	if (!m_initialized || dt <= 0.0f) return;
 	const auto pos_col = bodies.positions(); const auto rot_col = bodies.rotations();
 	const auto vel_col = bodies.linear_velocities(), ang_col = bodies.angular_velocities(), force_col = bodies.forces(), torque_col = bodies.torques();
-	const auto invm_col = bodies.inv_masses(); const auto invi_col = bodies.inv_inertia_diags();
+	const auto invm_col = bodies.inv_masses(); const auto invi_col = bodies.inv_inertia_diags(); const auto irot_col = bodies.inertia_rots();
 	const auto mt_col = bodies.motion_types(); const auto sh_col = bodies.shapes();
 	const float rho = m_desc.density_kg_m3, safe_dt = std::max(dt, 1.0e-5f);
 	const uint8_t dyn_tag = static_cast<uint8_t>(matter::MotionType::Dynamic);
@@ -699,9 +699,9 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 			const float fb = rho * sub.volume_sub * static_cast<float>(g_vec.length());
 			const float area = std::max(sub.area_ref * std::pow(frac, 2.0f / 3.0f), 1.0e-4f);
 			SimdVec3 f_drag = -v_rel * (0.5f * rho * m_desc.drag_coefficient * area * v_len + rho * m_desc.viscosity * area * 4.0f);
-			const SimdVec3 ii = invi_col[slot];
+			const SimdVec3 ii = invi_col[slot]; const math::DQuat eff_rot = bodies.effective_inertia_rotation(slot); const math::SimdQuat irot = irot_col[slot];
 			if (invm_col[slot] > 0.0f && v_len > 1.0e-6f) {
-				const SimdVec3 rxu_l = rot.inv_rotate(SimdVec3::cross(r_cb, v_rel / v_len));
+				const SimdDVec3 rxu_l = eff_rot.inv_rotate(SimdDVec3::from_vec3f(SimdVec3::cross(r_cb, v_rel / v_len)));
 				const double k_eff = static_cast<double>(invm_col[slot]) + rxu_l.x() * rxu_l.x() * ii.x() + rxu_l.y() * rxu_l.y() * ii.y() + rxu_l.z() * rxu_l.z() * ii.z();
 				const float max_d = (k_eff > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(v_len) / (k_eff * safe_dt)) : 0.0f, fl = f_drag.length();
 				if (!std::isfinite(fl) || fl > max_d) f_drag = (std::isfinite(fl) && fl > 0.0f) ? (f_drag * (max_d / fl)) : SimdVec3::zero();
@@ -710,13 +710,13 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 			if (const float wl = bw.length(); wl > 1.0e-6f) {
 				const float r3 = std::max(sub.radius_eff * sub.radius_eff * sub.radius_eff, 0.01f);
 				td = -bw * (rho * m_desc.angular_drag * area * r3 * (0.5f * wl + 0.5f));
-				const SimdVec3 wh_l = rot.inv_rotate(bw / wl);
+				const SimdDVec3 wh_l = eff_rot.inv_rotate(SimdDVec3::from_vec3f(bw / wl));
 				const double k_w = wh_l.x() * wh_l.x() * ii.x() + wh_l.y() * wh_l.y() * ii.y() + wh_l.z() * wh_l.z() * ii.z();
 				const float max_t = (k_w > 1.0e-12) ? static_cast<float>(0.85 * static_cast<double>(wl) / (k_w * safe_dt)) : 0.0f, tl = td.length();
 				if (!std::isfinite(tl) || tl > max_t) td = (std::isfinite(tl) && tl > 0.0f) ? (td * (max_t / tl)) : SimdVec3::zero();
 			}
 			f_diss_d = SimdDVec3::from_vec3f(f_drag); t_diss_d = SimdDVec3::from_vec3f(SimdVec3::cross(r_cb, f_drag) + td);
-			clamp_passive_wrench_6dof(SimdDVec3::from_vec3f(bv - v_water), rot_col[slot], ang_col[slot], invm_col[slot], ii, safe_dt, f_diss_d, t_diss_d);
+			clamp_passive_wrench_6dof(SimdDVec3::from_vec3f(bv - v_water), rot_col[slot], ang_col[slot], invm_col[slot], ii, safe_dt, f_diss_d, t_diss_d, irot);
 			f_buoy_d = SimdDVec3::from_vec3f(pn * fb);
 		}
 		const SimdDVec3 f_bal_d = has_ballast ? (g_vec * static_cast<double>(bp->ballast_mass_kg)) : SimdDVec3::zero();
@@ -733,7 +733,7 @@ void WaterSolver::couple_bodies(const matter::BodyStore &bodies, const geom::Sha
 			const WaterSample ws = sample_water(pos_col[slot].translated(r_cp_d), gravity);
 			if (!ws.submerged) continue;
 			uint32_t w_idx = slot_to_wrench[slot]; const double eff_rho = static_cast<double>(rho);
-			const FluidSurfaceEval ev = evaluate_fluid_surface(hs.spec, rot_col[slot], vel_col[slot], ang_col[slot], SimdDVec3(ws.velocity), eff_rho, 1480.0, invm_col[slot], invi_col[slot], safe_dt);
+			const FluidSurfaceEval ev = evaluate_fluid_surface(hs.spec, rot_col[slot], vel_col[slot], ang_col[slot], SimdDVec3(ws.velocity), eff_rho, 1480.0, invm_col[slot], invi_col[slot], safe_dt, irot_col[slot]);
 			const float q_cp = static_cast<float>(std::min(0.5 * eff_rho * (SimdDVec3(ws.velocity) - (vel_col[slot] + SimdDVec3::cross(ang_col[slot], r_cp_d))).length_sq(), 1.0e30));
 			if (w_idx == kInvalidIndex) { if (out_wrenches.try_push_back(matter::FluidWrench{slot, 1.0f, q_cp, 0u, ev.force_world, ev.torque_world}) == ErrorCode::Ok) slot_to_wrench[slot] = static_cast<uint32_t>(out_wrenches.size()) - 1u; }
 			else { out_wrenches[w_idx].force += ev.force_world; out_wrenches[w_idx].torque += ev.torque_world; out_wrenches[w_idx].dynamic_pressure = std::max(out_wrenches[w_idx].dynamic_pressure, q_cp); }

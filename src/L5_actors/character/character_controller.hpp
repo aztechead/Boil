@@ -147,6 +147,12 @@ public:
 	/// Enables or disables zero-g mode (skips gravity integration and stick-to-floor snap).
 	[[nodiscard]] Result<void> set_zero_g(CharacterHandle h, bool zero_g) noexcept;
 
+	/// Directly sets world-space position and velocity, updating local frame coordinates when attached.
+	[[nodiscard]] Result<void> set_pose(
+		CharacterHandle h,
+		const matter::SpacePos &world_pos,
+		math::SimdDVec3 world_vel,
+		const matter::BodyStore *bodies = nullptr) noexcept;
 	/// Attaches character to a moving/rotating reference body (seated locks pose strictly).
 	[[nodiscard]] Result<void> set_frame_attachment(
 		CharacterHandle h,
@@ -154,6 +160,30 @@ public:
 		bool seated,
 		bool preserve_world_pose,
 		const matter::BodyStore &bodies) noexcept;
+	/// Attaches character to a reference body with authored local pose/velocity and zero-g mode.
+	[[nodiscard]] Result<void> set_frame_ex(
+		CharacterHandle h,
+		BodyHandle ref_body,
+		math::SimdVec3 local_pos,
+		math::SimdQuat local_rot,
+		math::SimdVec3 local_vel,
+		bool seated,
+		bool zero_g,
+		bool preserve_world_pose,
+		const matter::BodyStore &bodies) noexcept;
+	/// Returns the character's reference-frame attachment (and optionally its zero-g flag).
+	[[nodiscard]] Result<CharacterFrameAttachment> get_frame(
+		CharacterHandle h,
+		bool *out_zero_g = nullptr) const noexcept {
+		const CharacterVirtual *ch = get(h);
+		if (ch == nullptr) {
+			return ErrorCode::InvalidHandle;
+		}
+		if (out_zero_g != nullptr) {
+			*out_zero_g = ch->zero_g;
+		}
+		return ch->frame;
+	}
 	/// Detaches character from its reference body, restoring world-space velocity.
 	[[nodiscard]] Result<void> detach_frame(CharacterHandle h, const matter::BodyStore &bodies) noexcept;
 	/// Advances non-inertial Coriolis/centrifugal/Euler acceleration or enforces seated pose lock.

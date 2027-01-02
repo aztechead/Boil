@@ -143,10 +143,29 @@ public:
 	void clear_sphere_colliders() noexcept;
 
 	[[nodiscard]] Result<void> build_cloth_grid(const ClothGridDesc &desc) noexcept;
+	/// Builds a custom XPBD mesh from caller-authored vertices, inverse masses, edges, and triangles.
+	[[nodiscard]] Result<void> build_custom_mesh(
+		const matter::SpacePos &origin,
+		std::span<const math::SimdVec3> local_verts,
+		std::span<const float> inv_masses,
+		std::span<const uint32_t> edge_indices,
+		std::span<const float> edge_compliances,
+		std::span<const uint32_t> tri_indices,
+		const SoftBodyConfig &cfg = SoftBodyConfig{}) noexcept;
 	bool apply_impulse(uint32_t vertex, math::SimdVec3 impulse) noexcept;
 	void set_vertex_position(uint32_t vertex, math::SimdVec3 local_pos) noexcept;
 	void set_vertex_velocity(uint32_t vertex, math::SimdVec3 local_vel) noexcept;
 	void set_vertex_inv_mass(uint32_t vertex, float inv_mass) noexcept;
+	/// Checked, GPU-sync-safe inverse mass update that wakes the soft body when `inv_mass > 0`.
+	[[nodiscard]] Result<void> set_vertex_inv_mass_checked(uint32_t vertex, float inv_mass) noexcept;
+	/// Copies per-vertex velocities (or returns `vertex_count()` when `out_vel` is empty for sizing).
+	[[nodiscard]] Result<uint32_t> get_velocities(std::span<math::SimdVec3> out_vel) const noexcept;
+	/// Replaces all per-vertex velocities, wakes the soft body, and marks GPU vertex state dirty.
+	[[nodiscard]] Result<void> set_velocities(std::span<const math::SimdVec3> in_vel) noexcept;
+	/// Atomically validates and restores pins and ignored body handles (e.g. for checkpoint reload).
+	[[nodiscard]] Result<void> restore_pins_and_ignored(
+		std::span<const PinConstraint> pins,
+		std::span<const BodyHandle> ignored) noexcept;
 	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
 	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
 	void set_edge_tear_strain(float strain) noexcept;

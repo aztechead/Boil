@@ -296,9 +296,11 @@ TEST_SUITE("L3_BodyStore") {
 		CHECK(p_after.y() == doctest::Approx(p0.y()));
 		CHECK(p_after.z() == doctest::Approx(p0.z()));
 
+		// In the !shifted recoil fallback (m_p * r^2 = 18 > I_z = 6), angular recoil is strictly
+		// Galilean-invariant in the ship's initial CoM frame: L_spin_1 + r x m_p*(v_p - v_0) == L_0.
 		const SimdDVec3 l_after =
 			SimdDVec3(0.0, 0.0, 6.0 * store.angular_velocities()[ss].z()) +
-			SimdDVec3::cross(eject_r, eject_v * eject_m);
+			SimdDVec3::cross(eject_r, (eject_v - ship_desc.linear_velocity) * eject_m);
 		CHECK(l_after.z() == doctest::Approx(l0.z()).epsilon(1e-6));
 
 		// Cannot eject >= body mass or non-positive mass.

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numbers>
 
 namespace boil::soft {
@@ -533,6 +534,122 @@ Result<void> SoftBodySim::build_cable_1d(
 	}
 
 	return build_edge_colors();
+}
+
+Result<void> SoftBodySim::build_custom_mesh(
+	const matter::SpacePos &origin,
+	std::span<const math::SimdVec3> local_verts,
+	std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices,
+	std::span<const float> edge_compliances,
+	std::span<const uint32_t> tri_indices,
+	const SoftBodyConfig &cfg) noexcept {
+	if (!origin.is_finite() || local_verts.size() < 2u ||
+	    local_verts.size() > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()) ||
+	    inv_masses.size() != local_verts.size() ||
+	    (edge_indices.size() % 2u) != 0u || (tri_indices.size() % 3u) != 0u) {
+		return ErrorCode::InvalidArgument;
+	}
+	const std::size_t edge_count_sz = edge_indices.size() / 2u;
+	const std::size_t tri_count_sz = tri_indices.size() / 3u;
+	if (!edge_compliances.empty() && edge_compliances.size() != edge_count_sz) return ErrorCode::InvalidArgument;
+	const uint32_t nv = static_cast<uint32_t>(local_verts.size());
+	for (uint32_t i = 0u; i < nv; ++i) {
+		if (!local_verts[i].is_finite() || !std::isfinite(inv_masses[i]) || inv_masses[i] < 0.0f) return ErrorCode::InvalidArgument;
+	}
+	for (std::size_t e = 0u; e < edge_count_sz; ++e) {
+		const uint32_t u = edge_indices[e * 2u], v = edge_indices[e * 2u + 1u];
+		if (u >= nv || v >= nv || u == v) return ErrorCode::InvalidArgument;
+		if (!edge_compliances.empty() && (!std::isfinite(edge_compliances[e]) || edge_compliances[e] < 0.0f)) return ErrorCode::InvalidArgument;
+	}
+	for (uint32_t idx : tri_indices) {
+		if (idx >= nv) return ErrorCode::InvalidArgument;
+	}
+	clear();
+	set_origin(origin);
+	set_origin_velocity(math::SimdDVec3::zero());
+	set_config(cfg);
+	if (const auto rc = reserve_vertices(nv); !rc.ok()) return rc;
+	if (edge_count_sz > 0u && m_edges_raw.try_reserve(edge_count_sz) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	if (tri_count_sz > 0u && m_tris.try_reserve(tri_count_sz) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	for (uint32_t i = 0u; i < nv; ++i) {
+		const auto vr = add_vertex(local_verts[i], 0.0f);
+		if (!vr.ok()) return vr.error();
+		m_inv_mass[vr.value()] = inv_masses[i];
+	}
+	for (std::size_t e = 0u; e < edge_count_sz; ++e) {
+		const uint32_t u = edge_indices[e * 2u], v = edge_indices[e * 2u + 1u];
+		const float rest_len = (local_verts[v] - local_verts[u]).length();
+		const float compliance = edge_compliances.empty() ? 0.0f : edge_compliances[e];
+		if (const auto er = add_edge(EdgeConstraint{u, v, rest_len, compliance, false}); !er.ok()) return er;
+	}
+	for (std::size_t t = 0u; t < tri_count_sz; ++t) {
+		if (const auto tr = add_triangle(tri_indices[t * 3u], tri_indices[t * 3u + 1u], tri_indices[t * 3u + 2u]); !tr.ok()) return tr;
+	}
+	if (const auto er = build_edge_colors(); !er.ok()) return er;
+	return build_bend_colors();
+}
+
+Result<void> SoftBodySim::set_vertex_inv_mass_checked(uint32_t vertex, float inv_mass) noexcept {
+	if (vertex >= vertex_count() || !std::isfinite(inv_mass) || inv_mass < 0.0f) return ErrorCode::InvalidArgument;
+	sync_from_gpu();
+	m_inv_mass[vertex] = inv_mass;
+	if (inv_mass > 0.0f) m_sleeping = false;
+	m_gpu.dirty_verts = true;
+	return Result<void>::success();
+}
+
+Result<uint32_t> SoftBodySim::get_velocities(std::span<math::SimdVec3> out_vel) const noexcept {
+	sync_from_gpu();
+	const uint32_t count = vertex_count();
+	if (out_vel.empty()) return count;
+	const uint32_t n = std::min(count, static_cast<uint32_t>(out_vel.size()));
+	for (uint32_t i = 0u; i < n; ++i) out_vel[i] = math::SimdVec3(m_vel_x[i], m_vel_y[i], m_vel_z[i]);
+	return n;
+}
+
+Result<void> SoftBodySim::set_velocities(std::span<const math::SimdVec3> in_vel) noexcept {
+	const uint32_t count = vertex_count();
+	if (in_vel.size() != static_cast<std::size_t>(count)) return ErrorCode::InvalidArgument;
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (!in_vel[i].is_finite()) return ErrorCode::InvalidArgument;
+	}
+	sync_from_gpu();
+	for (uint32_t i = 0u; i < count; ++i) {
+		m_vel_x[i] = in_vel[i].x();
+		m_vel_y[i] = in_vel[i].y();
+		m_vel_z[i] = in_vel[i].z();
+	}
+	if (count > 0u) {
+		m_sleeping = false;
+		m_gpu.dirty_verts = true;
+	}
+	return Result<void>::success();
+}
+
+Result<void> SoftBodySim::restore_pins_and_ignored(
+	std::span<const PinConstraint> pins, std::span<const BodyHandle> ignored) noexcept {
+	const uint32_t nv = vertex_count();
+	for (const PinConstraint &pin : pins) {
+		if (pin.vertex >= nv || (pin.body_slot == kInvalidIndex && !pin.body_handle.is_valid()) ||
+		    !pin.local_anchor.is_finite() || !std::isfinite(pin.compliance) || pin.compliance < 0.0f ||
+		    !std::isfinite(pin.rest_length) || pin.rest_length < 0.0f) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+	for (const BodyHandle b : ignored) {
+		if (!b.is_valid()) return ErrorCode::InvalidArgument;
+	}
+	if (!pins.empty() && m_pins.try_reserve(pins.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	if (!ignored.empty() && m_ignored_bodies.try_reserve(ignored.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	if (!pins.empty()) sync_from_gpu();
+	m_pins.clear();
+	for (const PinConstraint &pin : pins) (void)m_pins.try_push_back(pin);
+	m_ignored_bodies.clear();
+	for (const BodyHandle b : ignored) {
+		if (!is_ignored_body(b)) (void)m_ignored_bodies.try_push_back(b);
+	}
+	return Result<void>::success();
 }
 
 void SoftBodySim::reconcile_shared_pins(

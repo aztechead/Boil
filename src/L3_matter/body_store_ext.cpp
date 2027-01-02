@@ -420,8 +420,8 @@ Result<MassTransferResult> BodyStore::eject_mass_packet(
 		}
 	}
 	if (!shifted) {
-		// Fallback when chunk exceeds body inertia envelope (m_p*r^2 > I): recoil only, preserve positive inertia.
-		w1 = w0 + apply_inv_i(qe0, ii0, -math::SimdDVec3::cross(world_offset_from_com, packet_velocity * packet_mass), dof);
+		// Fallback when chunk exceeds body inertia envelope (m_p*r^2 > I): Galilean recoil only, preserve positive inertia.
+		w1 = w0 + apply_inv_i(qe0, ii0, -math::SimdDVec3::cross(world_offset_from_com, (packet_velocity - v0) * packet_mass), dof);
 	}
 	const double ke1 = 0.5 * m1 * v1.length_sq() + 0.5 * math::SimdDVec3::dot(w1, world_ang_mom(eff_rot(q, iq1), ii1, w1)) + 0.5 * packet_mass * packet_velocity.length_sq();
 	m_inv_mass[s] = static_cast<float>(1.0 / m1); m_inv_inertia_diag[s] = ii1; m_inertia_rot[s] = iq1; m_lin_vel[s] = v1; m_ang_vel[s] = w1;
