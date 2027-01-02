@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "L6_world/world_impl.hpp"
+#include "L6_world/fem_rigid_coupling.hpp"
 #include "L3_matter/relativity.hpp"
 #include "L6_world/contact_event_lazy.hpp"
 
@@ -315,7 +316,8 @@ void destroy_world_core(WorldCore *core) noexcept {
 	for (soft::SoftBodySim &sb : core->soft_bodies.dense_span()) sb.detach_metal();
 	for (soft::HairSim &hair : core->hairs.dense_span()) hair.detach_metal();
 	core->hairs.clear(); core->vehicles.clear(); core->ragdolls.clear();
-	core->fem_solids.clear(); core->em.clear(); core->thermal_rad.clear(); core->thermal_stars.clear();
+	core->fem_solids.clear(); destroy_fem_surface_cache(core->fem_cache);
+	core->em.clear(); core->thermal_rad.clear(); core->thermal_stars.clear();
 	for (fluid::WaterSolver &ws : core->waters.dense_span()) ws.shutdown();
 	core->air.shutdown();
 	if (core->metal != nullptr) { gpu::MetalRuntime::destroy(core->metal); core->metal = nullptr; }

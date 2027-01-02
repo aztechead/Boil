@@ -56,6 +56,8 @@
 
 namespace boil::world {
 
+struct FemSurfaceCacheStore;
+
 struct TerrainEntry {
 	ShapeHandle shape = ShapeHandle::invalid();
 	ShapeHandle sdf_shape = ShapeHandle::invalid();
@@ -196,6 +198,8 @@ struct WorldCore {
 	actors::CharacterSystem characters;
 	core::SlotMap<VehicleHandle, actors::VehicleController> vehicles;
 	core::SlotMap<RagdollHandle, RagdollEntry> ragdolls;
+	uint32_t next_ragdoll_collision_group = actors::RagdollRig::kReservedRagdollGroupBase;
+	FemSurfaceCacheStore *fem_cache = nullptr;
 	core::AlignedBuffer<FrameBodyAttach> frame_attachments;
 	fields::EmSolver em;
 	fields::ThermalRadiationSolver thermal_rad;

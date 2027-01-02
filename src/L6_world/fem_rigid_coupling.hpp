@@ -177,4 +177,7 @@ void resolve_fem_rigid_contacts(
 /// exact two-way convex-vs-FEM coupling whenever rigid bodies overlap a FEM solid's bounds.
 void step_and_couple_fem_solids(WorldCore &core, float dt_sub_f) noexcept;
 
+/// Releases the per-world FEM surface cache owned by `WorldCore`.
+void destroy_fem_surface_cache(FemSurfaceCacheStore *&store) noexcept;
+
 } // namespace boil::world

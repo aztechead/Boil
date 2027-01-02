@@ -74,6 +74,7 @@ public:
 	void clear_sphere_colliders() noexcept;
 	void clear_head_colliders() noexcept;
 	[[nodiscard]] Result<void> set_single_head_collider(math::SimdVec3 local_center, float radius) noexcept;
+	[[nodiscard]] std::span<const HairSphereCollider> sphere_colliders() const noexcept { return m_spheres.span(); }
 
 	void set_vertex_position(uint32_t v, math::SimdVec3 local_pos) noexcept;
 	void sync_from_gpu() const noexcept {
