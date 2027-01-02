@@ -40,6 +40,47 @@ public struct FrameWorldState: Sendable, Equatable {
 	}
 }
 
+/// Two-body Keplerian orbital elements mirroring `BoilKeplerElements`.
+public struct KeplerElements: Sendable, Equatable {
+	public let semiMajorAxis: Double
+	public let eccentricity: Double
+	public let inclinationRad: Double
+	public let periapsisR: Double
+	public let apoapsisR: Double
+	public let periodS: Double
+	public let specificEnergy: Double
+
+	public init(
+		semiMajorAxis: Double,
+		eccentricity: Double,
+		inclinationRad: Double,
+		periapsisR: Double,
+		apoapsisR: Double,
+		periodS: Double,
+		specificEnergy: Double
+	) {
+		self.semiMajorAxis = semiMajorAxis
+		self.eccentricity = eccentricity
+		self.inclinationRad = inclinationRad
+		self.periapsisR = periapsisR
+		self.apoapsisR = apoapsisR
+		self.periodS = periodS
+		self.specificEnergy = specificEnergy
+	}
+
+	init(_ c: BoilKeplerElements) {
+		self.init(
+			semiMajorAxis: c.semi_major_axis,
+			eccentricity: c.eccentricity,
+			inclinationRad: c.inclination_rad,
+			periapsisR: c.periapsis_r,
+			apoapsisR: c.apoapsis_r,
+			periodS: c.period_s,
+			specificEnergy: c.specific_energy
+		)
+	}
+}
+
 /// Two-body orbital coast snapshot mirroring `BoilFrozenCoastState`.
 public struct FrozenCoastState: Sendable {
 	public var primaryPos: WorldPos
@@ -295,6 +336,19 @@ public extension BoilWorld {
 		try BoilError.check(boil_orbital_thaw_from_rails(
 			ptr, body.raw, &rawState, dt, muGM, primaryPosEnd.raw, primaryVelEnd.raw
 		))
+	}
+
+	func computeOrbitalElements(
+		_ body: Handle,
+		primaryPosition: WorldPos,
+		primaryVelocity: Vec3d,
+		muGM: Double
+	) throws(BoilError) -> KeplerElements {
+		var out = BoilKeplerElements()
+		try BoilError.check(boil_orbital_compute_elements(
+			ptr, body.raw, primaryPosition.raw, primaryVelocity.raw, muGM, &out
+		))
+		return KeplerElements(out)
 	}
 
 	func setRelativity(enabled: Bool, speedOfLightMps: Double = 299_792_458.0) throws(BoilError) {

@@ -103,6 +103,101 @@ public struct WaterSample: Sendable {
 	}
 }
 
+/// Extended water volume descriptor mirroring `BoilWaterDescEx`.
+public struct WaterDescEx: Sendable, Equatable {
+	public var origin: WorldPos
+	public var cellSize: Float
+	public var dimX: UInt32
+	public var dimY: UInt32
+	public var dimZ: UInt32
+	public var surfaceY: Float
+	public var restDepth: Float
+	public var density: Float
+	public var viscosity: Float
+	public var enable3DGPU: Bool
+	public var autoAddedMass: Bool
+
+	public init(
+		origin: WorldPos? = nil,
+		cellSize: Float? = nil,
+		dimX: UInt32? = nil,
+		dimY: UInt32? = nil,
+		dimZ: UInt32? = nil,
+		surfaceY: Float? = nil,
+		restDepth: Float? = nil,
+		density: Float? = nil,
+		viscosity: Float? = nil,
+		enable3DGPU: Bool? = nil,
+		autoAddedMass: Bool? = nil
+	) {
+		let d = boil_water_desc_ex_default()
+		self.origin = origin ?? WorldPos(d.origin)
+		self.cellSize = cellSize ?? d.cell_size
+		self.dimX = dimX ?? d.dim_x
+		self.dimY = dimY ?? d.dim_y
+		self.dimZ = dimZ ?? d.dim_z
+		self.surfaceY = surfaceY ?? d.surface_y
+		self.restDepth = restDepth ?? d.rest_depth
+		self.density = density ?? d.density
+		self.viscosity = viscosity ?? d.viscosity
+		self.enable3DGPU = enable3DGPU ?? d.enable_3d_gpu
+		self.autoAddedMass = autoAddedMass ?? d.auto_added_mass
+	}
+
+	var raw: BoilWaterDescEx {
+		var c = boil_water_desc_ex_default()
+		c.origin = origin.raw
+		c.cell_size = cellSize
+		c.dim_x = dimX
+		c.dim_y = dimY
+		c.dim_z = dimZ
+		c.surface_y = surfaceY
+		c.rest_depth = restDepth
+		c.density = density
+		c.viscosity = viscosity
+		c.enable_3d_gpu = enable3DGPU
+		c.auto_added_mass = autoAddedMass
+		return c
+	}
+}
+
+/// Extended water query sample including absolute pressure mirroring `BoilWaterSampleEx`.
+public struct WaterSampleEx: Sendable, Equatable {
+	public let surfaceY: Float
+	public let depth: Float
+	public let velocity: Vec3f
+	public let pressure: Float
+	public let pressurePa: Float
+	public let submerged: Bool
+
+	public init(
+		surfaceY: Float,
+		depth: Float,
+		velocity: Vec3f,
+		pressure: Float,
+		pressurePa: Float,
+		submerged: Bool
+	) {
+		self.surfaceY = surfaceY
+		self.depth = depth
+		self.velocity = velocity
+		self.pressure = pressure
+		self.pressurePa = pressurePa
+		self.submerged = submerged
+	}
+
+	init(_ c: BoilWaterSampleEx) {
+		self.init(
+			surfaceY: c.surface_y,
+			depth: c.depth,
+			velocity: Vec3f(c.velocity),
+			pressure: c.pressure,
+			pressurePa: c.pressure_pa,
+			submerged: c.submerged
+		)
+	}
+}
+
 /// Atmospheric sample mirroring `BoilAirSample`.
 public struct AirSample: Sendable {
 	public let altitude: Double
@@ -117,6 +212,43 @@ public struct AirSample: Sendable {
 		self.pressure = c.pressure
 		self.speedOfSound = c.speed_of_sound
 		self.windVelocity = Vec3f(c.wind_velocity)
+	}
+}
+
+/// Extended atmospheric sample including temperature mirroring `BoilAirSampleEx`.
+public struct AirSampleEx: Sendable, Equatable {
+	public let altitude: Double
+	public let density: Float
+	public let pressure: Float
+	public let speedOfSound: Float
+	public let temperatureK: Float
+	public let windVelocity: Vec3f
+
+	public init(
+		altitude: Double,
+		density: Float,
+		pressure: Float,
+		speedOfSound: Float,
+		temperatureK: Float,
+		windVelocity: Vec3f
+	) {
+		self.altitude = altitude
+		self.density = density
+		self.pressure = pressure
+		self.speedOfSound = speedOfSound
+		self.temperatureK = temperatureK
+		self.windVelocity = windVelocity
+	}
+
+	init(_ c: BoilAirSampleEx) {
+		self.init(
+			altitude: c.altitude,
+			density: c.density,
+			pressure: c.pressure,
+			speedOfSound: c.speed_of_sound,
+			temperatureK: c.temperature_k,
+			windVelocity: Vec3f(c.wind_velocity)
+		)
 	}
 }
 
@@ -592,10 +724,23 @@ public extension BoilWorld {
 		return Handle(h)
 	}
 
+	func createWaterEx(_ desc: WaterDescEx) throws(BoilError) -> Handle {
+		var raw = desc.raw
+		var h = BoilHandle()
+		try BoilError.check(boil_water_create_ex(ptr, &raw, &h))
+		return Handle(h)
+	}
+
 	func sampleWater(_ water: Handle, at position: WorldPos) throws(BoilError) -> WaterSample {
 		var sample = BoilWaterSample()
 		try BoilError.check(boil_water_sample(ptr, water.raw, position.raw, &sample))
 		return WaterSample(sample)
+	}
+
+	func sampleWaterEx(_ water: Handle, at position: WorldPos) throws(BoilError) -> WaterSampleEx {
+		var sample = BoilWaterSampleEx()
+		try BoilError.check(boil_water_sample_ex(ptr, water.raw, position.raw, &sample))
+		return WaterSampleEx(sample)
 	}
 
 	func setWaterAutoAddedMass(_ water: Handle, enabled: Bool) throws(BoilError) {
@@ -677,10 +822,32 @@ public extension BoilWorld {
 		try BoilError.check(boil_atmosphere_set_wind(ptr, ambientWind.raw))
 	}
 
+	func setAtmosphereGasAndGusts(
+		seaLevelPressurePa: Double,
+		gasConstantR: Double,
+		temperatureK: Double,
+		adiabaticIndex: Double,
+		gustStrength: Float,
+		gustFrequencyHz: Float,
+		wakeJacobiIterations: UInt32,
+		defaultMagnusCoeff: Float
+	) throws(BoilError) {
+		try BoilError.check(boil_atmosphere_set_gas_and_gusts(
+			ptr, seaLevelPressurePa, gasConstantR, temperatureK, adiabaticIndex,
+			gustStrength, gustFrequencyHz, wakeJacobiIterations, defaultMagnusCoeff
+		))
+	}
+
 	func sampleAir(at position: WorldPos) throws(BoilError) -> AirSample {
 		var sample = BoilAirSample()
 		try BoilError.check(boil_air_sample(ptr, position.raw, &sample))
 		return AirSample(sample)
+	}
+
+	func sampleAirEx(at position: WorldPos) throws(BoilError) -> AirSampleEx {
+		var sample = BoilAirSampleEx()
+		try BoilError.check(boil_air_sample_ex(ptr, position.raw, &sample))
+		return AirSampleEx(sample)
 	}
 
 	func addAeroSurface(

@@ -2,7 +2,7 @@
 
 Contributor and coding-agent contract for **Boil** — a standalone Apple Silicon (`arm64` macOS / iOS) C++20, pure C11 ABI, Swift 6, and Metal 4+ physics engine.
 
-> **Canonical 10/10 Apple Silicon Integration Choice:** Link the Swift 6 `Boil` package over `BoilC` (`Boil.xcframework`, **235/235** pure C11 ABI v2 functions — never Swift/C++ interop), drive a single-owner `BoilWorld` with `FixedTimestepClock` + floating-origin `PoseInterpolator`, write 80-byte instances directly into triple-buffered `MTLStorageModeShared` buffers, keep `world.step()` **synchronous by default** (opting into bidirectional `MTLSharedEvent` async GPU handoff via `Metal4DeviceContext(world:)` + `setAsyncGpuStep(true)` + `Metal4DomainGpuBuffer.acquire` **only** when shading GPU-resident 3D FP16 water, 3D air wake, or GPU hair `pos_x/y/z`), and read [skills/boil/SKILL.md](skills/boil/SKILL.md) first (progressive disclosure — do not load every file in `skills/boil/references/` up front; jump only to the section and exemplar matching your task).
+> **Canonical 10/10 Apple Silicon Integration Choice:** Link the Swift 6 `Boil` package over `BoilC` (`Boil.xcframework`, **243/243** pure C11 ABI v2 functions — never Swift/C++ interop), drive a single-owner `BoilWorld` with `FixedTimestepClock` + floating-origin `PoseInterpolator`, write 80-byte instances directly into triple-buffered `MTLStorageModeShared` buffers, keep `world.step()` **synchronous by default** (opting into bidirectional `MTLSharedEvent` async GPU handoff via `Metal4DeviceContext(world:)` + `setAsyncGpuStep(true)` + `Metal4DomainGpuBuffer.acquire` **only** when shading GPU-resident 3D FP16 water, 3D air wake, or GPU hair `pos_x/y/z`), and read [skills/boil/SKILL.md](skills/boil/SKILL.md) first (progressive disclosure — do not load every file in `skills/boil/references/` up front; jump only to the section and exemplar matching your task).
 
 ## Repository Map
 
@@ -19,7 +19,7 @@ Contributor and coding-agent contract for **Boil** — a standalone Apple Silico
 | `src/L6_world/` | `WorldCore`, `StepPipeline`, `PersistentIslands`, `RelativeFrameProjector`, CCD/crater/FEM-coupling stages, BCK1 checkpoints |
 | `src/L7_api/` | C++20 facade (`world_facade{,_ext,_v2}.cpp`) and C11 ABI v2 (`boil_c_api{,_ext,_v2,_v3,_v4}.cpp`) |
 | `shaders/` | 6 Metal compute shader files (31 `kernel void boil_*` kernels) + `boil_common.h` compiled to `boil.metallib` |
-| `swift/Sources/Boil/` | Idiomatic Swift 6 wrapper over `BoilC` (235/235 functions: `BoilWorld`, `WorldPos`, shapes, joints, space/fields, terrain/fluids, soft/actors, queries/interop) |
+| `swift/Sources/Boil/` | Idiomatic Swift 6 wrapper over `BoilC` (243/243 functions: `BoilWorld`, `WorldPos`, `BoilMetallibLocator`, shapes, joints, space/fields, terrain/fluids, soft/actors, queries/interop) |
 | `swift/Sources/BoilMetal4/` | Pure Metal 4+ renderer & interop blueprint (`Metal4DeviceContext`, `Metal4SceneRenderer`, `Metal4Shaders`, `Metal4GpuInterop`, `FixedTimestepClock`, `PoseInterpolator`, `FloatingOriginCamera`, `ProceduralMeshes`) |
 | `swift/Sources/BoilExemplars/` | 8 runnable end-to-end Swift 6 + Metal 4+ exemplars (`BoilExemplarRegistry`) |
 | `swift/Sources/BoilShowcaseApp/` | Interactive macOS/iOS SwiftUI + `CAMetalLayer` showcase app and `--headless` CLI verifier |
@@ -37,10 +37,10 @@ Contributor and coding-agent contract for **Boil** — a standalone Apple Silico
 3. **Hermetic public headers:** Headers under `include/boil/` must never include `<arm_neon.h>`, `<arm_sme.h>`, `<Metal/...>`, `<Foundation/...>`, `#import`, Objective-C `@interface`/`@protocol`, or internal `"L0_..."`–`"L7_..."` headers.
 4. **Apple Silicon exclusive:** ARM64 macOS / iOS only. Zero legacy non-Apple platform/SIMD/graphics tokens and zero `Jolt/` directory.
 5. **Library compiler & style contract:**
-   - C++20 / ObjC++20 (`-fobjc-arc` on `.mm`), `-mcpu=apple-m4` (or `apple-m5`), `-fno-exceptions -fno-rtti -ffp-contract=off -Wall -Wextra -Wpedantic -Werror`.
+   - C++20 / ObjC++20 (`-fobjc-arc` on `.mm`), `-mcpu=apple-m1` portable XCFramework default (M1–M5 / A14–A20 with runtime WFxT & SME2 probes; use `apple-m5` only for single-machine local benchmarks), `-fno-exceptions -fno-rtti -ffp-contract=off -Wall -Wextra -Wpedantic -Werror`.
    - Every file under `include/boil/`, `src/`, `shaders/`, and `swift/` carries `SPDX-License-Identifier: MIT`.
    - Match surrounding indentation (tabs in C++/Swift files; no globbing in `CMakeLists.txt` — add every new source/shader/test explicitly).
-6. **Pure C11 ABI v2 parity:** `include/boil/boil_c.h` (`BOIL_C_ABI_VERSION == 2u`, 194 core) + `include/boil/boil_c_ext.h` (33 parity) + `include/boil/boil_c_gpu.h` (8 GPU interop) = **235 unique `boil_*` functions** must remain pure C11 outside `#ifdef __cplusplus`, with 100% 1:1 implementation parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4}.cpp` and 235/235 Swift bindings in `swift/Sources/Boil/*.swift`.
+6. **Pure C11 ABI v2 parity:** `include/boil/boil_c.h` (`BOIL_C_ABI_VERSION == 2u`, 194 core) + `include/boil/boil_c_ext.h` (41 parity) + `include/boil/boil_c_gpu.h` (8 GPU interop) = **243 unique `boil_*` functions** must remain pure C11 outside `#ifdef __cplusplus`, with 100% 1:1 implementation parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4}.cpp` and 243/243 Swift bindings in `swift/Sources/Boil/*.swift`. `BoilMetallibLocator` lives directly in `Boil` (checking `Bundle.main` first!).
 7. **Swift 6 + Metal 4+ ONLY:** `Package.swift` targets `.macOS(.v26)` / `.iOS(.v26)` with `swiftLanguageModes: [.v6]`. Swift targets using `BoilC` must declare `.linkedLibrary("c++")`. Use **Metal 4+ exclusively** (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4Compiler`, `MTL4RenderCommandEncoder`, `MTL4ComputeCommandEncoder`, `MTLResidencySet`) — never introduce legacy Metal 3 command encoders or `MTKView`.
 8. **Determinism:** Preserve bit-exact replay across thread counts — never depend on unordered container iteration, thread scheduling order, or implicit FP contraction in simulation paths.
 
@@ -55,6 +55,7 @@ Contributor and coding-agent contract for **Boil** — a standalone Apple Silico
 
 # 1. Configure & build C++20 library, Metal shaders, tests, benchmarks, and examples
 #    Use .build/cmake-release to avoid colliding with SwiftPM's .build/release directory!
+#    Pass -DBOIL_TARGET_CPU=apple-m5 only for single-machine local benchmarks (use apple-m1 for portable builds).
 cmake -B .build/cmake-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBOIL_TARGET_CPU=apple-m5
 cmake --build .build/cmake-release -j
 
@@ -66,8 +67,9 @@ python3 tools/check_architecture.py --strict-no-legacy --fail-on-warnings
 python3 tools/check_invariants.py --suite all
 
 # 4. Rebuild XCFramework (required only when C++ library or C11 ABI changes)
-./tools/build_xcframework.sh          # macOS arm64 only (fast inner loop)
-./tools/build_xcframework.sh --ios    # macOS + iOS + iOS Simulator slices
+#    Defaults to portable --cpu apple-m1 (M1–M5 / A14–A20; runtime WFxT & SME2 probes).
+./tools/build_xcframework.sh          # macOS arm64 only (fast inner loop, --cpu apple-m1)
+./tools/build_xcframework.sh --ios    # macOS + iOS + iOS Simulator slices (--cpu apple-m1)
 
 # 5. Build, test, and run headless Metal 4 verification in Swift 6
 swift build -Xswiftc -warnings-as-errors

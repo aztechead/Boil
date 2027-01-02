@@ -19,6 +19,12 @@ inline void wait_if_pending_async(const WorldCore &core) noexcept {
 	}
 }
 
+inline void wait_if_pending_async_only(const WorldCore &core) noexcept {
+	if (core.metal != nullptr && core.metal->has_pending_async()) {
+		(void)core.metal->wait_pending_async_only();
+	}
+}
+
 [[nodiscard]] Result<void> core_set_body_is_sensor(
 	WorldCore &core, BodyHandle body, bool is_sensor) noexcept;
 
@@ -35,6 +41,16 @@ inline void wait_if_pending_async(const WorldCore &core) noexcept {
 [[nodiscard]] Result<void> core_set_joint_six_dof_limits(
 	WorldCore &core, ConstraintHandle joint,
 	uint8_t dof_limited_mask, const float dof_min[6], const float dof_max[6]) noexcept;
+
+[[nodiscard]] Result<void> core_set_atmosphere_gas_and_gusts(
+	WorldCore &core,
+	double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index,
+	float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations,
+	float default_magnus_coeff) noexcept;
+
+[[nodiscard]] Result<KeplerElementsReport> core_compute_orbital_elements(
+	const WorldCore &core, BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel,
+	double mu_gm) noexcept;
 
 [[nodiscard]] Result<void> core_get_domain_gpu_buffer(
 	const WorldCore &core, uint32_t domain_kind,

@@ -61,9 +61,11 @@ public final class BoilViewportController {
 	public func tick(layer: CAMetalLayer, nowSeconds: Double = CACurrentMediaTime()) {
 		let stepTick = clock.advance(nowSeconds: nowSeconds)
 		if stepTick.stepsToRun > 0 {
-			for _ in 0..<stepTick.stepsToRun {
+			for i in 0..<stepTick.stepsToRun {
 				try? world.step(dt: clock.fixedDt, substeps: 1)
-				try? poseInterpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+				if i >= stepTick.stepsToRun - 2 {
+					try? poseInterpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+				}
 			}
 		}
 

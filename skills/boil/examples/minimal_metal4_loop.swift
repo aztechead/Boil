@@ -48,7 +48,7 @@ public func runMinimalMetal4Loop(width: Int = 320, height: Int = 180) throws -> 
 		try world.step(dt: 1.0 / 60.0, substeps: 2)
 	}
 
-	let context = try Metal4DeviceContext(label: "BoilMinimalExample")
+	let context = try Metal4DeviceContext(world: world, label: "BoilMinimalExample")
 	let renderer = try Metal4SceneRenderer(context: context)
 	let camera = FloatingOriginCamera(
 		origin: WorldPos.meters(0.0, 1.5, 0.0),

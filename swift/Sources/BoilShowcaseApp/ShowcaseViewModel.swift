@@ -143,12 +143,14 @@ public final class ShowcaseViewModel {
 			let tick = clock.advance(nowSeconds: nowSeconds)
 			if tick.stepsToRun > 0 {
 				do {
-					for _ in 0..<tick.stepsToRun {
+					for i in 0..<tick.stepsToRun {
 						try exemplar.step()
-						try poseInterpolator.captureAfterStep(
-							world: exemplar.world,
-							cameraOrigin: exemplar.camera.origin
-						)
+						if i >= tick.stepsToRun - 2 {
+							try poseInterpolator.captureAfterStep(
+								world: exemplar.world,
+								cameraOrigin: exemplar.camera.origin
+							)
+						}
 					}
 					refreshTelemetryAndMetrics()
 				} catch {

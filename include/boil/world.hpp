@@ -189,6 +189,8 @@ public:
 	[[nodiscard]] float evaluate_wake_occlusion(BodyHandle target, Vec3f flow_dir_world) const noexcept;
 	[[nodiscard]] Result<FrozenCoastReport> freeze_body_to_rails(
 		BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel) const noexcept;
+	[[nodiscard]] Result<KeplerElementsReport> compute_orbital_elements(
+		BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel, double mu_gm) const noexcept;
 	Result<void> thaw_body_from_rails(
 		BodyHandle body, const FrozenCoastReport &state, double dt, double mu_gm,
 		const WorldPos &primary_pos_end, Vec3d primary_vel_end) noexcept;
@@ -198,6 +200,10 @@ public:
 	[[nodiscard]] Result<FluidHandle> create_water_volume(const WaterDesc &desc) noexcept;
 	[[nodiscard]] Result<WaterSampleReport> sample_water(FluidHandle water, const WorldPos &pos) const noexcept;
 	Result<void> set_atmosphere(const AtmosphereDesc &desc) noexcept;
+	Result<void> set_atmosphere_gas_and_gusts(
+		double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index,
+		float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations = 8u,
+		float default_magnus_coeff = 0.25f) noexcept;
 	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] Result<uint32_t> add_aero_surface_ex(const AeroSurfaceDesc &surface) noexcept;

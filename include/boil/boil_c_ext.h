@@ -81,6 +81,58 @@ BOIL_C_API BoilStatus boil_query_ray_filtered(const BoilWorld *world, BoilWorldP
 BOIL_C_API BoilStatus boil_query_ray_all(const BoilWorld *world, BoilWorldPos origin, BoilVec3d direction, double max_distance, const BoilQueryFilter *filter, BoilRayHit *out_hits, uint32_t max_hits, uint32_t *out_count);
 BOIL_C_API BoilStatus boil_query_overlap_sphere_detailed(const BoilWorld *world, BoilWorldPos center, double radius, const BoilQueryFilter *filter, BoilOverlapHit *out_hits, uint32_t max_hits, uint32_t *out_count);
 BOIL_C_API BoilStatus boil_query_overlap_capsule(const BoilWorld *world, BoilWorldPos point_a, BoilWorldPos point_b, double radius, const BoilQueryFilter *filter, BoilOverlapHit *out_hits, uint32_t max_hits, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_query_shape_cast_capsule_filtered(const BoilWorld *world, BoilWorldPos origin, BoilQuatd rotation, float half_height, float radius, BoilVec3d displacement, const BoilQueryFilter *filter, BoilRayHit *out_hit);
+BOIL_C_API BoilStatus boil_query_closest_point_filtered(const BoilWorld *world, BoilWorldPos probe, double max_radius, const BoilQueryFilter *filter, BoilOverlapHit *out_hit, bool *out_found);
+
+/* Atmosphere Gas Constants, Gusts & Extended Air/Water/Orbital Parity */
+typedef struct BoilAirSampleEx {
+	double altitude;
+	float density;
+	float pressure;
+	float speed_of_sound;
+	float temperature_k;
+	BoilVec3f wind_velocity;
+} BoilAirSampleEx;
+
+typedef struct BoilWaterDescEx {
+	BoilWorldPos origin;
+	float cell_size;
+	uint32_t dim_x;
+	uint32_t dim_y;
+	uint32_t dim_z;
+	float surface_y;
+	float rest_depth;
+	float density;
+	float viscosity;
+	bool enable_3d_gpu;
+	bool auto_added_mass;
+} BoilWaterDescEx;
+
+typedef struct BoilWaterSampleEx {
+	float surface_y;
+	float depth;
+	BoilVec3f velocity;
+	float pressure;
+	float pressure_pa;
+	bool submerged;
+} BoilWaterSampleEx;
+
+typedef struct BoilKeplerElements {
+	double semi_major_axis;
+	double eccentricity;
+	double inclination_rad;
+	double periapsis_r;
+	double apoapsis_r;
+	double period_s;
+	double specific_energy;
+} BoilKeplerElements;
+
+BOIL_C_API BoilStatus boil_atmosphere_set_gas_and_gusts(BoilWorld *world, double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index, float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations, float default_magnus_coeff);
+BOIL_C_API BoilStatus boil_air_sample_ex(const BoilWorld *world, BoilWorldPos pos, BoilAirSampleEx *out_sample);
+BOIL_C_API BoilWaterDescEx boil_water_desc_ex_default(void);
+BOIL_C_API BoilStatus boil_water_create_ex(BoilWorld *world, const BoilWaterDescEx *desc, BoilHandle *out_water);
+BOIL_C_API BoilStatus boil_water_sample_ex(const BoilWorld *world, BoilHandle water, BoilWorldPos pos, BoilWaterSampleEx *out_sample);
+BOIL_C_API BoilStatus boil_orbital_compute_elements(const BoilWorld *world, BoilHandle body, BoilWorldPos primary_pos, BoilVec3d primary_vel, double mu_gm, BoilKeplerElements *out_elements);
 
 #ifdef __cplusplus
 }

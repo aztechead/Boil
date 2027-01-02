@@ -3,6 +3,9 @@
 
 #include "L6_world/world_parity_ops.hpp"
 
+#include "L3_matter/orbital_rails.hpp"
+
+#include <algorithm>
 #include <cmath>
 
 namespace boil::world {
@@ -102,6 +105,59 @@ Result<void> core_set_joint_six_dof_limits(
 		if ((e->desc.dof_locked_mask & static_cast<uint8_t>(1u << (i + 3u))) == 0u) e->angular[i].total_lambda = 0.0f;
 	}
 	return Result<void>::success();
+}
+
+Result<void> core_set_atmosphere_gas_and_gusts(
+	WorldCore &core,
+	double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index,
+	float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations,
+	float default_magnus_coeff) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	if (!std::isfinite(sea_level_pressure_pa) || sea_level_pressure_pa <= 0.0 ||
+	    !std::isfinite(gas_constant_r) || gas_constant_r <= 0.0 ||
+	    !std::isfinite(temperature_k) || temperature_k <= 0.0 ||
+	    !std::isfinite(adiabatic_index) || adiabatic_index <= 0.0 ||
+	    !std::isfinite(gust_strength) || gust_strength < 0.0f ||
+	    !std::isfinite(gust_frequency_hz) || gust_frequency_hz < 0.0f ||
+	    wake_jacobi_iterations == 0u ||
+	    !std::isfinite(default_magnus_coeff) || default_magnus_coeff < 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	fluid::AtmosphereDesc ad = core.air.atmosphere();
+	const uint32_t clamped_iters = std::clamp(wake_jacobi_iterations, 1u, 128u);
+	const bool iters_changed = (ad.wake_jacobi_iterations != clamped_iters);
+	ad.sea_level_pressure = sea_level_pressure_pa;
+	ad.gas_constant_r = gas_constant_r;
+	ad.temperature_k = temperature_k;
+	ad.adiabatic_index = adiabatic_index;
+	ad.gust_strength = gust_strength;
+	ad.gust_frequency = gust_frequency_hz;
+	ad.default_magnus_coeff = default_magnus_coeff;
+	core.air.set_atmosphere(ad);
+	if (iters_changed) {
+		return core.air.reconfigure_wake(ad.enable_wake_pressure_projection, clamped_iters);
+	}
+	return Result<void>::success();
+}
+
+Result<KeplerElementsReport> core_compute_orbital_elements(
+	const WorldCore &core, BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel,
+	double mu_gm) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	const matter::SpacePos p_pos = to_space_pos(primary_pos);
+	const math::SimdDVec3 p_vel = to_dvec3(primary_vel);
+	if (!p_pos.is_finite() || !p_vel.is_finite() || !std::isfinite(mu_gm) || mu_gm <= 0.0) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdDVec3 r = core.bodies.positions()[slot] - p_pos;
+	const math::SimdDVec3 v = core.bodies.linear_velocities()[slot] - p_vel;
+	const Result<matter::OrbitalElements> el_res = matter::compute_orbital_elements(r, v, mu_gm);
+	if (!el_res.ok()) return el_res.error();
+	const matter::OrbitalElements &el = el_res.value();
+	return KeplerElementsReport{
+		el.semi_major_axis, el.eccentricity, el.inclination_rad,
+		el.periapsis, el.apoapsis, el.period_s, el.specific_energy};
 }
 
 Result<void> core_get_domain_gpu_buffer(

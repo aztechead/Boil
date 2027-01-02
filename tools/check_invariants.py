@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MIN_C11_ABI_FUNCTIONS = 235
+MIN_C11_ABI_FUNCTIONS = 243
 MIN_C11_ABI_VERSION = 2
 FROZEN_CORE_ABI_SYMBOLS = (
     "boil_c_abi_version",
@@ -55,6 +55,10 @@ FROZEN_CORE_ABI_SYMBOLS = (
     "boil_water_sample",
     "boil_air_sample",
     "boil_query_ray",
+    "boil_query_shape_cast_capsule_filtered",
+    "boil_atmosphere_set_gas_and_gusts",
+    "boil_water_create_ex",
+    "boil_orbital_compute_elements",
     "boil_world_snapshot_render_instances",
     "boil_world_export_checkpoint",
     "boil_world_import_checkpoint",
@@ -209,6 +213,17 @@ def check_manifests() -> tuple[list[str], str]:
 
     if not re.search(r'option\s*\(\s*BOIL_DETERMINISTIC_FP\s+"[^"]*"\s+ON\s*\)', cmake):
         errors.append("[FLAGS] BOIL_DETERMINISTIC_FP must default to ON in CMakeLists.txt.")
+
+    xcf_sh_path = ROOT / "tools/build_xcframework.sh"
+    if not xcf_sh_path.is_file():
+        errors.append("[MANIFEST] Missing tools/build_xcframework.sh.")
+    else:
+        xcf_sh = xcf_sh_path.read_text(encoding="utf-8")
+        if 'TARGET_CPU="apple-m1"' not in xcf_sh:
+            errors.append(
+                '[PORTABILITY] tools/build_xcframework.sh must default to TARGET_CPU="apple-m1" '
+                "(portable across M1-M5 / A14-A20; pass --cpu apple-m5 only for local benchmarks)."
+            )
 
     # 5. SwiftPM manifest consistency (Swift 6.2 + Metal 4+ ONLY)
     pkg_path = ROOT / "Package.swift"

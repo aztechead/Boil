@@ -55,6 +55,7 @@ struct BufferSlot {
 	uint64_t last_gpu_sync_value = 0u;
 	uint32_t generation = 1u;
 	bool alive = false;
+	mutable bool externally_exported = false;
 };
 
 struct PipelineSlot {
@@ -131,6 +132,7 @@ struct MetalRuntime::Impl {
 	mutable id<MTLSharedEvent> _Nullable external_read_event = nil;
 	mutable uint64_t external_read_value = 0u;
 	mutable uint64_t external_read_gpu_waited_value = 0u;
+	mutable std::atomic<uint64_t> external_read_gpu_wait_count{0u};
 	mutable std::atomic<bool> has_external_read_fence{false};
 
 	std::atomic<uint64_t> sync_value{0u};

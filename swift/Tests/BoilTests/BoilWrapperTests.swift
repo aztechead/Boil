@@ -1138,4 +1138,161 @@ struct BoilWrapperTests {
 		#expect(capIgnored.count == 1)
 		#expect(capIgnored[0].body == sLayer1)
 	}
+
+	@Test("Mars CO2 atmosphere, extended water, Kepler orbital elements, and filtered capsule/closest queries")
+	func marsAtmosphereWaterExKeplerAndFilteredSweeps() throws {
+		#expect(Boil.BoilMetallibLocator.locate() != nil)
+
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false
+		))
+
+		let sphere = try world.createSphereShape(radius: 0.5)
+		let craft = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(0.0, 2.0, 0.0),
+			motionType: .dynamic,
+			mass: 50.0
+		))
+
+		// 1. Mars CO2 atmosphere gas constants, gusts, and extended air sampling.
+		try world.setAtmosphereEx(AtmosphereDesc(
+			seaLevelDensity: 0.020,
+			scaleHeight: 11_100.0,
+			vacuumCutoffAltitude: 120_000.0,
+			ambientWind: .zero
+		))
+		_ = try world.addAeroSurfaceEx(AeroSurfaceExDesc(body: craft, area: 2.0))
+
+		#expect(throws: BoilError.invalidArgument) {
+			try world.setAtmosphereGasAndGusts(
+				seaLevelPressurePa: 610.0,
+				gasConstantR: -10.0,
+				temperatureK: 210.0,
+				adiabaticIndex: 1.29,
+				gustStrength: 3.5,
+				gustFrequencyHz: 0.25,
+				wakeJacobiIterations: 8,
+				defaultMagnusCoeff: 0.25
+			)
+		}
+		try world.setAtmosphereGasAndGusts(
+			seaLevelPressurePa: 610.0,
+			gasConstantR: 188.9,
+			temperatureK: 210.0,
+			adiabaticIndex: 1.29,
+			gustStrength: 3.5,
+			gustFrequencyHz: 0.25,
+			wakeJacobiIterations: 8,
+			defaultMagnusCoeff: 0.25
+		)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+
+		let air = try world.sampleAirEx(at: .origin)
+		#expect(abs(air.temperatureK - 210.0) < 0.25)
+		#expect(abs(air.pressure - 610.0) < 1.0)
+		let expectedSpeedOfSound = Float((1.29 * 188.9 * 210.0).squareRoot())
+		#expect(abs(air.speedOfSound - expectedSpeedOfSound) < 0.25)
+		#expect(abs(air.speedOfSound - 226.2) < 0.25)
+		#expect(simd_length(air.windVelocity.simd) > 0.0)
+
+		// 2. Extended water volume creation and absolute pressure sampling.
+		let waterDesc = WaterDescEx(
+			cellSize: 1.0,
+			dimX: 16,
+			dimY: 8,
+			dimZ: 16,
+			surfaceY: 2.0,
+			restDepth: 5.0,
+			viscosity: 0.1,
+			enable3DGPU: false,
+			autoAddedMass: true
+		)
+		#expect(waterDesc.restDepth == 5.0)
+		#expect(waterDesc.viscosity == 0.1)
+		#expect(waterDesc.autoAddedMass)
+		let water = try world.createWaterEx(waterDesc)
+		let waterSample = try world.sampleWaterEx(water, at: .origin)
+		#expect(waterSample.submerged)
+		#expect(abs(waterSample.depth - 2.0) < 1.0e-3)
+		#expect(waterSample.pressurePa > 101_325.0)
+		let expectedPressurePa = 101_325.0 + waterDesc.density * 9.80665 * 2.0
+		#expect(abs(waterSample.pressurePa - expectedPressurePa) < 50.0)
+
+		// 3. Keplerian orbital elements on a circular orbit.
+		let muGM = 3.986004418e14
+		let radius = 7.0e6
+		let vCirc = (muGM / radius).squareRoot()
+		let sat = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(radius, 0.0, 0.0),
+			linearVelocity: Vec3d(x: 0.0, y: vCirc, z: 0.0),
+			motionType: .dynamic,
+			mass: 100.0
+		))
+		let elements = try world.computeOrbitalElements(
+			sat,
+			primaryPosition: .origin,
+			primaryVelocity: .zero,
+			muGM: muGM
+		)
+		#expect(abs(elements.semiMajorAxis - radius) / radius < 1.0e-6)
+		#expect(elements.eccentricity < 1.0e-6)
+		#expect(abs(elements.periapsisR - radius) / radius < 1.0e-6)
+		#expect(abs(elements.apoapsisR - radius) / radius < 1.0e-6)
+		let expectedPeriod = 2.0 * Double.pi * ((radius * radius * radius) / muGM).squareRoot()
+		#expect(abs(elements.periodS - expectedPeriod) / expectedPeriod < 1.0e-6)
+		#expect(abs(elements.specificEnergy - (-muGM / (2.0 * radius))) < 1.0)
+
+		// 4. Filtered capsule shape cast and closest point skipping sensor bodies.
+		let sensor = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(103.0, 0.0, 0.0),
+			motionType: .static
+		))
+		try world.setBodyIsSensor(sensor, isSensor: true)
+		let solid = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(107.0, 0.0, 0.0),
+			motionType: .static
+		))
+		world.optimizeBroadphase()
+
+		let sweepWithSensors = try world.shapeCastCapsule(
+			origin: WorldPos.meters(100.0, 0.0, 0.0),
+			halfHeight: 0.25,
+			radius: 0.25,
+			displacement: Vec3d(x: 12.0, y: 0.0, z: 0.0),
+			filter: QueryFilter(includeSensors: true)
+		)
+		#expect(sweepWithSensors.hit)
+		#expect(sweepWithSensors.body == sensor)
+
+		let sweepNoSensors = try world.shapeCastCapsule(
+			origin: WorldPos.meters(100.0, 0.0, 0.0),
+			halfHeight: 0.25,
+			radius: 0.25,
+			displacement: Vec3d(x: 12.0, y: 0.0, z: 0.0),
+			filter: QueryFilter(includeSensors: false)
+		)
+		#expect(sweepNoSensors.hit)
+		#expect(sweepNoSensors.body == solid)
+
+		let closestWithSensors = try #require(try world.closestPoint(
+			probe: WorldPos.meters(103.2, 0.0, 0.0),
+			maxRadius: 10.0,
+			filter: QueryFilter(includeSensors: true)
+		))
+		#expect(closestWithSensors.body == sensor)
+
+		let closestNoSensors = try #require(try world.closestPoint(
+			probe: WorldPos.meters(103.2, 0.0, 0.0),
+			maxRadius: 10.0,
+			filter: QueryFilter(includeSensors: false)
+		))
+		#expect(closestNoSensors.body == solid)
+	}
 }

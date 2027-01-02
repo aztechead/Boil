@@ -308,6 +308,7 @@ Result<uint64_t> MetalRuntime::Impl::dispatch_metal4(
 				ext_ev = external_read_event;
 				ext_val = external_read_value;
 				external_read_gpu_waited_value = ext_val;
+				external_read_gpu_wait_count.fetch_add(1u, std::memory_order_relaxed);
 				need_ext_wait = true;
 			}
 		}
@@ -619,6 +620,7 @@ Result<BufferHandle> MetalRuntime::create_shared_buffer(uint64_t bytes) noexcept
 		slot.size = bytes;
 		slot.allocation_id = ++m_impl->next_allocation_id;
 		slot.last_gpu_sync_value = 0u;
+		slot.externally_exported = false;
 		slot.alive = true;
 		m_impl->set_residency(buf, true);
 		m_impl->clear_error();
@@ -630,13 +632,15 @@ void MetalRuntime::destroy_buffer(BufferHandle handle) noexcept {
 	@autoreleasepool {
 		BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
 		if (slot == nullptr) { return; }
-		(void)m_impl->wait_pending_async_impl(true);
+		(void)m_impl->wait_pending_async_impl(false);
+		wait_if_buffer_externally_read(handle);
 		m_impl->set_residency(slot->buffer, false);
 		slot->buffer = nil;
 		slot->contents = nullptr;
 		slot->size = 0u;
 		slot->allocation_id = 0u;
 		slot->last_gpu_sync_value = 0u;
+		slot->externally_exported = false;
 		slot->alive = false;
 		slot->generation = next_gen(slot->generation);
 		m_impl->free_buffers.push_back(handle_slot(handle.id));
@@ -646,10 +650,10 @@ void MetalRuntime::destroy_buffer(BufferHandle handle) noexcept {
 void *MetalRuntime::buffer_contents(BufferHandle handle) noexcept {
 	BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
 	if (slot == nullptr) { return nullptr; }
-	if ((slot->last_gpu_sync_value != 0u && m_impl->pending_async_value.load(std::memory_order_acquire) != 0u) ||
-		m_impl->has_external_read_fence.load(std::memory_order_acquire)) {
-		@autoreleasepool { (void)m_impl->wait_pending_async_impl(true); }
+	if (slot->last_gpu_sync_value != 0u && m_impl->pending_async_value.load(std::memory_order_acquire) != 0u) {
+		@autoreleasepool { (void)m_impl->wait_pending_async_impl(false); }
 	}
+	wait_if_buffer_externally_read(handle);
 	return slot->contents;
 }
 

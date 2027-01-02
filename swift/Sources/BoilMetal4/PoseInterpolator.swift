@@ -9,11 +9,18 @@ import simd
 /// Interpolates rigid body render instances between consecutive simulation steps in floating-origin coordinates.
 ///
 /// Tracks bodies by generational `(index, generation)` handles to survive `BodyStore` swap-remove,
-/// snaps automatically on teleports or shape changes, and reuses backing storage with zero steady-state allocations.
+/// snaps on shape changes (and optionally on distance jumps when `teleportSnapDistance` is explicitly lowered),
+/// and reuses backing storage with zero steady-state allocations.
 /// Intentionally non-`Sendable` (single-owner, matching `BoilWorld` and `Metal4SceneRenderer`).
 public final class PoseInterpolator {
 	/// Position jump threshold (meters) above which a body snaps instead of interpolating.
-	public var teleportSnapDistance: Float = 8.0
+	///
+	/// Defaults to `.greatestFiniteMagnitude` (distance-based auto-snapping disabled) because
+	/// aerospace/orbital/reentry craft in Driftfall travel up to `7,500 m/s` (`62.5 m/tick` at 120 Hz).
+	/// Opt into distance-based snapping explicitly via `PoseInterpolator(teleportSnapDistance: 8.0)`,
+	/// and call `snap()` or `captureInitial(...)` explicitly on teleports, Kepler warps, checkpoint restores,
+	/// and scene resets.
+	public var teleportSnapDistance: Float
 
 	private var prevInstances: [BoilBodyRenderInstance] = []
 	private var currInstances: [BoilBodyRenderInstance] = []
@@ -30,7 +37,8 @@ public final class PoseInterpolator {
 	/// Number of bodies in the latest captured snapshot.
 	public var instanceCount: Int { currCount }
 
-	public init(initialCapacity: Int = 256) {
+	public init(initialCapacity: Int = 256, teleportSnapDistance: Float = .greatestFiniteMagnitude) {
+		self.teleportSnapDistance = teleportSnapDistance
 		let cap = max(initialCapacity, 0)
 		if cap > 0 {
 			prevInstances = [BoilBodyRenderInstance](repeating: BoilBodyRenderInstance(), count: cap)
@@ -119,8 +127,9 @@ public final class PoseInterpolator {
 			return outCount
 		}
 
-		let snapDist = max(teleportSnapDistance.isFinite ? teleportSnapDistance : 8.0, 0.0)
-		let snapDistSq = snapDist * snapDist
+		let checkTeleport = teleportSnapDistance.isFinite && teleportSnapDistance < 1.0e18
+		let snapDist = checkTeleport ? max(teleportSnapDistance, 0.0) : 0.0
+		let snapDistSq = checkTeleport ? (snapDist * snapDist) : Float.infinity
 		let tVec = SIMD3<Float>(repeating: t)
 
 		for i in 0..<outCount {

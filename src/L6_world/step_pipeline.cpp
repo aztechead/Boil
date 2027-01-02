@@ -367,7 +367,7 @@ Result<void> run_step(WorldCore &core, double dt, uint32_t substeps) noexcept {
 	if (!std::isfinite(dt) || dt < 0.0 || substeps == 0u) return ErrorCode::InvalidArgument;
 	if (dt == 0.0) return Result<void>::success();
 	if (core.metal != nullptr) {
-		if (const Result<void> wait_res = core.metal->wait_pending_async(); !wait_res.ok()) {
+		if (const Result<void> wait_res = core.metal->wait_pending_async_only(); !wait_res.ok()) {
 			return wait_res.error();
 		}
 	}

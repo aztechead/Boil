@@ -670,8 +670,8 @@ struct ScaledConvexSupport {
 } // namespace
 
 bool QueryEngine::passes_filter(uint32_t slot, const QueryFilter &filter, const BodyStore &bodies) noexcept {
-	if (slot >= bodies.size()) return false;
-	if (filter.ignore_body.is_valid() && bodies.handle_at_slot(slot) == filter.ignore_body) return false;
+	if (slot >= bodies.size() || (filter.ignore_body.is_valid() && bodies.handle_at_slot(slot) == filter.ignore_body)) return false;
+	if (!filter.include_sensors && bodies.is_sensor_flags()[slot] != 0u) return false;
 	const uint16_t layer = bodies.layers()[slot];
 	if (layer >= 64u || (filter.layer_mask & (uint64_t{1} << layer)) == 0ull) return false;
 	const uint8_t mtype = bodies.motion_types()[slot];
