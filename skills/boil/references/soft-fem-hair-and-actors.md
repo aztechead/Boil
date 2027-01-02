@@ -67,6 +67,12 @@ let rxn: SoftPinReaction = try world.softPinReaction(canopy, bodyFilter: payload
 try world.setSoftVelocity(cloth, velocity: Vec3f(x: 0, y: -1, z: 0))
 try world.setSoftVelocities(customSoft, velocities: perVertexVels)
 let vels: [Vec3f] = try world.softVelocities(customSoft) // or copySoftVelocities(_:into:)
+// Atomic orbital-warp / frame-rebase rigid relocation (preserves handle, pins, torn edges, colors & ignored bodies):
+try world.transformSoftBody(
+	cloth, oldPivot: oldOrigin, newPivot: newOrigin,
+	turnRotation: turnQuat, oldVelocity: oldVel, newVelocity: newVel, spinDelta: spinDelta
+)
+try world.setSoftVertices(cloth, origin: newOrigin, localPositions: localVerts)
 try world.setSoftVertexInvMass(customSoft, vertex: 0, invMass: 0.5) // 0.0 pins, > 0 frees
 try world.applySoftImpulse(cloth, vertex: v, impulse: Vec3f(x: 0, y: -55, z: -12))
 try world.setSoftAdiabaticGas(cloth, enabled: true, gamma: 1.4, basePressurePa: 0.0, ambientPa: 101_325.0)

@@ -2572,4 +2572,250 @@ struct BoilWrapperTests {
 		#expect(dofTel.positiveWorkJoules[0] > 0.0)
 		#expect(dofTel.impulseSqOverDt[0] > 0.0)
 	}
+
+	@Test("PR #18 co-rotating atmosphere, soft transform/setVertices, and AUX2 checkpoint rewind")
+	func pr18CoRotatingAtmosphereSoftTransformAndAux2Checkpoint() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+
+		// 1. updatePlanetaryAtmosphere: co-rotating wind at equator + non-destructive AeroSurface preservation.
+		let planetR = 6_371_000.0
+		let eqPos = WorldPos.meters(planetR, 0.0, 0.0)
+		try world.setAtmosphereEx(AtmosphereDesc(
+			spherical: true,
+			planetCenter: .origin,
+			planetRadius: planetR,
+			seaLevelY: 0.0,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffAltitude: 120_000.0,
+			ambientWind: .zero,
+			enable3DWakeGrid: false
+		))
+
+		let sphere = try world.createSphereShape(radius: 0.5)
+		let wingBody = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(planetR + 1_000.0, 0.0, 0.0),
+			motionType: .dynamic,
+			mass: 1_000.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(wingBody, canSleep: false)
+		let aeroIdx = try world.addAeroSurfaceEx(AeroSurfaceExDesc(
+			body: wingBody,
+			localCp: .zero,
+			localNormal: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			localChord: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			area: 1.0,
+			clSlope: 5.0,
+			stallAngleRad: 0.26,
+			cd0: 0.02,
+			aspectRatio: 6.0
+		))
+
+		let planetVel = Vec3d(x: 10.0, y: -5.0, z: 2.0)
+		let planetOmega = Vec3d(x: 0.0, y: 7.2921159e-5, z: 0.0)
+		try world.updatePlanetaryAtmosphere(
+			planetCenter: .origin,
+			planetRadius: planetR,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffMeters: 120_000.0,
+			planetVelocity: planetVel,
+			planetAngularVelocity: planetOmega
+		)
+		let airAtEq = try world.sampleAir(at: eqPos)
+		let expectedEqWind = planetVel.simd + simd_cross(planetOmega.simd, SIMD3<Double>(planetR, 0.0, 0.0))
+		#expect(abs(Double(airAtEq.windVelocity.x) - expectedEqWind.x) < 1.0e-2)
+		#expect(abs(Double(airAtEq.windVelocity.y) - expectedEqWind.y) < 1.0e-2)
+		#expect(abs(Double(airAtEq.windVelocity.z) - expectedEqWind.z) < 1.0e-2)
+
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let aeroDiag = try world.aeroSurfaceDiag(surfaceIndex: aeroIdx)
+		#expect(aeroDiag.valid)
+		#expect(aeroDiag.qDyn > 0.0)
+
+		// 2. bindAtmosphereFrame tracking a rotating ReferenceFrame, then unbinding with .invalid.
+		let frameVel = Vec3d(x: 3.0, y: 4.0, z: -2.0)
+		let frameOmega = Vec3d(x: 0.0, y: 2.0e-4, z: 0.0)
+		let planetFrame = try world.createFrame(
+			localOrigin: WorldPos.meters(1_000.0, 0.0, 0.0),
+			localVelocity: frameVel,
+			localAcceleration: .zero,
+			localRotation: .identity,
+			localOmega: frameOmega,
+			localAlpha: .zero
+		)
+		try world.bindAtmosphereFrame(planetFrame)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let frameState = try world.frameWorldState(planetFrame)
+		let probeOffset = SIMD3<Double>(planetR, 0.0, 0.0)
+		let frameAir = try world.sampleAir(at: frameState.origin.translated(by: probeOffset))
+		let expectedFrameWind = frameVel.simd + simd_cross(frameOmega.simd, probeOffset)
+		#expect(frameAir.density > 0.0)
+		#expect(abs(Double(frameAir.windVelocity.x) - expectedFrameWind.x) < 1.0e-2)
+		#expect(abs(Double(frameAir.windVelocity.y) - expectedFrameWind.y) < 1.0e-2)
+		#expect(abs(Double(frameAir.windVelocity.z) - expectedFrameWind.z) < 1.0e-2)
+		try world.bindAtmosphereFrame(.invalid)
+
+		// 3. transformSoftBody and setSoftVertices preserving handle, pins, and exact world positions.
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.25, y: 0.25, z: 0.25))
+		let oldOrigin = WorldPos.meters(0.0, 4.0, 0.0)
+		let clothAnchor = try world.createBody(BodyDesc(
+			shape: box,
+			position: oldOrigin,
+			motionType: .static
+		))
+		let cloth = try world.createCloth(
+			origin: oldOrigin,
+			nx: 3,
+			nz: 3,
+			spacing: 0.5,
+			totalMass: 1.0,
+			pinTopCorners: false,
+			horizontalXZ: false
+		)
+		try world.pinSoftVertex(cloth, vertex: 0, body: clothAnchor, localAnchor: .zero, compliance: 0.0)
+
+		let originBefore = try world.softOrigin(cloth)
+		let originBeforeRel: SIMD3<Double> = originBefore.relativeOffset(from: .origin)
+		let vertsBefore = try world.softVertices(cloth)
+		let worldBefore = vertsBefore.map { originBeforeRel + SIMD3<Double>($0.simd) }
+
+		let newPivot = WorldPos.meters(12.0, 7.0, -3.0)
+		let turnQ = Quatd(simd_quatd(angle: Double.pi * 0.5, axis: SIMD3<Double>(0.0, 1.0, 0.0)))
+		try world.transformSoftBody(
+			cloth,
+			oldPivot: oldOrigin,
+			newPivot: newPivot,
+			turnRotation: turnQ,
+			oldVelocity: .zero,
+			newVelocity: Vec3d(x: 1.0, y: 0.0, z: 0.0),
+			spinDelta: .zero
+		)
+		#expect(try world.softVertexCount(cloth) == 9)
+		#expect(try world.softPinReaction(cloth, bodyFilter: clothAnchor).activePinCount == 1)
+
+		let originAfter = try world.softOrigin(cloth)
+		let originAfterRel: SIMD3<Double> = originAfter.relativeOffset(from: .origin)
+		let oldPivotRel: SIMD3<Double> = oldOrigin.relativeOffset(from: .origin)
+		let newPivotRel: SIMD3<Double> = newPivot.relativeOffset(from: .origin)
+		let vertsAfter = try world.softVertices(cloth)
+		#expect(vertsAfter.count == vertsBefore.count)
+		for i in 0..<vertsAfter.count {
+			let expectedWorld = newPivotRel + simd_act(turnQ.simd, worldBefore[i] - oldPivotRel)
+			let actualWorld = originAfterRel + SIMD3<Double>(vertsAfter[i].simd)
+			#expect(simd_length(actualWorld - expectedWorld) < 1.0e-4)
+		}
+
+		let customOrigin = WorldPos.meters(-5.0, 2.0, 8.0)
+		let customLocal = (0..<vertsAfter.count).map { i in
+			Vec3f(x: Float(i) * 0.1, y: -Float(i) * 0.05, z: 0.25)
+		}
+		try world.setSoftVertices(cloth, origin: customOrigin, localPositions: customLocal)
+		#expect(try world.softPinReaction(cloth, bodyFilter: clothAnchor).activePinCount == 1)
+		let gotOrigin = try world.softOrigin(cloth)
+		let gotOriginRel: SIMD3<Double> = gotOrigin.relativeOffset(from: customOrigin)
+		let gotVerts = try world.softVertices(cloth)
+		#expect(gotVerts.count == customLocal.count)
+		for i in 0..<gotVerts.count {
+			let actualLocal = gotOriginRel + SIMD3<Double>(gotVerts[i].simd)
+			#expect(simd_length(actualLocal - SIMD3<Double>(customLocal[i].simd)) < 1.0e-4)
+		}
+		#expect(throws: BoilError.invalidArgument) {
+			try world.setSoftVertices(cloth, origin: customOrigin, localPositions: [])
+		}
+
+		// 4. AUX2 checkpoint rewind preserving jointDofMotorTelemetry and runtime atmosphere state.
+		try world.updatePlanetaryAtmosphere(
+			planetCenter: .origin,
+			planetRadius: planetR,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffMeters: 120_000.0,
+			planetVelocity: planetVel,
+			planetAngularVelocity: planetOmega
+		)
+		let jointAnchor = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(0.0, 6.0, 6.0),
+			motionType: .static
+		))
+		let jointSlider = try world.createBody(BodyDesc(
+			shape: sphere,
+			position: WorldPos.meters(0.0, 6.0, 6.0),
+			motionType: .dynamic,
+			mass: 4.0
+		))
+		try world.setBodyCanSleep(jointSlider, canSleep: false)
+		let sixDof = try world.createJoint(JointDesc(
+			kind: .sixDof,
+			bodyA: jointAnchor,
+			bodyB: jointSlider,
+			dofLockedMask: [.ty, .tz, .rx, .ry, .rz]
+		))
+		try world.setJointDofMotor(
+			sixDof,
+			dofIndex: 0,
+			mode: .velocity,
+			target: -3.0,
+			maxEffort: 200.0,
+			kp: 0.0,
+			kd: 0.0
+		)
+		world.optimizeBroadphase()
+		for _ in 0..<5 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+
+		let savedTel = try world.jointDofMotorTelemetry(sixDof)
+		let savedAir = try world.sampleAir(at: eqPos)
+		let checkpoint = try world.exportCheckpoint()
+		#expect(savedTel.solved)
+		#expect(abs(savedTel.impulse[0]) > 0.0)
+		#expect(savedTel.positiveWorkJoules[0] > 0.0)
+		#expect(savedTel.impulseSqOverDt[0] > 0.0)
+
+		try world.updatePlanetaryAtmosphere(
+			planetCenter: .origin,
+			planetRadius: planetR,
+			seaLevelDensity: 0.1,
+			scaleHeight: 4_000.0,
+			vacuumCutoffMeters: 50_000.0,
+			planetVelocity: Vec3d(x: -99.0, y: 50.0, z: 25.0),
+			planetAngularVelocity: .zero
+		)
+		try world.setJointDofMotor(
+			sixDof,
+			dofIndex: 0,
+			mode: .velocity,
+			target: 8.0,
+			maxEffort: 500.0,
+			kp: 0.0,
+			kd: 0.0
+		)
+		for _ in 0..<5 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+		let mutatedTel = try world.jointDofMotorTelemetry(sixDof)
+		let mutatedAir = try world.sampleAir(at: eqPos)
+		#expect(mutatedTel != savedTel)
+		#expect(mutatedAir.density != savedAir.density)
+
+		try world.importCheckpoint(checkpoint)
+		let restoredTel = try world.jointDofMotorTelemetry(sixDof)
+		let restoredAir = try world.sampleAir(at: eqPos)
+		#expect(restoredTel == savedTel)
+		#expect(abs(restoredAir.density - savedAir.density) < 1.0e-5)
+		#expect(abs(restoredAir.pressure - savedAir.pressure) < 1.0e-3)
+		#expect(abs(restoredAir.speedOfSound - savedAir.speedOfSound) < 1.0e-4)
+		#expect(simd_length(restoredAir.windVelocity.simd - savedAir.windVelocity.simd) < 1.0e-3)
+	}
 }

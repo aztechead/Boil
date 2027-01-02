@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MIN_C11_ABI_FUNCTIONS = 279  # 194 core + 77 parity + 8 GPU interop
+MIN_C11_ABI_FUNCTIONS = 283  # 194 core + 81 parity + 8 GPU interop
 MIN_C11_ABI_VERSION = 2
 FROZEN_CORE_ABI_SYMBOLS = (
     "boil_c_abi_version",

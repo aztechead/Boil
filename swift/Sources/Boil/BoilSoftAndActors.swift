@@ -765,6 +765,34 @@ public extension BoilWorld {
 		try BoilError.check(st)
 	}
 
+	func transformSoftBody(
+		_ softBody: Handle,
+		oldPivot: WorldPos,
+		newPivot: WorldPos,
+		turnRotation: Quatd = .identity,
+		oldVelocity: Vec3d = .zero,
+		newVelocity: Vec3d = .zero,
+		spinDelta: Vec3d = .zero
+	) throws(BoilError) {
+		try BoilError.check(boil_soft_transform(
+			ptr, softBody.raw, oldPivot.raw, newPivot.raw,
+			turnRotation.raw, oldVelocity.raw, newVelocity.raw, spinDelta.raw
+		))
+	}
+
+	func setSoftVertices(_ softBody: Handle, origin: WorldPos, localPositions: [Vec3f]) throws(BoilError) {
+		guard localPositions.count <= Int(UInt32.max) else { throw .invalidArgument }
+		if localPositions.isEmpty {
+			try BoilError.check(boil_soft_set_vertices(ptr, softBody.raw, origin.raw, nil, 0))
+			return
+		}
+		let raw = localPositions.map(\.raw)
+		let st = raw.withUnsafeBufferPointer { buf in
+			boil_soft_set_vertices(ptr, softBody.raw, origin.raw, buf.baseAddress, UInt32(raw.count))
+		}
+		try BoilError.check(st)
+	}
+
 	@discardableResult
 	func destroySoftBody(_ softBody: Handle) -> Bool {
 		boil_soft_destroy(ptr, softBody.raw)

@@ -767,4 +767,11 @@ struct CoreJointDofMotorTelemetry { float impulse[6] = {}, work_joules[6] = {}, 
 [[nodiscard]] uint32_t core_drain_contact_events_ex(WorldCore &core, std::span<CoreContactEventEx> out_events) noexcept;
 [[nodiscard]] Result<CoreJointDofMotorTelemetry> core_get_joint_dof_motor_telemetry(const WorldCore &core, ConstraintHandle joint) noexcept;
 
+// ---- PR18 Planetary Atmosphere & Soft Body In-Place Transform Ops (world_query_and_telemetry.cpp) ----
+
+[[nodiscard]] Result<void> core_update_planetary_atmosphere(WorldCore &core, const WorldPos &planet_center, double planet_radius, double sea_level_density, double scale_height, double vacuum_cutoff_m, Vec3d planet_velocity, Vec3d planet_angular_velocity) noexcept;
+[[nodiscard]] Result<void> core_bind_atmosphere_frame(WorldCore &core, FrameHandle frame) noexcept;
+[[nodiscard]] Result<void> core_transform_soft_body(WorldCore &core, SoftBodyHandle sb, const WorldPos &old_pivot, const WorldPos &new_pivot, Quatd turn_quat, Vec3d old_vel, Vec3d new_vel, Vec3d spin_delta) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_vertices(WorldCore &core, SoftBodyHandle sb, const WorldPos &new_origin, std::span<const Vec3f> local_pos) noexcept;
+
 } // namespace boil::world

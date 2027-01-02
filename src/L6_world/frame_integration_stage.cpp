@@ -324,6 +324,13 @@ void pre_integrate_and_kick_verlet(WorldCore &core, double dt_sub) noexcept {
 		apply_fluid_wrenches(core.bodies, core.scratch_wrenches.span());
 	}
 	if (core.has_atmosphere) {
+		if (const FrameHandle pf = core.air.desc().planet_frame; pf.is_valid()) {
+			if (const auto ws = core.frames.world_state(pf); ws.ok()) {
+				core.air.update_planet_kinematics(ws.value().origin, ws.value().vel, ws.value().orientation.rotate(ws.value().omega_local));
+			} else {
+				core.air.bind_frame(FrameHandle::invalid());
+			}
+		}
 		const auto &surfaces = core.air.aero_surfaces();
 		for (const AeroSurfaceMeta &meta : core.aero_meta.span()) {
 			if (meta.index >= surfaces.size()) continue;

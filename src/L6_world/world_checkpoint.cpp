@@ -492,6 +492,9 @@ template <bool Apply>
 			e.dual.total_lambda = dl;
 			e.cached_length = cl; e.unwrapped_angle = ua; e.last_dt = ldt;
 			e.motor_work_base = mwb; e.pos_motor_work_base = pmwb; e.substep_motor_work = smw; e.yield_work_base = ywb;
+			e.lin_imp_base = e.ang_imp_base = math::SimdVec3::zero();
+			e.lin_mag_base = e.ang_mag_base = e.peak_force_n = e.peak_torque_nm = 0.0f;
+			rigid::detail::reset_dof_motor_telemetry(e);
 			e.initialized = (ini != 0u); e.has_unwrapped_angle = (hu != 0u);
 			e.reaction_accumulating = (ra != 0u); e.yielded = (yld != 0u);
 		}

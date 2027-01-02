@@ -195,6 +195,19 @@ try world.setAtmosphereEx(AtmosphereDesc(
 // Simpler orbital preset:
 // try world.setPlanetaryAtmosphere(center: planetCenter, radius: 6_371_000, seaLevelDensity: 1.225, scaleHeight: 8_500, vacuumCutoffMeters: 120_000)
 
+// Co-rotating / moving-frame planetary update (preserves aero surfaces & 3D wake grid):
+try world.updatePlanetaryAtmosphere(
+	planetCenter: planetCenter,
+	planetRadius: 6_371_000.0,
+	seaLevelDensity: 1.225,
+	scaleHeight: 8_500.0,
+	vacuumCutoffMeters: 120_000.0,
+	planetVelocity: planetVel,
+	planetAngularVelocity: planetOmega
+)
+// Auto-sync center, velocity & angular velocity from a ReferenceFrame (pass .invalid to unbind):
+try world.bindAtmosphereFrame(planetFrame)
+
 try world.configureAirPhysics(
 	model: .hydrostaticLapse,
 	lapseRate: 0.0065,               // K/m

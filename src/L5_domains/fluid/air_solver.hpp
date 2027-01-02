@@ -44,6 +44,9 @@ struct AtmosphereDesc {
 	double sea_level_y = 0.0;
 	matter::SpacePos planet_center = matter::SpacePos::origin();
 	double planet_radius = units::kEarthRadiusMeters;
+	math::SimdDVec3 planet_velocity = math::SimdDVec3::zero();         // m / s (world frame)
+	math::SimdDVec3 planet_angular_velocity = math::SimdDVec3::zero(); // rad / s (world frame)
+	FrameHandle planet_frame = FrameHandle::invalid();                 // optional auto-synced ReferenceFrame
 
 	double sea_level_density = units::kSeaLevelAirDensity;   // kg / m^3
 	double scale_height = units::kEarthScaleHeight;           // m
@@ -165,6 +168,15 @@ public:
 	void set_atmosphere(const AtmosphereDesc &desc) noexcept;
 	[[nodiscard]] const AtmosphereDesc &atmosphere() const noexcept { return m_desc; }
 	[[nodiscard]] const AtmosphereDesc &desc() const noexcept { return m_desc; }
+	[[nodiscard]] Result<void> update_planetary(
+		const matter::SpacePos &planet_center, double planet_radius, double sea_level_density,
+		double scale_height, double vacuum_cutoff_m, math::SimdDVec3 planet_velocity,
+		math::SimdDVec3 planet_angular_velocity) noexcept;
+	void bind_frame(FrameHandle frame) noexcept { m_desc.planet_frame = frame; }
+	void update_planet_kinematics(
+		const matter::SpacePos &planet_center, math::SimdDVec3 planet_velocity,
+		math::SimdDVec3 planet_angular_velocity) noexcept;
+	void restore_desc_in_place(const AtmosphereDesc &d) noexcept;
 	void set_ambient_wind(math::SimdVec3 wind) noexcept;
 	void set_wake_grid_origin(const matter::SpacePos &origin) noexcept;
 	[[nodiscard]] Result<void> reconfigure_wake(

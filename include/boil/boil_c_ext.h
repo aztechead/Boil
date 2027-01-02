@@ -275,6 +275,12 @@ BOIL_C_API BoilStatus boil_shape_compute_mass_props(const BoilWorld *world, Boil
 BOIL_C_API BoilStatus boil_world_drain_contacts_ex(BoilWorld *world, BoilContactEventEx *out_events, uint32_t max_events, uint32_t *out_count);
 BOIL_C_API BoilStatus boil_joint_get_dof_motor_telemetry(const BoilWorld *world, BoilHandle joint, BoilJointDofMotorTelemetry *out_telemetry);
 
+/* PR18 Co-Rotating / Non-Destructive Planetary Atmosphere & In-Place Soft Body Rigid Transform */
+BOIL_C_API BoilStatus boil_atmosphere_update_planetary(BoilWorld *world, BoilWorldPos planet_center, double planet_radius, double sea_level_density, double scale_height, double vacuum_cutoff_m, BoilVec3d planet_velocity, BoilVec3d planet_angular_velocity);
+BOIL_C_API BoilStatus boil_atmosphere_bind_frame(BoilWorld *world, BoilHandle frame);
+BOIL_C_API BoilStatus boil_soft_transform(BoilWorld *world, BoilHandle sb, BoilWorldPos old_pivot, BoilWorldPos new_pivot, BoilQuatd turn_quat, BoilVec3d old_vel, BoilVec3d new_vel, BoilVec3d spin_delta);
+BOIL_C_API BoilStatus boil_soft_set_vertices(BoilWorld *world, BoilHandle sb, BoilWorldPos new_origin, const BoilVec3f *local_pos, uint32_t count);
+
 #ifdef __cplusplus
 }
 #endif

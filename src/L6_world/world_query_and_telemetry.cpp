@@ -5,6 +5,7 @@
 
 #include "L4_spatial/query_engine.hpp"
 #include "L6_world/contact_event_lazy.hpp"
+#include "L6_world/world_parity_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -463,6 +464,59 @@ Result<CoreJointDofMotorTelemetry> core_get_joint_dof_motor_telemetry(
 	}
 	out.solved = t->solved;
 	return out;
+}
+
+Result<void> core_update_planetary_atmosphere(
+	WorldCore &core, const WorldPos &planet_center, double planet_radius, double sea_level_density,
+	double scale_height, double vacuum_cutoff_m, Vec3d planet_velocity, Vec3d planet_angular_velocity) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	return core.air.update_planetary(
+		to_space_pos(planet_center), planet_radius, sea_level_density,
+		scale_height, vacuum_cutoff_m, to_dvec3(planet_velocity), to_dvec3(planet_angular_velocity));
+}
+
+Result<void> core_bind_atmosphere_frame(WorldCore &core, FrameHandle frame) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	if (!frame.is_valid()) {
+		core.air.bind_frame(FrameHandle::invalid());
+		return Result<void>::success();
+	}
+	if (!core.frames.is_alive(frame)) return ErrorCode::InvalidHandle;
+	if (const auto ws = core.frames.world_state(frame); ws.ok()) {
+		core.air.update_planet_kinematics(
+			ws.value().origin, ws.value().vel, ws.value().orientation.rotate(ws.value().omega_local));
+	}
+	core.air.bind_frame(frame);
+	return Result<void>::success();
+}
+
+Result<void> core_transform_soft_body(
+	WorldCore &core, SoftBodyHandle sb, const WorldPos &old_pivot, const WorldPos &new_pivot,
+	Quatd turn_quat, Vec3d old_vel, Vec3d new_vel, Vec3d spin_delta) noexcept {
+	wait_if_pending_async_only(core);
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	return sim->transform_rigid(
+		to_space_pos(old_pivot), to_space_pos(new_pivot), to_dquat(turn_quat),
+		to_dvec3(old_vel), to_dvec3(new_vel), to_dvec3(spin_delta));
+}
+
+Result<void> core_set_soft_body_vertices(
+	WorldCore &core, SoftBodyHandle sb, const WorldPos &new_origin,
+	std::span<const Vec3f> local_pos) noexcept {
+	wait_if_pending_async_only(core);
+	soft::SoftBodySim *sim = core.soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (local_pos.size() != static_cast<std::size_t>(sim->vertex_count())) return ErrorCode::InvalidArgument;
+	const matter::SpacePos origin = to_space_pos(new_origin);
+	if (!origin.is_finite()) return ErrorCode::InvalidArgument;
+	core::AlignedBuffer<math::SimdVec3, BOIL_SIMD_ALIGN> verts;
+	if (const ErrorCode err = verts.try_reserve(local_pos.size()); err != ErrorCode::Ok) return err;
+	for (const Vec3f &v : local_pos) {
+		if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return ErrorCode::InvalidArgument;
+		(void)verts.try_push_back(to_vec3(v));
+	}
+	return sim->set_vertices_state(origin, verts.span());
 }
 
 } // namespace boil::world
