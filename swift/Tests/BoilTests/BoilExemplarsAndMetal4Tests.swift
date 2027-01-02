@@ -14,6 +14,7 @@ import Testing
 struct BoilExemplarsAndMetal4Tests {
 	@Test("Metal 4 device context, metallib locator, and power coordinator")
 	func metal4DeviceAndPowerCoordinator() throws {
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let context = try Metal4DeviceContext()
 		#expect(context.device.supportsFamily(.metal4))
 		#expect(BoilMetallibLocator.locate() != nil)
@@ -32,6 +33,7 @@ struct BoilExemplarsAndMetal4Tests {
 
 	@Test("Floating-origin Metal 4 offscreen render at 10^15 m")
 	func floatingOriginInterstellarMetal4Render() throws {
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let anchor = WorldPos(cellX: 244_140_625_000, cellY: 0, cellZ: 0, localX: 0, localY: 0, localZ: 0)
 		let world = try BoilWorld(desc: WorldDesc(
 			maxBodies: 64,
@@ -258,6 +260,7 @@ struct BoilExemplarsAndMetal4Tests {
 
 	@Test("Non-uniform scaled ellipsoid renders with true 3D aspect ratio on Metal 4")
 	func ellipsoidNonUniformScalingMetal4Render() throws {
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let world = try BoilWorld(desc: WorldDesc(
 			maxBodies: 16,
 			maxContacts: 64,
@@ -330,6 +333,7 @@ struct BoilExemplarsAndMetal4Tests {
 
 	@Test("Sustained 60-frame bidirectional GPU interop, buffer growth, checkpoint, and sync-vs-async determinism")
 	func sustainedBidirectionalGpuInteropAndDynamicGrowthStress() throws {
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let metallibPath = try #require(BoilMetallibLocator.locate())
 		let world = try BoilWorld(desc: WorldDesc(
 			maxBodies: 8_192,
@@ -558,6 +562,7 @@ struct BoilExemplarsAndMetal4Tests {
 
 	@Test("Metal4ExternalBufferCache ping-pong retains 2 resident buffers with zero eviction churn")
 	func externalBufferCachePingPongHasZeroChurn() throws {
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let context = try Metal4DeviceContext(label: "BoilExternalCachePingPongTest")
 		let cache = Metal4ExternalBufferCache()
 		let bufA = try #require(context.device.makeBuffer(length: 1024, options: [.storageModeShared]))
@@ -761,6 +766,7 @@ struct BoilExemplarsAndMetal4Tests {
 			"[\(id.rawValue)] post-action invariants failed: \(formatVerification(postActionVerification))"
 		)
 
+		guard #available(macOS 26.0, iOS 26.0, *) else { return }
 		let context = try Metal4DeviceContext()
 		let renderer = try Metal4SceneRenderer(context: context)
 		let capture = try renderer.renderOffscreen(

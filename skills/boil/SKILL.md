@@ -7,7 +7,7 @@ description: Integrate and maximize the Boil Apple Silicon physics engine in Swi
 
 > **Read these rules first:**
 > 1. **No upfront dump.** Do NOT read all `references/*.md` files up front. Stay here, follow the routing table to the single reference file or exemplar matching your task, and grep headings (`##`) when stuck.
-> 2. **Metal 4+ ONLY.** Swift targets require **macOS 26+ / iOS 26+** and `device.supportsFamily(.metal4)`. Use `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4Compiler`, `MTL4RenderCommandEncoder`, `MTL4ComputeCommandEncoder`, and `MTLResidencySet`. Never emit legacy Metal 3 `MTLCommandQueue`, `setVertexBuffer`, or `MTKView` paths.
+> 2. **Metal 4+ ONLY.** `Package.swift` sets the floor to **macOS 15+ / iOS 18+** so `Boil` + `BoilC` link natively from macOS 15+ / iOS 18+ packages (e.g. Driftfall `next`), while `BoilMetal4`, `BoilExemplars`, and `BoilShowcaseApp` require **`@available(macOS 26.0, iOS 26.0, *)`** and `device.supportsFamily(.metal4)`. Use `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTL4Compiler`, `MTL4RenderCommandEncoder`, `MTL4ComputeCommandEncoder`, and `MTLResidencySet`. Never emit legacy Metal 3 `MTLCommandQueue`, `setVertexBuffer`, or `MTKView` paths.
 > 3. **Inner loop:** `./tools/build_xcframework.sh` *(only when C++/C11 ABI changes)* → `swift build -Xswiftc -warnings-as-errors` → `METAL_DEVICE_WRAPPER_TYPE=1 swift test` → `swift run BoilShowcaseApp --headless` *(CMake uses `.build/cmake-release`, never `.build/release`, which collides with SwiftPM)*.
 
 ## Canonical 10/10 Integration Architecture (Obvious Default)
@@ -43,7 +43,7 @@ description: Integrate and maximize the Boil Apple Silicon physics engine in Swi
 
 ## Quick Start (SwiftPM + Metal 4+)
 
-`Package.swift` targets `.macOS(.v26)` / `.iOS(.v26)` with `swiftLanguageModes: [.v6]` and `.linkedLibrary("c++")` on targets linking `Boil`/`BoilC`. Minimal canonical single-owner simulation + Metal 4+ render tick:
+`Package.swift` sets the floor to `.macOS(.v15)` / `.iOS(.v18)` with `swiftLanguageModes: [.v6]` and `.linkedLibrary("c++")` on targets linking `Boil`/`BoilC` (so macOS 15+ / iOS 18+ apps like Driftfall `next` link `Boil` directly without manifest conflicts), while pure Metal 4+ renderer/interop/app types are gated with `@available(macOS 26.0, iOS 26.0, *)`. Minimal canonical single-owner simulation + Metal 4+ render tick:
 
 ```swift
 let world = try BoilWorld(desc: WorldDesc(

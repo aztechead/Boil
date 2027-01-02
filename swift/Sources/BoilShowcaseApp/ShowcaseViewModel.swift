@@ -33,6 +33,7 @@ public extension ThermalState {
 }
 
 /// Main-actor owner pairing a live `BoilExemplar` with pure Metal 4+ rendering and telemetry.
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 @Observable
 public final class ShowcaseViewModel {

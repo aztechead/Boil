@@ -1,5 +1,5 @@
 // swift-tools-version: 6.2
-// Boil Physics Engine — Swift Package Manifest (Apple Silicon macOS 26+ / iOS 26+, Metal 4+)
+// Boil Physics Engine — Swift Package Manifest (Boil/BoilC: macOS 15+ / iOS 18+; Metal 4+ targets: @available macOS 26+ / iOS 26+)
 // SPDX-License-Identifier: MIT
 
 import PackageDescription
@@ -7,8 +7,8 @@ import PackageDescription
 let package = Package(
 	name: "Boil",
 	platforms: [
-		.macOS(.v26),
-		.iOS(.v26),
+		.macOS(.v15),
+		.iOS(.v18),
 	],
 	products: [
 		.library(name: "Boil", targets: ["Boil"]),

@@ -113,6 +113,7 @@ final class Metal4CommitFeedbackBox: @unchecked Sendable {
 /// Single-owner pure Metal 4+ device, queue, compiler, allocator ring, and residency manager.
 ///
 /// Intentionally non-`Sendable` to match Metal 4's explicit ownership model and `BoilWorld`.
+@available(macOS 26.0, iOS 26.0, *)
 public final class Metal4DeviceContext {
 	public static let maxFramesInFlight = 3
 	public static let maxTotalResidencySets = 32

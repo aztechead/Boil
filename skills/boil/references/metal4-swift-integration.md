@@ -1,6 +1,6 @@
 # Metal 4+ & Swift 6 Integration Reference
 
-Pure Metal 4+ playbook for integrating `Boil` and `BoilMetal4` on **macOS 26+ / iOS 26+**. Zero legacy Metal 3 command encoder or `MTKView` paths.
+Pure Metal 4+ playbook for integrating `Boil` and `BoilMetal4`. `Package.swift` sets the platform floor to **`.macOS(.v15)` / `.iOS(.v18)`** so core `Boil` + `BoilC` link natively from macOS 15+ / iOS 18+ packages (such as Driftfall `next`) with zero `@available` guards, while `BoilMetal4`, `BoilExemplars`, and `BoilShowcaseApp` gate all pure Metal 4+ types with **`@available(macOS 26.0, iOS 26.0, *)`**. Zero legacy Metal 3 command encoder or `MTKView` paths.
 
 ## Metal 4+ Object Lifecycle & Ownership
 

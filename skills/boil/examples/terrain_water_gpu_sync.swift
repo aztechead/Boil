@@ -21,6 +21,7 @@ public struct TerrainWaterSyncResult: Sendable {
 /// Builds deformable terrain with an attached SDF layer and power-gated 3D Metal 4 water,
 /// opts into same-device bidirectional `MTLSharedEvent` GPU handoff for direct 3D FP16 water
 /// velocity shading, verifies `exportTerrainEditLog`/`replayTerrainEditLog`, and round-trips BCK1 v5.
+@available(macOS 26.0, iOS 26.0, *)
 public func runTerrainWaterGpuSyncExample(
 	preferredProfile: PowerProfile = .balanced,
 	width: Int = 320,

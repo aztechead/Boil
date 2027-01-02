@@ -581,6 +581,9 @@ bool CharacterSystem::set_shape(
 		}
 	}
 
+	if (ch->frame.attached && !ch->frame.seated) {
+		ch->frame.local_pos = (SimdDVec3::from_vec3f(ch->frame.local_pos) + ch->last_ref_rot.inv_rotate(new_center - ch->position)).to_vec3f();
+	}
 	ch->config.half_height = half_height;
 	ch->config.radius = radius;
 	ch->position = new_center;
@@ -708,9 +711,12 @@ Result<void> CharacterSystem::solve_character_tether(
 	const SimdVec3 inv_i_b = is_dyn ? bodies.inv_inertia_diags()[slot] : SimdVec3::zero();
 	const double w_c = (ch->config.mass > 0.0f) ? (1.0 / static_cast<double>(ch->config.mass)) : 0.0;
 
+	const DQuat eff_brot = is_dyn
+		? (brot * DQuat::from_quat_f32(bodies.inertia_rots()[slot]).normalized_or_identity()).normalized_or_identity()
+		: brot;
 	const SimdDVec3 rxn = SimdDVec3::cross(r_b, n);
 	const double w_b_lin = is_dyn ? inv_m_b * mask_lin_dof(n, dof).length_sq() : 0.0;
-	const double w_b_ang = is_dyn ? SimdDVec3::dot(rxn, apply_world_inv_inertia(brot, inv_i_b, rxn, dof)) : 0.0;
+	const double w_b_ang = is_dyn ? SimdDVec3::dot(rxn, apply_world_inv_inertia(eff_brot, inv_i_b, rxn, dof)) : 0.0;
 	const double alpha = static_cast<double>(compliance) / (dt * dt);
 	const double denom = w_c + w_b_lin + w_b_ang + alpha;
 	if (denom <= 1.0e-16) {
@@ -741,11 +747,15 @@ Result<void> CharacterSystem::solve_character_tether(
 	// Compliant XPBD position projection pulls tether back to rest length.
 	const double dl_pos = c_err / denom;
 	if (w_c > 0.0) {
-		ch->position.advance(-n * (dl_pos * w_c));
+		const SimdDVec3 dp = -n * (dl_pos * w_c);
+		ch->position.advance(dp);
+		if (ch->frame.attached && !ch->frame.seated) {
+			ch->frame.local_pos = (SimdDVec3::from_vec3f(ch->frame.local_pos) + ch->last_ref_rot.inv_rotate(dp)).to_vec3f();
+		}
 	}
 	if (is_dyn) {
 		bodies.positions()[slot].advance(mask_lin_dof(n * (dl_pos * inv_m_b), dof));
-		const SimdDVec3 dtheta = apply_world_inv_inertia(brot, inv_i_b, SimdDVec3::cross(r_b, n * dl_pos), dof);
+		const SimdDVec3 dtheta = apply_world_inv_inertia(eff_brot, inv_i_b, SimdDVec3::cross(r_b, n * dl_pos), dof);
 		if (dtheta.length_sq() > 0.0) {
 			bodies.rotations()[slot] = bodies.rotations()[slot].integrate_angular_velocity(dtheta, 1.0);
 		}

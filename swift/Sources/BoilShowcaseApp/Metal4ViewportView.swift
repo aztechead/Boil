@@ -28,6 +28,7 @@ private final class DisplayLinkProxy: NSObject {
 
 #if os(macOS)
 /// Pure `CAMetalLayer` SwiftUI viewport driven by `CADisplayLink` on macOS 26+.
+@available(macOS 26.0, iOS 26.0, *)
 public struct Metal4ViewportView: NSViewRepresentable {
 	public let viewModel: ShowcaseViewModel
 
@@ -52,6 +53,7 @@ public struct Metal4ViewportView: NSViewRepresentable {
 }
 
 /// AppKit host view backed directly by a triple-buffered Metal 4 `CAMetalLayer`.
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 public final class Metal4MacHostView: NSView {
 	private weak var viewModel: ShowcaseViewModel?
@@ -180,6 +182,7 @@ public final class Metal4MacHostView: NSView {
 }
 #elseif os(iOS)
 /// Pure `CAMetalLayer` SwiftUI viewport driven by `CADisplayLink` on iOS 26+.
+@available(macOS 26.0, iOS 26.0, *)
 public struct Metal4ViewportView: UIViewRepresentable {
 	public let viewModel: ShowcaseViewModel
 
@@ -204,6 +207,7 @@ public struct Metal4ViewportView: UIViewRepresentable {
 }
 
 /// UIKit host view backed directly by a triple-buffered Metal 4 `CAMetalLayer`.
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 public final class Metal4TouchHostView: UIView {
 	public override class var layerClass: AnyClass {

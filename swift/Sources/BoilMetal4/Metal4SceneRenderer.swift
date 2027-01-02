@@ -225,6 +225,7 @@ private struct BucketDrawRange {
 	let count: Int
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private final class GridMeshCacheEntry {
 	var dimX: UInt32 = 0
 	var dimZ: UInt32 = 0
@@ -248,6 +249,7 @@ private final class GridMeshCacheEntry {
 ///
 /// Uses `MTL4Compiler`, `MTL4ArgumentTable`, `MTL4ComputeCommandEncoder` (compute + readback blit),
 /// `MTL4RenderCommandEncoder`, explicit `MTL4` queue barriers, and triple-buffered allocators.
+@available(macOS 26.0, iOS 26.0, *)
 public final class Metal4SceneRenderer {
 	private static let initialInstanceCapacity = 4_096
 	private static let initialDynamicVertexCapacity = 16_384

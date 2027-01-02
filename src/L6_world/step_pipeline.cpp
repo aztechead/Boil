@@ -258,24 +258,17 @@ void solve_single_island(
 			rigid::ConstraintSolver::setup_velocity_constraints(lb_span, lc_span, dt_mini_f);
 			const bool par_ok = use_parallel && work.compiled_contacts.size() >= cs_cfg.parallel_threshold;
 			const bool fuse_ws = (s == 0u) && lc_span.empty() && par_ok;
-			if (s == 0u && !fuse_ws) { work.solver.warm_start(lb_span, work.compiled_contacts); }
-			else if (s > 0u) {
-				for (rigid::CompiledContactConstraint &cc : work.compiled_contacts) {
-					for (uint32_t p = 0u; p < cc.point_count; ++p) cc.normal_impulse[p] = 0.0f;
-					cc.tangent1_impulse = cc.tangent2_impulse = cc.twist_impulse = 0.0f;
-				}
-			}
+			if (!fuse_ws) work.solver.warm_start(lb_span, work.compiled_contacts);
 			rigid::ConstraintSolver::warm_start(lb_span, lc_span);
 			run_solver_iters(par_ok, fuse_ws);
 			const bool is_last = (s + 1u == local_substeps);
-			if (s == 0u) {
-				float imp_thr = 10.0f;
-				for (const TerrainEntry &te : core.terrains.dense_span()) {
-					if (te.deformable) imp_thr = std::min(imp_thr, std::max(0.0f, te.params.energy_threshold_j));
-				}
-				work.solver.write_back_impulses_and_impacts(
-					lb_span, lm_span, work.compiled_contacts, imp_thr, work.impacts, island.origin_pos, &work.solved_contacts, core.bodies.materials());
+			float imp_thr = 10.0f;
+			for (const TerrainEntry &te : core.terrains.dense_span()) {
+				if (te.deformable) imp_thr = std::min(imp_thr, std::max(0.0f, te.params.energy_threshold_j));
 			}
+			work.solver.write_back_impulses_and_impacts(
+				lb_span, lm_span, work.compiled_contacts, imp_thr, work.impacts, island.origin_pos,
+				&work.solved_contacts, core.bodies.materials(), s > 0u);
 			const double c_lim_sub = core.enable_relativity ? (core.speed_of_light * std::sqrt(matter::relativity::kMaxBetaSq)) : 0.0;
 			for (uint32_t b = 0u; b < real_body_count; ++b) {
 				matter::LocalSolverBody &lb = lb_span[b];

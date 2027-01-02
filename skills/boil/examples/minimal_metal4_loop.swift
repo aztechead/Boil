@@ -15,6 +15,7 @@ public struct MinimalMetal4Result: Sendable {
 
 /// Spawns a ground slab and falling boxes, steps 60 frames, demonstrates zero-copy
 /// `BoilBodyRenderInstance` snapshotting straight into an `MTLBuffer`, and renders offscreen.
+@available(macOS 26.0, iOS 26.0, *)
 public func runMinimalMetal4Loop(width: Int = 320, height: Int = 180) throws -> MinimalMetal4Result {
 	let metallibPath = BoilMetallibLocator.locate()
 	let world = try BoilWorld(desc: WorldDesc(

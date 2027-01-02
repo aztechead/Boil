@@ -410,6 +410,7 @@ Result<void> core_set_body_mass_properties_ex(
 	if (!res.ok()) return res.error();
 	if (com_shift_local.x != 0.0 || com_shift_local.y != 0.0 || com_shift_local.z != 0.0) {
 		sync_single_body_bounds(core, slot);
+		core.broadphase.optimize();
 	}
 	return Result<void>::success();
 }

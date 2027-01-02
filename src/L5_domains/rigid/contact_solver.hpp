@@ -142,6 +142,7 @@ struct SolvedContactRecord {
 	float penetration_depth = 0.0f;
 	float closing_speed = 0.0f;
 	bool is_new = false;
+	uint8_t point_idx = 0u;
 };
 
 /// Flat SoA warm-started PGS/TGS contact solver operating directly on LocalSolverBody and ContactManifold spans.
@@ -237,7 +238,8 @@ public:
 		std::vector<matter::ImpactEvent> &out_impacts,
 		const matter::SpacePos &island_origin = matter::SpacePos::origin(),
 		core::AlignedBuffer<SolvedContactRecord> *out_contacts = nullptr,
-		std::span<const MaterialId> body_materials = {}) const noexcept;
+		std::span<const MaterialId> body_materials = {},
+		bool merge_substep = false) const noexcept;
 
 	/// Read-only view of the cold per-manifold array populated by the most recent compile().
 	[[nodiscard]] std::span<const CompiledContactCold> cold_contacts() const noexcept {
@@ -296,6 +298,8 @@ private:
 	std::vector<CompiledContactCold> m_ordered_cold;
 	std::vector<LargeIslandSplitter::EdgeRef> m_edge_scratch;
 	mutable LargeIslandSplitter m_internal_splitter;
+	mutable std::vector<uint32_t> m_substep_contact_idx;
+	mutable std::vector<uint32_t> m_substep_impact_idx;
 
 	// Cached color-batch split from compile()/solve_velocity() so solve_velocity/solve_position avoid re-splitting.
 	mutable std::array<LargeIslandSplitter::BatchRange, LargeIslandSplitter::kMaxColorBatches> m_cached_batches{};

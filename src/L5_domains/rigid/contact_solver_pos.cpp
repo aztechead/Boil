@@ -514,11 +514,23 @@ void ContactSolver::write_back_impulses_and_impacts(
 	std::vector<matter::ImpactEvent> &out_impacts,
 	const matter::SpacePos &island_origin,
 	core::AlignedBuffer<SolvedContactRecord> *out_contacts,
-	std::span<const MaterialId> body_materials) const noexcept
+	std::span<const MaterialId> body_materials,
+	bool merge_substep) const noexcept
 {
 	const uint32_t manifold_count = static_cast<uint32_t>(manifolds.size());
 	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
 	const uint32_t cold_count = static_cast<uint32_t>(m_cold_contacts.size());
+	if (!merge_substep) {
+		if (out_contacts != nullptr) m_substep_contact_idx.assign(static_cast<std::size_t>(manifold_count) * 4u, kInvalidIndex);
+		m_substep_impact_idx.assign(manifold_count, kInvalidIndex);
+	} else {
+		if (out_contacts != nullptr && m_substep_contact_idx.size() != static_cast<std::size_t>(manifold_count) * 4u) {
+			m_substep_contact_idx.assign(static_cast<std::size_t>(manifold_count) * 4u, kInvalidIndex);
+		}
+		if (m_substep_impact_idx.size() != manifold_count) {
+			m_substep_impact_idx.assign(manifold_count, kInvalidIndex);
+		}
+	}
 
 	for (const CompiledContactConstraint &c : compiled) {
 		if (c.cold_index >= cold_count) {
@@ -593,7 +605,32 @@ void ContactSolver::write_back_impulses_and_impacts(
 				rec.penetration_depth = m.points[i].penetration;
 				rec.closing_speed = std::max(0.0f, u_before);
 				rec.is_new = (cold.is_new_mask & static_cast<uint8_t>(1u << i)) != 0u;
-				(void)out_contacts->try_push_back(rec);
+				rec.point_idx = static_cast<uint8_t>(i);
+				const std::size_t key = static_cast<std::size_t>(cold.manifold_index) * 4u + i;
+				bool merged = false;
+				if (merge_substep && key < m_substep_contact_idx.size()) {
+					const uint32_t prev = m_substep_contact_idx[key];
+					if (prev != kInvalidIndex && prev < out_contacts->size()) {
+						SolvedContactRecord &dst = (*out_contacts)[prev];
+						if (dst.slot_a == slot_a && dst.slot_b == slot_b &&
+						    dst.sub_shape_a == m.sub_a && dst.sub_shape_b == m.sub_b &&
+						    dst.point_idx == rec.point_idx) {
+							dst.normal_impulse += rec.normal_impulse;
+							dst.tangent_impulse += rec.tangent_impulse;
+							dst.dissipated_energy_j += rec.dissipated_energy_j;
+							dst.penetration_depth = std::max(dst.penetration_depth, rec.penetration_depth);
+							dst.closing_speed = std::max(dst.closing_speed, rec.closing_speed);
+							dst.is_new = dst.is_new || rec.is_new;
+							merged = true;
+						}
+					}
+				}
+				if (!merged) {
+					const uint32_t out_idx = static_cast<uint32_t>(out_contacts->size());
+					if (out_contacts->try_push_back(rec) == ErrorCode::Ok && key < m_substep_contact_idx.size()) {
+						m_substep_contact_idx[key] = out_idx;
+					}
+				}
 			}
 		}
 
@@ -602,11 +639,25 @@ void ContactSolver::write_back_impulses_and_impacts(
 		}
 		const float eff_e = (max_approach_vn > cold.restitution_threshold) ? cold.restitution : 0.0f;
 		const float impact_ke = 0.5f * (total_normal_impulse / (1.0f + eff_e)) * max_approach_vn;
+		const bool b_is_impactor = (c.a_dynamic == 0u && c.b_dynamic != 0u);
+		const uint32_t impactor_slot = b_is_impactor ? slot_b : slot_a;
+		const uint32_t terrain_slot = b_is_impactor ? slot_a : slot_b;
+		if (merge_substep && cold.manifold_index < m_substep_impact_idx.size()) {
+			const uint32_t prev_imp = m_substep_impact_idx[cold.manifold_index];
+			if (prev_imp != kInvalidIndex && prev_imp < out_impacts.size()) {
+				matter::ImpactEvent &ev = out_impacts[prev_imp];
+				if (ev.impactor_slot == impactor_slot && ev.terrain_slot == terrain_slot) {
+					ev.normal_impulse += total_normal_impulse;
+					ev.kinetic_energy += impact_ke;
+					ev.footprint_radius = std::max(ev.footprint_radius, cold.footprint_radius);
+					continue;
+				}
+			}
+		}
 		if (impact_ke <= impact_energy_threshold) {
 			continue;
 		}
 
-		const bool b_is_impactor = (c.a_dynamic == 0u && c.b_dynamic != 0u);
 		const math::SimdVec3 friction_pt = math::SimdVec3::load3(cold.friction_point);
 
 		matter::ImpactEvent ev{};
@@ -615,8 +666,11 @@ void ContactSolver::write_back_impulses_and_impacts(
 		ev.normal_impulse = total_normal_impulse;
 		ev.kinetic_energy = impact_ke;
 		ev.footprint_radius = cold.footprint_radius;
-		ev.impactor_slot = b_is_impactor ? slot_b : slot_a;
-		ev.terrain_slot = b_is_impactor ? slot_a : slot_b;
+		ev.impactor_slot = impactor_slot;
+		ev.terrain_slot = terrain_slot;
+		if (cold.manifold_index < m_substep_impact_idx.size()) {
+			m_substep_impact_idx[cold.manifold_index] = static_cast<uint32_t>(out_impacts.size());
+		}
 		out_impacts.push_back(ev);
 	}
 }

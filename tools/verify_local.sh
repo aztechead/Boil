@@ -267,24 +267,29 @@ import BoilMetal4
 import Foundation
 
 do {
-	let minimal = try runMinimalMetal4Loop(width: 320, height: 180)
-	guard minimal.copiedInstanceCount >= 9, minimal.capture.nonBackgroundPixelCount > 0 else {
-		fatalError("minimal_metal4_loop invariant failed: instances=\(minimal.copiedInstanceCount), pixels=\(minimal.capture.nonBackgroundPixelCount)")
-	}
-
 	let space = try runFloatingOriginSpaceExample()
 	guard space.rayHit.hit, space.probeProperTime > 0.0, space.probeProperTime < 1.0 else {
 		fatalError("floating_origin_space invariant failed: hit=\(space.rayHit.hit), properTime=\(space.probeProperTime)")
 	}
 
-	let terrainWater = try runTerrainWaterGpuSyncExample(preferredProfile: .balanced)
-	guard terrainWater.hashMatched, terrainWater.crater.excavatedVolume > 0.0, terrainWater.excavatedTunnelM3 > 0.0 else {
-		fatalError("terrain_water_gpu_sync invariant failed: hashMatched=\(terrainWater.hashMatched), crater=\(terrainWater.crater.excavatedVolume), tunnel=\(terrainWater.excavatedTunnelM3)")
-	}
-
 	let softFrame = try buildSoftFemHairFrame()
 	guard softFrame.dynamicMeshes.count == 1, softFrame.polylines.count == 2 else {
 		fatalError("soft_fem_hair_render invariant failed: meshes=\(softFrame.dynamicMeshes.count), polylines=\(softFrame.polylines.count)")
+	}
+
+	guard #available(macOS 26.0, iOS 26.0, *) else {
+		fputs("Skill examples smoke requires macOS 26.0+ / iOS 26.0+ for Metal 4+ recipes.\n", stderr)
+		exit(1)
+	}
+
+	let minimal = try runMinimalMetal4Loop(width: 320, height: 180)
+	guard minimal.copiedInstanceCount >= 9, minimal.capture.nonBackgroundPixelCount > 0 else {
+		fatalError("minimal_metal4_loop invariant failed: instances=\(minimal.copiedInstanceCount), pixels=\(minimal.capture.nonBackgroundPixelCount)")
+	}
+
+	let terrainWater = try runTerrainWaterGpuSyncExample(preferredProfile: .balanced)
+	guard terrainWater.hashMatched, terrainWater.crater.excavatedVolume > 0.0, terrainWater.excavatedTunnelM3 > 0.0 else {
+		fatalError("terrain_water_gpu_sync invariant failed: hashMatched=\(terrainWater.hashMatched), crater=\(terrainWater.crater.excavatedVolume), tunnel=\(terrainWater.excavatedTunnelM3)")
 	}
 
 	let uiWorld = try BoilWorld(desc: WorldDesc(maxBodies: 16, maxContacts: 64, enableMetalGPU: false))
@@ -338,7 +343,7 @@ import PackageDescription
 
 let package = Package(
 	name: "BoilExternalConsumerSmoke",
-	platforms: [.macOS(.v26)],
+	platforms: [.macOS(.v15), .iOS(.v18)],
 	dependencies: [
 		.package(path: "${ROOT_DIR}"),
 	],
@@ -412,67 +417,72 @@ do {
 	}
 	world.optimizeBroadphase()
 
-	let context = try Metal4DeviceContext(world: world, label: "ExternalConsumerSmoke")
-	guard context.matchesWorldDevice(world) else {
-		fatalError("Expected Metal4DeviceContext(world:) to share Boil's MTLDevice")
-	}
-	let renderer = try Metal4SceneRenderer(context: context)
-	let clock = FixedTimestepClock(fixedDt: 1.0 / 60.0)
-	let interpolator = PoseInterpolator(initialCapacity: 32)
-	let camera = FloatingOriginCamera(
-		origin: WorldPos.meters(0.0, 1.5, 0.0),
-		yaw: 0.55,
-		pitch: 0.36,
-		distance: 20.0
-	)
-	try interpolator.captureInitial(world: world, cameraOrigin: camera.origin)
-
-	var now = 0.0
-	_ = clock.advance(nowSeconds: now)
-	var lastAlpha: Float = 1.0
-	for _ in 0..<8 {
-		now += 1.0 / 60.0
-		let tick = clock.advance(nowSeconds: now)
-		for _ in 0..<tick.stepsToRun {
-			try world.step(dt: clock.fixedDt, substeps: 1)
-			try interpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+	if #available(macOS 26.0, iOS 26.0, *) {
+		let context = try Metal4DeviceContext(world: world, label: "ExternalConsumerSmoke")
+		guard context.matchesWorldDevice(world) else {
+			fatalError("Expected Metal4DeviceContext(world:) to share Boil's MTLDevice")
 		}
-		lastAlpha = tick.interpolationAlpha
-	}
+		let renderer = try Metal4SceneRenderer(context: context)
+		let clock = FixedTimestepClock(fixedDt: 1.0 / 60.0)
+		let interpolator = PoseInterpolator(initialCapacity: 32)
+		let camera = FloatingOriginCamera(
+			origin: WorldPos.meters(0.0, 1.5, 0.0),
+			yaw: 0.55,
+			pitch: 0.36,
+			distance: 20.0
+		)
+		try interpolator.captureInitial(world: world, cameraOrigin: camera.origin)
 
-	let frame = Metal4FrameDescriptor(
-		camera: camera,
-		waters: [Metal4WaterOverlay(waterHandle: water, useDirect3DGpuVelocity: true)],
-		timeSeconds: Float(now),
-		interpolationAlpha: lastAlpha
-	)
-	let capture = try renderer.renderOffscreen(
-		world: world,
-		frame: frame,
-		width: 320,
-		height: 180,
-		poseInterpolator: interpolator
-	)
-	try world.waitGpuIdle()
+		var now = 0.0
+		_ = clock.advance(nowSeconds: now)
+		var lastAlpha: Float = 1.0
+		for _ in 0..<8 {
+			now += 1.0 / 60.0
+			let tick = clock.advance(nowSeconds: now)
+			for _ in 0..<tick.stepsToRun {
+				try world.step(dt: clock.fixedDt, substeps: 1)
+				try interpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+			}
+			lastAlpha = tick.interpolationAlpha
+		}
 
-	guard capture.stats.lastGpuError == nil else {
-		fatalError("Unexpected GPU error: \(capture.stats.lastGpuError ?? "")")
-	}
-	guard capture.stats.usedDirectGpuBuffer, capture.stats.waitedOnBoilSyncEvent else {
-		fatalError("Expected direct 3D GPU water handoff (direct=\(capture.stats.usedDirectGpuBuffer), waited=\(capture.stats.waitedOnBoilSyncEvent))")
-	}
-	guard capture.nonBackgroundPixelCount > 200 else {
-		fatalError("Too few rendered pixels in external consumer smoke: \(capture.nonBackgroundPixelCount)")
-	}
+		let frame = Metal4FrameDescriptor(
+			camera: camera,
+			waters: [Metal4WaterOverlay(waterHandle: water, useDirect3DGpuVelocity: true)],
+			timeSeconds: Float(now),
+			interpolationAlpha: lastAlpha
+		)
+		let capture = try renderer.renderOffscreen(
+			world: world,
+			frame: frame,
+			width: 320,
+			height: 180,
+			poseInterpolator: interpolator
+		)
+		try world.waitGpuIdle()
 
-	print(
-		"External consumer smoke PASS: metallib=\(metallibPath), "
-			+ "libraryLoaded=\(gpuStatus.libraryLoaded), "
-			+ "pixels=\(capture.nonBackgroundPixelCount), "
-			+ "instances=\(capture.stats.instanceCount), "
-			+ "directGpu=\(capture.stats.usedDirectGpuBuffer), "
-			+ "syncWait=\(capture.stats.waitedOnBoilSyncEvent)"
-	)
+		guard capture.stats.lastGpuError == nil else {
+			fatalError("Unexpected GPU error: \(capture.stats.lastGpuError ?? "")")
+		}
+		guard capture.stats.usedDirectGpuBuffer, capture.stats.waitedOnBoilSyncEvent else {
+			fatalError("Expected direct 3D GPU water handoff (direct=\(capture.stats.usedDirectGpuBuffer), waited=\(capture.stats.waitedOnBoilSyncEvent))")
+		}
+		guard capture.nonBackgroundPixelCount > 200 else {
+			fatalError("Too few rendered pixels in external consumer smoke: \(capture.nonBackgroundPixelCount)")
+		}
+
+		print(
+			"External consumer smoke PASS: metallib=\(metallibPath), "
+				+ "libraryLoaded=\(gpuStatus.libraryLoaded), "
+				+ "pixels=\(capture.nonBackgroundPixelCount), "
+				+ "instances=\(capture.stats.instanceCount), "
+				+ "directGpu=\(capture.stats.usedDirectGpuBuffer), "
+				+ "syncWait=\(capture.stats.waitedOnBoilSyncEvent)"
+		)
+	} else {
+		fputs("External consumer smoke requires macOS 26.0+ / iOS 26.0+ for Metal 4+.\n", stderr)
+		exit(1)
+	}
 } catch {
 	fputs("External consumer smoke FAILED: \(error)\n", stderr)
 	exit(1)
