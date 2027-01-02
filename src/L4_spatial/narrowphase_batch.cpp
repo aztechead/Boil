@@ -31,8 +31,8 @@ constexpr float kEps = 1.0e-6f;
 
 [[nodiscard]] BOIL_FORCE_INLINE bool is_unit_scale(SimdVec3 s) noexcept {
 	return std::abs(s.x() - 1.0f) <= 1.0e-5f &&
-	       std::abs(s.y() - 1.0e-5f) <= 1.0e-5f &&
-	       std::abs(s.z() - 1.0e-5f) <= 1.0e-5f;
+	       std::abs(s.y() - 1.0f) <= 1.0e-5f &&
+	       std::abs(s.z() - 1.0f) <= 1.0e-5f;
 }
 
 [[nodiscard]] BOIL_FORCE_INLINE bool is_simple_fast_kind(ShapeKind k) noexcept {

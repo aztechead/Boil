@@ -380,6 +380,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	out.yield_force_n = d.yield_force_n; out.collide_connected = d.collide_connected;
 	if (d.dof_limited_mask != 0u) {
 		out.dof_limited_mask = static_cast<uint8_t>(d.dof_limited_mask & 0x3Fu);
+		if (out.dof_limited_mask != 0u) out.enable_limits = true;
 		for (int i = 0; i < 6; ++i) { out.dof_min[i] = d.dof_min[i]; out.dof_max[i] = d.dof_max[i]; }
 	} else if (d.kind == JointKind::SixDof && d.has_limits) {
 		out.dof_limited_mask = static_cast<uint8_t>((~d.dof_locked_mask) & 0x3Fu);

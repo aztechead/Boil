@@ -685,6 +685,8 @@ void ConstraintEntry::reset_impulses() noexcept {
 	reaction.linear_impulse = 0.0f; reaction.angular_impulse = 0.0f;
 	reaction.motor_work_joules = 0.0f; reaction.positive_motor_work_joules = 0.0f;
 	reaction.peak_substep_impulse = 0.0f; reaction.solved = false;
+	lin_imp_base = SimdVec3::zero(); ang_imp_base = SimdVec3::zero();
+	lin_mag_base = 0.0f; ang_mag_base = 0.0f; peak_force_n = 0.0f; peak_torque_nm = 0.0f;
 	substep_motor_work = 0.0f; yielded = false;
 	if (!initialized) { unwrapped_angle = 0.0f; has_unwrapped_angle = false; }
 }
@@ -708,8 +710,12 @@ void ConstraintSolver::setup_velocity_constraints(std::span<const LocalSolverBod
 		e.last_dt = dt; e.yielded = false; e.substep_motor_work = 0.0f;
 		if (e.reaction_accumulating) {
 			e.motor_work_base = e.reaction.motor_work_joules; e.pos_motor_work_base = e.reaction.positive_motor_work_joules; e.yield_work_base = e.reaction.yield_work_joules;
+			e.lin_imp_base = e.reaction.linear_impulse_vec; e.ang_imp_base = e.reaction.angular_impulse_vec;
+			e.lin_mag_base = e.reaction.linear_impulse; e.ang_mag_base = e.reaction.angular_impulse;
 		} else {
 			e.motor_work_base = 0.0f; e.pos_motor_work_base = 0.0f; e.yield_work_base = 0.0f;
+			e.lin_imp_base = SimdVec3::zero(); e.ang_imp_base = SimdVec3::zero();
+			e.lin_mag_base = 0.0f; e.ang_mag_base = 0.0f; e.peak_force_n = 0.0f; e.peak_torque_nm = 0.0f;
 			e.reaction.motor_work_joules = 0.0f; e.reaction.positive_motor_work_joules = 0.0f; e.reaction.peak_substep_impulse = 0.0f; e.reaction.yield_work_joules = 0.0f;
 		}
 		switch (e.desc.kind) {

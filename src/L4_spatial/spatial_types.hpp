@@ -174,6 +174,7 @@ struct CcdHit {
 	SubShapeId sub_b = SubShapeId::empty();
 	matter::SpacePos contact_point = matter::SpacePos::origin();
 	math::SimdVec3 normal = math::SimdVec3::zero();
+	MaterialId material_id = kInvalidIndex;
 };
 
 } // namespace boil::spatial
