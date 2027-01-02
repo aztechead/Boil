@@ -475,7 +475,9 @@ RayHitReport core_shape_cast_capsule(
 		cap, start, rot, disp, qf, core.bodies, core.shapes, cands.span());
 	if (!hit.hit) return out;
 	const BodyHandle bh = (hit.slot_b < core.bodies.size()) ? core.bodies.handle_at_slot(hit.slot_b) : BodyHandle::invalid();
-	const MaterialId mat = (hit.slot_b < core.bodies.size()) ? core.bodies.materials()[hit.slot_b] : kDefaultMaterialId;
+	const MaterialId mat = (hit.material_id != kInvalidIndex)
+		? hit.material_id
+		: ((hit.slot_b < core.bodies.size()) ? core.bodies.materials()[hit.slot_b] : kDefaultMaterialId);
 	return RayHitReport{
 		true, static_cast<double>(hit.toi) * disp.length(), bh, hit.sub_b, mat,
 		to_world_pos(hit.contact_point), to_vec3f(hit.normal)};

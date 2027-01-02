@@ -671,6 +671,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 	const auto rot_col = bodies.rotations();
 	const auto invm_col = bodies.inv_masses();
 	const auto invi_col = bodies.inv_inertia_diags();
+	const auto irot_col = bodies.inertia_rots();
 	const auto dof_col = bodies.dof_masks();
 	const auto mt_col = bodies.motion_types();
 	const uint8_t kDyn = static_cast<uint8_t>(matter::MotionType::Dynamic);
@@ -706,6 +707,10 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 		if (!rel_d.is_finite()) continue;
 		const math::SimdVec3 rel_b = rel_d.to_vec3f();
 		const math::SimdQuat q_b = rot_col[slot].to_quat_f32();
+		const math::SimdQuat irot_b = irot_col[slot];
+		const math::SimdQuat eff_q_b = (irot_b.x() == 0.0f && irot_b.y() == 0.0f && irot_b.z() == 0.0f)
+			? q_b
+			: (q_b * irot_b.normalized_or_identity()).normalized_or_identity();
 		const Affine3 body_to_soft = affine_from_trs(rel_b, q_b, math::SimdVec3::splat(1.0f));
 		const bool is_dyn = (mt_col[slot] == kDyn) && (invm_col[slot] > 0.0f);
 		const float wb_lin = is_dyn ? invm_col[slot] : 0.0f;
@@ -734,7 +739,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 			const math::SimdVec3 r_arm = p_v - rel_b;
 			const math::SimdVec3 rxn = math::SimdVec3::cross(r_arm, n_w);
 			const float wb_eff_n = is_dyn
-				? (wb_lin * mask_lin_dof_f32(n_w, dof).length_sq() + math::SimdVec3::dot(rxn, apply_world_inv_inertia_f32(q_b, inv_i, rxn, dof)))
+				? (wb_lin * mask_lin_dof_f32(n_w, dof).length_sq() + math::SimdVec3::dot(rxn, apply_world_inv_inertia_f32(eff_q_b, inv_i, rxn, dof)))
 				: 0.0f;
 			const float k_n = wv + wb_eff_n;
 			if (k_n <= 1e-12f) continue;
@@ -757,7 +762,7 @@ SoftCollisionStats resolve_soft_body_rigid_collisions(
 					const math::SimdVec3 t_hat = v_t / vt_len;
 					const math::SimdVec3 rxt = math::SimdVec3::cross(r_arm_c, t_hat);
 					const float wb_eff_t = is_dyn
-						? (wb_lin * mask_lin_dof_f32(t_hat, dof).length_sq() + math::SimdVec3::dot(rxt, apply_world_inv_inertia_f32(q_b, inv_i, rxt, dof)))
+						? (wb_lin * mask_lin_dof_f32(t_hat, dof).length_sq() + math::SimdVec3::dot(rxt, apply_world_inv_inertia_f32(eff_q_b, inv_i, rxt, dof)))
 						: 0.0f;
 					const float k_t = wv + wb_eff_t;
 					if (k_t > 1e-12f) {

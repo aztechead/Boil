@@ -123,6 +123,12 @@ struct ConstraintEntry {
 	float pos_motor_work_base = 0.0f;
 	float substep_motor_work = 0.0f;
 	float yield_work_base = 0.0f;
+	math::SimdVec3 lin_imp_base = math::SimdVec3::zero();
+	math::SimdVec3 ang_imp_base = math::SimdVec3::zero();
+	float lin_mag_base = 0.0f;
+	float ang_mag_base = 0.0f;
+	float peak_force_n = 0.0f;
+	float peak_torque_nm = 0.0f;
 	bool initialized = false;
 	bool has_unwrapped_angle = false;
 	bool reaction_accumulating = false;

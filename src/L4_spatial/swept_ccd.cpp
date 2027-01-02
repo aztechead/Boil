@@ -375,7 +375,8 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 [[nodiscard]] LocalSweepHit sweep_affine_against_shape(
 	const AffineSupport &sup_a_parent, SimdDVec3 disp_a_parent,
 	const ShapeRecord *rec_b, const ShapeStore &shapes, const LocalFrame64 &tf_b,
-	double max_t, uint32_t depth = 0u) noexcept {
+	double max_t, uint32_t depth = 0u, MaterialId *out_mat_b = nullptr) noexcept {
+	if (out_mat_b) *out_mat_b = kInvalidIndex;
 	LocalSweepHit out;
 	if (rec_b == nullptr || rec_b->kind == ShapeKind::Empty || depth >= kMaxShapeDepth || !has_valid_scale(tf_b.scale)) return out;
 	const bool unit_s = is_unit_scale(tf_b.scale);
@@ -403,7 +404,7 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 			child.pos = tf_b.to_parent_point(SimdDVec3::from_vec3f(rec_b->decorator.translation));
 			child.rot = (tf_b.rot * DQuat::from_quat_f32(rec_b->decorator.rotation)).normalized();
 		} else child.pos = tf_b.to_parent_point(-SimdDVec3::from_vec3f(rec_b->decorator.com_offset));
-		return sweep_affine_against_shape(sup_a_parent, disp_a_parent, shapes.find(rec_b->decorator.child), shapes, child, max_t, depth + 1u);
+		return sweep_affine_against_shape(sup_a_parent, disp_a_parent, shapes.find(rec_b->decorator.child), shapes, child, max_t, depth + 1u, out_mat_b);
 	}
 	const auto to_b_local = [&](const AffineSupport &src) noexcept {
 		AffineSupport dst = src;
@@ -427,10 +428,16 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 	const AffineSupport sup_a_b = to_b_local(sup_a_parent);
 	const SimdDVec3 disp_b = unit_s ? tf_b.rot.inv_rotate(disp_a_parent) : tf_b.to_child_dir(disp_a_parent);
 	LocalSweepHit best, first_outward;
+	MaterialId best_mat = kInvalidIndex, outward_mat = kInvalidIndex;
 	double best_t = max_t;
 	float ra_b = 0.0f;
 	const bool a_sph = is_pure_uniform_sphere(sup_a_b, ra_b);
-	const auto test_tri = [&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id) noexcept {
+	const auto record_cand = [&](const LocalSweepHit &cand, MaterialId cand_mat) noexcept {
+		const bool had_outward = first_outward.initial_overlap;
+		if (consider_hit(best, first_outward, best_t, cand)) best_mat = cand_mat;
+		else if (!had_outward && first_outward.initial_overlap) outward_mat = cand_mat;
+	};
+	const auto test_tri = [&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId tri_mat) noexcept {
 		LocalSweepHit cand;
 		if (a_sph) {
 			cand = sweep_sphere_triangle_f64(
@@ -443,23 +450,28 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 			cand = sweep_affine_against_affine(sup_a_b, disp_b, sup_t, best_t);
 		}
 		cand.sub_b = sub_id;
-		(void)consider_hit(best, first_outward, best_t, cand);
+		record_cand(cand, tri_mat);
 	};
 	if (rec_b->kind == ShapeKind::Compound) {
 		const geom::CompoundLayout *comp = shapes.compound(rec_b->payload_index);
 		if (comp == nullptr || comp->empty()) return out;
 		const auto visit_child = [&](uint32_t c_idx) noexcept {
 			const geom::CompoundChild &ch = comp->child(c_idx);
+			MaterialId cand_mat = kInvalidIndex;
 			LocalSweepHit cand = sweep_affine_against_shape(
 				sup_a_b, disp_b, shapes.find(ch.shape), shapes,
 				{SimdDVec3::from_vec3f(ch.pos), DQuat::from_quat_f32(ch.rot), SimdDVec3::from_vec3f(ch.scale)},
-				best_t, depth + 1u);
-			if (cand.hit || cand.initial_overlap) cand.sub_b = comp->encode_child_sub_shape(c_idx, cand.sub_b);
-			(void)consider_hit(best, first_outward, best_t, cand);
+				best_t, depth + 1u, &cand_mat);
+			if (cand.hit || cand.initial_overlap) {
+				cand.sub_b = comp->encode_child_sub_shape(c_idx, cand.sub_b);
+				if (cand_mat == kInvalidIndex && ch.material_id != kInvalidIndex) cand_mat = ch.material_id;
+			}
+			record_cand(cand, cand_mat);
 		};
 		if (comp->child_count() <= 4u) {
 			for (uint32_t i = 0u; i < comp->child_count(); ++i) if (comp->is_child_enabled(i)) visit_child(i);
 		} else comp->query_aabb(swept_local_box(sup_a_b, disp_b, max_t), visit_child);
+		if (out_mat_b) *out_mat_b = best.hit ? best_mat : outward_mat;
 		return lift(best.hit ? best : first_outward);
 	}
 	if (rec_b->kind == ShapeKind::TriangleMesh) {
@@ -468,22 +480,27 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 		const auto verts = mesh->vertices();
 		mesh->query_aabb(swept_local_box(sup_a_b, disp_b, max_t), [&](SubShapeId tri_id) noexcept {
 			const auto &tri = mesh->get_triangle(tri_id);
-			test_tri(verts[tri.i0], verts[tri.i1], verts[tri.i2], tri_id);
+			test_tri(verts[tri.i0], verts[tri.i1], verts[tri.i2], tri_id, tri.material_id);
 		});
+		if (out_mat_b) *out_mat_b = best.hit ? best_mat : outward_mat;
 		return lift(best.hit ? best : first_outward);
 	}
 	if (rec_b->kind == ShapeKind::HeightField) {
 		const geom::HeightFieldGrid *hf = shapes.heightfield(rec_b->payload_index);
 		if (hf == nullptr || !hf->is_initialized()) return out;
 		hf->query_aabb_triangles(swept_local_box(sup_a_b, disp_b, max_t),
-			[&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId) noexcept {
-				test_tri(v0, v1, v2, sub_id);
+			[&](SimdVec3 v0, SimdVec3 v1, SimdVec3 v2, SubShapeId sub_id, MaterialId mat_id) noexcept {
+				test_tri(v0, v1, v2, sub_id, mat_id);
 			});
+		if (out_mat_b) *out_mat_b = best.hit ? best_mat : outward_mat;
 		return lift(best.hit ? best : first_outward);
 	}
 	if (rec_b->kind == ShapeKind::SdfVolume) {
 		const geom::SdfVolume *sdf = shapes.sdf(rec_b->payload_index);
-		return (sdf != nullptr && sdf->is_initialized()) ? lift(sweep_affine_against_sdf(sup_a_b, disp_b, *sdf, max_t)) : out;
+		if (sdf == nullptr || !sdf->is_initialized()) return out;
+		const LocalSweepHit res = lift(sweep_affine_against_sdf(sup_a_b, disp_b, *sdf, max_t));
+		if (out_mat_b && (res.hit || res.initial_overlap)) *out_mat_b = sdf->default_material();
+		return res;
 	}
 	if (rec_b->kind == ShapeKind::SphericalTerrain) {
 		const geom::SphericalHeightField *st = shapes.spherical_terrain(rec_b->payload_index);
@@ -634,12 +651,14 @@ CcdHit SweptCcd::sweep_convex_against_body(
 	sup_a.prim = &shape_a;
 	sup_a.tf = SimdMat44::from_quat(rot_a.to_quat_f32());
 	sup_a.tf_t3 = sup_a.tf.transposed_3x3();
-	const LocalSweepHit local = sweep_affine_against_shape(sup_a, disp_a, rec_b, shapes, LocalFrame64{rel_b, rot_b, SimdDVec3(1.0, 1.0, 1.0)}, max_t);
+	MaterialId mat_b = kInvalidIndex;
+	const LocalSweepHit local = sweep_affine_against_shape(sup_a, disp_a, rec_b, shapes, LocalFrame64{rel_b, rot_b, SimdDVec3(1.0, 1.0, 1.0)}, max_t, 0u, &mat_b);
 	if (!local.hit && !local.initial_overlap) return {};
 	return CcdHit{
 		local.hit, local.initial_overlap, static_cast<float>(std::clamp(local.toi, 0.0, 1.0)),
 		kInvalidIndex, slot_b, local.sub_a, local.sub_b,
-		start_a.translated(local.contact_point), local.normal.normalized_or(SimdDVec3::unit_y()).to_vec3f()};
+		start_a.translated(local.contact_point), local.normal.normalized_or(SimdDVec3::unit_y()).to_vec3f(),
+		mat_b};
 }
 
 CcdHit SweptCcd::sweep_body_pair(

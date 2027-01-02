@@ -188,7 +188,7 @@ struct ClusterSet {
 		uint64_t used_sb[kMaxClusters] = {};
 		for (uint32_t i = 0u; i < count; ++i) {
 			const ContactCluster &c = clusters[i];
-			const MaterialId eff_mb = (c.has_mat_override && c.mat_b != kDefaultMaterialId && ctx.materials->is_valid(c.mat_b)) ? c.mat_b : ctx.mat_b;
+			const MaterialId eff_mb = (c.has_mat_override && c.mat_b != kInvalidIndex && ctx.materials->is_valid(c.mat_b)) ? c.mat_b : ctx.mat_b;
 			const matter::CombinedMaterial mat = ctx.materials->combine(ctx.mat_a, eff_mb);
 			SubShapeId leaf_sb = tag_cluster ? SubShapeId{((c.sub_b.is_empty() ? 0ull : c.sub_b.bits) << 4u) | (i & 0xFu)} : c.sub_b;
 			SubShapeId full_sb = encode_sub_path(ctx.b_layouts, ctx.b_children, ctx.b_depth, leaf_sb);
