@@ -5476,4 +5476,159 @@ TEST_CASE("PR18_SoftBodyRigidTransformAndSetVertices") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR19_MultiSubstepBreakableJointNoFalseSnapOnUnloadedSubstep") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -10.0, 0.0});
+
+	BoilHandle sph{}, plat_sh{}, anchor{}, ball{}, lifter{};
+	REQUIRE(boil_shape_create_sphere(w, 0.25f, &sph) == BOIL_OK);
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 0.2f, 2.0f}, 0.01f, &plat_sh) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.position = make_pos(0.0, 2.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &anchor) == BOIL_OK);
+
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 10.0f; // weight = 100 N < break_force (150 N)
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = make_pos(0.0, 1.0, 0.0); // exactly at 1.0 m rope max_limit
+	REQUIRE(boil_body_create(w, &bd, &ball) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, ball, false) == BOIL_OK);
+
+	// Rising kinematic platform strikes the hanging ball mid-step, unloading the unilateral rope on later substeps.
+	bd.shape = plat_sh;
+	bd.motion_type = BOIL_MOTION_KINEMATIC;
+	bd.mass = 0.0f;
+	bd.position = make_pos(0.0, 0.45, 0.0); // top at 0.65; ball bottom at 0.75 -> gap 0.10 m
+	bd.linear_velocity = BoilVec3d{0.0, 2.0, 0.0};
+	REQUIRE(boil_body_create(w, &bd, &lifter) == BOIL_OK);
+
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = static_cast<uint8_t>(boil::JointKind::Distance);
+	jd.body_a = anchor;
+	jd.body_b = ball;
+	jd.has_limits = true;
+	jd.min_limit = 0.0f;
+	jd.max_limit = 1.0f;
+	jd.break_force = 150.0f; // 1.5x static weight; 2 substeps summed = 200*dt_sub > 150*dt_sub!
+	BoilHandle rope{};
+	REQUIRE(boil_joint_create(w, &jd, &rope) == BOIL_OK);
+	REQUIRE(boil_joint_set_fatigue_yield(w, rope, 120.0f, 1.0f, 0.0f) == BOIL_OK);
+
+	// Step across the contact transition with 4 substeps: rope loads on early substeps (~100 N) then goes slack (0 N).
+	for (int i = 0; i < 10; ++i) {
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 4u) == BOIL_OK);
+		BoilJointReactionEx rx{};
+		REQUIRE(boil_joint_get_reaction_ex(w, rope, &rx) == BOIL_OK);
+		CHECK_FALSE(rx.broken);
+		CHECK(rx.overload_fraction == doctest::Approx(0.0f).epsilon(1.0e-5f));
+	}
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR19_DestroyFrameAndBodyImmediateCheckpointRoundTrip") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	const BoilHandle invalid_h{UINT32_MAX, 0u};
+	const BoilVec3d zero_d{0.0, 0.0, 0.0};
+	const BoilQuatd id_q{0.0, 0.0, 0.0, 1.0};
+	BoilHandle frame{};
+	REQUIRE(boil_frame_create(w, invalid_h, make_pos(0.0, 0.0, 0.0), zero_d, zero_d, id_q, zero_d, zero_d, &frame) == BOIL_OK);
+	REQUIRE(boil_atmosphere_set_planetary(w, make_pos(0.0, 0.0, 0.0), 6.371e6, 1.225, 8500.0, 120000.0) == BOIL_OK);
+	REQUIRE(boil_atmosphere_bind_frame(w, frame) == BOIL_OK);
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 0.5f, 2.0f}, 0.01f, &box) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	BoilHandle b_pin{}, b_char{};
+	REQUIRE(boil_body_create(w, &bd, &b_pin) == BOIL_OK);
+	bd.position = make_pos(10.0, 0.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &b_char) == BOIL_OK);
+
+	// Soft body pinned to b_pin
+	const BoilVec3f verts[2] = {{0.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f}};
+	const float inv_m[2] = {1.0f, 1.0f};
+	const uint32_t edges[2] = {0u, 1u};
+	BoilHandle sb{};
+	REQUIRE(boil_soft_create_mesh(w, make_pos(0.0, 0.0, 0.0), verts, inv_m, 2u, edges, nullptr, 1u, nullptr, 0u, &sb) == BOIL_OK);
+	REQUIRE(boil_soft_pin_vertex(w, sb, 0u, b_pin, BoilVec3f{0.0f, 0.0f, 0.0f}, 0.0f) == BOIL_OK);
+
+	// Character attached to b_char
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(10.0, 1.5, 0.0);
+	BoilHandle ch{};
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+	REQUIRE(boil_character_set_frame(w, ch, b_char, false, true) == BOIL_OK);
+
+	// Destroy frame, pinned body, and character ref body WITHOUT stepping, then immediately checkpoint round-trip.
+	REQUIRE(boil_frame_destroy(w, frame) == BOIL_OK);
+	REQUIRE(boil_body_destroy(w, b_pin));
+	REQUIRE(boil_body_destroy(w, b_char));
+
+	BoilCharacterFrameDesc cf{};
+	REQUIRE(boil_character_get_frame(w, ch, &cf) == BOIL_OK);
+	CHECK_FALSE(cf.attached);
+	BoilSoftPinReaction prx{};
+	REQUIRE(boil_soft_get_pin_reaction(w, sb, invalid_h, &prx) == BOIL_OK);
+	CHECK(prx.active_pin_count == 0u);
+
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	REQUIRE(ck_sz > 0u);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR19_EjectAndCaptureBodyMassSyncBroadphase") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	BoilHandle sph{}, body{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.inertia_diag = BoilVec3f{20000.0f, 20000.0f, 20000.0f}; // physically admissible for 50 kg at r=10 m (m*r^2 = 5000 < I)
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &body) == BOIL_OK);
+
+	// Eject 50 kg at local_offset (+10, 0, 0) -> remaining 50 kg CoM shifts to (-10, 0, 0).
+	REQUIRE(boil_body_eject_mass(w, body, 50.0, BoilVec3d{10.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}) == BOIL_OK);
+
+	// Pre-step raycast & overlap at (-10, 0, 0) must immediately find body in SpaceBroadphase!
+	BoilRayHit rh{};
+	REQUIRE(boil_query_ray(w, make_pos(-10.0, 5.0, 0.0), BoilVec3d{0.0, -1.0, 0.0}, 10.0, &rh) == BOIL_OK);
+	CHECK(rh.hit);
+	CHECK(rh.body.index == body.index);
+	BoilHandle ov[4]{};
+	CHECK(boil_query_overlap_sphere(w, make_pos(-10.0, 0.0, 0.0), 0.75, ov, 4u) == 1u);
+	REQUIRE(boil_query_ray(w, make_pos(0.0, 5.0, 0.0), BoilVec3d{0.0, -1.0, 0.0}, 10.0, &rh) == BOIL_OK);
+	CHECK_FALSE(rh.hit);
+
+	// Capture 50 kg at local_offset (+20, 0, 0) relative to (-10, 0, 0) -> new 100 kg CoM shifts back to (0, 0, 0).
+	REQUIRE(boil_body_capture_mass(w, body, 50.0, BoilVec3d{20.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}) == BOIL_OK);
+
+	REQUIRE(boil_query_ray(w, make_pos(0.0, 5.0, 0.0), BoilVec3d{0.0, -1.0, 0.0}, 10.0, &rh) == BOIL_OK);
+	CHECK(rh.hit);
+	CHECK(rh.body.index == body.index);
+	REQUIRE(boil_query_ray(w, make_pos(-10.0, 5.0, 0.0), BoilVec3d{0.0, -1.0, 0.0}, 10.0, &rh) == BOIL_OK);
+	CHECK_FALSE(rh.hit);
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

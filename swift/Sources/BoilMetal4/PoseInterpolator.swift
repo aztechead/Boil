@@ -16,7 +16,7 @@ public final class PoseInterpolator {
 	/// Position jump threshold (meters) above which a body snaps instead of interpolating.
 	///
 	/// Defaults to `.greatestFiniteMagnitude` (distance-based auto-snapping disabled) because
-	/// aerospace/orbital/reentry craft in Driftfall travel up to `7,500 m/s` (`62.5 m/tick` at 120 Hz).
+	/// orbital/reentry spacecraft travel up to `7,500 m/s` (`62.5 m/tick` at 120 Hz).
 	/// Opt into distance-based snapping explicitly via `PoseInterpolator(teleportSnapDistance: 8.0)`,
 	/// and call `snap()` or `captureInitial(...)` explicitly on teleports, Kepler warps, checkpoint restores,
 	/// and scene resets.

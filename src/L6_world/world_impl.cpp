@@ -513,6 +513,17 @@ void cleanup_body_universal_domains(WorldCore &core, BodyHandle body) noexcept {
 	if (!body.is_valid()) return;
 	core.em.remove_body(body); core.thermal_rad.remove_body(body); core.air.remove_body_air_params(body);
 	for (fluid::WaterSolver &ws : core.waters.dense_span()) ws.remove_body(body);
+	for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+		(void)sb.detach_pins_for_body(body);
+		sb.refresh_pin_slots(core.bodies);
+	}
+	for (actors::CharacterVirtual &ch : core.characters.characters()) {
+		if (ch.frame.attached && ch.frame.ref_body == body) {
+			ch.frame = actors::CharacterFrameAttachment{};
+			ch.has_prev_ref_vel = false;
+			ch.last_frame_fict_accel = math::SimdDVec3::zero();
+		}
+	}
 	if (!core.gravity.has_owned_sources()) return;
 	for (uint32_t i = 0u, sc = core.gravity.source_count(); i < sc; ++i) {
 		const Result<matter::GravitySource> sr = core.gravity.source(i);
