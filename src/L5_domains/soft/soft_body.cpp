@@ -628,7 +628,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 				sb.pos_rel = sb.dynamic ? (rel_pos - mask_lin_dof(sb.vel, sb.dof) * dt_d) : rel_pos;
 				const float share_f = (bodies_rw == nullptr && slot < pin_share_counts.size() && pin_share_counts[slot] > 0u)
 					? static_cast<float>(pin_share_counts[slot]) : 1.0f;
-				sb.inv_m = sb.dynamic ? (bodies_ro->inv_masses()[slot] * share_f) : 0.0f;
+				sb.inv_m = sb.dynamic ? (static_cast<float>(bodies_ro->inv_masses()[slot]) * share_f) : 0.0f;
 				sb.inv_i = sb.dynamic ? (bodies_ro->inv_inertia_diags()[slot] * share_f) : math::SimdVec3::zero();
 				sidx = static_cast<uint32_t>(s_bodies.size());
 				if (!sb_on_heap && sidx < kStackBodies) { stack_sb[sidx] = sb; s_bodies = {stack_sb, sidx + 1u}; }

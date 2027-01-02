@@ -221,7 +221,7 @@ void record_bilateral_push(
 		return;
 	}
 	const CharacterConfig &cfg = character.config;
-	const double inv_m = static_cast<double>(bodies.inv_masses()[hit.slot_b]);
+	const double inv_m = bodies.inv_masses()[hit.slot_b];
 	const double m_char = (std::isfinite(cfg.mass) && cfg.mass > 0.0f) ? static_cast<double>(cfg.mass) : 0.0;
 	if (inv_m <= 1.0e-12 || m_char <= 0.0) {
 		return;
@@ -293,7 +293,7 @@ void finalize_character_step(
 			: 0.0;
 		const bool is_active = (bodies.active_flags()[slot] != 0u);
 		const bool slammed = (static_cast<double>(character.hardest_impact_speed) >= kDeckSlamWakeSpeed);
-		if (m_char > 0.0 && bodies.inv_masses()[slot] > 1.0e-12f && (is_active || slammed)) {
+		if (m_char > 0.0 && bodies.inv_masses()[slot] > 1.0e-12 && (is_active || slammed)) {
 			const SimdDVec3 n = SimdDVec3::from_vec3f(character.ground_normal).normalized_or(SimdDVec3::unit_y());
 			const double gn = SimdDVec3::dot(g_eff, n);
 			if (gn < -1.0e-9) {
@@ -576,9 +576,9 @@ Result<void> CharacterSystem::solve_character_tether(
 
 	const SimdDVec3 n = d_vec / dist;
 	const uint8_t mt = bodies.motion_types()[slot];
-	const bool is_dyn = (mt == static_cast<uint8_t>(MotionType::Dynamic)) && (bodies.inv_masses()[slot] > 0.0f);
+	const bool is_dyn = (mt == static_cast<uint8_t>(MotionType::Dynamic)) && (bodies.inv_masses()[slot] > 0.0);
 	const uint8_t dof = bodies.dof_masks()[slot];
-	const double inv_m_b = is_dyn ? static_cast<double>(bodies.inv_masses()[slot]) : 0.0;
+	const double inv_m_b = is_dyn ? bodies.inv_masses()[slot] : 0.0;
 	const SimdVec3 inv_i_b = is_dyn ? bodies.inv_inertia_diags()[slot] : SimdVec3::zero();
 	const double w_c = (ch->config.mass > 0.0f) ? (1.0 / static_cast<double>(ch->config.mass)) : 0.0;
 

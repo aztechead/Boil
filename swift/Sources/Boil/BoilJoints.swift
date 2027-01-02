@@ -226,6 +226,29 @@ public struct JointReactionEx: Sendable {
 	}
 }
 
+/// Per-DOF joint motor impulse and work telemetry `[Tx, Ty, Tz, Rx, Ry, Rz]` mirroring `BoilJointDofMotorTelemetry`.
+public struct JointDofMotorTelemetry: Sendable, Equatable {
+	public let impulse: [Float]
+	public let workJoules: [Float]
+	public let positiveWorkJoules: [Float]
+	public let impulseSqOverDt: [Float]
+	public let solved: Bool
+
+	init(_ c: BoilJointDofMotorTelemetry) {
+		self.impulse = [c.impulse.0, c.impulse.1, c.impulse.2, c.impulse.3, c.impulse.4, c.impulse.5]
+		self.workJoules = [c.work_joules.0, c.work_joules.1, c.work_joules.2, c.work_joules.3, c.work_joules.4, c.work_joules.5]
+		self.positiveWorkJoules = [
+			c.positive_work_joules.0, c.positive_work_joules.1, c.positive_work_joules.2,
+			c.positive_work_joules.3, c.positive_work_joules.4, c.positive_work_joules.5,
+		]
+		self.impulseSqOverDt = [
+			c.impulse_sq_over_dt.0, c.impulse_sq_over_dt.1, c.impulse_sq_over_dt.2,
+			c.impulse_sq_over_dt.3, c.impulse_sq_over_dt.4, c.impulse_sq_over_dt.5,
+		]
+		self.solved = c.solved
+	}
+}
+
 public extension BoilWorld {
 	/// Create a constraint joint between two bodies (or one body and the world anchor).
 	func createJoint(_ desc: JointDesc) throws(BoilError) -> Handle {
@@ -258,6 +281,12 @@ public extension BoilWorld {
 		var r = BoilJointReactionEx()
 		try BoilError.check(boil_joint_get_reaction_ex(ptr, joint.raw, &r))
 		return JointReactionEx(r)
+	}
+
+	func jointDofMotorTelemetry(_ joint: Handle) throws(BoilError) -> JointDofMotorTelemetry {
+		var telemetry = BoilJointDofMotorTelemetry()
+		try BoilError.check(boil_joint_get_dof_motor_telemetry(ptr, joint.raw, &telemetry))
+		return JointDofMotorTelemetry(telemetry)
 	}
 
 	func setJointEnabled(_ joint: Handle, enabled: Bool) throws(BoilError) {

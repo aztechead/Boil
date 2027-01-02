@@ -14,6 +14,53 @@
 
 namespace boil {
 
+struct ShapeDistanceHitReport {
+	bool valid = false;
+	bool overlapping = false;
+	double signed_distance = 0.0;
+	WorldPos point_a{};
+	WorldPos point_b{};
+	Vec3f normal{};
+	SubShapeId sub_shape_a = SubShapeId::empty();
+	SubShapeId sub_shape_b = SubShapeId::empty();
+	MaterialId material_a = kDefaultMaterialId;
+	MaterialId material_b = kDefaultMaterialId;
+};
+
+struct BodyMassPropsReport {
+	double mass = 0.0;
+	double inv_mass = 0.0;
+	Vec3f inertia_diag{};
+	Quatf inertia_rot = Quatf::identity();
+	float world_inertia_sym6[6] = {};
+};
+
+struct ShapeMassPropsReport {
+	float mass = 0.0f;
+	Vec3f center_of_mass{};
+	float inertia_sym6[6] = {};
+};
+
+struct WorldBoundsReport {
+	WorldPos min{};
+	WorldPos max{};
+	bool valid = false;
+};
+
+struct ContactEventExReport {
+	ContactEventReport base{};
+	Vec3f impulse_vec{};
+	float post_closing_speed = 0.0f;
+};
+
+struct JointDofMotorTelemetryReport {
+	float impulse[6] = {};
+	float work_joules[6] = {};
+	float positive_work_joules[6] = {};
+	float impulse_sq_over_dt[6] = {};
+	bool solved = false;
+};
+
 /// Standalone single-writer physics universe with zero internal/platform header leakage.
 class BOIL_EXPORT World {
 public:
@@ -141,6 +188,11 @@ public:
 	uint32_t destroy_bodies_batch(std::span<const BodyHandle> bodies, bool quiet_no_wake = false) noexcept;
 	void optimize_broadphase() noexcept;
 	[[nodiscard]] uint32_t drain_contact_events(std::span<ContactEventReport> out_events) noexcept;
+	[[nodiscard]] uint32_t drain_contact_events_ex(std::span<ContactEventExReport> out_events) noexcept;
+	[[nodiscard]] Result<BodyMassPropsReport> get_body_mass_props(BodyHandle body) const noexcept;
+	[[nodiscard]] Result<WorldBoundsReport> get_body_bounds(BodyHandle body) const noexcept;
+	[[nodiscard]] Result<ShapeMassPropsReport> compute_shape_mass_props(
+		ShapeHandle shape, float density_kg_m3) const noexcept;
 	[[nodiscard]] uint64_t state_hash() const noexcept;
 	[[nodiscard]] Result<uint32_t> export_checkpoint(std::span<uint8_t> out_bytes) const noexcept;
 	Result<void> import_checkpoint(std::span<const uint8_t> in_bytes) noexcept;
@@ -152,6 +204,8 @@ public:
 	[[nodiscard]] uint32_t joint_count() const noexcept;
 	[[nodiscard]] bool is_joint_broken(ConstraintHandle joint) const noexcept;
 	[[nodiscard]] Result<JointReactionReport> get_joint_reaction(ConstraintHandle joint) const noexcept;
+	[[nodiscard]] Result<JointDofMotorTelemetryReport> get_joint_dof_motor_telemetry(
+		ConstraintHandle joint) const noexcept;
 	Result<void> set_joint_enabled(ConstraintHandle joint, bool enabled) noexcept;
 	[[nodiscard]] bool is_joint_enabled(ConstraintHandle joint) const noexcept;
 	Result<void> set_joint_motor(ConstraintHandle joint, JointMotorMode mode, float target, float max_effort) noexcept;
@@ -364,9 +418,23 @@ public:
 
 	[[nodiscard]] RayHitReport ray_cast(
 		const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;
+	[[nodiscard]] RayHitReport ray_cast_ex(
+		const WorldPos &origin, Vec3d direction, double max_distance,
+		const QueryFilterDesc &filter = QueryFilterDesc{}, bool cull_backfaces = false) const noexcept;
 	[[nodiscard]] uint32_t ray_cast_all(
 		const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter,
 		std::span<RayHitReport> out_hits) const noexcept;
+	[[nodiscard]] uint32_t ray_cast_all_ex(
+		const WorldPos &origin, Vec3d direction, double max_distance, const QueryFilterDesc &filter,
+		bool cull_backfaces, std::span<RayHitReport> out_hits) const noexcept;
+	[[nodiscard]] Result<ShapeDistanceHitReport> query_shapes_distance(
+		ShapeHandle shape_a, const WorldPose &pose_a, ShapeHandle shape_b, const WorldPose &pose_b,
+		double max_distance) const noexcept;
+	[[nodiscard]] Result<ShapeDistanceHitReport> query_bodies_distance(
+		BodyHandle body_a, BodyHandle body_b, double max_distance) const noexcept;
+	[[nodiscard]] Result<RayHitReport> query_shape_ray(
+		ShapeHandle shape, const WorldPose &pose, const WorldPos &origin, Vec3d direction,
+		double max_distance, bool cull_backfaces = false) const noexcept;
 	[[nodiscard]] RayHitReport shape_cast_capsule(
 		const WorldPos &origin, Quatd rotation, float half_height, float radius, Vec3d displacement,
 		const QueryFilterDesc &filter = QueryFilterDesc{}) const noexcept;

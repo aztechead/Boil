@@ -226,7 +226,7 @@ uint32_t solve_relativistic_manifolds(
 
 	const uint32_t body_count = static_cast<uint32_t>(bodies.size());
 	const std::span<const uint8_t> motion_types = bodies.motion_types();
-	const std::span<const float> inv_masses = bodies.inv_masses();
+	const std::span<const double> inv_masses = bodies.inv_masses();
 	const std::span<const uint8_t> dof_masks = bodies.dof_masks();
 	const std::span<const uint8_t> sensors = bodies.is_sensor_flags();
 	const std::span<math::SimdDVec3> lin_vels = bodies.linear_velocities();
@@ -242,17 +242,17 @@ uint32_t solve_relativistic_manifolds(
 		}
 
 		const math::SimdDVec3 n = math::SimdDVec3::from_vec3f(m.normal).normalized_or(math::SimdDVec3::unit_y());
-		const float inv_ma = inv_masses[m.slot_a], inv_mb = inv_masses[m.slot_b];
-		const bool dyn_a = (motion_types[m.slot_a] == dynamic_type) && (inv_ma > 0.0f) &&
+		const double inv_ma = inv_masses[m.slot_a], inv_mb = inv_masses[m.slot_b];
+		const bool dyn_a = (motion_types[m.slot_a] == dynamic_type) && (inv_ma > 0.0) &&
 			can_rel_dyn(dof_masks[m.slot_a], n);
-		const bool dyn_b = (motion_types[m.slot_b] == dynamic_type) && (inv_mb > 0.0f) &&
+		const bool dyn_b = (motion_types[m.slot_b] == dynamic_type) && (inv_mb > 0.0) &&
 			can_rel_dyn(dof_masks[m.slot_b], n);
 		if (!dyn_a && !dyn_b) {
 			continue;
 		}
 		const RelativisticCollisionResult res = resolve_relativistic_pair_collision(
-			lin_vels[m.slot_a], dyn_a ? (1.0 / static_cast<double>(inv_ma)) : 0.0, dyn_a,
-			lin_vels[m.slot_b], dyn_b ? (1.0 / static_cast<double>(inv_mb)) : 0.0, dyn_b,
+			lin_vels[m.slot_a], dyn_a ? (1.0 / inv_ma) : 0.0, dyn_a,
+			lin_vels[m.slot_b], dyn_b ? (1.0 / inv_mb) : 0.0, dyn_b,
 			n, static_cast<double>(m.restitution), speed_of_light);
 		if (!res.resolved) {
 			continue;

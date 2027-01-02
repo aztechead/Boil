@@ -283,12 +283,12 @@ void GravityField::accumulate_mutual_body_gravity(
 	}
 	const std::span<const SpacePos> positions = bodies.positions();
 	const std::span<const uint8_t> motion_types = bodies.motion_types();
-	const std::span<const float> inv_masses = bodies.inv_masses();
+	const std::span<const double> inv_masses = bodies.inv_masses();
 	for (const uint32_t slot : bodies.active_slots()) {
 		if (slot >= out_accel.size() || slot >= positions.size() || slot >= motion_types.size() || slot >= inv_masses.size()) {
 			continue;
 		}
-		if (motion_types[slot] != static_cast<uint8_t>(MotionType::Dynamic) || inv_masses[slot] <= 0.0f) {
+		if (motion_types[slot] != static_cast<uint8_t>(MotionType::Dynamic) || inv_masses[slot] <= 0.0) {
 			continue;
 		}
 		const BodyHandle self = bodies.handle_at_slot(slot);

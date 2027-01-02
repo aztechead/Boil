@@ -103,11 +103,21 @@ struct DualAxisConstraintPart {
 	bool solve_velocity(matter::LocalSolverBody &a, matter::LocalSolverBody &b) noexcept;
 };
 
+/// Per-DOF motor telemetry across the 6 joint axes (0..2 linear X/Y/Z, 3..5 angular X/Y/Z).
+struct DofMotorTelemetry {
+	float impulse[6]{};
+	float work_joules[6]{};
+	float positive_work_joules[6]{};
+	float impulse_sq_over_dt[6]{};
+	bool solved = false;
+};
+
 /// Runtime constraint record preserving warm-start impulses across simulation steps.
 struct ConstraintEntry {
 	ConstraintHandle handle = ConstraintHandle::invalid();
 	ConstraintDesc desc{};
 	ConstraintReaction reaction{};
+	DofMotorTelemetry dof_telemetry{};
 	PointConstraintPart point{};
 	RotationConstraintPart rotation{};
 	AxisConstraintPart linear[3]{};
@@ -129,6 +139,11 @@ struct ConstraintEntry {
 	float ang_mag_base = 0.0f;
 	float peak_force_n = 0.0f;
 	float peak_torque_nm = 0.0f;
+	float dof_motor_work_substep[6]{};
+	float dof_motor_work_base[6]{};
+	float dof_pos_motor_work_base[6]{};
+	float dof_imp_base[6]{};
+	float dof_imp_sq_dt_base[6]{};
 	bool initialized = false;
 	bool has_unwrapped_angle = false;
 	bool reaction_accumulating = false;
@@ -150,6 +165,10 @@ public:
 	[[nodiscard]] const ConstraintReaction *reaction(ConstraintHandle h) const noexcept {
 		const ConstraintEntry *e = m_entries.find(h);
 		return (e != nullptr) ? &e->reaction : nullptr;
+	}
+	[[nodiscard]] const DofMotorTelemetry *dof_motor_telemetry(ConstraintHandle h) const noexcept {
+		const ConstraintEntry *e = m_entries.find(h);
+		return (e != nullptr) ? &e->dof_telemetry : nullptr;
 	}
 	void begin_step_reactions() noexcept;
 	bool set_enabled(ConstraintHandle h, bool enabled) noexcept;
@@ -212,6 +231,10 @@ void solve_limit_angle_pos(matter::LocalSolverBody &a, matter::LocalSolverBody &
 void setup_ext_constraint(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, ConstraintEntry &e, float dt) noexcept;
 void solve_ext_position(matter::LocalSolverBody &a, matter::LocalSolverBody &b, ConstraintEntry &e, float baumgarte) noexcept;
 void update_reaction(ConstraintEntry &e) noexcept;
+void begin_step_dof_telemetry(ConstraintEntry &e) noexcept;
+void prepare_dof_motor_substep(ConstraintEntry &e) noexcept;
+void write_back_dof_motor_telemetry(ConstraintEntry &e) noexcept;
+void reset_dof_motor_telemetry(ConstraintEntry &e) noexcept;
 void apply_yield_setup(ConstraintEntry &e, float dt) noexcept;
 bool solve_point_yield(PointConstraintPart &p, matter::LocalSolverBody &a, matter::LocalSolverBody &b, float max_imp, bool &out_yielded) noexcept;
 void update_yield_work(const matter::LocalSolverBody &a, const matter::LocalSolverBody &b, ConstraintEntry &e) noexcept;

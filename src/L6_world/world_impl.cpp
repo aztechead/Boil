@@ -76,57 +76,6 @@ inline constexpr double kMaxPhysicalMag = 1.0e100;
 	return true;
 }
 
-struct SymMat3d { double xx = 0.0, yy = 0.0, zz = 0.0, xy = 0.0, xz = 0.0, yz = 0.0; };
-
-[[nodiscard]] SymMat3d mat44_to_sym3d(const math::SimdMat44 &m) noexcept {
-	return SymMat3d{
-		m.c[0].x(), m.c[1].y(), m.c[2].z(),
-		0.5 * (static_cast<double>(m.c[1].x()) + m.c[0].y()),
-		0.5 * (static_cast<double>(m.c[2].x()) + m.c[0].z()),
-		0.5 * (static_cast<double>(m.c[2].y()) + m.c[1].z())};
-}
-
-[[nodiscard]] math::SimdMat44 sym3d_to_mat44(const SymMat3d &t) noexcept {
-	return math::SimdMat44(
-		math::SimdVec4(static_cast<float>(t.xx), static_cast<float>(t.xy), static_cast<float>(t.xz), 0.0f),
-		math::SimdVec4(static_cast<float>(t.xy), static_cast<float>(t.yy), static_cast<float>(t.yz), 0.0f),
-		math::SimdVec4(static_cast<float>(t.xz), static_cast<float>(t.yz), static_cast<float>(t.zz), 0.0f),
-		math::SimdVec4(0.0f, 0.0f, 0.0f, 1.0f));
-}
-
-[[nodiscard]] SymMat3d scale_sym3d(const SymMat3d &in, math::SimdVec3 scale) noexcept {
-	const double sx_s = scale.x(), sy_s = scale.y(), sz_s = scale.z();
-	const double sx = std::abs(sx_s), sy = std::abs(sy_s), sz = std::abs(sz_s), vs = sx * sy * sz;
-	const double cov_x = std::max(0.0, 0.5 * (in.yy + in.zz - in.xx)) * sx * sx * vs;
-	const double cov_y = std::max(0.0, 0.5 * (in.xx + in.zz - in.yy)) * sy * sy * vs;
-	const double cov_z = std::max(0.0, 0.5 * (in.xx + in.yy - in.zz)) * sz * sz * vs;
-	return SymMat3d{cov_y + cov_z, cov_x + cov_z, cov_x + cov_y,
-		in.xy * sx_s * sy_s * vs, in.xz * sx_s * sz_s * vs, in.yz * sy_s * sz_s * vs};
-}
-
-[[nodiscard]] SymMat3d rotate_sym3d(const math::SimdQuat &q, const SymMat3d &in) noexcept {
-	const math::SimdMat44 rm = math::SimdMat44::from_quat(q.normalized_or_identity());
-	const double r[3][3] = {
-		{rm.c[0].x(), rm.c[1].x(), rm.c[2].x()},
-		{rm.c[0].y(), rm.c[1].y(), rm.c[2].y()},
-		{rm.c[0].z(), rm.c[1].z(), rm.c[2].z()}};
-	const double a[3][3] = {{in.xx, in.xy, in.xz}, {in.xy, in.yy, in.yz}, {in.xz, in.yz, in.zz}};
-	double tmp[3][3]{};
-	for (int i = 0; i < 3; ++i)
-		for (int k = 0; k < 3; ++k)
-			tmp[i][k] = r[i][0] * a[0][k] + r[i][1] * a[1][k] + r[i][2] * a[2][k];
-	auto e = [&](int i, int j) noexcept { return tmp[i][0] * r[j][0] + tmp[i][1] * r[j][1] + tmp[i][2] * r[j][2]; };
-	return SymMat3d{e(0, 0), e(1, 1), e(2, 2), e(0, 1), e(0, 2), e(1, 2)};
-}
-
-void clamp_inertia_diag(SymMat3d &t) noexcept {
-	double ix = std::max(t.xx, 1.0e-5), iy = std::max(t.yy, 1.0e-5), iz = std::max(t.zz, 1.0e-5);
-	if (ix > iy + iz) ix = iy + iz;
-	else if (iy > ix + iz) iy = ix + iz;
-	else if (iz > ix + iy) iz = ix + iy;
-	t.xx = ix; t.yy = iy; t.zz = iz;
-}
-
 [[nodiscard]] bool is_shape_unbounded_impl(const geom::ShapeStore &shapes, ShapeHandle h, uint32_t depth) noexcept {
 	if (depth >= 12u || !h.is_valid()) return false;
 	const geom::ShapeRecord *rec = shapes.find(h);
@@ -166,104 +115,6 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	}
 }
 
-[[nodiscard]] geom::MassProperties derive_shape_mass_props(
-	const geom::ShapeStore &shapes, ShapeHandle h, float density, uint32_t depth = 0u) noexcept {
-	geom::MassProperties out{};
-	if (depth >= 12u || !h.is_valid() || density <= 0.0f) return out;
-	const geom::ShapeRecord *rec = shapes.find(h);
-	if (rec == nullptr) return out;
-	switch (rec->kind) {
-	case geom::ShapeKind::Sphere:
-	case geom::ShapeKind::Box:
-	case geom::ShapeKind::Capsule:
-	case geom::ShapeKind::TaperedCapsule:
-	case geom::ShapeKind::Cylinder:
-	case geom::ShapeKind::TaperedCylinder:
-	case geom::ShapeKind::Triangle:
-		return geom::mass_properties(rec->primitive, density);
-	case geom::ShapeKind::ConvexHull: {
-		const geom::ConvexHull *hull = shapes.hull(rec->payload_index);
-		return (hull != nullptr && hull->valid()) ? hull->mass_properties(density) : out;
-	}
-	case geom::ShapeKind::Compound: {
-		const geom::CompoundLayout *comp = shapes.compound(rec->payload_index);
-		if (comp == nullptr || comp->empty()) return out;
-		double tm = 0.0, tv = 0.0;
-		math::SimdDVec3 com_sum = math::SimdDVec3::zero();
-		SymMat3d i_orig{};
-		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
-			const geom::CompoundChild &ch = comp->child(i);
-			const geom::MassProperties cp = derive_shape_mass_props(shapes, ch.shape, density, depth + 1u);
-			const double vs = static_cast<double>(std::abs(ch.scale.x() * ch.scale.y() * ch.scale.z()));
-			if (cp.mass <= 0.0f || vs <= 0.0) continue;
-			const double m_c = static_cast<double>(cp.mass) * vs;
-			const SymMat3d i_rot = rotate_sym3d(ch.rot, scale_sym3d(mat44_to_sym3d(cp.inertia), ch.scale));
-			const math::SimdDVec3 p = math::SimdDVec3::from_vec3f(ch.pos + ch.rot.rotate(ch.scale * cp.center_of_mass));
-			const double p2 = p.x() * p.x() + p.y() * p.y() + p.z() * p.z();
-			tm += m_c; tv += static_cast<double>(cp.volume) * vs; com_sum += p * m_c;
-			i_orig.xx += i_rot.xx + m_c * (p2 - p.x() * p.x());
-			i_orig.yy += i_rot.yy + m_c * (p2 - p.y() * p.y());
-			i_orig.zz += i_rot.zz + m_c * (p2 - p.z() * p.z());
-			i_orig.xy += i_rot.xy - m_c * (p.x() * p.y());
-			i_orig.xz += i_rot.xz - m_c * (p.x() * p.z());
-			i_orig.yz += i_rot.yz - m_c * (p.y() * p.z());
-		}
-		if (tm > 0.0) {
-			const math::SimdDVec3 c = com_sum / tm;
-			const double c2 = c.x() * c.x() + c.y() * c.y() + c.z() * c.z();
-			SymMat3d i_com{i_orig.xx - tm * (c2 - c.x() * c.x()), i_orig.yy - tm * (c2 - c.y() * c.y()),
-				i_orig.zz - tm * (c2 - c.z() * c.z()), i_orig.xy + tm * (c.x() * c.y()),
-				i_orig.xz + tm * (c.x() * c.z()), i_orig.yz + tm * (c.y() * c.z())};
-			clamp_inertia_diag(i_com);
-			out.mass = static_cast<float>(tm); out.volume = static_cast<float>(tv);
-			out.center_of_mass = c.to_vec3f(); out.inertia = sym3d_to_mat44(i_com);
-		}
-		return out;
-	}
-	case geom::ShapeKind::Scaled: {
-		geom::MassProperties cp = derive_shape_mass_props(shapes, rec->decorator.child, density, depth + 1u);
-		const math::SimdVec3 s = rec->decorator.scale.abs();
-		const float vs = s.x() * s.y() * s.z();
-		if (cp.mass <= 0.0f || vs <= 0.0f) return out;
-		cp.mass *= vs; cp.volume *= vs;
-		cp.center_of_mass = rec->decorator.scale * cp.center_of_mass;
-		SymMat3d si = scale_sym3d(mat44_to_sym3d(cp.inertia), rec->decorator.scale);
-		clamp_inertia_diag(si); cp.inertia = sym3d_to_mat44(si);
-		return cp;
-	}
-	case geom::ShapeKind::Transformed: {
-		geom::MassProperties cp = derive_shape_mass_props(shapes, rec->decorator.child, density, depth + 1u);
-		if (cp.mass <= 0.0f) return out;
-		const math::SimdQuat q = rec->decorator.rotation.normalized_or_identity();
-		SymMat3d ri = rotate_sym3d(q, mat44_to_sym3d(cp.inertia));
-		clamp_inertia_diag(ri); cp.inertia = sym3d_to_mat44(ri);
-		cp.center_of_mass = q.rotate(cp.center_of_mass) + rec->decorator.translation;
-		return cp;
-	}
-	case geom::ShapeKind::OffsetCom: {
-		geom::MassProperties cp = derive_shape_mass_props(shapes, rec->decorator.child, density, depth + 1u);
-		const math::SimdDVec3 d = math::SimdDVec3::from_vec3f(cp.center_of_mass - rec->decorator.com_offset);
-		cp.center_of_mass = d.to_vec3f();
-		if (cp.mass > 0.0f) {
-			const double m = static_cast<double>(cp.mass);
-			const double d2 = d.x() * d.x() + d.y() * d.y() + d.z() * d.z();
-			SymMat3d i_new = mat44_to_sym3d(cp.inertia);
-			i_new.xx += m * (d2 - d.x() * d.x());
-			i_new.yy += m * (d2 - d.y() * d.y());
-			i_new.zz += m * (d2 - d.z() * d.z());
-			i_new.xy -= m * (d.x() * d.y());
-			i_new.xz -= m * (d.x() * d.z());
-			i_new.yz -= m * (d.y() * d.z());
-			clamp_inertia_diag(i_new);
-			cp.inertia = sym3d_to_mat44(i_new);
-		}
-		return cp;
-	}
-	case geom::ShapeKind::SphericalTerrain:
-	default: return out;
-	}
-}
-
 [[nodiscard]] matter::BodyCreateDesc make_body_create_desc(const WorldCore &core, const BodyDesc &desc, float *out_i3x3 = nullptr) noexcept {
 	matter::BodyCreateDesc out{};
 	out.position = to_space_pos(desc.position); out.rotation = to_dquat(desc.rotation);
@@ -290,7 +141,7 @@ void clamp_inertia_diag(SymMat3d &t) noexcept {
 	const bool auto_m = dyn && (desc.mass == 0.0f);
 	const bool auto_i = dyn && (desc.inertia_diag.x == 0.0f && desc.inertia_diag.y == 0.0f && desc.inertia_diag.z == 0.0f);
 	if (auto_m || auto_i) {
-		const geom::MassProperties mp = derive_shape_mass_props(core.shapes, desc.shape, core.materials.get(desc.material).density);
+		const geom::MassProperties mp = core_derive_shape_mass_props(core.shapes, desc.shape, core.materials.get(desc.material).density);
 		const float dm = (mp.mass > 1.0e-5f) ? mp.mass : 1.0f;
 		const float fm = auto_m ? dm : desc.mass;
 		out.mass = fm;

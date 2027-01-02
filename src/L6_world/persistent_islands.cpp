@@ -324,7 +324,7 @@ ErrorCode IslandBuilder::build_impl(
 			if (k > 0u) sum_rel_pos += positions[slot] - anchor_pos;
 			const math::SimdDVec3 v = lin_vels[slot];
 			sum_vel += v;
-			if (const double inv_m = static_cast<double>(inv_masses[slot]); inv_m > 0.0) {
+			if (const double inv_m = inv_masses[slot]; inv_m > 0.0) {
 				const double m = 1.0 / inv_m;
 				sum_momentum += v * m;
 				sum_mass += m;

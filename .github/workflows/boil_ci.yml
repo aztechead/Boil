@@ -30,11 +30,11 @@ jobs:
         run: python3 tools/check_invariants.py --suite manifests
 
   c11-abi-ffi-parity:
-    name: 269-Symbol Multi-Header C11 ABI v2 & FFI Parity
+    name: 279-Symbol Multi-Header C11 ABI v2 & FFI Parity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify 269-symbol multi-header C11 ABI v2, zero-alloc snapshots, Metal 4 interop & FFI parity
+      - name: Verify 279-symbol multi-header C11 ABI v2, zero-alloc snapshots, Metal 4 interop & FFI parity
         run: python3 tools/check_invariants.py --suite abi
 
   engine-discipline:

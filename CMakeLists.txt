@@ -152,6 +152,7 @@ set(BOIL_L4_SOURCES
 	src/L4_spatial/swept_ccd_analytic.cpp
 	src/L4_spatial/swept_ccd_analytic_obb.cpp
 	src/L4_spatial/query_engine.cpp
+	src/L4_spatial/query_shape_ops.cpp
 )
 set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/large_island_splitter.cpp
@@ -165,6 +166,7 @@ set(BOIL_L5_DOMAINS_SOURCES
 	src/L5_domains/rigid/rigid_metal4.cpp
 	src/L5_domains/rigid/constraint_solver.cpp
 	src/L5_domains/rigid/constraint_joints_ext.cpp
+	src/L5_domains/rigid/constraint_telemetry.cpp
 	src/L5_domains/soft/soft_body.cpp
 	src/L5_domains/soft/soft_body_ext.cpp
 	src/L5_domains/soft/soft_body_mesh.cpp
@@ -205,6 +207,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/world_ext_ops.cpp
 	src/L6_world/world_ext_queries.cpp
 	src/L6_world/world_parity_ops.cpp
+	src/L6_world/world_query_and_telemetry.cpp
 	src/L6_world/world_universal_ops.cpp
 	src/L6_world/world_checkpoint.cpp
 	src/L6_world/world_checkpoint_ext.cpp

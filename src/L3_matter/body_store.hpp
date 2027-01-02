@@ -298,8 +298,8 @@ public:
 	[[nodiscard]] std::span<math::SimdDVec3> torques() noexcept { return m_torque.span(); }
 	[[nodiscard]] std::span<const math::SimdDVec3> torques() const noexcept { return m_torque.span(); }
 
-	[[nodiscard]] std::span<float> inv_masses() noexcept { return m_inv_mass.span(); }
-	[[nodiscard]] std::span<const float> inv_masses() const noexcept { return m_inv_mass.span(); }
+	[[nodiscard]] std::span<double> inv_masses() noexcept { return m_inv_mass.span(); }
+	[[nodiscard]] std::span<const double> inv_masses() const noexcept { return m_inv_mass.span(); }
 	[[nodiscard]] std::span<math::SimdVec3> inv_inertia_diags() noexcept { return m_inv_inertia_diag.span(); }
 	[[nodiscard]] std::span<const math::SimdVec3> inv_inertia_diags() const noexcept { return m_inv_inertia_diag.span(); }
 	[[nodiscard]] std::span<math::SimdQuat> inertia_rots() noexcept { return m_inertia_rot.span(); }
@@ -434,7 +434,7 @@ private:
 	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_ang_vel;
 	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_force;
 	core::AlignedBuffer<math::SimdDVec3, kBodyHotColumnAlign> m_torque;
-	core::AlignedBuffer<float, kBodyHotColumnAlign> m_inv_mass;
+	core::AlignedBuffer<double, kBodyHotColumnAlign> m_inv_mass;
 	core::AlignedBuffer<math::SimdVec3, kBodyHotColumnAlign> m_inv_inertia_diag;
 	core::AlignedBuffer<math::SimdQuat, kBodyHotColumnAlign> m_inertia_rot;
 	core::AlignedBuffer<float, kBodyHotColumnAlign> m_linear_damping;

@@ -216,6 +216,65 @@ BOIL_C_API BoilStatus boil_soft_create_mesh_ex(BoilWorld *world, BoilWorldPos or
 BOIL_C_API BoilStatus boil_soft_set_edge_rest_lengths(BoilWorld *world, BoilHandle sb, const uint32_t *edge_indices, const float *rest_lengths, uint32_t count);
 BOIL_C_API BoilStatus boil_soft_get_pin_reaction(const BoilWorld *world, BoilHandle sb, BoilHandle body_filter, BoilSoftPinReaction *out_reaction);
 
+/* PR17 Pairwise Geometry Queries, Backface-Culled Rays, Mass/Bounds Readbacks, Contact Impulse Vec & Per-DOF Motor Telemetry */
+typedef struct BoilShapeDistanceHit {
+	bool valid;               /* true when pair is within max_distance (or overlapping) */
+	bool overlapping;         /* true when signed_distance < 0 (EPA penetration) */
+	double signed_distance;   /* < 0: -penetration_depth; >= 0: closest separation distance */
+	BoilWorldPos point_a;     /* witness point on shape A in world space */
+	BoilWorldPos point_b;     /* witness point on shape B in world space */
+	BoilVec3f normal;         /* unit vector pointing from shape A toward shape B */
+	uint64_t sub_shape_a;
+	uint64_t sub_shape_b;
+	uint32_t material_a;
+	uint32_t material_b;
+} BoilShapeDistanceHit;
+
+typedef struct BoilBodyMassPropsReport {
+	double mass;
+	double inv_mass;
+	BoilVec3f inertia_diag;       /* local principal moments (kg*m^2) */
+	BoilQuatf inertia_rot;        /* principal-axes rotation relative to body frame */
+	float world_inertia_sym6[6];  /* world symmetric 3x3 inertia: [Ixx, Iyy, Izz, Ixy, Ixz, Iyz] */
+} BoilBodyMassPropsReport;
+
+typedef struct BoilShapeMassPropsReport {
+	float mass;
+	BoilVec3f center_of_mass;
+	float inertia_sym6[6];        /* shape-local symmetric 3x3 inertia about CoM: [Ixx, Iyy, Izz, Ixy, Ixz, Iyz] */
+} BoilShapeMassPropsReport;
+
+typedef struct BoilWorldBounds {
+	BoilWorldPos min;
+	BoilWorldPos max;
+	bool valid;
+} BoilWorldBounds;
+
+typedef struct BoilContactEventEx {
+	BoilContactEvent base;
+	BoilVec3f impulse_vec;        /* signed 3D total impulse on body B: normal*Jn + t1*Jt1 + t2*Jt2 (N*s) */
+	float post_closing_speed;     /* post-solve relative normal velocity along world_normal (m/s) */
+} BoilContactEventEx;
+
+typedef struct BoilJointDofMotorTelemetry {
+	float impulse[6];             /* signed motor impulse per DOF [Tx,Ty,Tz,Rx,Ry,Rz] (N*s or N*m*s) */
+	float work_joules[6];         /* signed mechanical work per DOF across all substeps (J) */
+	float positive_work_joules[6];/* positive mechanical work per DOF across all substeps (J) */
+	float impulse_sq_over_dt[6];  /* sum(lambda_k^2 / dt_k) per DOF for quadratic effort accounting */
+	bool solved;
+} BoilJointDofMotorTelemetry;
+
+BOIL_C_API BoilStatus boil_query_shapes_distance(const BoilWorld *world, BoilHandle shape_a, BoilWorldPose pose_a, BoilHandle shape_b, BoilWorldPose pose_b, double max_distance, BoilShapeDistanceHit *out_hit);
+BOIL_C_API BoilStatus boil_query_bodies_distance(const BoilWorld *world, BoilHandle body_a, BoilHandle body_b, double max_distance, BoilShapeDistanceHit *out_hit);
+BOIL_C_API BoilStatus boil_query_shape_ray(const BoilWorld *world, BoilHandle shape, BoilWorldPose pose, BoilWorldPos origin, BoilVec3d direction, double max_distance, bool cull_backfaces, BoilRayHit *out_hit);
+BOIL_C_API BoilStatus boil_query_ray_ex(const BoilWorld *world, BoilWorldPos origin, BoilVec3d direction, double max_distance, const BoilQueryFilter *filter, bool cull_backfaces, BoilRayHit *out_hit);
+BOIL_C_API BoilStatus boil_query_ray_all_ex(const BoilWorld *world, BoilWorldPos origin, BoilVec3d direction, double max_distance, const BoilQueryFilter *filter, bool cull_backfaces, BoilRayHit *out_hits, uint32_t max_hits, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_body_get_mass_props(const BoilWorld *world, BoilHandle body, BoilBodyMassPropsReport *out_props);
+BOIL_C_API BoilStatus boil_body_get_bounds(const BoilWorld *world, BoilHandle body, BoilWorldBounds *out_bounds);
+BOIL_C_API BoilStatus boil_shape_compute_mass_props(const BoilWorld *world, BoilHandle shape, float density_kg_m3, BoilShapeMassPropsReport *out_props);
+BOIL_C_API BoilStatus boil_world_drain_contacts_ex(BoilWorld *world, BoilContactEventEx *out_events, uint32_t max_events, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_joint_get_dof_motor_telemetry(const BoilWorld *world, BoilHandle joint, BoilJointDofMotorTelemetry *out_telemetry);
+
 #ifdef __cplusplus
 }
 #endif

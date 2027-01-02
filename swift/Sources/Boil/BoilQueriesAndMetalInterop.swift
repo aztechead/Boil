@@ -43,6 +43,46 @@ public struct OverlapHit: Sendable {
 	}
 }
 
+/// Pairwise signed-distance and closest-point query hit mirroring `BoilShapeDistanceHit`.
+public struct ShapeDistanceHit: Sendable, Equatable {
+	public let valid: Bool
+	public let overlapping: Bool
+	public let signedDistance: Double
+	public let pointA: WorldPos
+	public let pointB: WorldPos
+	public let normal: Vec3f
+	public let subShapeA: UInt64
+	public let subShapeB: UInt64
+	public let materialA: UInt32
+	public let materialB: UInt32
+
+	init(_ c: BoilShapeDistanceHit) {
+		self.valid = c.valid
+		self.overlapping = c.overlapping
+		self.signedDistance = c.signed_distance
+		self.pointA = WorldPos(c.point_a)
+		self.pointB = WorldPos(c.point_b)
+		self.normal = Vec3f(c.normal)
+		self.subShapeA = c.sub_shape_a
+		self.subShapeB = c.sub_shape_b
+		self.materialA = c.material_a
+		self.materialB = c.material_b
+	}
+}
+
+/// Extended drained contact event with 3D impulse vector and post-solve closing speed mirroring `BoilContactEventEx`.
+public struct ContactEventEx: Sendable, Equatable {
+	public let base: ContactEvent
+	public let impulseVec: Vec3f
+	public let postClosingSpeed: Float
+
+	init(_ c: BoilContactEventEx) {
+		self.base = ContactEvent(c.base)
+		self.impulseVec = Vec3f(c.impulse_vec)
+		self.postClosingSpeed = c.post_closing_speed
+	}
+}
+
 /// Spatial query filter mirroring `BoilQueryFilter`.
 public struct QueryFilter: Sendable, Equatable {
 	public var layerMask: UInt64
@@ -317,6 +357,114 @@ public extension BoilWorld {
 		var found = false
 		try BoilError.check(boil_query_closest_point_filtered(ptr, probe.raw, maxRadius, &rawFilter, &hit, &found))
 		return found ? OverlapHit(hit) : nil
+	}
+
+	func queryShapesDistance(
+		shapeA: Handle,
+		poseA: WorldPose,
+		shapeB: Handle,
+		poseB: WorldPose,
+		maxDistance: Double
+	) throws(BoilError) -> ShapeDistanceHit {
+		var hit = BoilShapeDistanceHit()
+		try BoilError.check(boil_query_shapes_distance(
+			ptr, shapeA.raw, poseA.raw, shapeB.raw, poseB.raw, maxDistance, &hit
+		))
+		return ShapeDistanceHit(hit)
+	}
+
+	func queryBodiesDistance(
+		bodyA: Handle,
+		bodyB: Handle,
+		maxDistance: Double
+	) throws(BoilError) -> ShapeDistanceHit {
+		var hit = BoilShapeDistanceHit()
+		try BoilError.check(boil_query_bodies_distance(ptr, bodyA.raw, bodyB.raw, maxDistance, &hit))
+		return ShapeDistanceHit(hit)
+	}
+
+	func queryShapeRay(
+		shape: Handle,
+		pose: WorldPose,
+		origin: WorldPos,
+		direction: Vec3d,
+		maxDistance: Double,
+		cullBackfaces: Bool = false
+	) throws(BoilError) -> RayHit {
+		var r = BoilRayHit()
+		try BoilError.check(boil_query_shape_ray(
+			ptr, shape.raw, pose.raw, origin.raw, direction.raw, maxDistance, cullBackfaces, &r
+		))
+		return RayHit(r)
+	}
+
+	func rayCastEx(
+		origin: WorldPos,
+		direction: Vec3d,
+		maxDistance: Double,
+		filter: QueryFilter = QueryFilter(),
+		cullBackfaces: Bool = false
+	) throws(BoilError) -> RayHit {
+		var rawFilter = filter.toRaw()
+		var r = BoilRayHit()
+		try BoilError.check(boil_query_ray_ex(
+			ptr, origin.raw, direction.raw, maxDistance, &rawFilter, cullBackfaces, &r
+		))
+		return RayHit(r)
+	}
+
+	func rayCastAllEx(
+		origin: WorldPos,
+		direction: Vec3d,
+		maxDistance: Double,
+		filter: QueryFilter = QueryFilter(),
+		cullBackfaces: Bool = false,
+		maxHits: UInt32? = nil
+	) throws(BoilError) -> [RayHit] {
+		var rawFilter = filter.toRaw()
+		let capacity: UInt32
+		if let maxHits {
+			capacity = maxHits
+		} else {
+			var needed: UInt32 = 0
+			try BoilError.check(boil_query_ray_all_ex(
+				ptr, origin.raw, direction.raw, maxDistance, &rawFilter, cullBackfaces, nil, 0, &needed
+			))
+			capacity = needed
+		}
+		if capacity == 0 { return [] }
+		var raw = [BoilRayHit](repeating: BoilRayHit(), count: Int(capacity))
+		var count: UInt32 = 0
+		let st = raw.withUnsafeMutableBufferPointer { buf in
+			boil_query_ray_all_ex(
+				ptr, origin.raw, direction.raw, maxDistance, &rawFilter, cullBackfaces, buf.baseAddress, capacity, &count
+			)
+		}
+		try BoilError.check(st)
+		let n = min(Int(count), raw.count)
+		return raw.prefix(n).map(RayHit.init)
+	}
+
+	/// Drain extended contact events including 3D impulse vector and post-solve closing speed.
+	/// Pass `maxEvents` to bound allocation, or `nil` to drain all pending events via a two-pass probe.
+	func drainContactsEx(maxEvents: UInt32? = nil) throws(BoilError) -> [ContactEventEx] {
+		let capacity: UInt32
+		if let maxEvents {
+			capacity = maxEvents
+		} else {
+			var pending: UInt32 = 0
+			try BoilError.check(boil_world_drain_contacts_ex(ptr, nil, 0, &pending))
+			capacity = pending
+		}
+		if capacity == 0 { return [] }
+		var raw = [BoilContactEventEx](repeating: BoilContactEventEx(), count: Int(capacity))
+		var count: UInt32 = 0
+		let st = raw.withUnsafeMutableBufferPointer { buf in
+			boil_world_drain_contacts_ex(ptr, buf.baseAddress, capacity, &count)
+		}
+		try BoilError.check(st)
+		let n = min(Int(count), raw.count)
+		return raw.prefix(n).map(ContactEventEx.init)
 	}
 
 	// MARK: - Zero-Copy Metal 4 Render Instance Snapshots

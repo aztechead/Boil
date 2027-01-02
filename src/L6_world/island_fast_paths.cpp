@@ -201,8 +201,8 @@ void integrate_free_singletons_fast(
 			const uint8_t dof = b_dof[s];
 			math::SimdDVec3 v = b_lv[s];
 			if (use_verlet && s < verlet_grav.size() && s < free_flags.size()) {
-				if (core.enable_relativity && b_im[s] > 0.0f) {
-					const double m = 1.0 / static_cast<double>(b_im[s]);
+				if (core.enable_relativity && b_im[s] > 0.0) {
+					const double m = 1.0 / b_im[s];
 					v = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
 						v, verlet_grav[s] * (-m * half_dt), m, core.speed_of_light), dof);
 				} else {
@@ -353,7 +353,7 @@ void update_post_solve_island_sleep_fast(WorldCore &core, float dt_sub_f) noexce
 		for (uint32_t k = 0u; k < dyn_count; ++k) {
 			const uint32_t s = all_slots[body_offset + k];
 			sum_v += lin_vels[s];
-			if (const double im = static_cast<double>(inv_masses[s]); im > 0.0) {
+			if (const double im = inv_masses[s]; im > 0.0) {
 				const double m = 1.0 / im;
 				sum_p += lin_vels[s] * m;
 				sum_m += m;
@@ -564,8 +564,8 @@ void finish_free_body_verlet_kicks(WorldCore &core, double dt_sub) noexcept {
 		if (s >= free_flags.size() || free_flags[s] == 0u || mtypes[s] != kDynamic) continue;
 		const BodyHandle bh = core.bodies.handle_at_slot(s);
 		const math::SimdDVec3 g_acc = core.gravity.acceleration_at_for_body(positions[s], bh);
-		if (core.enable_relativity && inv_masses[s] > 0.0f) {
-			const double m = 1.0 / static_cast<double>(inv_masses[s]);
+		if (core.enable_relativity && inv_masses[s] > 0.0) {
+			const double m = 1.0 / inv_masses[s];
 			lin_vels[s] = mask_linear_dof(matter::relativity::apply_relativistic_impulse(
 				lin_vels[s], g_acc * (m * half_dt), m, core.speed_of_light), dofs[s]);
 		} else {
@@ -590,7 +590,7 @@ uint32_t propagate_wake_flood_fill(
 
 	bool any_sleeping_dynamic = false;
 	for (std::size_t s = 0u; s < body_count; ++s) {
-		if (active_flags[s] == 0u && motion_types[s] == kDynamic && inv_masses[s] > 0.0f) {
+		if (active_flags[s] == 0u && motion_types[s] == kDynamic && inv_masses[s] > 0.0) {
 			any_sleeping_dynamic = true;
 			break;
 		}
@@ -624,7 +624,7 @@ uint32_t propagate_wake_flood_fill(
 		const spatial::QueryFilter filter{masks[cur], BodyHandle::invalid(), false, true, false};
 		broadphase.query_aabb(qb, filter, [&](uint32_t nb) noexcept {
 			if (nb >= body_count || nb == cur || active_flags[nb] != 0u ||
-			    motion_types[nb] != kDynamic || inv_masses[nb] <= 0.0f) return;
+			    motion_types[nb] != kDynamic || inv_masses[nb] <= 0.0) return;
 			const CollisionMask bit_nb = (layers[nb] < 64u) ? (1ull << layers[nb]) : 0ull;
 			if ((masks[cur] & bit_nb) == 0ull || (masks[nb] & bit_cur) == 0ull) return;
 			if (bodies.activate(bodies.handle_at_slot(nb))) {
