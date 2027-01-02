@@ -158,9 +158,12 @@ void prepare_character_step(
 	const matter::GravityField *gravity,
 	const SimdDVec3 &prev_up,
 	SimdDVec3 &out_g_accel,
-	bool &out_use_gravity) noexcept {
-	character.hardest_impact_speed = 0.0f;
-	character.reaction_impulse = SimdVec3::zero();
+	bool &out_use_gravity,
+	bool preserve_step_state) noexcept {
+	if (!preserve_step_state) {
+		character.hardest_impact_speed = 0.0f;
+		character.reaction_impulse = SimdVec3::zero();
+	}
 
 	const double m_char = (std::isfinite(character.config.mass) && character.config.mass > 0.0f)
 		? static_cast<double>(character.config.mass)
@@ -174,11 +177,14 @@ void prepare_character_step(
 		}
 	}
 	character.pending_impulse = SimdDVec3::zero();
-	character.pending_force = SimdDVec3::zero();
+	if (!preserve_step_state) {
+		character.pending_force = SimdDVec3::zero();
+	}
 
-	out_use_gravity = character.config.apply_gravity && !character.zero_g && (gravity != nullptr);
+	const bool framed_unseated = character.frame.attached && !character.frame.seated;
+	out_use_gravity = character.config.apply_gravity && (gravity != nullptr) && (!character.zero_g || framed_unseated);
 	out_g_accel = out_use_gravity ? gravity->acceleration_at(character.position) : SimdDVec3::zero();
-	if (out_use_gravity && !character.up_override && !(character.frame.attached && !character.frame.seated) &&
+	if (out_use_gravity && !character.up_override && !framed_unseated &&
 	    gravity->source_count() > 0u && out_g_accel.length_sq() > 1.0e-12) {
 		const SimdDVec3 new_up = (-out_g_accel).normalized();
 		if (character.ground_state == GroundState::OnGround && SimdDVec3::dot(prev_up, new_up) < 1.0 - 1.0e-12) {
@@ -328,6 +334,23 @@ void finalize_character_step(
 }
 
 } // namespace detail
+
+void CharacterSystem::begin_step() noexcept {
+	m_step_guard_active = true;
+	for (CharacterVirtual &ch : m_characters.dense_span()) {
+		ch.hardest_impact_speed = 0.0f;
+		ch.reaction_impulse = SimdVec3::zero();
+		ch.walked_stairs_last_step = false;
+	}
+}
+
+void CharacterSystem::end_step() noexcept {
+	m_step_guard_active = false;
+	for (CharacterVirtual &ch : m_characters.dense_span()) {
+		ch.pending_force = SimdDVec3::zero();
+		ch.pending_impulse = SimdDVec3::zero();
+	}
+}
 
 Result<void> CharacterSystem::apply_impulse(CharacterHandle h, SimdDVec3 impulse) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);

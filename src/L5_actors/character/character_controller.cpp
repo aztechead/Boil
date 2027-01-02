@@ -16,7 +16,8 @@ namespace boil::actors {
 namespace detail {
 bool is_ignored_slot(const matter::BodyStore &bodies, uint32_t slot, const BodyHandle *ignored, uint32_t count) noexcept;
 void prepare_character_step(CharacterVirtual &character, double dt, const matter::GravityField *gravity,
-	const math::SimdDVec3 &prev_up, math::SimdDVec3 &out_g_accel, bool &out_use_gravity) noexcept;
+	const math::SimdDVec3 &prev_up, math::SimdDVec3 &out_g_accel, bool &out_use_gravity,
+	bool preserve_step_state) noexcept;
 math::SimdDVec3 framed_grounded_dv(const math::SimdDVec3 &g_eff, const math::SimdDVec3 &floor_n, double max_slope_rad, double dt) noexcept;
 void record_bilateral_push(CharacterVirtual &character, uint32_t character_index, double dt, const spatial::CcdHit &hit,
 	const math::SimdDVec3 &surf_normal, const math::SimdDVec3 &move_vel, const math::SimdDVec3 &up,
@@ -516,14 +517,15 @@ uint32_t CharacterSystem::update_one(
 	CharacterPushImpulse *out_pushes,
 	uint32_t max_pushes,
 	const matter::GravityField *gravity,
-	const matter::ReferenceFrameTree *frames) noexcept {
-	character.walked_stairs_last_step = false;
+	const matter::ReferenceFrameTree *frames,
+	bool preserve_step_state) noexcept {
+	if (!preserve_step_state) character.walked_stairs_last_step = false;
 	if (dt <= 0.0 || (character.frame.attached && character.frame.seated)) return 0u;
 
 	const SimdDVec3 prev_up = SimdDVec3::from_vec3f(character.config.up).normalized_or(SimdDVec3::unit_y());
 	SimdDVec3 g_accel = SimdDVec3::zero();
 	bool use_gravity = false;
-	detail::prepare_character_step(character, dt, gravity, prev_up, g_accel, use_gravity);
+	detail::prepare_character_step(character, dt, gravity, prev_up, g_accel, use_gravity, preserve_step_state);
 
 	const CharacterConfig &cfg = character.config;
 	const SimdDVec3 up = SimdDVec3::from_vec3f(cfg.up).normalized_or(SimdDVec3::unit_y());
@@ -679,7 +681,7 @@ uint32_t CharacterSystem::update_one(
 	}
 
 	character.position = pos;
-	character.walked_stairs_last_step = stepped_stairs;
+	if (stepped_stairs || !preserve_step_state) character.walked_stairs_last_step = stepped_stairs;
 
 	// 3. Post-move ground probe & stick-to-floor snap.
 	if (stepped_stairs) {
@@ -755,10 +757,11 @@ void CharacterSystem::update_batch(
 	if (m_push_counts.size() < n && m_push_counts.try_resize(n, 0u) != ErrorCode::Ok) return;
 	if (m_last_pushes.capacity() < needed_staging && m_last_pushes.try_reserve(needed_staging) != ErrorCode::Ok) return;
 
+	const bool preserve_step = m_step_guard_active;
 	auto run_range = [&](uint32_t begin, uint32_t end) noexcept {
 		for (uint32_t i = begin; i < end; ++i) {
 			CharacterPushImpulse *slot_pushes = m_push_staging.data() + static_cast<std::size_t>(i) * kMaxPushesPerCharacter;
-			m_push_counts[i] = update_one(chars[i], i, dt, bodies, shapes, broadphase, slot_pushes, kMaxPushesPerCharacter, gravity, frames);
+			m_push_counts[i] = update_one(chars[i], i, dt, bodies, shapes, broadphase, slot_pushes, kMaxPushesPerCharacter, gravity, frames, preserve_step);
 		}
 	};
 	if (scheduler != nullptr && n >= kParallelThreshold) scheduler->parallel_for(n, 0u, run_range, substrate::JobTier::Performance);

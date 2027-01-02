@@ -6347,4 +6347,123 @@ TEST_CASE("PR22_FemSurfaceCachePerWorldLifecycleNoStaleReuse") {
 	}
 }
 
+TEST_CASE("PR23_FramedZeroGCharacterEquivalencePrincipleUnderWorldGravity") {
+	BoilWorld *w = make_cpu_world(); // default Earth gravity (0, -9.81, 0)
+	BoilHandle hull_box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{5.0f, 0.5f, 5.0f}, 0.02f, &hull_box) == BOIL_OK);
+
+	// Free-falling spacecraft under -9.81 m/s^2 gravity.
+	BoilBodyDesc sd = boil_body_desc_default();
+	sd.shape = hull_box;
+	sd.motion_type = BOIL_MOTION_DYNAMIC;
+	sd.mass = 2000.0f;
+	sd.linear_damping = 0.0f;
+	sd.angular_damping = 0.0f;
+	sd.position = make_pos(0.0, 1000.0, 0.0);
+	BoilHandle ship{};
+	REQUIRE(boil_body_create(w, &sd, &ship) == BOIL_OK);
+
+	// Floating astronaut (zero_g = true) attached unseated inside the free-falling cabin at local y = +3.0 m.
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(0.0, 1003.0, 0.0);
+	cd.radius = 0.35f;
+	cd.half_height = 0.5f;
+	cd.up = BoilVec3f{0.0f, 1.0f, 0.0f};
+	cd.apply_gravity = true;
+	BoilHandle ch{};
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+	BoilCharacterFrameDesc fd{};
+	fd.ref_body = ship;
+	fd.local_pos = BoilVec3f{0.0f, 3.0f, 0.0f};
+	fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+	fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+	fd.attached = true;
+	fd.seated = false;
+	fd.zero_g = true;
+	REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+	// Step 60 frames (1.0 s): ship falls ~4.905 m, while astronaut must remain weightless at local y = +3.0 m (NO phantom +9.81 m/s^2 upward slam!).
+	for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	BoilWorldPose sp{};
+	REQUIRE(boil_body_get_pose(w, ship, &sp) == BOIL_OK);
+	CHECK(sp.position.local_y < 996.0); // ship genuinely fell under gravity
+
+	BoilCharacterStateEx cst{};
+	REQUIRE(boil_character_get_state_ex(w, ch, &cst) == BOIL_OK);
+	CHECK(cst.zero_g);
+	const double rel_y = cst.position.local_y - sp.position.local_y;
+	CHECK(rel_y == doctest::Approx(3.0).epsilon(1e-2));
+	CHECK(std::abs(cst.velocity.y) < 0.05);
+
+	// Also verify zero_g disables stick_to_floor: floating astronaut touching deck then gently drifting up leaves cleanly.
+	fd.local_pos = BoilVec3f{0.0f, 1.36f, 0.0f};
+	fd.local_vel = BoilVec3f{0.0f, 0.5f, 0.0f};
+	REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+	for (int i = 0; i < 20; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	REQUIRE(boil_body_get_pose(w, ship, &sp) == BOIL_OK);
+	REQUIRE(boil_character_get_state_ex(w, ch, &cst) == BOIL_OK);
+	CHECK((cst.position.local_y - sp.position.local_y) > 1.48);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR23_CharacterApplyForceAndImpactTelemetryMultiSubstepInvariant") {
+	// 1. apply_character_force must yield identical dv = (F/m) * dt for substeps = 1 vs substeps = 4.
+	auto run_force = [](uint32_t substeps) -> double {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 5.0, 0.0);
+		cd.mass = 80.0f;
+		cd.apply_gravity = false;
+		BoilHandle ch{};
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+		REQUIRE(boil_character_apply_force(w, ch, BoilVec3d{160.0, 0.0, 0.0}) == BOIL_OK); // a = 2 m/s^2
+		REQUIRE(boil_world_step(w, 0.2, substeps) == BOIL_OK); // expected dv = 0.4 m/s
+		BoilCharacterStateEx st{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &st) == BOIL_OK);
+		const double vx = st.velocity.x;
+		boil_world_destroy(w);
+		return vx;
+	};
+	const double vx1 = run_force(1u);
+	const double vx4 = run_force(4u);
+	CHECK(vx1 == doctest::Approx(0.4).epsilon(1e-6));
+	CHECK(vx4 == doctest::Approx(0.4).epsilon(1e-6));
+	CHECK(vx4 == doctest::Approx(vx1).epsilon(1e-6));
+
+	// 2. Impact occurring on substep 0 of a 4-substep tick must preserve hardest_impact_speed and reaction_impulse!
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilHandle wall_box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 5.0f, 5.0f}, 0.02f, &wall_box) == BOIL_OK);
+	BoilBodyDesc wd = boil_body_desc_default();
+	wd.shape = wall_box;
+	wd.motion_type = BOIL_MOTION_DYNAMIC;
+	wd.mass = 200.0f;
+	wd.position = make_pos(1.0, 0.0, 0.0);
+	BoilHandle wall{};
+	REQUIRE(boil_body_create(w, &wd, &wall) == BOIL_OK);
+
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(0.05, 0.0, 0.0); // capsule radius 0.35 -> 0.1 m from wall face at x = 0.5
+	cd.radius = 0.35f;
+	cd.half_height = 0.5f;
+	cd.mass = 80.0f;
+	cd.apply_gravity = false;
+	BoilHandle ch{};
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+	REQUIRE(boil_character_set_velocity(w, ch, BoilVec3d{10.0, 0.0, 0.0}, false) == BOIL_OK);
+	// Step 1 frame with substeps = 4 (dt = 0.1 s -> substep 0 moves 0.25 m, slamming wall on substep 0!).
+	REQUIRE(boil_world_step(w, 0.1, 4u) == BOIL_OK);
+	BoilCharacterStateEx st{};
+	REQUIRE(boil_character_get_state_ex(w, ch, &st) == BOIL_OK);
+	CHECK(st.hardest_impact_speed > 5.0f);
+	CHECK(st.reaction_impulse.x < -1.0f);
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")
