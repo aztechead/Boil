@@ -263,6 +263,15 @@ public:
 		const WorldPos &origin, std::span<const Vec3f> vertices, std::span<const float> inv_masses,
 		std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
 		std::span<const uint32_t> tri_indices) noexcept;
+	[[nodiscard]] Result<SoftBodyHandle> create_soft_mesh_ex(
+		const WorldPos &origin, std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+		std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+		std::span<const uint8_t> edge_tension_only, std::span<const uint32_t> tri_indices,
+		const SoftMeshDesc &desc = SoftMeshDesc{}) noexcept;
+	Result<void> set_soft_body_edge_rest_lengths(
+		SoftBodyHandle sb, std::span<const uint32_t> edge_indices, std::span<const float> rest_lengths) noexcept;
+	[[nodiscard]] Result<SoftPinReaction> get_soft_body_pin_reaction(
+		SoftBodyHandle sb, BodyHandle body_filter = BodyHandle::invalid()) const noexcept;
 	[[nodiscard]] Result<uint32_t> soft_body_vertex_count(SoftBodyHandle sb) const noexcept;
 	Result<void> set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
 	Result<void> pin_soft_body_vertex(

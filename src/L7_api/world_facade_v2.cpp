@@ -252,4 +252,27 @@ Result<void> World::set_soft_body_velocities(
 	return world::core_set_soft_body_velocities(*m_impl->core, sb, in_vel);
 }
 
+Result<SoftBodyHandle> World::create_soft_mesh_ex(
+	const WorldPos &origin, std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint8_t> edge_tension_only, std::span<const uint32_t> tri_indices,
+	const SoftMeshDesc &desc) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_create_soft_mesh_ex(
+		*m_impl->core, origin, vertices, inv_masses, edge_indices, edge_compliances,
+		edge_tension_only, tri_indices, desc);
+}
+
+Result<void> World::set_soft_body_edge_rest_lengths(
+	SoftBodyHandle sb, std::span<const uint32_t> edge_indices, std::span<const float> rest_lengths) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_edge_rest_lengths(*m_impl->core, sb, edge_indices, rest_lengths);
+}
+
+Result<SoftPinReaction> World::get_soft_body_pin_reaction(
+	SoftBodyHandle sb, BodyHandle body_filter) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_get_soft_body_pin_reaction(*m_impl->core, sb, body_filter);
+}
+
 } // namespace boil

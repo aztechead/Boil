@@ -95,14 +95,14 @@ void SoftBodySim::move_from(SoftBodySim &&o) noexcept {
 	m_vel_x = std::move(o.m_vel_x); m_vel_y = std::move(o.m_vel_y); m_vel_z = std::move(o.m_vel_z);
 	m_inv_mass = std::move(o.m_inv_mass);
 	m_force_x = std::move(o.m_force_x); m_force_y = std::move(o.m_force_y); m_force_z = std::move(o.m_force_z);
-	m_edges_raw = std::move(o.m_edges_raw); m_edges_colored = std::move(o.m_edges_colored);
+	m_edges_raw = std::move(o.m_edges_raw); m_edges_colored = std::move(o.m_edges_colored); m_edge_raw_to_colored = std::move(o.m_edge_raw_to_colored);
 	m_edge_lambda = std::move(o.m_edge_lambda); m_color_ranges = std::move(o.m_color_ranges);
 	m_bends = std::move(o.m_bends); m_bends_colored = std::move(o.m_bends_colored);
 	m_bend_lambda = std::move(o.m_bend_lambda); m_bend_color_ranges = std::move(o.m_bend_color_ranges);
 	m_volumes = std::move(o.m_volumes); m_vol_lambda = std::move(o.m_vol_lambda);
-	m_pins = std::move(o.m_pins); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres); m_ignored_bodies = std::move(o.m_ignored_bodies);
+	m_pins = std::move(o.m_pins); m_pin_reactions = std::move(o.m_pin_reactions); m_tris = std::move(o.m_tris); m_spheres = std::move(o.m_spheres); m_ignored_bodies = std::move(o.m_ignored_bodies);
 	m_torn_edge_keys = std::move(o.m_torn_edge_keys); m_bend_disabled = std::move(o.m_bend_disabled);
-	m_config = o.m_config; m_origin = o.m_origin; m_origin_vel = o.m_origin_vel; m_sleeping = o.m_sleeping; o.m_sleeping = false;
+	m_config = o.m_config; m_origin = o.m_origin; m_origin_vel = o.m_origin_vel; m_sleeping = o.m_sleeping; o.m_sleeping = false; m_pin_reaction_dt = o.m_pin_reaction_dt; o.m_pin_reaction_dt = 0.0; m_pin_step_begun = o.m_pin_step_begun; o.m_pin_step_begun = false;
 	m_gas_rest_vol = o.m_gas_rest_vol; m_torn_edges = o.m_torn_edges;
 	m_has_breakable_edges = o.m_has_breakable_edges; m_bend_torn_dirty = o.m_bend_torn_dirty;
 	m_colors_dirty = o.m_colors_dirty; m_bend_colors_dirty = o.m_bend_colors_dirty;
@@ -115,10 +115,10 @@ void SoftBodySim::clear() noexcept {
 	m_prev_x.clear(); m_prev_y.clear(); m_prev_z.clear(); m_step_start_x.clear(); m_step_start_y.clear(); m_step_start_z.clear();
 	m_vel_x.clear(); m_vel_y.clear(); m_vel_z.clear();
 	m_inv_mass.clear(); m_force_x.clear(); m_force_y.clear(); m_force_z.clear();
-	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
+	m_edges_raw.clear(); m_edges_colored.clear(); m_edge_raw_to_colored.clear(); m_edge_lambda.clear(); m_color_ranges.clear();
 	m_bends.clear(); m_bends_colored.clear(); m_bend_lambda.clear(); m_bend_color_ranges.clear();
 	m_volumes.clear(); m_vol_lambda.clear();
-	m_pins.clear(); m_tris.clear(); m_spheres.clear(); m_ignored_bodies.clear(); m_sleeping = false;
+	m_pins.clear(); m_pin_reactions.clear(); m_tris.clear(); m_spheres.clear(); m_ignored_bodies.clear(); m_sleeping = false; m_pin_reaction_dt = 0.0; m_pin_step_begun = false;
 	m_torn_edge_keys.clear(); m_bend_disabled.clear();
 	m_gas_rest_vol = 0.0f; m_torn_edges = 0u; m_has_breakable_edges = false; m_bend_torn_dirty = false;
 	m_colors_dirty = false; m_bend_colors_dirty = false; m_last_used_gpu = false;
@@ -360,7 +360,7 @@ void SoftBodySim::enforce_floor_cpu() noexcept {
 }
 
 Result<void> SoftBodySim::build_edge_colors() noexcept {
-	m_edges_colored.clear(); m_color_ranges.clear(); m_edge_lambda.clear();
+	m_edges_colored.clear(); m_color_ranges.clear(); m_edge_lambda.clear(); m_edge_raw_to_colored.clear();
 	const uint32_t ne = edge_count(), nv = vertex_count();
 	if (ne == 0u) { m_colors_dirty = false; m_gpu.dirty_edges = true; return Result<void>::success(); }
 
@@ -383,7 +383,7 @@ Result<void> SoftBodySim::build_edge_colors() noexcept {
 		ecolor[i] = c; num_colors = std::max(num_colors, c + 1u);
 	}
 	if (counts.try_resize(num_colors, 0u) != ErrorCode::Ok || cursor.try_resize(num_colors, 0u) != ErrorCode::Ok ||
-	    m_edges_colored.try_resize(ne) != ErrorCode::Ok || m_edge_lambda.try_resize(ne, 0.0f) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	    m_edges_colored.try_resize(ne) != ErrorCode::Ok || m_edge_lambda.try_resize(ne, 0.0f) != ErrorCode::Ok || m_edge_raw_to_colored.try_resize(ne) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
 	for (uint32_t i = 0u; i < ne; ++i) ++counts[ecolor[i]];
 	uint32_t off = 0u;
 	for (uint32_t c = 0u; c < num_colors; ++c) {
@@ -400,7 +400,7 @@ Result<void> SoftBodySim::build_edge_colors() noexcept {
 			}
 		}
 	}
-	for (uint32_t i = 0u; i < ne; ++i) m_edges_colored[cursor[ecolor[i]]++] = m_edges_raw[i];
+	for (uint32_t i = 0u; i < ne; ++i) { const uint32_t dst = cursor[ecolor[i]]++; m_edges_colored[dst] = m_edges_raw[i]; m_edge_raw_to_colored[i] = dst; }
 	m_colors_dirty = false; m_gpu.dirty_edges = true; return Result<void>::success();
 }
 Result<void> SoftBodySim::build_bend_colors() noexcept {
@@ -596,16 +596,18 @@ Result<void> SoftBodySim::step_cpu_impl(
 	constexpr uint32_t kStackBodies = 8u, kStackLinks = 32u;
 	SharedPinBody stack_sb[kStackBodies]{};
 	PinLink stack_links[kStackLinks]{};
+	math::SimdDVec3 stack_sj[kStackLinks]{}, stack_st[kStackLinks]{};
 	core::AlignedBuffer<SharedPinBody, 16> heap_sb;
 	core::AlignedBuffer<PinLink, 16> heap_links;
+	core::AlignedBuffer<math::SimdDVec3, 16> heap_sj, heap_st;
 	std::span<SharedPinBody> s_bodies{stack_sb, 0u};
-	std::span<PinLink> links{};
+	std::span<PinLink> links{}; std::span<math::SimdDVec3> sj{}, st{};
 	bool sb_on_heap = false;
 	const double dt_d = static_cast<double>(dt), dt_sub_d = static_cast<double>(dt_sub), inv_dt_d = static_cast<double>(inv_dt);
 	if (!m_pins.empty() && bodies_ro != nullptr) {
 		if (bodies_rw != nullptr) (void)prune_dead_pins(*bodies_rw);
-		if (m_pins.size() <= kStackLinks) links = std::span<PinLink>(stack_links, m_pins.size());
-		else { if (heap_links.try_resize(m_pins.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory; links = heap_links.span(); }
+		if (m_pins.size() <= kStackLinks) { links = {stack_links, m_pins.size()}; sj = {stack_sj, m_pins.size()}; st = {stack_st, m_pins.size()}; }
+		else { if (heap_links.try_resize(m_pins.size()) != ErrorCode::Ok || heap_sj.try_resize(m_pins.size()) != ErrorCode::Ok || heap_st.try_resize(m_pins.size()) != ErrorCode::Ok) return ErrorCode::OutOfMemory; links = heap_links.span(); sj = heap_sj.span(); st = heap_st.span(); }
 		for (uint32_t p = 0u; p < static_cast<uint32_t>(m_pins.size()); ++p) {
 			const uint32_t slot = m_pins[p].body_slot;
 			if (slot >= bodies_ro->size()) continue;
@@ -643,6 +645,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 			links[p].shared_idx = sidx;
 		}
 	}
+	prepare_pin_reaction_accum(static_cast<uint32_t>(m_pins.size()), dt_d);
 
 	const float32x4_t v_dt = vdupq_n_f32(dt_sub), v_idt = vdupq_n_f32(inv_dt), v_dmp = vdupq_n_f32(damping);
 	const float32x4_t v_gx = vdupq_n_f32(gravity.x()), v_gy = vdupq_n_f32(gravity.y()), v_gz = vdupq_n_f32(gravity.z()), v_z = vdupq_n_f32(0.0f);
@@ -694,7 +697,7 @@ Result<void> SoftBodySim::step_cpu_impl(
 				sb.pos_rel = (bodies_ro->positions()[sb.slot] - m_origin) - bodies_ro->linear_velocities()[sb.slot] * back_dt;
 			}
 		}
-		for (PinLink &pl : links) { pl.lambda = math::SimdDVec3::zero(); pl.lambda_s = 0.0; }
+		for (uint32_t p = 0u; p < static_cast<uint32_t>(links.size()); ++p) { links[p].lambda = math::SimdDVec3::zero(); links[p].lambda_s = 0.0; sj[p] = st[p] = math::SimdDVec3::zero(); }
 		for (uint32_t it = 0u; it < iters; ++it) {
 			if (m_has_breakable_edges) for (const ColorRange &cr : m_color_ranges.span()) solve_edge_range_cpu(cr.offset, cr.offset + cr.count, inv_dt_sq, it == 0u);
 			else for (const ColorRange &cr : m_color_ranges.span()) maybe_par(scheduler, cr.count, [&](uint32_t b, uint32_t e) noexcept { solve_edge_range_cpu(cr.offset + b, cr.offset + e, inv_dt_sq, it == 0u); });
@@ -728,8 +731,10 @@ Result<void> SoftBodySim::step_cpu_impl(
 				} else { jd = n * (-(d + alpha * math::SimdDVec3::dot(pl.lambda, n)) / denom); pl.lambda += jd; }
 				if (wv > 0.0f) { const math::SimdDVec3 dpv = jd * static_cast<double>(wv); m_pos_x[pin.vertex] += static_cast<float>(dpv.x()); m_pos_y[pin.vertex] += static_cast<float>(dpv.y()); m_pos_z[pin.vertex] += static_cast<float>(dpv.z()); }
 				if (sb.dynamic) { sb.pos_rel -= mask_lin_dof(jd, sb.dof) * static_cast<double>(sb.inv_m); sb.q = sb.q.integrate_angular_velocity(-apply_body_inv_inertia(sb.eff_q, sb.inv_i, math::SimdDVec3::cross(pl.r_world, jd), sb.dof), 1.0); sb.eff_q = sb.has_irot ? (sb.q * sb.inertia_q).normalized() : sb.q; sb.changed = true; }
+				const math::SimdDVec3 dj = jd * (-inv_dt_d); sj[p] += dj; st[p] += math::SimdDVec3::cross(pl.r_world, dj);
 			}
 		}
+		if (!links.empty()) record_substep_pin_impulses(sj, st, inv_dt_d);
 
 		for (SharedPinBody &sb : s_bodies) {
 			if (!sb.dynamic) continue;

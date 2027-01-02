@@ -222,7 +222,7 @@ public:
 	/// Passing invalid bounds removes the slot unless `is_unbounded` is true (or half-extents >= 1e15).
 	/// Unchanged state is a no-op so static trees stay clean.
 	/// When `handle_index == kInvalidIndex` on a new slot, it defaults to `slot`; on an existing slot,
-	/// defaulted `handle_index` / `collision_group` preserve the stored handle metadata and group.
+	/// defaulted `handle_index` / `collision_group` / `handle_generation` preserve stored metadata.
 	void update_body(
 		uint32_t slot,
 		const SpaceBounds &bounds,
@@ -232,7 +232,8 @@ public:
 		bool is_kinematic = false,
 		bool is_unbounded = false,
 		uint32_t handle_index = kInvalidIndex,
-		uint32_t collision_group = 0u) noexcept;
+		uint32_t collision_group = 0u,
+		uint32_t handle_generation = kInvalidIndex) noexcept;
 
 	/// Removes a body slot if present.
 	void remove_body(uint32_t slot) noexcept;

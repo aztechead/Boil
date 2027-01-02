@@ -2205,4 +2205,132 @@ struct BoilWrapperTests {
 		let apexWorldX = originShift.x + (try world.softVertices(canopy))[0].x
 		#expect(apexWorldX > 0.01)
 	}
+
+	@Test("SoftMeshEx tension-only, rest lengths, pin reactions, and zero-alloc velocity copy")
+	func softMeshExRestLengthsPinReactionAndZeroAllocVelocities() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 32,
+			maxContacts: 128,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: Vec3d(x: 0.0, y: -9.80665, z: 0.0)
+		))
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.25, y: 0.25, z: 0.25))
+		let anchor = try world.createBody(BodyDesc(
+			shape: box,
+			position: WorldPos.meters(0.0, 10.0, 0.0),
+			motionType: .static
+		))
+		let otherBody = try world.createBody(BodyDesc(
+			shape: box,
+			position: WorldPos.meters(8.0, 10.0, 0.0),
+			motionType: .static
+		))
+
+		let origin = WorldPos.meters(0.0, 10.0, 0.0)
+		let verts: [Vec3f] = [
+			Vec3f(x: -0.5, y: 0.0, z: 0.0),
+			Vec3f(x: 0.5, y: 0.0, z: 0.0),
+			Vec3f(x: 0.5, y: -1.0, z: 0.0),
+			Vec3f(x: -0.5, y: -1.0, z: 0.0),
+		]
+		let invMasses: [Float] = [1.0, 1.0, 1.0, 1.0]
+		let edges: [UInt32] = [0, 1, 1, 2, 2, 3, 3, 0, 0, 2]
+		let edgeCompliances: [Float] = [1.0e-5, 2.0e-5, 1.0e-5, 2.0e-5, 3.0e-5]
+		let tris: [UInt32] = [0, 3, 2, 0, 2, 1]
+
+		let mesh = try world.createSoftMeshEx(
+			origin: origin,
+			vertices: verts,
+			invMasses: invMasses,
+			edgeIndices: edges,
+			edgeCompliances: edgeCompliances,
+			edgeTensionOnly: nil,
+			triangleIndices: tris,
+			desc: SoftMeshDesc(
+				bendCompliance: 1.0e-4,
+				dragCoeff: 0.5,
+				linearDamping: 0.05,
+				substeps: 4,
+				iterations: 6,
+				defaultTensionOnly: true
+			)
+		)
+		try world.addSoftIgnoredBody(mesh, body: anchor)
+		try world.pinSoftVertex(mesh, vertex: 0, body: anchor, localAnchor: Vec3f(x: -0.5, y: 0.0, z: 0.0), compliance: 0.0)
+		try world.pinSoftVertex(mesh, vertex: 1, body: anchor, localAnchor: Vec3f(x: 0.5, y: 0.0, z: 0.0), compliance: 0.0)
+
+		// Negative bend/stretch compliances preserve heterogeneous per-edge/per-bend compliances.
+		try world.setSoftParams(
+			mesh,
+			bendCompliance: -1.0,
+			stretchCompliance: -1.0,
+			dragCoeff: 0.4,
+			linearDamping: 0.03,
+			substeps: 4,
+			iterations: 6
+		)
+
+		for _ in 0..<20 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+
+		let agg = try world.softPinReaction(mesh)
+		let filtered = try world.softPinReaction(mesh, bodyFilter: anchor)
+		let emptyFilter = try world.softPinReaction(mesh, bodyFilter: otherBody)
+		#expect(agg.activePinCount == 2)
+		#expect(agg.tautPinCount > 0)
+		#expect(agg.forceN.y < 0.0)
+		#expect(agg.maxPinForceN > 0.0)
+		#expect(filtered == agg)
+		#expect(emptyFilter.activePinCount == 0)
+		#expect(emptyFilter.tautPinCount == 0)
+		#expect(emptyFilter.maxPinForceN == 0.0)
+
+		// Full and indexed rest-length updates, plus mismatch validation.
+		#expect(throws: BoilError.invalidArgument) {
+			try world.setSoftEdgeRestLengths(mesh, edgeIndices: [1], restLengths: [1.5, 1.5])
+		}
+		let diagLen = Float((2.0 * 2.0 + 1.0).squareRoot())
+		try world.setSoftEdgeRestLengths(mesh, restLengths: [1.0, 1.6, 1.0, 1.6, diagLen])
+		try world.setSoftEdgeRestLengths(mesh, edgeIndices: [1, 3], restLengths: [2.0, 2.0])
+		for _ in 0..<30 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+		let originShift: SIMD3<Float> = (try world.softOrigin(mesh)).relativeOffset(from: origin)
+		let vertsAfter = try world.softVertices(mesh)
+		#expect(originShift.y + vertsAfter[2].y < -1.5)
+		#expect(originShift.y + vertsAfter[3].y < -1.5)
+
+		// Zero-alloc copySoftVelocities for both Vec3f and BoilVec3f buffers.
+		let expectedVels: [Vec3f] = [
+			Vec3f(x: 1.25, y: -0.5, z: 0.25),
+			Vec3f(x: -0.75, y: 0.5, z: -0.25),
+			Vec3f(x: 2.0, y: -1.5, z: 3.0),
+			Vec3f(x: -2.0, y: 1.0, z: -3.0),
+		]
+		try world.setSoftVelocities(mesh, velocities: expectedVels)
+
+		var vecBuf = [Vec3f](repeating: .zero, count: 4)
+		let vecCopied = try vecBuf.withUnsafeMutableBufferPointer { buf throws(BoilError) in
+			try world.copySoftVelocities(mesh, into: buf)
+		}
+		#expect(vecCopied == 4)
+		for i in 0..<4 {
+			#expect(abs(vecBuf[i].x - expectedVels[i].x) < 1.0e-5)
+			#expect(abs(vecBuf[i].y - expectedVels[i].y) < 1.0e-5)
+			#expect(abs(vecBuf[i].z - expectedVels[i].z) < 1.0e-5)
+		}
+
+		var rawBuf = [BoilVec3f](repeating: BoilVec3f(), count: 4)
+		let rawCopied = try rawBuf.withUnsafeMutableBufferPointer { buf throws(BoilError) in
+			try world.copySoftVelocities(mesh, into: buf)
+		}
+		#expect(rawCopied == 4)
+		for i in 0..<4 {
+			#expect(abs(rawBuf[i].x - expectedVels[i].x) < 1.0e-5)
+			#expect(abs(rawBuf[i].y - expectedVels[i].y) < 1.0e-5)
+			#expect(abs(rawBuf[i].z - expectedVels[i].z) < 1.0e-5)
+		}
+	}
 }

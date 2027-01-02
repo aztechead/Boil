@@ -361,6 +361,70 @@ public struct FemSolidStats: Sendable {
 	}
 }
 
+/// Extended custom soft-body mesh descriptor mirroring `BoilSoftMeshDesc`.
+public struct SoftMeshDesc: Sendable, Equatable {
+	/// Dihedral bend compliance (`< 0` disables auto dihedral bends; `>= 0` auto-generates interior triangle bends).
+	public var bendCompliance: Float
+	/// Aerodynamic face drag coefficient (`>= 0`).
+	public var dragCoeff: Float
+	/// Linear velocity damping (`1/s`, `>= 0`).
+	public var linearDamping: Float
+	/// XPBD substeps (`0` selects default `2`, max `16`).
+	public var substeps: UInt32
+	/// XPBD constraint iterations (`0` selects default `4`, max `32`).
+	public var iterations: UInt32
+	/// Fallback tension-only flag used when `edgeTensionOnly` is `nil`.
+	public var defaultTensionOnly: Bool
+
+	public init(
+		bendCompliance: Float = 1.0e-4,
+		dragCoeff: Float = 1.0,
+		linearDamping: Float = 0.05,
+		substeps: UInt32 = 2,
+		iterations: UInt32 = 4,
+		defaultTensionOnly: Bool = false
+	) {
+		self.bendCompliance = bendCompliance
+		self.dragCoeff = dragCoeff
+		self.linearDamping = linearDamping
+		self.substeps = substeps
+		self.iterations = iterations
+		self.defaultTensionOnly = defaultTensionOnly
+	}
+
+	internal var raw: BoilSoftMeshDesc {
+		BoilSoftMeshDesc(
+			bend_compliance: bendCompliance,
+			drag_coeff: dragCoeff,
+			linear_damping: linearDamping,
+			substeps: substeps,
+			iterations: iterations,
+			default_tension_only: defaultTensionOnly
+		)
+	}
+}
+
+/// Aggregated or body-filtered soft-body pin reaction telemetry mirroring `BoilSoftPinReaction`.
+public struct SoftPinReaction: Sendable, Equatable {
+	public let forceN: Vec3d
+	public let torqueNm: Vec3d
+	public let impulseNs: Vec3d
+	public let angularImpulseNms: Vec3d
+	public let maxPinForceN: Float
+	public let activePinCount: UInt32
+	public let tautPinCount: UInt32
+
+	internal init(_ raw: BoilSoftPinReaction) {
+		self.forceN = Vec3d(raw.force_n)
+		self.torqueNm = Vec3d(raw.torque_nm)
+		self.impulseNs = Vec3d(raw.impulse_ns)
+		self.angularImpulseNms = Vec3d(raw.angular_impulse_nms)
+		self.maxPinForceN = raw.max_pin_force_n
+		self.activePinCount = raw.active_pin_count
+		self.tautPinCount = raw.taut_pin_count
+	}
+}
+
 public extension BoilWorld {
 	// MARK: - Soft Bodies (Cloth & Cables)
 
@@ -443,6 +507,61 @@ public extension BoilWorld {
 		return Handle(h)
 	}
 
+	func createSoftMeshEx(
+		origin: WorldPos = .origin,
+		vertices: [Vec3f],
+		invMasses: [Float],
+		edgeIndices: [UInt32],
+		edgeCompliances: [Float]? = nil,
+		edgeTensionOnly: [UInt8]? = nil,
+		triangleIndices: [UInt32] = [],
+		desc: SoftMeshDesc = SoftMeshDesc()
+	) throws(BoilError) -> Handle {
+		guard vertices.count <= Int(UInt32.max),
+			  invMasses.count == vertices.count,
+			  edgeIndices.count % 2 == 0,
+			  (edgeIndices.count / 2) <= Int(UInt32.max),
+			  triangleIndices.count % 3 == 0,
+			  (triangleIndices.count / 3) <= Int(UInt32.max)
+		else { throw .invalidArgument }
+		let edgeCount = edgeIndices.count / 2
+		let triCount = triangleIndices.count / 3
+		if let edgeCompliances, edgeCompliances.count != edgeCount { throw .invalidArgument }
+		if let edgeTensionOnly, edgeTensionOnly.count != edgeCount { throw .invalidArgument }
+		let rawVerts = vertices.map(\.raw)
+		var rawDesc = desc.raw
+		var h = BoilHandle()
+		let st = rawVerts.withUnsafeBufferPointer { vBuf in
+			invMasses.withUnsafeBufferPointer { mBuf in
+				edgeIndices.withUnsafeBufferPointer { eBuf in
+					withOptionalBuffer(edgeCompliances) { cPtr in
+						withOptionalBuffer(edgeTensionOnly) { tOnlyPtr in
+							triangleIndices.withUnsafeBufferPointer { tBuf in
+								boil_soft_create_mesh_ex(
+									ptr,
+									origin.raw,
+									vertices.isEmpty ? nil : vBuf.baseAddress,
+									invMasses.isEmpty ? nil : mBuf.baseAddress,
+									UInt32(vertices.count),
+									edgeIndices.isEmpty ? nil : eBuf.baseAddress,
+									cPtr,
+									tOnlyPtr,
+									UInt32(edgeCount),
+									triangleIndices.isEmpty ? nil : tBuf.baseAddress,
+									UInt32(triCount),
+									&rawDesc,
+									&h
+								)
+							}
+						}
+					}
+				}
+			}
+		}
+		try BoilError.check(st)
+		return Handle(h)
+	}
+
 	func setSoftFloor(_ softBody: Handle, enabled: Bool, floorY: Float) throws(BoilError) {
 		try BoilError.check(boil_soft_set_floor(ptr, softBody.raw, enabled, floorY))
 	}
@@ -485,6 +604,27 @@ public extension BoilWorld {
 		))
 	}
 
+	func setSoftEdgeRestLengths(
+		_ softBody: Handle,
+		edgeIndices: [UInt32]? = nil,
+		restLengths: [Float]
+	) throws(BoilError) {
+		guard restLengths.count <= Int(UInt32.max) else { throw .invalidArgument }
+		if let edgeIndices, edgeIndices.count != restLengths.count { throw .invalidArgument }
+		let st = withOptionalBuffer(edgeIndices) { idxPtr in
+			restLengths.withUnsafeBufferPointer { lenBuf in
+				boil_soft_set_edge_rest_lengths(
+					ptr,
+					softBody.raw,
+					restLengths.isEmpty ? nil : idxPtr,
+					restLengths.isEmpty ? nil : lenBuf.baseAddress,
+					UInt32(restLengths.count)
+				)
+			}
+		}
+		try BoilError.check(st)
+	}
+
 	func setSoftVelocity(_ softBody: Handle, velocity: Vec3f) throws(BoilError) {
 		try BoilError.check(boil_soft_set_velocity(ptr, softBody.raw, velocity.raw))
 	}
@@ -517,6 +657,15 @@ public extension BoilWorld {
 		var removed: UInt32 = 0
 		try BoilError.check(boil_soft_detach_pins(ptr, softBody.raw, body.raw, &removed))
 		return removed
+	}
+
+	func softPinReaction(
+		_ softBody: Handle,
+		bodyFilter: Handle = .invalid
+	) throws(BoilError) -> SoftPinReaction {
+		var raw = BoilSoftPinReaction()
+		try BoilError.check(boil_soft_get_pin_reaction(ptr, softBody.raw, bodyFilter.raw, &raw))
+		return SoftPinReaction(raw)
 	}
 
 	func setSoftTetherLength(_ softBody: Handle, pinIndex: UInt32, newRestLength: Float) throws(BoilError) {
@@ -586,17 +735,19 @@ public extension BoilWorld {
 		_ softBody: Handle,
 		into buffer: UnsafeMutableBufferPointer<Vec3f>
 	) throws(BoilError) -> Int {
-		guard buffer.count > 0 else { return 0 }
-		let cap = UInt32(clamping: buffer.count)
-		var raw = [BoilVec3f](repeating: BoilVec3f(), count: Int(cap))
-		var count: UInt32 = 0
-		let st = raw.withUnsafeMutableBufferPointer { rBuf in
-			boil_soft_get_velocities(ptr, softBody.raw, rBuf.baseAddress, cap, &count)
-		}
-		try BoilError.check(st)
-		let n = min(Int(count), buffer.count)
-		for i in 0..<n {
-			buffer[i] = Vec3f(raw[i])
+		guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+		precondition(MemoryLayout<Vec3f>.stride >= MemoryLayout<BoilVec3f>.stride)
+		precondition(MemoryLayout<Vec3f>.alignment >= MemoryLayout<BoilVec3f>.alignment)
+		let dstStride = MemoryLayout<Vec3f>.stride
+		let srcStride = MemoryLayout<BoilVec3f>.stride
+		let rawPtr = UnsafeMutableRawPointer(base)
+		let rawBase = rawPtr.bindMemory(to: BoilVec3f.self, capacity: buffer.count)
+		defer { _ = rawPtr.bindMemory(to: Vec3f.self, capacity: buffer.count) }
+		let rawBuf = UnsafeMutableBufferPointer(start: rawBase, count: buffer.count)
+		let n = try copySoftVelocities(softBody, into: rawBuf)
+		for i in stride(from: n - 1, through: 0, by: -1) {
+			let rawV = rawPtr.load(fromByteOffset: i * srcStride, as: BoilVec3f.self)
+			rawPtr.storeBytes(of: Vec3f(rawV), toByteOffset: i * dstStride, as: Vec3f.self)
 		}
 		return n
 	}

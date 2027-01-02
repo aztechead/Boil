@@ -25,13 +25,14 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MIN_C11_ABI_FUNCTIONS = 266  # 194 core + 64 parity + 8 GPU interop
+MIN_C11_ABI_FUNCTIONS = 269  # 194 core + 67 parity + 8 GPU interop
 MIN_C11_ABI_VERSION = 2
 FROZEN_CORE_ABI_SYMBOLS = (
     "boil_c_abi_version",
@@ -221,6 +222,14 @@ def check_manifests() -> tuple[list[str], str]:
         )
 
     xcf_sh_path = ROOT / "tools/build_xcframework.sh"
+    required_metal_min_flags = (
+        "-mmacosx-version-min",
+        "-mios-version-min",
+        "-miphonesimulator-version-min",
+    )
+    for flag in required_metal_min_flags:
+        if flag not in cmake:
+            errors.append(f"[METAL] CMakeLists.txt missing required deployment-target flag '{flag}'.")
     if not xcf_sh_path.is_file():
         errors.append("[MANIFEST] Missing tools/build_xcframework.sh.")
     else:
@@ -230,6 +239,37 @@ def check_manifests() -> tuple[list[str], str]:
                 '[PORTABILITY] tools/build_xcframework.sh must default to TARGET_CPU="apple-m1" '
                 "(portable across M1-M5 / A14-A20; pass --cpu apple-m5 only for local benchmarks)."
             )
+        for flag in required_metal_min_flags:
+            if flag not in xcf_sh:
+                errors.append(f"[METAL] tools/build_xcframework.sh missing required deployment-target flag '{flag}'.")
+
+    xcf_dist = ROOT / "dist/Boil.xcframework"
+    if xcf_dist.is_dir():
+        slice_expectations = (
+            ("macos-arm64", 0x8100, (15, 0)),
+            ("ios-arm64", 0x8200, (18, 0)),
+            ("ios-arm64-simulator", 0x8700, (18, 0)),
+        )
+        for slice_name, expected_plat, max_os in slice_expectations:
+            slice_dir = xcf_dist / slice_name
+            if not slice_dir.is_dir():
+                continue
+            metallib = slice_dir / "boil.metallib"
+            if not metallib.is_file():
+                errors.append(f"[METAL] Missing boil.metallib in XCFramework slice: {metallib.relative_to(ROOT)}")
+                continue
+            data = metallib.read_bytes()
+            if len(data) < 20 or data[:4] != b"MTLB":
+                errors.append(f"[METAL] Invalid MTLB header in {metallib.relative_to(ROOT)}.")
+                continue
+            u16 = struct.unpack_from("<8H", data, 4)
+            plat = u16[3]
+            os_ver = (u16[4], u16[5])
+            if plat != expected_plat or os_ver > max_os:
+                errors.append(
+                    f"[METAL] {metallib.relative_to(ROOT)} has plat=0x{plat:04x}, os_ver={os_ver} "
+                    f"(expected plat=0x{expected_plat:04x}, os_ver<={max_os})."
+                )
 
     # 5. SwiftPM manifest consistency (Boil/BoilC: macOS 15+ / iOS 18+; Metal 4+ targets: @available OS 26+)
     pkg_path = ROOT / "Package.swift"

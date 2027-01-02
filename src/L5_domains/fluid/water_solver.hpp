@@ -164,9 +164,16 @@ public:
 	}
 	void clear_hydro_surfaces() noexcept { m_hydro_surfaces.clear(); }
 
+	struct BuoyancyBodyEntry {
+		BodyHandle body{};
+		BuoyancyBodyParams params{};
+	};
+
 	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.
 	[[nodiscard]] Result<void> set_body_buoyancy_params(BodyHandle body, const BuoyancyBodyParams &p) noexcept;
 	[[nodiscard]] const BuoyancyBodyParams *body_buoyancy_params(BodyHandle body) const noexcept { return find_buoyancy_params(body); }
+	[[nodiscard]] std::span<const BuoyancyBodyEntry> buoyancy_params_entries() const noexcept { return m_buoyancy_params.span(); }
+	void clear_buoyancy_params() noexcept { m_buoyancy_params.clear(); }
 	void remove_body(BodyHandle body) noexcept {
 		for (std::size_t i = 0u; i < m_buoyancy_params.size(); ++i) {
 			if (m_buoyancy_params[i].body == body) {
@@ -264,10 +271,6 @@ private:
 	void sample_surface_and_grad(
 		float local_x, float local_z, float &out_eta, float &out_deta_dx, float &out_deta_dz,
 		float &out_vx, float &out_vz) const noexcept;
-	struct BuoyancyBodyEntry {
-		BodyHandle body;
-		BuoyancyBodyParams params;
-	};
 	[[nodiscard]] const BuoyancyBodyParams *find_buoyancy_params(BodyHandle body) const noexcept;
 	[[nodiscard]] math::SimdVec3 sample_3d_vel_pressure(
 		float local_x, float local_y, float local_z, float *out_pressure_scaled) const noexcept;

@@ -156,6 +156,9 @@ public:
 	[[nodiscard]] const CompoundLayout *compound(uint32_t idx) const noexcept {
 		return idx < m_compounds.size() ? &m_compounds[idx] : nullptr;
 	}
+	[[nodiscard]] CompoundLayout *compound_mut(uint32_t idx) noexcept {
+		return idx < m_compounds.size() ? &m_compounds[idx] : nullptr;
+	}
 	[[nodiscard]] const HeightFieldGrid *heightfield(uint32_t idx) const noexcept {
 		return idx < m_heightfields.size() ? &m_heightfields[idx] : nullptr;
 	}
@@ -215,6 +218,8 @@ public:
 		return true;
 	}
 	[[nodiscard]] uint32_t count() const noexcept { return m_records.size(); }
+	[[nodiscard]] std::span<const ShapeRecord> records() const noexcept { return m_records.dense_span(); }
+	[[nodiscard]] ShapeHandle handle_at(std::size_t dense_index) const noexcept { return m_records.handle_at(dense_index); }
 
 private:
 	template <typename T>

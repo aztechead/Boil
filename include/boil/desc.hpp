@@ -468,6 +468,25 @@ struct HairDesc {
 	float spacing = 0.05f;
 };
 
+struct SoftMeshDesc {
+	float bend_compliance = 1.0e-4f;
+	float drag_coeff = 1.0f;
+	float linear_damping = 0.05f;
+	uint32_t substeps = 2u;
+	uint32_t iterations = 4u;
+	bool default_tension_only = false;
+};
+
+struct SoftPinReaction {
+	Vec3d force_n{};
+	Vec3d torque_nm{};
+	Vec3d impulse_ns{};
+	Vec3d angular_impulse_nms{};
+	float max_pin_force_n = 0.0f;
+	uint32_t active_pin_count = 0u;
+	uint32_t taut_pin_count = 0u;
+};
+
 struct RagdollDesc {
 	WorldPose root_pose{};
 	CollisionLayer layer = kDefaultLayer;

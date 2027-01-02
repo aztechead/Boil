@@ -732,4 +732,18 @@ void core_em_sample_field(const WorldCore &core, const WorldPos &pos, Vec3d &out
 	const WorldCore &core, BodyHandle body,
 	const WorldPos &surface_point, Vec3d surface_normal) noexcept;
 
+// ---- PR14 Extended Soft Mesh, Edge Rest Lengths & Pin Reaction Ops (world_parity_ops.cpp) ----
+
+[[nodiscard]] Result<SoftBodyHandle> core_create_soft_mesh_ex(
+	WorldCore &core, const WorldPos &origin,
+	std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint8_t> edge_tension_only, std::span<const uint32_t> tri_indices,
+	const SoftMeshDesc &desc) noexcept;
+[[nodiscard]] Result<void> core_set_soft_body_edge_rest_lengths(
+	WorldCore &core, SoftBodyHandle sb,
+	std::span<const uint32_t> edge_indices, std::span<const float> rest_lengths) noexcept;
+[[nodiscard]] Result<SoftPinReaction> core_get_soft_body_pin_reaction(
+	const WorldCore &core, SoftBodyHandle sb, BodyHandle body_filter) noexcept;
+
 } // namespace boil::world

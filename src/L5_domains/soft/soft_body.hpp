@@ -89,6 +89,16 @@ struct PinBodyImpulse {
 	bool changed = false;
 };
 
+struct SoftPinReaction {
+	math::SimdDVec3 force_n = math::SimdDVec3::zero();
+	math::SimdDVec3 torque_nm = math::SimdDVec3::zero();
+	math::SimdDVec3 impulse_ns = math::SimdDVec3::zero();
+	math::SimdDVec3 angular_impulse_nms = math::SimdDVec3::zero();
+	float max_pin_force_n = 0.0f;
+	uint32_t active_pin_count = 0u;
+	uint32_t taut_pin_count = 0u;
+};
+
 struct ClothGridDesc {
 	uint32_t width = 20u, height = 20u;
 	float spacing = 0.1f;
@@ -152,6 +162,26 @@ public:
 		std::span<const float> edge_compliances,
 		std::span<const uint32_t> tri_indices,
 		const SoftBodyConfig &cfg = SoftBodyConfig{}) noexcept;
+	/// Builds a custom XPBD mesh with per-edge tension-only flags and optional dihedral bends.
+	/// Pass `bend_compliance < 0.0f` to disable automatic dihedral bends across shared interior edges.
+	[[nodiscard]] Result<void> build_custom_mesh_ex(
+		const matter::SpacePos &origin,
+		std::span<const math::SimdVec3> local_verts,
+		std::span<const float> inv_masses,
+		std::span<const uint32_t> edge_indices,
+		std::span<const float> edge_compliances,
+		std::span<const uint8_t> edge_tension_only,
+		std::span<const uint32_t> tri_indices,
+		float bend_compliance = 1.0e-4f,
+		bool default_tension_only = false,
+		const SoftBodyConfig &cfg = SoftBodyConfig{}) noexcept;
+	/// Updates edge rest lengths in O(1) per edge for both raw and colored arrays.
+	[[nodiscard]] Result<void> set_edge_rest_lengths(
+		std::span<const uint32_t> edge_indices,
+		std::span<const float> rest_lengths) noexcept;
+	void begin_step_pin_reactions() noexcept;
+	void end_step_pin_reactions() noexcept { m_pin_step_begun = false; }
+	[[nodiscard]] SoftPinReaction pin_reaction(BodyHandle body_filter = BodyHandle::invalid()) const noexcept;
 	bool apply_impulse(uint32_t vertex, math::SimdVec3 impulse) noexcept;
 	void set_vertex_position(uint32_t vertex, math::SimdVec3 local_pos) noexcept;
 	void set_vertex_velocity(uint32_t vertex, math::SimdVec3 local_vel) noexcept;
@@ -177,6 +207,11 @@ public:
 	[[nodiscard]] std::span<const EdgeConstraint> edges() const noexcept {
 		return (!m_colors_dirty && m_edges_colored.size() == m_edges_raw.size()) ? m_edges_colored.span() : m_edges_raw.span();
 	}
+	[[nodiscard]] std::span<const EdgeConstraint> edges_raw() const noexcept { return m_edges_raw.span(); }
+	[[nodiscard]] Result<void> restore_edge_params(
+		std::span<const float> rest_lens,
+		std::span<const float> compliances,
+		std::span<const uint8_t> tension_only) noexcept;
 	[[nodiscard]] std::span<const TriangleFace> triangles() const noexcept { return m_tris.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
@@ -274,6 +309,12 @@ public:
 
 private:
 	struct ColorRange { uint32_t offset = 0u, count = 0u; };
+	struct PinReactionAccum {
+		math::SimdDVec3 impulse_ns = math::SimdDVec3::zero();
+		math::SimdDVec3 ang_impulse_nms = math::SimdDVec3::zero();
+		double peak_force_n = 0.0;
+		bool taut = false;
+	};
 	struct alignas(16) GpuConstraintParams { uint32_t offset = 0u, count = 0u; float inv_dt_sq = 0.0f; uint32_t first_iter = 0u; };
 	struct GpuState {
 		gpu::MetalRuntime *runtime = nullptr;
@@ -303,6 +344,11 @@ private:
 	void solve_bends_cpu(float inv_dt_sq) noexcept;
 	void solve_volumes_cpu(float inv_dt_sq) noexcept;
 	void sync_torn_bends_cpu() noexcept;
+	void prepare_pin_reaction_accum(uint32_t pin_count, double dt_d) noexcept;
+	void record_substep_pin_impulses(
+		std::span<const math::SimdDVec3> sub_j,
+		std::span<const math::SimdDVec3> sub_t,
+		double inv_dt_sub) noexcept;
 	void apply_water_buoyancy_cpu(float dt_sub, math::SimdVec3 gravity) noexcept;
 	[[nodiscard]] float compute_adiabatic_overpressure_cpu(float dt_sub) noexcept;
 	[[nodiscard]] ErrorCode accumulate_face_forces_cpu(float dt_sub) noexcept;
@@ -314,6 +360,7 @@ private:
 	core::AlignedBuffer<float, 64> m_inv_mass;
 	core::AlignedBuffer<float, 64> m_force_x, m_force_y, m_force_z;
 	core::AlignedBuffer<EdgeConstraint, 16> m_edges_raw, m_edges_colored;
+	core::AlignedBuffer<uint32_t, 16> m_edge_raw_to_colored;
 	core::AlignedBuffer<float, 64> m_edge_lambda;
 	core::AlignedBuffer<ColorRange, 16> m_color_ranges;
 	core::AlignedBuffer<BendConstraint, 16> m_bends, m_bends_colored;
@@ -322,6 +369,7 @@ private:
 	core::AlignedBuffer<VolumeConstraint, 16> m_volumes;
 	core::AlignedBuffer<float, 16> m_vol_lambda;
 	core::AlignedBuffer<PinConstraint, 16> m_pins;
+	core::AlignedBuffer<PinReactionAccum, 16> m_pin_reactions;
 	core::AlignedBuffer<TriangleFace, 16> m_tris;
 	core::AlignedBuffer<SphereCollider, 16> m_spheres;
 	core::AlignedBuffer<BodyHandle, 16> m_ignored_bodies;
@@ -335,9 +383,9 @@ private:
 	uint32_t m_torn_edges = 0u;
 	bool m_has_breakable_edges = false, m_bend_torn_dirty = false;
 	bool m_colors_dirty = false, m_bend_colors_dirty = false, m_last_used_gpu = false;
-	bool m_sleeping = false;
+	bool m_sleeping = false, m_pin_step_begun = false;
 	mutable bool m_gpu_dirty_cpu = false;
-	double m_last_gpu_ms = 0.0;
+	double m_last_gpu_ms = 0.0, m_pin_reaction_dt = 0.0;
 	GpuState m_gpu{};
 };
 

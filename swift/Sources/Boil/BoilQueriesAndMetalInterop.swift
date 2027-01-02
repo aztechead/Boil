@@ -437,6 +437,19 @@ public extension BoilWorld {
 		return min(Int(count), buffer.count)
 	}
 
+	/// Copy soft-body vertex velocities directly into `buffer` (e.g. `MTLBuffer.contents()`).
+	@discardableResult
+	func copySoftVelocities(
+		_ softBody: Handle,
+		into buffer: UnsafeMutableBufferPointer<BoilVec3f>
+	) throws(BoilError) -> Int {
+		guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+		let cap = UInt32(clamping: buffer.count)
+		var count: UInt32 = 0
+		try BoilError.check(boil_soft_get_velocities(ptr, softBody.raw, base, cap, &count))
+		return min(Int(count), buffer.count)
+	}
+
 	/// Copy soft-body triangle index triplets directly into `buffer`.
 	@discardableResult
 	func copySoftTriangles(

@@ -497,7 +497,7 @@ void sync_single_body_bounds(WorldCore &core, uint32_t slot) noexcept {
 	core.broadphase.update_body(slot, compute_body_space_bounds(core, slot),
 		mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[slot],
 		core.bodies.masks()[slot], mt == static_cast<uint8_t>(matter::MotionType::Kinematic),
-		is_body_shape_unbounded(core, slot), h.index, grp);
+		is_body_shape_unbounded(core, slot), h.index, grp, h.generation);
 }
 
 void sync_active_body_bounds(WorldCore &core) noexcept {
@@ -532,11 +532,11 @@ void sync_all_body_bounds(WorldCore &core) noexcept {
 	if (core.scratch_bounds.try_resize(n) != ErrorCode::Ok) return;
 	for (std::size_t i = 0u; i < n; ++i) core.scratch_bounds[i] = compute_body_space_bounds(core, static_cast<uint32_t>(i));
 	core.broadphase.sync_from_body_store(core.bodies, core.scratch_bounds.span());
+	const auto groups = core.bodies.collision_groups();
 	for (std::size_t i = 0u; i < n; ++i) {
 		const uint32_t s = static_cast<uint32_t>(i); if (!is_body_shape_unbounded(core, s)) continue;
-		const uint8_t mt = core.bodies.motion_types()[s];
-		core.broadphase.update_body(s, core.scratch_bounds[i], mt == static_cast<uint8_t>(matter::MotionType::Static),
-			core.bodies.layers()[s], core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true);
+		const uint8_t mt = core.bodies.motion_types()[s]; const BodyHandle h = core.bodies.handle_at_slot(s);
+		core.broadphase.update_body(s, core.scratch_bounds[i], mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[s], core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true, h.index, (s < groups.size()) ? groups[s] : 0u, h.generation);
 	}
 	core.broadphase.optimize();
 }
@@ -641,13 +641,11 @@ Result<void> core_create_bodies_batch(WorldCore &core, std::span<const BodyDesc>
 		if ((b.is_valid() && b.center.is_finite() && b.half_extents.is_finite()) || is_body_shape_unbounded(core, s)) ++expected_bp;
 	}
 	core.broadphase.sync_from_body_store(core.bodies, core.scratch_bounds.span());
+	const auto groups = core.bodies.collision_groups();
 	for (std::size_t i = 0u; i < n; ++i) {
-		const uint32_t s = static_cast<uint32_t>(i);
-		if (!is_body_shape_unbounded(core, s)) continue;
-		const uint8_t mt = core.bodies.motion_types()[s];
-		core.broadphase.update_body(s, core.scratch_bounds[i],
-			mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[s],
-			core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true);
+		const uint32_t s = static_cast<uint32_t>(i); if (!is_body_shape_unbounded(core, s)) continue;
+		const uint8_t mt = core.bodies.motion_types()[s]; const BodyHandle h = core.bodies.handle_at_slot(s);
+		core.broadphase.update_body(s, core.scratch_bounds[i], mt == static_cast<uint8_t>(matter::MotionType::Static), core.bodies.layers()[s], core.bodies.masks()[s], mt == static_cast<uint8_t>(matter::MotionType::Kinematic), true, h.index, (s < groups.size()) ? groups[s] : 0u, h.generation);
 	}
 	core.broadphase.optimize();
 	if (core.broadphase.body_count() < expected_bp) {
