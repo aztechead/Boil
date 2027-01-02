@@ -15,6 +15,7 @@ import UIKit
 
 /// Main-actor owner pairing a non-`Sendable` `BoilWorld` with the canonical 10/10 Metal 4+ loop:
 /// same-device `Metal4DeviceContext(world:)`, `FixedTimestepClock`, and floating-origin `PoseInterpolator`.
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 @Observable
 public final class BoilViewportController {
@@ -90,6 +91,7 @@ private final class ViewportDisplayLinkProxy: NSObject {
 
 #if os(macOS)
 /// Pure Metal 4+ `CAMetalLayer` SwiftUI viewport paced by `CADisplayLink` on macOS 26+.
+@available(macOS 26.0, iOS 26.0, *)
 public struct BoilMetal4Viewport: NSViewRepresentable {
 	public let controller: BoilViewportController
 	public init(controller: BoilViewportController) { self.controller = controller }
@@ -98,6 +100,7 @@ public struct BoilMetal4Viewport: NSViewRepresentable {
 	public static func dismantleNSView(_ view: BoilMacMetal4View, coordinator: ()) { view.stop() }
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 public final class BoilMacMetal4View: NSView {
 	private weak var controller: BoilViewportController?
@@ -151,6 +154,7 @@ public final class BoilMacMetal4View: NSView {
 }
 #elseif os(iOS)
 /// Pure Metal 4+ `CAMetalLayer` SwiftUI viewport paced by `CADisplayLink` on iOS 26+.
+@available(macOS 26.0, iOS 26.0, *)
 public struct BoilMetal4Viewport: UIViewRepresentable {
 	public let controller: BoilViewportController
 	public init(controller: BoilViewportController) { self.controller = controller }
@@ -159,6 +163,7 @@ public struct BoilMetal4Viewport: UIViewRepresentable {
 	public static func dismantleUIView(_ view: BoilIOSMetal4View, coordinator: ()) { view.stop() }
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 @MainActor
 public final class BoilIOSMetal4View: UIView {
 	public override class var layerClass: AnyClass { CAMetalLayer.self }

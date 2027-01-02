@@ -7,6 +7,7 @@ import BoilMetal4
 import SwiftUI
 
 /// Primary `NavigationSplitView` pairing the 8-exemplar catalog with a full-bleed Metal 4 HUD.
+@available(macOS 26.0, iOS 26.0, *)
 public struct ShowcaseContentView: View {
 	public let viewModel: ShowcaseViewModel
 
@@ -25,6 +26,7 @@ public struct ShowcaseContentView: View {
 	}
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private struct ExemplarSidebar: View {
 	let viewModel: ShowcaseViewModel
 
@@ -94,6 +96,7 @@ private struct ExemplarSidebar: View {
 	}
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private struct ShowcaseDetailView: View {
 	let viewModel: ShowcaseViewModel
 
@@ -125,6 +128,7 @@ private struct ShowcaseDetailView: View {
 	}
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private struct ShowcaseTopBar: View {
 	let viewModel: ShowcaseViewModel
 
@@ -243,6 +247,7 @@ private struct StatusBannerView: View {
 	}
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private struct TelemetryHUDPanel: View {
 	let viewModel: ShowcaseViewModel
 
@@ -370,6 +375,7 @@ private struct TelemetryRow: View {
 	}
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private struct MetricsAndVerificationPanel: View {
 	let viewModel: ShowcaseViewModel
 

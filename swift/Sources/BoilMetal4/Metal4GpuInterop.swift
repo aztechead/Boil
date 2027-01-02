@@ -5,6 +5,7 @@ import Boil
 import Foundation
 import Metal
 
+@available(macOS 26.0, iOS 26.0, *)
 public extension Metal4DeviceContext {
 	/// Creates a Metal 4 device context sharing `world`'s exact `MTLDevice` when Metal is active.
 	convenience init(world: BoilWorld, label: String = "BoilMetal4") throws(Metal4Error) {
@@ -116,6 +117,7 @@ public struct Metal4DomainGpuBuffer {
 ///
 /// External buffers are not allocated through `Metal4DeviceContext.makeSharedBuffer`, so this cache
 /// owns their `residencySet` membership directly until `context.frameEvent` passes each retired fence value.
+@available(macOS 26.0, iOS 26.0, *)
 public final class Metal4ExternalBufferCache {
 	/// Collision-free logical key identifying an imported external Boil domain buffer.
 	public struct CacheKey: Hashable, Sendable {

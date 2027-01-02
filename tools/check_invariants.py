@@ -231,7 +231,7 @@ def check_manifests() -> tuple[list[str], str]:
                 "(portable across M1-M5 / A14-A20; pass --cpu apple-m5 only for local benchmarks)."
             )
 
-    # 5. SwiftPM manifest consistency (Swift 6.2 + Metal 4+ ONLY)
+    # 5. SwiftPM manifest consistency (Boil/BoilC: macOS 15+ / iOS 18+; Metal 4+ targets: @available OS 26+)
     pkg_path = ROOT / "Package.swift"
     if not pkg_path.is_file():
         errors.append("[MANIFEST] Missing Package.swift.")
@@ -239,8 +239,8 @@ def check_manifests() -> tuple[list[str], str]:
         pkg = pkg_path.read_text(encoding="utf-8")
         required_pkg_tokens = [
             "swift-tools-version: 6.2",
-            ".macOS(.v26)",
-            ".iOS(.v26)",
+            ".macOS(.v15)",
+            ".iOS(.v18)",
             'path: "dist/Boil.xcframework"',
             'path: "swift/Sources/Boil"',
             'path: "swift/Sources/BoilMetal4"',
@@ -650,10 +650,19 @@ def check_swift_skills() -> tuple[list[str], str]:
         if reg_txt and f".{case_name}" not in reg_txt:
             errors.append(f"[SWIFT] Exemplar case '.{case_name}' not registered in BoilExemplarRegistry.swift.")
 
-    # 2. Metal 4+ device guard, Option B interop/clock/interpolator files, showcase app & Swift Testing suite
+    # 2. Metal 4+ device guard, @available(macOS 26.0, iOS 26.0, *) gating, Option B interop/clock/interpolator files, showcase app & Swift Testing suite
     ctx_path = ROOT / "swift/Sources/BoilMetal4/Metal4DeviceContext.swift"
     if not ctx_path.is_file() or "supportsFamily(.metal4)" not in ctx_path.read_text(encoding="utf-8"):
         errors.append("[METAL4] Metal4DeviceContext.swift must verify device.supportsFamily(.metal4).")
+    for mtl4_rel in [
+        "swift/Sources/BoilMetal4/Metal4DeviceContext.swift",
+        "swift/Sources/BoilMetal4/Metal4SceneRenderer.swift",
+    ]:
+        mtl4_path = ROOT / mtl4_rel
+        if not mtl4_path.is_file() or "@available(macOS 26.0, iOS 26.0, *)" not in mtl4_path.read_text(encoding="utf-8"):
+            errors.append(
+                f"[METAL4] {mtl4_rel} must gate pure Metal 4+ types with @available(macOS 26.0, iOS 26.0, *)."
+            )
 
     for opt_b_rel in [
         "swift/Sources/BoilMetal4/FixedTimestepClock.swift",

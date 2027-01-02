@@ -8,6 +8,7 @@ import Darwin
 import Foundation
 import SwiftUI
 
+@available(macOS 26.0, iOS 26.0, *)
 struct BoilShowcaseSwiftUIApp: App {
 	private let viewModel: ShowcaseViewModel?
 	private let startupError: String?
@@ -117,6 +118,7 @@ private func padLeft(_ text: String, width: Int) -> String {
 	return String(repeating: " ", count: width - text.count) + text
 }
 
+@available(macOS 26.0, iOS 26.0, *)
 private func runHeadlessVerification(options: HeadlessOptions) -> Int32 {
 	let targets: [BoilExemplarID] = options.exemplarID.map { [$0] } ?? BoilExemplarID.allCases
 	let context: Metal4DeviceContext
@@ -246,6 +248,10 @@ do {
 	if options.showHelp {
 		printUsage()
 		exit(0)
+	}
+	guard #available(macOS 26.0, iOS 26.0, *) else {
+		fputs("ERROR: BoilShowcaseApp requires macOS 26.0+ / iOS 26.0+ (pure Metal 4+).\n", stderr)
+		exit(1)
 	}
 	if options.headless {
 		exit(runHeadlessVerification(options: options))

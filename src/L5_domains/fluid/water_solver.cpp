@@ -155,10 +155,11 @@ void eval_shape_submersion(const geom::ShapeStore &shapes, ShapeHandle h, SimdVe
 	case geom::ShapeKind::TaperedCylinder: { const auto &c = rec->primitive.data.tapered_cylinder; eval_axial_submersion(c.half_height * sy, c.top_radius * sr, c.bottom_radius * sr, false, pos, rot, plane_n, plane_d, out); break; }
 	case geom::ShapeKind::ConvexHull: if (const auto *hull = shapes.hull(rec->payload_index)) eval_hull_submersion(*hull, pos, rot, scale, plane_n, plane_d, out); break;
 	case geom::ShapeKind::Compound:
-		if (const auto *comp = shapes.compound(rec->payload_index))
-			for (const auto &ch : comp->children())
-				eval_shape_submersion(shapes, ch.shape, pos + rot.rotate(ch.pos * scale), (rot * ch.rot).normalized_or_identity(), scale * ch.scale, plane_n, plane_d, depth + 1u, out);
-		break;
+		if (const auto *comp = shapes.compound(rec->payload_index)) {
+			const auto children = comp->children();
+			for (uint32_t ci = 0u; ci < children.size(); ++ci)
+				if (comp->is_child_enabled(ci)) eval_shape_submersion(shapes, children[ci].shape, pos + rot.rotate(children[ci].pos * scale), (rot * children[ci].rot).normalized_or_identity(), scale * children[ci].scale, plane_n, plane_d, depth + 1u, out);
+		} break;
 	case geom::ShapeKind::Scaled: eval_shape_submersion(shapes, rec->decorator.child, pos, rot, scale * rec->decorator.scale, plane_n, plane_d, depth + 1u, out); break;
 	case geom::ShapeKind::Transformed: eval_shape_submersion(shapes, rec->decorator.child, pos + rot.rotate(rec->decorator.translation * scale), (rot * rec->decorator.rotation).normalized_or_identity(), scale, plane_n, plane_d, depth + 1u, out); break;
 	case geom::ShapeKind::OffsetCom: eval_shape_submersion(shapes, rec->decorator.child, pos - rot.rotate(rec->decorator.com_offset * scale), rot, scale, plane_n, plane_d, depth + 1u, out); break;

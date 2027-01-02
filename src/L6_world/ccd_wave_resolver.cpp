@@ -64,6 +64,7 @@ void push_block_normal(WorldCore::CcdBlockNormals &bn, const math::SimdDVec3 &n_
 	const geom::ShapeRecord *rec_a = core.shapes.find(core.bodies.shapes()[slot_a]); if (rec_a == nullptr) return false;
 	const auto mtypes = core.bodies.motion_types(); const auto dofs = core.bodies.dof_masks();
 	const auto inv_masses = core.bodies.inv_masses(); const auto inv_inertias = core.bodies.inv_inertia_diags();
+	const auto inertia_rots = core.bodies.inertia_rots();
 	const auto positions = core.bodies.positions(); const auto rotations = core.bodies.rotations();
 	const auto ang_vels = core.bodies.angular_velocities();
 	const uint8_t kDynamic = static_cast<uint8_t>(matter::MotionType::Dynamic);
@@ -78,9 +79,9 @@ void push_block_normal(WorldCore::CcdBlockNormals &bn, const math::SimdDVec3 &n_
 	const math::SimdDVec3 rna = a_dyn ? ccd_mask_angular_dof(math::SimdDVec3::cross(ra, n), dof_a) : math::SimdDVec3::zero();
 	const math::SimdDVec3 rnb = b_dyn ? ccd_mask_angular_dof(math::SimdDVec3::cross(rb, n), dof_b) : math::SimdDVec3::zero();
 	const double inv_a = a_dyn ? (static_cast<double>(inv_masses[slot_a]) * ccd_mask_linear_dof(n, dof_a).length_sq() +
-		math::SimdDVec3::dot(rna, apply_world_inv_inertia_f64(rotations[slot_a], inv_inertias[slot_a], rna, dof_a))) : 0.0;
+		math::SimdDVec3::dot(rna, apply_world_inv_inertia_f64((rotations[slot_a] * math::DQuat::from_quat_f32(inertia_rots[slot_a]).normalized_or_identity()).normalized_or_identity(), inv_inertias[slot_a], rna, dof_a))) : 0.0;
 	const double inv_b = b_dyn ? (static_cast<double>(inv_masses[slot_b]) * ccd_mask_linear_dof(n, dof_b).length_sq() +
-		math::SimdDVec3::dot(rnb, apply_world_inv_inertia_f64(rotations[slot_b], inv_inertias[slot_b], rnb, dof_b))) : 0.0;
+		math::SimdDVec3::dot(rnb, apply_world_inv_inertia_f64((rotations[slot_b] * math::DQuat::from_quat_f32(inertia_rots[slot_b]).normalized_or_identity()).normalized_or_identity(), inv_inertias[slot_b], rnb, dof_b))) : 0.0;
 	const double inv_sum = inv_a + inv_b, m_eff = (inv_sum > 1.0e-12) ? (1.0 / inv_sum) : 0.0;
 	const double ke_d = (core.enable_relativity && m_eff > 0.0)
 		? matter::relativity::relativistic_kinetic_energy(

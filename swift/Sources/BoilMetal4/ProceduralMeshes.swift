@@ -17,6 +17,7 @@ public struct Metal4Vertex: Sendable {
 }
 
 /// GPU-resident indexed unit mesh stored in unified memory and tracked by `MTLResidencySet`.
+@available(macOS 26.0, iOS 26.0, *)
 public final class MeshBufferSet {
 	public let vertexBuffer: any MTLBuffer
 	public let indexBuffer: any MTLBuffer
@@ -52,6 +53,7 @@ public final class MeshBufferSet {
 }
 
 /// Factory for unit-scale primitive meshes scaled dynamically per instance in Metal 4 shaders.
+@available(macOS 26.0, iOS 26.0, *)
 public enum ProceduralMeshes {
 	/// UV unit sphere (radius `1.0`).
 	public static func makeUnitSphere(

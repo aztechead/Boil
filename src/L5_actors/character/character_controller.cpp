@@ -487,33 +487,27 @@ bool CharacterSystem::destroy(CharacterHandle h) noexcept {
 
 Result<void> CharacterSystem::set_horizontal_velocity(CharacterHandle h, SimdDVec3 desired_horiz) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) {
-		return ErrorCode::InvalidHandle;
-	}
-	if (!desired_horiz.is_finite()) {
-		return ErrorCode::InvalidArgument;
-	}
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
+	if (!desired_horiz.is_finite()) return ErrorCode::InvalidArgument;
 	const SimdDVec3 up = SimdDVec3::from_vec3f(ch->config.up).normalized_or(SimdDVec3::unit_y());
 	const SimdDVec3 v_vert = up * SimdDVec3::dot(ch->velocity, up);
 	const SimdDVec3 v_horiz = desired_horiz - up * SimdDVec3::dot(desired_horiz, up);
-	ch->velocity = v_horiz + v_vert;
+	const SimdDVec3 new_vel = v_horiz + v_vert;
+	if (ch->frame.attached && !ch->frame.seated) ch->frame.local_vel = (SimdDVec3::from_vec3f(ch->frame.local_vel) + ch->last_ref_rot.inv_rotate(new_vel - ch->velocity)).to_vec3f();
+	ch->velocity = new_vel;
 	return Result<void>::success();
 }
 
 Result<void> CharacterSystem::jump(CharacterHandle h, double jump_speed) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) {
-		return ErrorCode::InvalidHandle;
-	}
-	if (!std::isfinite(jump_speed) || jump_speed < 0.0) {
-		return ErrorCode::InvalidArgument;
-	}
-	if (!ch->is_supported()) {
-		return ErrorCode::InvalidState;
-	}
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
+	if (!std::isfinite(jump_speed) || jump_speed < 0.0) return ErrorCode::InvalidArgument;
+	if (!ch->is_supported()) return ErrorCode::InvalidState;
 	const SimdDVec3 up = SimdDVec3::from_vec3f(ch->config.up).normalized_or(SimdDVec3::unit_y());
 	const SimdDVec3 v_horiz = ch->velocity - up * SimdDVec3::dot(ch->velocity, up);
-	ch->velocity = v_horiz + up * jump_speed;
+	const SimdDVec3 new_vel = v_horiz + up * jump_speed;
+	if (ch->frame.attached && !ch->frame.seated) ch->frame.local_vel = (SimdDVec3::from_vec3f(ch->frame.local_vel) + ch->last_ref_rot.inv_rotate(new_vel - ch->velocity)).to_vec3f();
+	ch->velocity = new_vel;
 	return Result<void>::success();
 }
 
