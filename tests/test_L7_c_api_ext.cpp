@@ -5631,4 +5631,182 @@ TEST_CASE("PR19_EjectAndCaptureBodyMassSyncBroadphase") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR20_WorldAnchoredJointRebindPreservesWorldAnchor") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+
+	BoilHandle sph{}, body_a{}, body_b{};
+	REQUIRE(boil_shape_create_sphere(w, 0.3f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 5.0f;
+	bd.linear_damping = 0.2f;
+	bd.position = make_pos(0.0, 2.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &body_a) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, body_a, false) == BOIL_OK);
+	bd.position = make_pos(1.5, 2.0, 0.0); // deflected 1.5 m away from anchor at (0, 2, 0)
+	REQUIRE(boil_body_create(w, &bd, &body_b) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, body_b, false) == BOIL_OK);
+
+	const BoilHandle invalid_h{UINT32_MAX, 0u};
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = static_cast<uint8_t>(boil::JointKind::SixDof);
+	jd.body_a = invalid_h;
+	jd.body_b = body_a;
+	jd.has_world_anchor = true;
+	jd.world_anchor = make_pos(0.0, 2.0, 0.0);
+	jd.dof_locked_mask = 0x38u; // lock rotations; drive translations via spring motor to world_anchor (0, 2, 0)
+	BoilHandle joint{};
+	REQUIRE(boil_joint_create(w, &jd, &joint) == BOIL_OK);
+	for (uint32_t d = 0u; d < 3u; ++d) {
+		REQUIRE(boil_joint_set_dof_motor(w, joint, d, 2u, 0.0f, 400.0f, 800.0f, 40.0f) == BOIL_OK);
+	}
+
+	// Rebind world-anchored joint to deflected body_b via both rebind and rebind_ex: must preserve world_anchor (0, 2, 0)!
+	const BoilVec3f z3{0.0f, 0.0f, 0.0f}, ax{1.0f, 0.0f, 0.0f}, ny{0.0f, 1.0f, 0.0f};
+	const BoilQuatf rot90{0.0f, 0.70710678f, 0.0f, 0.70710678f};
+	REQUIRE(boil_joint_rebind_ex(w, joint, invalid_h, z3, ax, ny, body_b, z3, ax, ny, rot90, true) == BOIL_OK);
+	for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 2u) == BOIL_OK);
+	BoilWorldPose pb{};
+	REQUIRE(boil_body_get_pose(w, body_b, &pb) == BOIL_OK);
+	// If world_anchor was preserved at (0, 2, 0), body_b is pulled back near x == 0 (not stuck at x == 1.5)!
+	CHECK(std::abs(pb.position.local_x) < 0.25);
+
+	// Also verify boil_joint_rebind preserves world_anchor (0, 2, 0) when rebinding back to a displaced body_a.
+	REQUIRE(boil_body_set_pose(w, body_a, BoilWorldPose{make_pos(-1.5, 2.0, 0.0), BoilQuatd{0.0, 0.0, 0.0, 1.0}}, true) == BOIL_OK);
+	REQUIRE(boil_joint_rebind(w, joint, invalid_h, z3, body_a, z3, true) == BOIL_OK);
+	for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 2u) == BOIL_OK);
+	BoilWorldPose pa{};
+	REQUIRE(boil_body_get_pose(w, body_a, &pa) == BOIL_OK);
+	CHECK(std::abs(pa.position.local_x) < 0.25);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR20_ShapeMassPropsSkipsDisabledChildAndOffsetComNoDoubleSteiner") {
+	BoilWorld *w = make_cpu_world();
+	BoilHandle box{}, comp{}, off{}, trans{}, outer_off{}, outer_trans{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box) == BOIL_OK); // 1 m^3, I_com = m/6
+
+	// 1. Disabled compound child must be excluded from boil_shape_compute_mass_props.
+	const BoilCompoundChildDesc kids[2] = {
+		{box, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		{box, BoilVec3f{4.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+	};
+	REQUIRE(boil_shape_create_compound(w, kids, 2u, &comp) == BOIL_OK);
+	BoilShapeMassPropsReport mp_both{}, mp_one{};
+	REQUIRE(boil_shape_compute_mass_props(w, comp, 10.0f, &mp_both) == BOIL_OK);
+	CHECK(mp_both.mass == doctest::Approx(20.0f).epsilon(1e-4));
+	CHECK(mp_both.center_of_mass.x == doctest::Approx(2.0f).epsilon(1e-4));
+
+	REQUIRE(boil_shape_set_compound_child_enabled(w, comp, 1u, false) == BOIL_OK);
+	REQUIRE(boil_shape_compute_mass_props(w, comp, 10.0f, &mp_one) == BOIL_OK);
+	CHECK(mp_one.mass == doctest::Approx(10.0f).epsilon(1e-4));
+	CHECK(mp_one.center_of_mass.x == doctest::Approx(0.0f).epsilon(1e-4));
+	CHECK(mp_one.inertia_sym6[1] == doctest::Approx(10.0f / 6.0f).epsilon(1e-3));
+
+	// 2. OffsetCom(box, +3x) must match Transformed(box, -3x) both standalone and nested inside a Compound (no double Steiner!).
+	REQUIRE(boil_shape_create_offset_com(w, box, BoilVec3f{3.0f, 0.0f, 0.0f}, &off) == BOIL_OK);
+	REQUIRE(boil_shape_create_transformed(w, box, BoilVec3f{-3.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, &trans) == BOIL_OK);
+	BoilShapeMassPropsReport mp_off{}, mp_trans{};
+	REQUIRE(boil_shape_compute_mass_props(w, off, 10.0f, &mp_off) == BOIL_OK);
+	REQUIRE(boil_shape_compute_mass_props(w, trans, 10.0f, &mp_trans) == BOIL_OK);
+	CHECK(mp_off.center_of_mass.x == doctest::Approx(-3.0f).epsilon(1e-4));
+	CHECK(mp_off.center_of_mass.x == doctest::Approx(mp_trans.center_of_mass.x).epsilon(1e-4));
+	for (int k = 0; k < 6; ++k) {
+		CHECK(mp_off.inertia_sym6[k] == doctest::Approx(mp_trans.inertia_sym6[k]).epsilon(1e-3));
+	}
+	CHECK(mp_off.inertia_sym6[1] == doctest::Approx(10.0f / 6.0f).epsilon(1e-3)); // inertia about CoM, NOT origin!
+
+	const BoilCompoundChildDesc n_off[2] = {
+		{off, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		{box, BoilVec3f{3.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+	};
+	const BoilCompoundChildDesc n_tr[2] = {
+		{trans, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		{box, BoilVec3f{3.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+	};
+	REQUIRE(boil_shape_create_compound(w, n_off, 2u, &outer_off) == BOIL_OK);
+	REQUIRE(boil_shape_create_compound(w, n_tr, 2u, &outer_trans) == BOIL_OK);
+	BoilShapeMassPropsReport mp_oo{}, mp_ot{};
+	REQUIRE(boil_shape_compute_mass_props(w, outer_off, 10.0f, &mp_oo) == BOIL_OK);
+	REQUIRE(boil_shape_compute_mass_props(w, outer_trans, 10.0f, &mp_ot) == BOIL_OK);
+	// Exact analytic I_yy for two 10 kg unit cubes at x = -3 and x = +3: 2 * (10/6 + 10*9) = 183.3333 kg*m^2
+	CHECK(mp_oo.inertia_sym6[1] == doctest::Approx(2.0f * (10.0f / 6.0f + 90.0f)).epsilon(1e-2));
+	CHECK(mp_oo.inertia_sym6[1] == doctest::Approx(mp_ot.inertia_sym6[1]).epsilon(1e-3));
+
+	// 3. Wrapping an off-center Compound(CoM=+3x) in OffsetCom(+3x) aligns body origin to CoM -> zero spurious Steiner on body!
+	const BoilCompoundChildDesc off_pair[2] = {
+		{box, BoilVec3f{2.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+		{box, BoilVec3f{4.0f, 0.0f, 0.0f}, BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f}, BoilVec3f{1.0f, 1.0f, 1.0f}},
+	};
+	BoilHandle off_comp{}, aligned_off{}, aligned_body{};
+	REQUIRE(boil_shape_create_compound(w, off_pair, 2u, &off_comp) == BOIL_OK);
+	REQUIRE(boil_shape_create_offset_com(w, off_comp, BoilVec3f{3.0f, 0.0f, 0.0f}, &aligned_off) == BOIL_OK);
+	BoilMaterialDesc mat{};
+	mat.friction_static = 0.5f;
+	mat.friction_kinetic = 0.4f;
+	mat.restitution = 0.1f;
+	mat.density = 10.0f;
+	uint32_t mid = 0u;
+	REQUIRE(boil_material_register(w, &mat, &mid) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = aligned_off;
+	bd.material_id = mid;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 0.0f;
+	REQUIRE(boil_body_create(w, &bd, &aligned_body) == BOIL_OK);
+	BoilBodyMassPropsReport bmp{};
+	REQUIRE(boil_body_get_mass_props(w, aligned_body, &bmp) == BOIL_OK);
+	// Two 10 kg unit cubes at -1 and +1 about aligned CoM: I_yy = 2 * (10/6 + 10*1) = 23.3333 kg*m^2 (NOT +20*9 = 203.33!)
+	CHECK(bmp.mass == doctest::Approx(20.0).epsilon(1e-4));
+	CHECK(bmp.world_inertia_sym6[1] == doctest::Approx(2.0 * (10.0 / 6.0 + 10.0)).epsilon(1e-2));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR20_Aux2CheckpointSyncsAirWakeGridProjectionAndJacobi") {
+	BoilWorld *w = make_cpu_world();
+	BoilAtmosphereDesc ad{};
+	ad.spherical = false;
+	ad.sea_level_y = 0.0;
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.enable_3d_wake_grid = true;
+	ad.wake_origin = make_pos(-4.0, -4.0, -4.0);
+	ad.wake_cell_size = 1.0f;
+	ad.wake_dim = 8u;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+	REQUIRE(boil_air_configure_physics(w, 0u, 0.0065, 11000.0, 9.81, true, false, false, false) == BOIL_OK);
+
+	// Inject a divergent point impulse and export checkpoint BEFORE stepping.
+	REQUIRE(boil_air_inject_wake_impulse(w, make_pos(0.0, 0.0, 0.0), BoilVec3f{20.0f, 0.0f, 0.0f}, 2.0f) == BOIL_OK);
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+	// Reference run with projection ON: step 3 frames and sample wake at offset point.
+	for (int i = 0; i < 3; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilAirSampleEx exp_s{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(1.0, 0.5, 0.0), &exp_s) == BOIL_OK);
+
+	// Disable wake pressure projection after export!
+	REQUIRE(boil_air_configure_physics(w, 0u, 0.0065, 11000.0, 9.81, false, false, false, false) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	// Import checkpoint: AUX2 must synchronize AirWakeGrid::m_desc (projection ON) without wiping WAK1!
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	for (int i = 0; i < 3; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilAirSampleEx got_s{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(1.0, 0.5, 0.0), &got_s) == BOIL_OK);
+	CHECK(got_s.wind_velocity.x == doctest::Approx(exp_s.wind_velocity.x).epsilon(1e-5));
+	CHECK(got_s.wind_velocity.y == doctest::Approx(exp_s.wind_velocity.y).epsilon(1e-5));
+	CHECK(got_s.wind_velocity.z == doctest::Approx(exp_s.wind_velocity.z).epsilon(1e-5));
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

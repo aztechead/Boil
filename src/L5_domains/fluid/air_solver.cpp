@@ -202,7 +202,7 @@ Result<void> AirSolver::update_planetary(const matter::SpacePos &c, double r, do
 	m_desc.spherical = true; m_desc.planet_center = c; m_desc.planet_radius = r; m_desc.sea_level_density = rho;
 	m_desc.scale_height = h; m_desc.vacuum_cutoff_altitude = cut; m_desc.planet_velocity = v; m_desc.planet_angular_velocity = w;
 	if (old_rho > 0.0 && rho >= 0.0) m_desc.sea_level_pressure *= (rho / old_rho);
-	else if (m_desc.sea_level_pressure <= 0.0) m_desc.sea_level_pressure = rho * m_desc.gas_constant_r * m_desc.temperature_k;
+	else m_desc.sea_level_pressure = rho * m_desc.gas_constant_r * m_desc.temperature_k;
 	return Result<void>::success();
 }
 
@@ -220,6 +220,7 @@ void AirSolver::restore_desc_in_place(const AtmosphereDesc &d) noexcept {
 	m_desc.enable_wake_pressure_projection = d.enable_wake_pressure_projection; m_desc.wake_jacobi_iterations = d.wake_jacobi_iterations;
 	m_desc.enable_compressible_bluff_drag = d.enable_compressible_bluff_drag; m_desc.enable_two_way_wake_reaction = d.enable_two_way_wake_reaction;
 	m_desc.enable_air_buoyancy = d.enable_air_buoyancy; m_desc.default_magnus_coeff = d.default_magnus_coeff;
+	(void)m_wake.reconfigure_projection_preserving_cells(m_desc.enable_wake_pressure_projection, m_desc.wake_jacobi_iterations);
 }
 
 void AirSolver::set_wake_grid_origin(const matter::SpacePos &origin) noexcept {

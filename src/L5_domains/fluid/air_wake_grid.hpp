@@ -121,6 +121,10 @@ public:
 	/// Clears wake velocity and optional pressure/divergence buffers to zero.
 	void clear() noexcept;
 
+	/// Updates pressure-projection toggle and Jacobi iteration count in place without clearing wake velocity cells.
+	[[nodiscard]] Result<void> reconfigure_projection_preserving_cells(
+		bool enable_pressure_projection, uint32_t jacobi_iterations) noexcept;
+
 	/// Advances the wake field by `dt` seconds under `ambient_wind` and thermal `budget`.
 	/// Sets `is_active() = false` when `budget.fluid_grid_max_dim < 3` so stale cells are never sampled.
 	[[nodiscard]] Result<void> step(

@@ -150,6 +150,7 @@ geom::MassProperties core_derive_shape_mass_props(
 		math::SimdDVec3 com_sum = math::SimdDVec3::zero();
 		SymMat3d i_orig{};
 		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
+			if (!comp->is_child_enabled(i)) continue;
 			const geom::CompoundChild &ch = comp->child(i);
 			const geom::MassProperties cp = core_derive_shape_mass_props(shapes, ch.shape, density, depth + 1u);
 			const double vs = static_cast<double>(std::abs(ch.scale.x() * ch.scale.y() * ch.scale.z()));
@@ -211,21 +212,7 @@ geom::MassProperties core_derive_shape_mass_props(
 	}
 	case geom::ShapeKind::OffsetCom: {
 		geom::MassProperties cp = core_derive_shape_mass_props(shapes, rec->decorator.child, density, depth + 1u);
-		const math::SimdDVec3 d = math::SimdDVec3::from_vec3f(cp.center_of_mass - rec->decorator.com_offset);
-		cp.center_of_mass = d.to_vec3f();
-		if (cp.mass > 0.0f) {
-			const double m = static_cast<double>(cp.mass);
-			const double d2 = d.x() * d.x() + d.y() * d.y() + d.z() * d.z();
-			SymMat3d i_new = mat44_to_sym3d(cp.inertia);
-			i_new.xx += m * (d2 - d.x() * d.x());
-			i_new.yy += m * (d2 - d.y() * d.y());
-			i_new.zz += m * (d2 - d.z() * d.z());
-			i_new.xy -= m * (d.x() * d.y());
-			i_new.xz -= m * (d.x() * d.z());
-			i_new.yz -= m * (d.y() * d.z());
-			clamp_inertia_diag(i_new);
-			cp.inertia = sym3d_to_mat44(i_new);
-		}
+		cp.center_of_mass = cp.center_of_mass - rec->decorator.com_offset;
 		return cp;
 	}
 	case geom::ShapeKind::SphericalTerrain:

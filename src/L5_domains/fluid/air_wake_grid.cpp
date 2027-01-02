@@ -287,6 +287,57 @@ void AirWakeGrid::clear() noexcept {
 	clear_storage();
 }
 
+Result<void> AirWakeGrid::reconfigure_projection_preserving_cells(
+	bool enable_pressure_projection, uint32_t jacobi_iterations) noexcept {
+	const uint32_t clamped = std::clamp(jacobi_iterations, 1u, kMaxJacobiIters);
+	m_desc.jacobi_iterations = clamped;
+	if (!m_has_storage || !enable_pressure_projection) {
+		m_desc.enable_pressure_projection = enable_pressure_projection;
+		if (!enable_pressure_projection) m_has_projection_div = false;
+		return Result<void>::success();
+	}
+	const uint64_t count = static_cast<uint64_t>(m_desc.nx) * m_desc.ny * m_desc.nz;
+	if (m_gpu_ready && m_metal != nullptr) {
+		if (m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+		wait_gpu_before_write();
+		auto ensure_pso = [&](gpu::PipelineHandle &h, const char *name) noexcept -> bool {
+			if (h.is_valid()) return true;
+			auto p = m_metal->create_pipeline(name);
+			if (!p.ok()) return false;
+			h = p.value();
+			return true;
+		};
+		if (!ensure_pso(m_pso_divergence, "boil_air3d_divergence_fp16") ||
+		    !ensure_pso(m_pso_jacobi, "boil_air3d_jacobi_pressure_fp16") ||
+		    !ensure_pso(m_pso_project, "boil_air3d_project_fp16")) {
+			return ErrorCode::ShaderCompileFailed;
+		}
+		const uint64_t sb = count * sizeof(_Float16);
+		auto ensure_buf = [&](gpu::BufferHandle &bh, _Float16 *&ptr) noexcept -> bool {
+			if (bh.is_valid() && ptr != nullptr) return true;
+			auto r = m_metal->create_shared_buffer(sb);
+			if (!r.ok()) return false;
+			void *p = m_metal->buffer_contents(r.value());
+			if (!p) { m_metal->destroy_buffer(r.value()); return false; }
+			std::memset(p, 0, static_cast<std::size_t>(sb));
+			bh = r.value(); ptr = static_cast<_Float16 *>(p);
+			return true;
+		};
+		if (!ensure_buf(m_gpu_div, m_gpu_div_ptr) ||
+		    !ensure_buf(m_gpu_p[0], m_gpu_p_ptr[0]) ||
+		    !ensure_buf(m_gpu_p[1], m_gpu_p_ptr[1])) {
+			return ErrorCode::OutOfMemory;
+		}
+	} else {
+		const std::size_t n = static_cast<std::size_t>(count);
+		if (m_cpu_div.size() != n && m_cpu_div.try_resize(n, 0.0f) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+		if (m_cpu_p.size() != n && m_cpu_p.try_resize(n, 0.0f) != ErrorCode::Ok) return ErrorCode::OutOfMemory;
+	}
+	m_desc.enable_pressure_projection = true;
+	m_has_projection_div = false;
+	return Result<void>::success();
+}
+
 void AirWakeGrid::set_origin(const matter::SpacePos &new_origin) noexcept {
 	if (!new_origin.is_finite()) return;
 	if (!m_active) { m_desc.origin = new_origin; return; }
