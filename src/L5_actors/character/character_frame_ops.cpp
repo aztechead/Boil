@@ -17,6 +17,14 @@ using matter::SpacePos;
 
 void apply_frame_attach(
 	CharacterVirtual &ch, BodyHandle ref_body, bool seated, bool preserve_world_pose, const BodyStore &bodies) noexcept {
+	// Reconstruct true world velocity BEFORE overwriting ch.frame (handles already-attached transfers and moving-platform ground velocity).
+	SimdDVec3 world_vel = ch.total_velocity();
+	if (preserve_world_pose && ch.frame.attached && bodies.is_alive(ch.frame.ref_body)) {
+		const uint32_t old_slot = bodies.slot_of(ch.frame.ref_body);
+		const SimdDVec3 old_r_w = ch.position - bodies.positions()[old_slot];
+		const SimdDVec3 old_v_ref_pt = bodies.linear_velocities()[old_slot] + SimdDVec3::cross(bodies.angular_velocities()[old_slot], old_r_w);
+		world_vel = ch.frame.seated ? old_v_ref_pt : (old_v_ref_pt + ch.total_velocity());
+	}
 	const uint32_t rslot = bodies.slot_of(ref_body);
 	const SpacePos ref_pos = bodies.positions()[rslot];
 	const DQuat ref_rot = bodies.rotations()[rslot];
@@ -31,6 +39,7 @@ void apply_frame_attach(
 	ch.prev_ref_ang_vel = ref_omega;
 	ch.last_frame_fict_accel = SimdDVec3::zero();
 	ch.has_prev_ref_vel = true;
+	ch.ground_velocity = SimdDVec3::zero();
 	if (preserve_world_pose) {
 		const SimdDVec3 r_w = ch.position - ref_pos;
 		ch.frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
@@ -38,8 +47,8 @@ void apply_frame_attach(
 			SimdDVec3::unit_y(), SimdDVec3::from_vec3f(ch.config.up).normalized_or(SimdDVec3::unit_y()));
 		ch.frame.local_rot = (ref_rot.conjugate() * char_q).to_quat_f32();
 		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		ch.frame.local_vel = seated ? SimdVec3::zero() : ref_rot.inv_rotate(ch.velocity - v_ref_pt).to_vec3f();
-		ch.velocity = seated ? v_ref_pt : (ch.velocity - v_ref_pt);
+		ch.frame.local_vel = seated ? SimdVec3::zero() : ref_rot.inv_rotate(world_vel - v_ref_pt).to_vec3f();
+		ch.velocity = seated ? v_ref_pt : (world_vel - v_ref_pt);
 	} else {
 		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_pos));
 		ch.position = ref_pos.translated(r_w);
@@ -146,7 +155,8 @@ Result<void> CharacterSystem::detach_frame(CharacterHandle h, const BodyStore &b
 		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_pos));
 		ch->position = ref_pos.translated(r_w);
 		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		ch->velocity = ch->frame.seated ? v_ref_pt : (v_ref_pt + ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_vel)));
+		ch->velocity = ch->frame.seated ? v_ref_pt : (v_ref_pt + ch->total_velocity());
+		ch->ground_velocity = SimdDVec3::zero();
 	}
 	ch->frame = CharacterFrameAttachment{};
 	ch->has_prev_ref_vel = false;

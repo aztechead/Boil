@@ -5809,4 +5809,333 @@ TEST_CASE("PR20_Aux2CheckpointSyncsAirWakeGridProjectionAndJacobi") {
 	boil_world_destroy(w);
 }
 
+TEST_CASE("PR21_RotatingPlanetWindWakeUsesRelativeAirspeed") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	// Spherical rotating/orbiting planet: center=(0,-6371000,0), R=6371000, v_planet=(500,0,0), omega=(0,0,0.0001).
+	// At surface point (0, 10, 0), r=(0, 6371010, 0), omega x r = (-637.101, 0, 0) -> v_corot = (-137.101, 0, 0).
+	BoilAtmosphereDesc ad{};
+	ad.spherical = true;
+	ad.planet_center = make_pos(0.0, -6371000.0, 0.0);
+	ad.planet_radius = 6371000.0;
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{0.0f, 0.0f, 0.0f};
+	ad.enable_3d_wake_grid = false;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+	REQUIRE(boil_atmosphere_update_planetary(
+		w, ad.planet_center, ad.planet_radius, ad.sea_level_density, ad.scale_height, ad.vacuum_cutoff_altitude,
+		BoilVec3d{500.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0001}) == BOIL_OK);
+
+	BoilAirSampleEx s0{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(0.0, 10.0, 0.0), &s0) == BOIL_OK);
+	REQUIRE(s0.density > 1.0f);
+	const BoilVec3d v_corot{s0.wind_velocity.x, s0.wind_velocity.y, s0.wind_velocity.z};
+	REQUIRE(std::abs(v_corot.x) > 100.0);
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 1.0f, 1.0f}, 0.02f, &box) == BOIL_OK);
+
+	// Body A: sleeping body co-moving with planet atmosphere (v_rel = 0), with aero surface attached -> MUST STAY ASLEEP!
+	BoilBodyDesc bda = boil_body_desc_default();
+	bda.shape = box;
+	bda.motion_type = BOIL_MOTION_DYNAMIC;
+	bda.mass = 50.0f;
+	bda.position = make_pos(0.0, 10.0, 0.0);
+	bda.linear_velocity = v_corot;
+	bda.start_active = false;
+	BoilHandle body_comoving{};
+	REQUIRE(boil_body_create(w, &bda, &body_comoving) == BOIL_OK);
+	REQUIRE(boil_aero_add_surface(w, body_comoving, BoilVec3f{0.0f, 0.0f, 0.0f}, BoilVec3f{0.0f, 1.0f, 0.0f}, BoilVec3f{1.0f, 0.0f, 0.0f}, 4.0f, 5.5f, 0.28f, 0.02f, 6.0f) == BOIL_OK);
+
+	// Body B: sleeping body stationary in world space (v = 0 -> |v_rel| > 100 m/s), zero ambient wind & zero wake grid -> MUST WAKE!
+	BoilBodyDesc bdb = boil_body_desc_default();
+	bdb.shape = box;
+	bdb.motion_type = BOIL_MOTION_DYNAMIC;
+	bdb.mass = 50.0f;
+	bdb.position = make_pos(0.0, 10.0, 20.0);
+	bdb.linear_velocity = BoilVec3d{0.0, 0.0, 0.0};
+	bdb.start_active = false;
+	BoilHandle body_stationary{};
+	REQUIRE(boil_body_create(w, &bdb, &body_stationary) == BOIL_OK);
+
+	REQUIRE(!boil_body_is_active(w, body_comoving));
+	REQUIRE(!boil_body_is_active(w, body_stationary));
+
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	CHECK(!boil_body_is_active(w, body_comoving));
+	CHECK(boil_body_is_active(w, body_stationary));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR21_CharacterFrameTransferAndMovingGroundPreserveWorldVelocity") {
+	// Subtest A: Transfer unseated character from ship A to docked ship B (both at vx=1000 m/s) without manual detach.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle deck_box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.02f, &deck_box) == BOIL_OK);
+
+		BoilBodyDesc sda = boil_body_desc_default();
+		sda.shape = deck_box;
+		sda.motion_type = BOIL_MOTION_KINEMATIC;
+		sda.position = make_pos(0.0, 0.0, 0.0);
+		sda.linear_velocity = BoilVec3d{1000.0, 0.0, 0.0};
+		BoilHandle ship_a{}, ship_b{};
+		REQUIRE(boil_body_create(w, &sda, &ship_a) == BOIL_OK);
+		sda.position = make_pos(40.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &sda, &ship_b) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 2.0, 0.0);
+		cd.radius = 0.35f;
+		cd.half_height = 0.5f;
+		cd.up = BoilVec3f{0.0f, 1.0f, 0.0f};
+		cd.apply_gravity = false;
+		BoilHandle ch{};
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+		BoilCharacterFrameDesc fdesc{};
+		fdesc.ref_body = ship_a;
+		fdesc.local_pos = BoilVec3f{0.0f, 2.0f, 0.0f};
+		fdesc.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+		fdesc.local_vel = BoilVec3f{2.0f, 0.0f, 0.0f};
+		fdesc.attached = true;
+		fdesc.seated = false;
+		fdesc.zero_g = true;
+		REQUIRE(boil_character_set_frame_ex(w, ch, &fdesc, false) == BOIL_OK);
+
+		// Direct transfer to ship B with preserve_world_pose = true: world_vel=1002 -> local_vel on ship B must stay +2, NOT -998!
+		REQUIRE(boil_character_set_frame(w, ch, ship_b, false, true) == BOIL_OK);
+		BoilCharacterStateEx st_a{};
+		REQUIRE(boil_character_get_state_ex(w, ch, &st_a) == BOIL_OK);
+		CHECK(st_a.velocity.x == doctest::Approx(2.0).epsilon(1e-3));
+		CHECK(std::abs(st_a.velocity.y) < 1e-3);
+		boil_world_destroy(w);
+	}
+
+	// Subtest B: Unattached character standing OnGround on a moving platform (vx=50 m/s, ground-relative vel=0).
+	{
+		BoilWorld *w = make_cpu_world(); // default gravity (0, -9.81, 0)
+		BoilHandle deck_box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.02f, &deck_box) == BOIL_OK);
+		BoilBodyDesc pdesc = boil_body_desc_default();
+		pdesc.shape = deck_box;
+		pdesc.motion_type = BOIL_MOTION_KINEMATIC;
+		pdesc.position = make_pos(0.0, -10.0, 0.0);
+		pdesc.linear_velocity = BoilVec3d{50.0, 0.0, 0.0};
+		BoilHandle plat{};
+		REQUIRE(boil_body_create(w, &pdesc, &plat) == BOIL_OK);
+
+		BoilCharacterDesc cd2 = boil_character_desc_default();
+		cd2.position = make_pos(0.0, -8.5, 0.0);
+		cd2.radius = 0.35f;
+		cd2.half_height = 0.5f;
+		cd2.up = BoilVec3f{0.0f, 1.0f, 0.0f};
+		cd2.apply_gravity = true;
+		BoilHandle ch2{};
+		REQUIRE(boil_character_create(w, &cd2, &ch2) == BOIL_OK);
+		for (int i = 0; i < 15; ++i) {
+			REQUIRE(boil_character_set_velocity(w, ch2, BoilVec3d{0.0, -1.0, 0.0}, false) == BOIL_OK);
+			REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		}
+		BoilCharacterStateEx st_pre{};
+		REQUIRE(boil_character_get_state_ex(w, ch2, &st_pre) == BOIL_OK);
+		REQUIRE(st_pre.ground_state == 0u); // GroundState::OnGround
+		REQUIRE(st_pre.ground_velocity.x == doctest::Approx(50.0).epsilon(0.5));
+
+		// Attach to moving platform with preserve_world_pose = true: relative velocity must be ~0, NOT -50!
+		REQUIRE(boil_character_set_frame(w, ch2, plat, false, true) == BOIL_OK);
+		BoilCharacterStateEx st_post{};
+		REQUIRE(boil_character_get_state_ex(w, ch2, &st_post) == BOIL_OK);
+		CHECK(std::abs(st_post.velocity.x) < 1.0);
+		CHECK(std::abs(st_post.ground_velocity.x) < 1e-6);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR21_FreeFloatingConstrainedCraftNeverSleepsUnderWeakGravityOrMicroThrust") {
+	// Weak Phobos-like gravity (-0.005 m/s^2): v after 0.5 s is 0.0025 m/s << sleep_linear_threshold (0.03 m/s).
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -0.005, 0.0});
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.02f, &box) == BOIL_OK);
+
+	// Two-body dynamic spacecraft linked by a hinge joint in free space (zero contacts, non_dyn_count = 0).
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 500.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = make_pos(0.0, 100.0, 0.0);
+	BoilHandle hull{}, panel{};
+	REQUIRE(boil_body_create(w, &bd, &hull) == BOIL_OK);
+	bd.position = make_pos(2.0, 100.0, 0.0);
+	REQUIRE(boil_body_create(w, &bd, &panel) == BOIL_OK);
+
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = 3u; // JointKind::Hinge
+	jd.body_a = hull;
+	jd.body_b = panel;
+	jd.local_pos_a = BoilVec3f{1.0f, 0.0f, 0.0f};
+	jd.local_pos_b = BoilVec3f{-1.0f, 0.0f, 0.0f};
+	jd.local_axis_a = BoilVec3f{0.0f, 0.0f, 1.0f};
+	jd.local_axis_b = BoilVec3f{0.0f, 0.0f, 1.0f};
+	BoilHandle hinge{};
+	REQUIRE(boil_joint_create(w, &jd, &hinge) == BOIL_OK);
+
+	// Step 120 steps (2.0 s = 4x time_before_sleep) with 0.08 N micro-thrust along +X on hull (total mass = 1000 kg).
+	constexpr double kDt = 1.0 / 60.0;
+	for (int i = 0; i < 120; ++i) {
+		REQUIRE(boil_body_apply_force(w, hull, BoilVec3d{0.08, 0.0, 0.0}) == BOIL_OK);
+		REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	}
+	CHECK(boil_body_is_active(w, hull));
+	CHECK(boil_body_is_active(w, panel));
+	BoilVec3d vh{}, vp{};
+	REQUIRE(boil_body_get_velocity(w, hull, &vh, nullptr) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, panel, &vp, nullptr) == BOIL_OK);
+	const double avg_vy = 0.5 * (vh.y + vp.y);
+	const double avg_vx = 0.5 * (vh.x + vp.x);
+	CHECK(avg_vy == doctest::Approx(-0.005 * 2.0).epsilon(1e-2));
+	CHECK(avg_vx == doctest::Approx((0.08 / 1000.0) * 2.0).epsilon(1e-2));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR21_PassiveSpringJointDoesNotLeakIntoDofMotorTelemetry") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.02f, &box) == BOIL_OK);
+
+	BoilBodyDesc sb = boil_body_desc_default();
+	sb.shape = box;
+	sb.motion_type = BOIL_MOTION_STATIC;
+	sb.position = make_pos(0.0, 0.0, 0.0);
+	BoilHandle base{};
+	REQUIRE(boil_body_create(w, &sb, &base) == BOIL_OK);
+
+	// 1. Slider with passive spring (motor OFF), initially displaced +1 m so spring pulls it back.
+	BoilBodyDesc db = boil_body_desc_default();
+	db.shape = box;
+	db.motion_type = BOIL_MOTION_DYNAMIC;
+	db.mass = 10.0f;
+	db.position = make_pos(1.0, 0.0, 0.0);
+	BoilHandle slider_body{};
+	REQUIRE(boil_body_create(w, &db, &slider_body) == BOIL_OK);
+
+	BoilJointDesc sjd = boil_joint_desc_default();
+	sjd.kind = 4u; // JointKind::Slider
+	sjd.body_a = base;
+	sjd.body_b = slider_body;
+	sjd.local_axis_a = BoilVec3f{1.0f, 0.0f, 0.0f};
+	sjd.local_axis_b = BoilVec3f{1.0f, 0.0f, 0.0f};
+	sjd.has_limits = true;
+	sjd.min_limit = -2.0f;
+	sjd.max_limit = 2.0f;
+	sjd.motor_mode = 0u; // Off
+	sjd.frequency_hz = 3.0f;
+	sjd.damping_ratio = 0.2f;
+	BoilHandle slider_j{};
+	REQUIRE(boil_joint_create(w, &sjd, &slider_j) == BOIL_OK);
+
+	// 2. Hinge with passive spring (motor OFF), given initial angular velocity so spring actively resists.
+	db.position = make_pos(0.0, 5.0, 0.0);
+	db.angular_velocity = BoilVec3d{0.0, 0.0, 4.0};
+	BoilHandle hinge_body{};
+	REQUIRE(boil_body_create(w, &db, &hinge_body) == BOIL_OK);
+
+	BoilJointDesc hjd = boil_joint_desc_default();
+	hjd.kind = 3u; // JointKind::Hinge
+	hjd.body_a = base;
+	hjd.body_b = hinge_body;
+	hjd.local_pos_a = BoilVec3f{0.0f, 5.0f, 0.0f};
+	hjd.local_pos_b = BoilVec3f{0.0f, 0.0f, 0.0f};
+	hjd.local_axis_a = BoilVec3f{0.0f, 0.0f, 1.0f};
+	hjd.local_axis_b = BoilVec3f{0.0f, 0.0f, 1.0f};
+	hjd.has_limits = true;
+	hjd.min_limit = -1.5f;
+	hjd.max_limit = 1.5f;
+	hjd.motor_mode = 0u; // Off
+	hjd.frequency_hz = 3.0f;
+	hjd.damping_ratio = 0.2f;
+	BoilHandle hinge_j{};
+	REQUIRE(boil_joint_create(w, &hjd, &hinge_j) == BOIL_OK);
+
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	// Confirm both springs actually acted on the bodies.
+	BoilWorldPose sp{};
+	REQUIRE(boil_body_get_pose(w, slider_body, &sp) == BOIL_OK);
+	CHECK(sp.position.local_x < 0.8);
+	BoilVec3d hw{};
+	REQUIRE(boil_body_get_velocity(w, hinge_body, nullptr, &hw) == BOIL_OK);
+	CHECK(hw.z < 3.5);
+
+	// Confirm passive springs NEVER leak into DOF motor telemetry!
+	BoilJointDofMotorTelemetry st{}, ht{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, slider_j, &st) == BOIL_OK);
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, hinge_j, &ht) == BOIL_OK);
+	CHECK(st.solved);
+	CHECK(ht.solved);
+	for (int k = 0; k < 6; ++k) {
+		CHECK(st.impulse[k] == 0.0f);
+		CHECK(st.work_joules[k] == 0.0f);
+		CHECK(st.positive_work_joules[k] == 0.0f);
+		CHECK(st.impulse_sq_over_dt[k] == 0.0f);
+		CHECK(ht.impulse[k] == 0.0f);
+		CHECK(ht.work_joules[k] == 0.0f);
+		CHECK(ht.positive_work_joules[k] == 0.0f);
+		CHECK(ht.impulse_sq_over_dt[k] == 0.0f);
+	}
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR21_InterstellarEjectMassPacketGalileanCancellationFree") {
+	BoilWorld *w = make_cpu_world();
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 2.0f, 2.0f}, 0.02f, &box) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 1000.0f;
+	bd.inertia_diag = BoilVec3f{4000.0f, 4000.0f, 4000.0f};
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	bd.linear_velocity = BoilVec3d{0.0, 0.0, 0.0};
+	BoilHandle b_rest{}, b_fast{};
+	REQUIRE(boil_body_create(w, &bd, &b_rest) == BOIL_OK);
+
+	const BoilVec3d v_fast{1.0e7, -5.0e6, 2.5e6};
+	bd.position = make_pos(0.0, 100.0, 0.0);
+	bd.linear_velocity = v_fast;
+	REQUIRE(boil_body_create(w, &bd, &b_fast) == BOIL_OK);
+
+	const double dm = 1.0e-5; // 10 mg micro-pulse
+	const BoilVec3d offset{0.0, 1.0, 0.0};
+	const BoilVec3d u_rel{-3000.0, 0.0, 0.0};
+	REQUIRE(boil_body_eject_mass(w, b_rest, dm, offset, u_rel) == BOIL_OK);
+	REQUIRE(boil_body_eject_mass(w, b_fast, dm, offset, BoilVec3d{v_fast.x + u_rel.x, v_fast.y + u_rel.y, v_fast.z + u_rel.z}) == BOIL_OK);
+
+	BoilVec3d vr{}, vf{}, wr{}, wf{};
+	REQUIRE(boil_body_get_velocity(w, b_rest, &vr, &wr) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, b_fast, &vf, &wf) == BOIL_OK);
+
+	const double dv_rest = vr.x;
+	const double dv_fast = vf.x - v_fast.x;
+	CHECK(dv_rest == doctest::Approx(3000.0 * dm / (1000.0 - dm)).epsilon(1e-12));
+	CHECK(std::abs(dv_fast - dv_rest) < 1e-9);
+	CHECK(std::abs(wr.z) > 1e-9);
+	CHECK(std::abs(wf.z - wr.z) < 1e-12);
+	CHECK(std::abs(wf.x - wr.x) < 1e-12);
+	CHECK(std::abs(wf.y - wr.y) < 1e-12);
+
+	boil_world_destroy(w);
+}
+
 } // TEST_SUITE("L7_C_API_EXT")
