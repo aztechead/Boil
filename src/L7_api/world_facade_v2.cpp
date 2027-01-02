@@ -108,4 +108,38 @@ void World::release_native_gpu_object(void *obj) noexcept {
 	gpu::MetalRuntime::release_native_object(obj);
 }
 
+Result<void> World::apply_force_at_offset(
+	BodyHandle body, Vec3d force_world, Vec3d local_offset) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_apply_force_at_offset(*m_impl->core, body, force_world, local_offset);
+}
+
+Result<void> World::set_air_wake_origin(const WorldPos &origin) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_air_wake_origin(*m_impl->core, origin);
+}
+
+Result<void> World::inject_air_wake_impulse(
+	const WorldPos &world_pos, Vec3f delta_velocity, float radius_m) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_inject_air_wake_impulse(*m_impl->core, world_pos, delta_velocity, radius_m);
+}
+
+Result<void> World::inject_air_wake_momentum(
+	const WorldPos &world_pos, Vec3f impulse_ns, float rho_kg_m3, float radius_m) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_inject_air_wake_momentum(*m_impl->core, world_pos, impulse_ns, rho_kg_m3, radius_m);
+}
+
+Result<void> World::set_aero_surface(
+	uint32_t surface_index, const AeroSurfaceDesc &surface) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_aero_surface(*m_impl->core, surface_index, surface);
+}
+
+Result<void> World::deactivate_aero_surface(uint32_t surface_index) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_deactivate_aero_surface(*m_impl->core, surface_index);
+}
+
 } // namespace boil

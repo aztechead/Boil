@@ -64,6 +64,9 @@ public func runMinimalMetal4Loop(width: Int = 320, height: Int = 180) throws -> 
 		label: "Example.ZeroCopyInstances"
 	)
 	defer { context.releaseBuffer(instanceBuffer) }
+	// `makeSharedBuffer` marks `residencyDirty = true`; custom encoders must flush before `queue.commit(...)`.
+	// (`renderer.renderOffscreen(...)` calls `commitResidencyIfNeeded()` automatically as well.)
+	context.commitResidencyIfNeeded()
 
 	let rawPtr = instanceBuffer.contents().bindMemory(to: BoilBodyRenderInstance.self, capacity: capacity)
 	let copiedCount = try world.snapshotRenderInstances(

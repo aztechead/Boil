@@ -21,6 +21,33 @@ inline constexpr uint32_t kGpuFmtF32 = 0u;
 inline constexpr uint32_t kGpuFmtF16x4 = 1u;
 inline constexpr uint32_t kGpuFmtF16 = 2u;
 
+inline constexpr double kMaxForceOffsetMag = 1.0e30;
+
+[[nodiscard]] inline bool is_finite3f_parity(Vec3f v) noexcept {
+	return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] inline bool is_safe_force_vec3d(const math::SimdDVec3 &v) noexcept {
+	return v.is_finite() &&
+	       std::abs(v.x()) <= kMaxForceOffsetMag &&
+	       std::abs(v.y()) <= kMaxForceOffsetMag &&
+	       std::abs(v.z()) <= kMaxForceOffsetMag;
+}
+
+[[nodiscard]] bool validate_aero_surface_desc_parity(const AeroSurfaceDesc &s) noexcept {
+	if (!is_finite3f_parity(s.local_cp) || !is_finite3f_parity(s.local_normal) || !is_finite3f_parity(s.local_chord)) {
+		return false;
+	}
+	const float vals[] = {
+		s.area, s.cl_slope, s.stall_angle_rad, s.cd0, s.aspect_ratio,
+		s.oswald_efficiency, s.control_deflection_rad, s.control_effectiveness,
+		s.cm0, s.chord_len, s.cd_flat_plate, s.alpha0_rad, s.cmq, s.downwash_factor};
+	for (const float v : vals) {
+		if (!std::isfinite(v)) return false;
+	}
+	return s.area >= 0.0f && s.cd0 >= 0.0f && s.cd_flat_plate >= 0.0f;
+}
+
 } // namespace
 
 Result<void> core_set_body_is_sensor(
@@ -240,6 +267,123 @@ Result<void> core_get_domain_gpu_buffer(
 	out_report.element_format = fmt;
 	out_report.channel = channel;
 	out_report.gpu_ready = true;
+	return Result<void>::success();
+}
+
+Result<void> core_apply_force_at_offset(
+	WorldCore &core, BodyHandle body, Vec3d force_world, Vec3d local_offset) noexcept {
+	const uint32_t slot = core.bodies.slot_of(body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (core.bodies.motion_types()[slot] != static_cast<uint8_t>(matter::MotionType::Dynamic)) {
+		return ErrorCode::InvalidState;
+	}
+	const math::SimdDVec3 f = to_dvec3(force_world);
+	const math::SimdDVec3 lo = to_dvec3(local_offset);
+	if (!is_safe_force_vec3d(f) || !is_safe_force_vec3d(lo)) {
+		return ErrorCode::InvalidArgument;
+	}
+	const math::SimdDVec3 world_off = core.bodies.rotations()[slot].rotate(lo);
+	return core.bodies.apply_force_at_offset(body, f, world_off, true)
+		? Result<void>::success()
+		: ErrorCode::InvalidArgument;
+}
+
+Result<void> core_set_air_wake_origin(WorldCore &core, const WorldPos &origin) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	const matter::SpacePos p = to_space_pos(origin);
+	if (!p.is_finite()) return ErrorCode::InvalidArgument;
+	core.air.set_wake_grid_origin(p);
+	return Result<void>::success();
+}
+
+Result<void> core_inject_air_wake_impulse(
+	WorldCore &core, const WorldPos &world_pos, Vec3f delta_velocity, float radius_m) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	const matter::SpacePos p = to_space_pos(world_pos);
+	const math::SimdVec3 dv = to_vec3(delta_velocity);
+	if (!p.is_finite() || !dv.is_finite() || !std::isfinite(radius_m) || radius_m <= 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	core.air.inject_wake_impulse(p, dv, radius_m);
+	return Result<void>::success();
+}
+
+Result<void> core_inject_air_wake_momentum(
+	WorldCore &core, const WorldPos &world_pos, Vec3f impulse_ns, float rho_kg_m3, float radius_m) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	const matter::SpacePos p = to_space_pos(world_pos);
+	const math::SimdVec3 j = to_vec3(impulse_ns);
+	if (!p.is_finite() || !j.is_finite() ||
+	    !std::isfinite(rho_kg_m3) || rho_kg_m3 <= 0.0f ||
+	    !std::isfinite(radius_m) || radius_m <= 0.0f) {
+		return ErrorCode::InvalidArgument;
+	}
+	core.air.inject_wake_momentum(p, j, rho_kg_m3, radius_m);
+	return Result<void>::success();
+}
+
+Result<void> core_set_aero_surface(
+	WorldCore &core, uint32_t surface_index, const AeroSurfaceDesc &surface) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	if (surface_index >= core.air.aero_surface_count()) return ErrorCode::OutOfCapacity;
+	const uint32_t slot = core.bodies.slot_of(surface.body);
+	if (slot == kInvalidIndex) return ErrorCode::InvalidHandle;
+	if (!validate_aero_surface_desc_parity(surface)) return ErrorCode::InvalidArgument;
+
+	fluid::AeroSurface as{};
+	as.body_slot = slot;
+	as.local_cp = to_vec3(surface.local_cp);
+	as.local_normal = to_vec3(surface.local_normal);
+	as.local_chord_axis = to_vec3(surface.local_chord);
+	as.area = surface.area;
+	as.cl_slope = surface.cl_slope;
+	as.stall_angle_rad = surface.stall_angle_rad;
+	as.cd0 = surface.cd0;
+	as.aspect_ratio = surface.aspect_ratio;
+	as.oswald_efficiency = surface.oswald_efficiency;
+	as.cd_flat_plate = surface.cd_flat_plate;
+	as.control_deflection_rad = surface.control_deflection_rad;
+	as.control_effectiveness = surface.control_effectiveness;
+	as.cm0 = surface.cm0;
+	as.chord_len = surface.chord_len;
+	as.alpha0_rad = surface.alpha0_rad;
+	as.cmq = surface.cmq;
+	as.cl_slope_is_section_2d = surface.cl_slope_is_section_2d;
+	as.downwash_source_surface = surface.downwash_source_surface;
+	as.downwash_factor = surface.downwash_factor;
+
+	AeroSurfaceMeta *found_meta = nullptr;
+	for (AeroSurfaceMeta &meta : core.aero_meta.span()) {
+		if (meta.index == surface_index) {
+			found_meta = &meta;
+			break;
+		}
+	}
+	if (found_meta == nullptr) {
+		if (const ErrorCode err = core.aero_meta.try_reserve(core.aero_meta.size() + 1u); err != ErrorCode::Ok) {
+			return err;
+		}
+	}
+	const Result<void> res = core.air.set_aero_surface(surface_index, as);
+	if (!res.ok()) return res;
+	if (found_meta != nullptr) {
+		found_meta->body = surface.body;
+	} else {
+		(void)core.aero_meta.try_push_back(AeroSurfaceMeta{surface_index, surface.body});
+	}
+	return Result<void>::success();
+}
+
+Result<void> core_deactivate_aero_surface(WorldCore &core, uint32_t surface_index) noexcept {
+	if (!core.has_atmosphere) return ErrorCode::InvalidState;
+	if (surface_index >= core.air.aero_surface_count()) return ErrorCode::OutOfCapacity;
+	core.air.deactivate_aero_surface(surface_index);
+	for (AeroSurfaceMeta &meta : core.aero_meta.span()) {
+		if (meta.index == surface_index) {
+			meta.body = BodyHandle::invalid();
+			break;
+		}
+	}
 	return Result<void>::success();
 }
 

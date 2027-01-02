@@ -288,11 +288,7 @@ void MetalRuntime::wait_if_buffer_externally_read(BufferHandle handle) noexcept 
 	}
 	if (!exported) { return; }
 	@autoreleasepool {
-		const Result<void> res = m_impl->wait_external_read_fence();
-		if (res.ok()) {
-			std::lock_guard<std::mutex> lock(m_impl->fence_mutex);
-			slot->externally_exported = false;
-		}
+		(void)m_impl->wait_external_read_fence();
 	}
 }
 

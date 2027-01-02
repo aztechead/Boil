@@ -240,7 +240,8 @@ public final class Metal4DeviceContext {
 		queue.removeResidencySet(residencySet)
 	}
 
-	/// Allocates a unified-memory shared buffer, adds it to `residencySet`, and commits residency.
+	/// Allocates a unified-memory shared buffer, adds it to `residencySet`, and marks `residencyDirty = true`
+	/// (batched into the next `commitResidencyIfNeeded()` before `queue.commit(...)`).
 	public func makeSharedBuffer(length: Int, label: String) throws(Metal4Error) -> any MTLBuffer {
 		let alignedLength = max(length, 256)
 		guard let buffer = device.makeBuffer(length: alignedLength, options: [.storageModeShared]) else {
@@ -253,7 +254,8 @@ public final class Metal4DeviceContext {
 		return buffer
 	}
 
-	/// Removes a previously allocated shared buffer from `residencySet`.
+	/// Removes a previously allocated shared buffer from `residencySet` and marks `residencyDirty = true`
+	/// (batched into the next `commitResidencyIfNeeded()` before `queue.commit(...)`).
 	public func releaseBuffer(_ buffer: any MTLBuffer) {
 		let key = ObjectIdentifier(buffer)
 		guard sharedBuffers.removeValue(forKey: key) != nil else { return }
@@ -268,7 +270,8 @@ public final class Metal4DeviceContext {
 		retiredBuffers.append(RetiredBuffer(buffer: buffer, afterEventValue: value))
 	}
 
-	/// Allocates a texture, adds it to `residencySet`, and commits residency.
+	/// Allocates a texture, adds it to `residencySet`, and marks `residencyDirty = true`
+	/// (batched into the next `commitResidencyIfNeeded()` before `queue.commit(...)`).
 	public func makeTexture(descriptor: MTLTextureDescriptor, label: String) throws(Metal4Error) -> any MTLTexture {
 		guard let texture = device.makeTexture(descriptor: descriptor) else {
 			throw .textureAllocationFailed
@@ -280,7 +283,8 @@ public final class Metal4DeviceContext {
 		return texture
 	}
 
-	/// Removes a previously allocated texture from `residencySet`.
+	/// Removes a previously allocated texture from `residencySet` and marks `residencyDirty = true`
+	/// (batched into the next `commitResidencyIfNeeded()` before `queue.commit(...)`).
 	public func releaseTexture(_ texture: any MTLTexture) {
 		let key = ObjectIdentifier(texture)
 		guard trackedTextures.removeValue(forKey: key) != nil else { return }
@@ -295,7 +299,9 @@ public final class Metal4DeviceContext {
 		retiredTextures.append(RetiredTexture(texture: texture, afterEventValue: value))
 	}
 
-	/// Reclaims retired buffers and textures whose fence event values have completed on the GPU.
+	/// Reclaims retired buffers and textures whose fence event values have completed on the GPU,
+	/// removing them from `residencySet` and marking `residencyDirty = true` (batched into the next
+	/// `commitResidencyIfNeeded()` before `queue.commit(...)`) when any allocation is removed.
 	public func reclaimRetiredResources() {
 		let signaled = frameEvent.signaledValue
 		var removedAny = false
@@ -329,6 +335,9 @@ public final class Metal4DeviceContext {
 			residencyDirty = true
 		}
 	}
+
+	/// Returns `true` when pending residency additions or removals have not yet been committed.
+	public var isResidencyDirty: Bool { residencyDirty }
 
 	/// Marks `residencySet` dirty so pending additions/removals batch into the next `commitResidencyIfNeeded()`.
 	public func markResidencyDirty() {

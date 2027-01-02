@@ -151,6 +151,8 @@ public:
 	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
 	void set_edge_tear_strain(float strain) noexcept;
 	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
+	[[nodiscard]] uint32_t export_torn_mask(std::span<uint8_t> out_bits) const noexcept;
+	[[nodiscard]] bool import_torn_mask(std::span<const uint8_t> in_bits, uint32_t edge_cnt) noexcept;
 	void enforce_floor_cpu() noexcept;
 	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
 	[[nodiscard]] std::span<const EdgeConstraint> edges() const noexcept {

@@ -28,6 +28,8 @@ struct Water3dCheckpointExtEntry {
 struct CheckpointExtPlans {
 	core::AlignedBuffer<SdfCheckpointExtEntry> sdf_plans;
 	core::AlignedBuffer<Water3dCheckpointExtEntry> water_plans;
+	std::size_t meta_offset = 0u;
+	bool has_meta = false;
 	std::size_t end_pos = 0u;
 };
 

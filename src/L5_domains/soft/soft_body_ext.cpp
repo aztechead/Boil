@@ -36,6 +36,77 @@ void SoftBodySim::set_edge_tear_strain(float strain) noexcept {
 	m_gpu.dirty_edges = true;
 }
 
+uint32_t SoftBodySim::export_torn_mask(std::span<uint8_t> out_bits) const noexcept {
+	const auto es = edges();
+	const uint32_t ne = static_cast<uint32_t>(es.size());
+	const uint32_t nbytes = (ne + 7u) / 8u;
+	if (out_bits.empty() || out_bits.size() < nbytes) {
+		return nbytes;
+	}
+	std::memset(out_bits.data(), 0, nbytes);
+	for (uint32_t i = 0u; i < ne; ++i) {
+		if (es[i].torn) {
+			out_bits[i >> 3u] |= static_cast<uint8_t>(1u << (i & 7u));
+		}
+	}
+	return nbytes;
+}
+
+bool SoftBodySim::import_torn_mask(std::span<const uint8_t> in_bits, uint32_t edge_cnt) noexcept {
+	const uint32_t ne = static_cast<uint32_t>(m_edges_raw.size());
+	const uint32_t nbytes = (ne + 7u) / 8u;
+	if (edge_cnt != ne || in_bits.size() != nbytes) {
+		return false;
+	}
+	m_torn_edges = 0u;
+	m_torn_edge_keys.clear();
+	m_bend_disabled.clear();
+	m_bend_torn_dirty = false;
+	for (EdgeConstraint &e : m_edges_raw.span()) {
+		e.torn = false;
+	}
+	const bool has_colored = (!m_colors_dirty && m_edges_colored.size() == m_edges_raw.size());
+	if (has_colored) {
+		for (EdgeConstraint &e : m_edges_colored.span()) {
+			e.torn = false;
+		}
+		for (uint32_t i = 0u; i < ne; ++i) {
+			if ((in_bits[i >> 3u] & static_cast<uint8_t>(1u << (i & 7u))) == 0u) {
+				continue;
+			}
+			m_edges_colored[i].torn = true;
+			++m_torn_edges;
+			if (i < m_edge_lambda.size()) {
+				m_edge_lambda[i] = 0.0f;
+			}
+			(void)m_torn_edge_keys.try_push_back(pack_edge_key(m_edges_colored[i].v0, m_edges_colored[i].v1));
+		}
+		if (m_torn_edges > 0u) {
+			std::sort(m_torn_edge_keys.begin(), m_torn_edge_keys.end());
+			for (EdgeConstraint &raw_e : m_edges_raw.span()) {
+				if (std::binary_search(m_torn_edge_keys.begin(), m_torn_edge_keys.end(), pack_edge_key(raw_e.v0, raw_e.v1))) {
+					raw_e.torn = true;
+				}
+			}
+			m_bend_torn_dirty = true;
+		}
+	} else {
+		for (uint32_t i = 0u; i < ne; ++i) {
+			if ((in_bits[i >> 3u] & static_cast<uint8_t>(1u << (i & 7u))) == 0u) {
+				continue;
+			}
+			m_edges_raw[i].torn = true;
+			++m_torn_edges;
+			(void)m_torn_edge_keys.try_push_back(pack_edge_key(m_edges_raw[i].v0, m_edges_raw[i].v1));
+		}
+		if (m_torn_edges > 0u) {
+			m_bend_torn_dirty = true;
+		}
+	}
+	m_gpu.dirty_edges = true;
+	return true;
+}
+
 void SoftBodySim::apply_water_buoyancy_cpu(float dt_sub, math::SimdVec3 gravity) noexcept {
 	const uint32_t nv = vertex_count();
 	const float wy = m_config.water_surface_y_local;

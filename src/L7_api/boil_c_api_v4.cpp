@@ -637,4 +637,42 @@ BOIL_C_API void boil_gpu_release_native_object(void *cf_obj) {
 	boil::World::release_native_gpu_object(cf_obj);
 }
 
+/* Atmospheric Flight, Open-Duct Propulsion & 3D Wake-Grid Controls */
+BOIL_C_API BoilStatus boil_body_apply_force_at_offset(
+	BoilWorld *world, BoilHandle body, BoilVec3d force_world, BoilVec3d local_offset) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->apply_force_at_offset(
+		from_c_handle<boil::BodyTag>(body), from_c_vec3d(force_world), from_c_vec3d(local_offset)));
+}
+
+BOIL_C_API BoilStatus boil_air_set_wake_origin(BoilWorld *world, BoilWorldPos origin) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_air_wake_origin(from_c_pos(origin)));
+}
+
+BOIL_C_API BoilStatus boil_air_inject_wake_impulse(
+	BoilWorld *world, BoilWorldPos world_pos, BoilVec3f delta_velocity, float radius_m) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->inject_air_wake_impulse(
+		from_c_pos(world_pos), from_c_vec3f(delta_velocity), radius_m));
+}
+
+BOIL_C_API BoilStatus boil_air_inject_wake_momentum(
+	BoilWorld *world, BoilWorldPos world_pos, BoilVec3f impulse_ns, float rho_kg_m3, float radius_m) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->inject_air_wake_momentum(
+		from_c_pos(world_pos), from_c_vec3f(impulse_ns), rho_kg_m3, radius_m));
+}
+
+BOIL_C_API BoilStatus boil_aero_set_surface(
+	BoilWorld *world, uint32_t surface_index, const BoilAeroSurfaceExDesc *surface) {
+	if (!valid_world(world) || !surface) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_aero_surface(surface_index, from_c_hydro_surface(*surface)));
+}
+
+BOIL_C_API BoilStatus boil_aero_deactivate_surface(BoilWorld *world, uint32_t surface_index) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->deactivate_aero_surface(surface_index));
+}
+
 } // extern "C"

@@ -47,7 +47,7 @@ Disjoint `L5_domains` exchange physical state exclusively through value-type buf
 - **Warning cap:** `800` LOC (`--fail-on-warnings` turns any file `> 800` LOC into a build failure).
 - **Hermetic `include/boil/`:** Forbidden regexes include `<arm_neon.h>`, `<arm_sme.h>`, `<Metal/`, `<Foundation/`, `#import`, `@interface`, `@protocol`, and `#include "L[0-7]_`.
 - **Apple Silicon exclusive:** Forbidden tokens include `JPH_USE_{SSE,SSE4_1,SSE4_2,AVX,AVX2,AVX512,VSX,RVV,DX12,VK,WGPU}`, `JPH_PLATFORM_{WINDOWS,LINUX,ANDROID,WASM,BLUE}`, `_WIN32`, `__x86_64__`, `__SSE2__`, `__AVX2__`, and any `Jolt/` directory under `--strict-no-legacy`.
-- **Compile discipline (`CMakeLists.txt`):** C++20 / ObjC++20 (`-fobjc-arc` on `.mm`), `-mcpu=apple-m1` portable XCFramework default in `tools/build_xcframework.sh` (M1–M5 / A14–A20 with runtime probes for `FEAT_WFxT` and `FEAT_SME2`; pass `apple-m5` only for single-machine local benchmarks), `-Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -ffp-contract=off` (`BOIL_DETERMINISTIC_FP=ON`), ThinLTO in Release (`-O3 -flto=thin`).
+- **Compile discipline (`CMakeLists.txt`):** C++20 / ObjC++20 (`-fobjc-arc` on `.mm`), `-mcpu=apple-m1` portable default in both `CMakeLists.txt` (`BOIL_TARGET_CPU`) and `tools/build_xcframework.sh` (M1–M5 / A14–A20 with runtime probes for `FEAT_WFxT` and `FEAT_SME2`; pass `-DBOIL_TARGET_CPU=apple-m5` / `--cpu apple-m5` only for single-machine local benchmarks), `-Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -ffp-contract=off` (`BOIL_DETERMINISTIC_FP=ON`), ThinLTO in Release (`-O3 -flto=thin`).
 
 ## StepPipeline Execution Order
 
@@ -113,7 +113,7 @@ Exact rules from `compute_adaptive_budget()` in [src/L1_substrate/thermal_govern
 
 ## SME2 FMOPA & Apple Silicon SLC Residency
 
-- **SME2 (`src/L1_substrate/sme2_kernels.hpp`):** Probed once via `hw.optional.arm.FEAT_SME2` (`hw.optional.arm.sme_max_svl_b == 64` on M4/M5). `kSme2MinDim = 64`: `gemm_f32`, `gemm_f32_strided`, `syrk_f32`, and Schur complements inside `spd_solve_blocked_f32` dispatch to `__arm_locally_streaming` 16×16 `FMOPA` ZA tiles (`32×32` register-blocked across `za0..za3`) only when `m, n, k >= 64`; smaller problems execute blocked 4×4 NEON FMA. Disabled automatically at `ThermalLevel::Critical`.
+- **SME2 (`src/L1_substrate/sme2_kernels.hpp`, `sme2_kernels.cpp`):** Probed once via `hw.optional.arm.FEAT_SME2` (`hw.optional.arm.sme_max_svl_b == 64` on M4/M5). `kSme2MinDim = 64`: `gemm_f32`, `gemm_f32_strided`, `syrk_f32`, and Schur complements inside `spd_solve_blocked_f32` dispatch to `__arm_locally_streaming` 16×16 `FMOPA` ZA tiles (`32×32` register-blocked across `za0..za3`) only when `m, n, k >= 64`; smaller problems execute blocked 4×4 NEON FMA. Disabled automatically at `ThermalLevel::Critical`. Currently these kernels are **substrate-level only** (`L1`, verified by `tests/test_L1_math.cpp` and not yet dispatched inside `L2–L6`), preserving bit-exact cross-chip M1–M5 determinism.
 - **SLC-sized hot working sets (12–36 MB Apple Silicon System Level Cache):**
 
 | Data Structure | Element Layout | Grid / Count | Exact Footprint |

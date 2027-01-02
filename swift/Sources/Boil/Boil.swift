@@ -648,23 +648,14 @@ public final class BoilWorld {
 /// Locates Boil's precompiled `boil.metallib` across bundle, environment, XCFramework, and build paths.
 public enum BoilMetallibLocator {
 	private static let relativeCandidates: [String] = {
-		#if os(iOS)
 		#if targetEnvironment(simulator)
 		return [
 			"dist/Boil.xcframework/ios-arm64-simulator/boil.metallib",
-			"dist/Boil.xcframework/ios-arm64/boil.metallib",
-			"dist/boil.metallib",
-			".build/cmake-release/boil.metallib",
-			".build/release/boil.metallib",
 		]
-		#else
+		#elseif os(iOS)
 		return [
 			"dist/Boil.xcframework/ios-arm64/boil.metallib",
-			"dist/boil.metallib",
-			".build/cmake-release/boil.metallib",
-			".build/release/boil.metallib",
 		]
-		#endif
 		#else
 		return [
 			"dist/Boil.xcframework/macos-arm64/boil.metallib",

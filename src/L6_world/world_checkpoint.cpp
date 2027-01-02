@@ -424,7 +424,7 @@ template <bool Apply>
 		if constexpr (!Apply) {
 			if (h != b.handle_at_slot(static_cast<uint32_t>(s))) return ErrorCode::InvalidState;
 			if (act > 1u || cs > 1u || sens > 1u || (dof & ~matter::kDofAll) != 0u) return ErrorCode::InvalidArgument;
-			if (mtypes[s] == static_cast<uint8_t>(matter::MotionType::Static) && act != 0u) return ErrorCode::InvalidState;
+			if (version < kCheckpointVersion && mtypes[s] == static_cast<uint8_t>(matter::MotionType::Static) && act != 0u) return ErrorCode::InvalidState;
 			if (!fin_pos(pos) || !valid_dq(rot) || !fin_d3(lv) || !fin_d3(av) || !fin_f(slp) ||
 			    !fin_f(im) || im < 0.0f || !fin_v3(ii) || ii.x() < 0.0f || ii.y() < 0.0f || ii.z() < 0.0f ||
 			    !fin_qf(iq) || !fin_d3(il) || !fin_d(pt) || !fin_f(temp) || temp < 0.0f ||

@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-MIN_C11_ABI_FUNCTIONS = 243
+MIN_C11_ABI_FUNCTIONS = 249
 MIN_C11_ABI_VERSION = 2
 FROZEN_CORE_ABI_SYMBOLS = (
     "boil_c_abi_version",
@@ -214,6 +214,12 @@ def check_manifests() -> tuple[list[str], str]:
     if not re.search(r'option\s*\(\s*BOIL_DETERMINISTIC_FP\s+"[^"]*"\s+ON\s*\)', cmake):
         errors.append("[FLAGS] BOIL_DETERMINISTIC_FP must default to ON in CMakeLists.txt.")
 
+    if not re.search(r'set\s*\(\s*BOIL_TARGET_CPU\s+"apple-m1"', cmake):
+        errors.append(
+            '[PORTABILITY] CMakeLists.txt must default BOIL_TARGET_CPU to "apple-m1" '
+            "(portable across M1-M5 / A14-A20; pass -DBOIL_TARGET_CPU=apple-m5 only for local benchmarks)."
+        )
+
     xcf_sh_path = ROOT / "tools/build_xcframework.sh"
     if not xcf_sh_path.is_file():
         errors.append("[MANIFEST] Missing tools/build_xcframework.sh.")
@@ -324,6 +330,10 @@ def check_abi() -> tuple[list[str], str]:
                 m = cpp_re.search(s)
                 if m:
                     errors.append(f"[ABI] {rel}:{idx}: C++ construct '{m.group(0)}' outside #ifdef __cplusplus.")
+                dm = re.search(r"\b(boil_[a-z0-9_]+)\s*\(", s)
+                if dm and not s.startswith("#") and not s.startswith("typedef "):
+                    if not re.match(r"^BOIL_C_API\s", s):
+                        errors.append(f"[ABI] {rel}:{idx}: C11 declaration '{dm.group(1)}' missing BOIL_C_API visibility macro.")
 
         decl_set_all.update(re.findall(r"\b(boil_[a-z0-9_]+)\s*\(", hdr))
 

@@ -150,6 +150,12 @@ public:
 	bool apply_force(BodyHandle handle, math::SimdDVec3 force, bool wake = true) noexcept;
 	/// Accumulates world-space torque (N*m) on a Dynamic body, respecting locked rotation DOFs (DYN-16).
 	bool apply_torque(BodyHandle handle, math::SimdDVec3 torque, bool wake = true) noexcept;
+	/// Accumulates world-space force (N) and torque r x F (N*m) at offset `r` from COM, respecting locked DOFs.
+	bool apply_force_at_offset(
+		BodyHandle handle,
+		math::SimdDVec3 force,
+		math::SimdDVec3 world_offset_from_com,
+		bool wake = true) noexcept;
 	/// Applies instantaneous world-space linear impulse (N*s) at COM: dv = J / m (DYN-03, DYN-16).
 	bool apply_impulse(BodyHandle handle, math::SimdDVec3 impulse, bool wake = true) noexcept;
 	/// Applies instantaneous world-space impulse (N*s) at offset `r` from COM: dv = J / m, dw = I^-1 (r x J) (DYN-04, DYN-16).
@@ -201,6 +207,15 @@ public:
 		math::SimdVec3 inertia_if_dynamic = math::SimdVec3(1.0f, 1.0f, 1.0f)) noexcept;
 
 	bool set_shape(BodyHandle h, ShapeHandle shape) noexcept;
+	void restore_motion_type_raw(uint32_t slot, MotionType type) noexcept {
+		if (slot >= m_motion_type.size()) return;
+		const uint8_t old_mt = m_motion_type[slot], new_mt = static_cast<uint8_t>(type);
+		const uint8_t kStatic = static_cast<uint8_t>(MotionType::Static);
+		if (old_mt != kStatic && new_mt == kStatic && m_nonstatic_count > 0u) --m_nonstatic_count;
+		else if (old_mt == kStatic && new_mt != kStatic) ++m_nonstatic_count;
+		m_motion_type[slot] = new_mt;
+		if (new_mt == kStatic) deactivate_slot(slot);
+	}
 	bool set_can_sleep(BodyHandle h, bool can_sleep) noexcept;
 	bool set_is_sensor(BodyHandle h, bool is_sensor) noexcept;
 	bool set_dof_mask(BodyHandle h, uint8_t dof_mask) noexcept;

@@ -3,13 +3,17 @@
 
 #include <boil/boil.hpp>
 #include <boil/boil_c.h>
+#include "L0_core/xxh3.hpp"
 #include "L1_substrate/metal_runtime.hpp"
 #include "L5_domains/fluid/air_wake_grid.hpp"
+#include "L6_world/step_pipeline.hpp"
+#include "L6_world/world_impl.hpp"
 #include "doctest.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -817,6 +821,510 @@ TEST_CASE("ExternalReadFenceNonBlockingGpuWaitAndAirWakeGuard") {
 	ext_rt->destroy_buffer(buf_ext.value());
 	boil::gpu::MetalRuntime::destroy(rt);
 	boil::gpu::MetalRuntime::destroy(ext_rt);
+}
+
+TEST_CASE("TrackA_CachedBufferMultiFenceAndAirWakeCpuFallback") {
+	auto rt_res = boil::gpu::MetalRuntime::create();
+	auto ext_res = boil::gpu::MetalRuntime::create();
+	if (!rt_res.ok() || !ext_res.ok()) {
+		if (rt_res.ok()) boil::gpu::MetalRuntime::destroy(rt_res.value());
+		if (ext_res.ok()) boil::gpu::MetalRuntime::destroy(ext_res.value());
+		return;
+	}
+	boil::gpu::MetalRuntime *rt = rt_res.value();
+	boil::gpu::MetalRuntime *ext_rt = ext_res.value();
+	if (!rt->using_metal4_path() || !ext_rt->using_metal4_path()) {
+		boil::gpu::MetalRuntime::destroy(rt);
+		boil::gpu::MetalRuntime::destroy(ext_rt);
+		return;
+	}
+
+	constexpr const char *kIncMsl = R"(
+		#include <metal_stdlib>
+		using namespace metal;
+		kernel void boil_test_noop(device uint *buf [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+			if (id == 0) { buf[0] += 1; }
+		}
+	)";
+	REQUIRE(ext_rt->load_library_from_source(kIncMsl).ok());
+	auto ext_pso = ext_rt->create_pipeline("boil_test_noop");
+	REQUIRE(ext_pso.ok());
+	auto buf_ext = ext_rt->create_shared_buffer(sizeof(uint32_t));
+	REQUIRE(buf_ext.ok());
+	*static_cast<uint32_t *>(ext_rt->buffer_contents(buf_ext.value())) = 0u;
+	void *ext_ev = ext_rt->native_sync_event_unretained();
+	REQUIRE(ext_ev != nullptr);
+
+	auto signal_ext_async = [&](uint64_t delay_ms) {
+		return std::thread([=]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+			boil::gpu::BufferBinding b{0u, buf_ext.value(), 0u};
+			boil::gpu::DispatchDesc d{};
+			d.pipeline = ext_pso.value();
+			d.buffers = &b;
+			d.buffer_count = 1u;
+			(void)ext_rt->dispatch_batch_sync(&d, 1u);
+		});
+	};
+
+	// 1. Cached MTLBuffer retained ONCE across 2 consecutive set_external_read_fence updates.
+	auto cached = rt->create_shared_buffer(sizeof(uint32_t));
+	REQUIRE(cached.ok());
+	uint64_t addr = 0u, len = 0u, aid = 0u;
+	void *ret_cached = rt->retain_native_buffer(cached.value(), &addr, &len, &aid);
+	REQUIRE(ret_cached != nullptr);
+
+	rt->set_external_read_fence(ext_ev, 1u);
+	std::thread s1 = signal_ext_async(50);
+	const auto t1 = std::chrono::steady_clock::now();
+	rt->wait_if_buffer_externally_read(cached.value());
+	const auto w1_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+	s1.join();
+	CHECK(w1_ms >= 35);
+	CHECK(ext_rt->last_signaled_sync_value() == 1u);
+
+	// Frame 2: do NOT call retain_native_buffer again — externally_exported MUST still be true!
+	rt->set_external_read_fence(ext_ev, 2u);
+	std::thread s2 = signal_ext_async(50);
+	const auto t2 = std::chrono::steady_clock::now();
+	rt->wait_if_buffer_externally_read(cached.value());
+	const auto w2_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count();
+	s2.join();
+	CHECK(w2_ms >= 35);
+	CHECK(ext_rt->last_signaled_sync_value() == 2u);
+
+	// O(1) immediate return when no new external fence is pending.
+	const auto t3 = std::chrono::steady_clock::now();
+	rt->wait_if_buffer_externally_read(cached.value());
+	const auto w3_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t3).count();
+	CHECK(w3_ms < 20);
+	boil::gpu::MetalRuntime::release_native_object(ret_cached);
+	rt->destroy_buffer(cached.value());
+
+	// 2. AirWakeGrid CPU fallback waits on external_read_fence before mutating m_gpu_vel_ptr[0..1],
+	//    and sample()/measure_divergence() complete cleanly after async GPU work.
+	boil::fluid::AirWakeGrid wake;
+	boil::fluid::AirWakeGridDesc wdesc{};
+	wdesc.nx = 8u;
+	wdesc.ny = 8u;
+	wdesc.nz = 8u;
+	wdesc.cell_size = 1.0f;
+	wdesc.wake_viscosity = 0.05f;
+	REQUIRE(wake.init(wdesc, rt, BOIL_TEST_METALLIB_PATH).ok());
+	REQUIRE(wake.has_gpu_pipeline());
+	wake.inject_velocity_impulse(
+		boil::matter::SpacePos::from_cell_and_local(0, 0, 0, 4.0, 4.0, 4.0),
+		boil::math::SimdVec3(3.0f, 0.0f, 0.0f), 2.0f);
+
+	void *wake_ret = rt->retain_native_buffer(wake.gpu_active_vel_buffer(), &addr, &len, &aid);
+	REQUIRE(wake_ret != nullptr);
+	rt->set_external_read_fence(ext_ev, 3u);
+	std::thread s3 = signal_ext_async(50);
+	boil::substrate::AdaptiveBudget cpu_budget{};
+	cpu_budget.allow_gpu_offload = false;
+	cpu_budget.fluid_grid_max_dim = 8u;
+	const auto tw0 = std::chrono::steady_clock::now();
+	REQUIRE(wake.step(1.0 / 60.0, boil::math::SimdVec3(1.0f, 0.0f, 0.0f), cpu_budget).ok());
+	const auto cpu_fb_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tw0).count();
+	s3.join();
+	CHECK(cpu_fb_ms >= 35);
+	CHECK(ext_rt->last_signaled_sync_value() == 3u);
+	CHECK_FALSE(wake.using_gpu_path());
+	const boil::math::SimdVec3 v_smp = wake.sample(boil::matter::SpacePos::from_cell_and_local(0, 0, 0, 4.0, 4.0, 4.0));
+	CHECK(std::isfinite(v_smp.x()));
+	float pre_div = 0.0f, post_div = 0.0f;
+	wake.measure_divergence(pre_div, post_div);
+	CHECK(std::isfinite(post_div));
+	boil::gpu::MetalRuntime::release_native_object(wake_ret);
+
+	wake.shutdown();
+	ext_rt->destroy_buffer(buf_ext.value());
+	boil::gpu::MetalRuntime::destroy(rt);
+	boil::gpu::MetalRuntime::destroy(ext_rt);
+}
+
+TEST_CASE("TrackA_OffCenterCompoundSnapshotAndDampingPreservation") {
+	// 1. Off-center Compound shifts snapshot_render_instances position_rel by local_bounds.center() (rotated by body_rot).
+	BoilWorld *w = make_cpu_world();
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box) == BOIL_OK);
+	BoilCompoundChildDesc child{};
+	child.shape = box;
+	child.local_pos = BoilVec3f{3.0f, 1.0f, 0.0f};
+	child.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+	child.local_scale = BoilVec3f{1.0f, 1.0f, 1.0f};
+	BoilHandle comp{};
+	REQUIRE(boil_shape_create_compound(w, &child, 1u, &comp) == BOIL_OK);
+
+	constexpr double kInvSqrt2 = 0.70710678118654752440;
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.shape = comp;
+	bd.position = make_pos(2.0, 0.0, 0.0);
+	bd.rotation = BoilQuatd{0.0, kInvSqrt2, 0.0, kInvSqrt2}; // +90 deg around +Y: (3, 1, 0) -> (0, 1, -3)
+	BoilHandle b_comp{};
+	REQUIRE(boil_body_create(w, &bd, &b_comp) == BOIL_OK);
+
+	uint32_t cnt = 0u;
+	BoilBodyRenderInstance inst{};
+	REQUIRE(boil_world_snapshot_render_instances(w, make_pos(0.0, 0.0, 0.0), false, &inst, 1u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 1u);
+	CHECK(inst.position_rel.x == doctest::Approx(2.0f).epsilon(1e-4));
+	CHECK(inst.position_rel.y == doctest::Approx(1.0f).epsilon(1e-4));
+	CHECK(inst.position_rel.z == doctest::Approx(-3.0f).epsilon(1e-4));
+	CHECK(inst.half_extents.x == doctest::Approx(0.5f).epsilon(1e-4));
+	CHECK(inst.half_extents.y == doctest::Approx(0.5f).epsilon(1e-4));
+	CHECK(inst.half_extents.z == doctest::Approx(0.5f).epsilon(1e-4));
+	boil_world_destroy(w);
+
+	// 2. Dynamic -> Kinematic -> Dynamic preserves linear & angular damping.
+	boil::WorldDesc wd{};
+	wd.enable_metal_gpu = false;
+	wd.power_profile = boil::PowerProfile::CpuOnly;
+	wd.worker_threads = 1u;
+	wd.uniform_gravity = {0.0, 0.0, 0.0};
+	auto core_res = boil::world::create_world_core(wd);
+	REQUIRE(core_res.ok());
+	boil::world::WorldCore *core = core_res.value();
+	const auto sph = core->shapes.add_primitive(boil::geom::ConvexPrimitive::make_sphere(0.5f)).value();
+	boil::matter::BodyCreateDesc mbd{};
+	mbd.shape = sph;
+	mbd.motion_type = boil::matter::MotionType::Dynamic;
+	mbd.mass = 2.0f;
+	mbd.inertia_diag = {1.0f, 1.0f, 1.0f};
+	mbd.linear_damping = 0.75f;
+	mbd.angular_damping = 0.45f;
+	mbd.linear_velocity = {10.0, 0.0, 0.0};
+	mbd.angular_velocity = {0.0, 4.0, 0.0};
+	const auto bh = core->bodies.create(mbd).value();
+	const uint32_t slot = core->bodies.slot_of(bh);
+	CHECK(core->bodies.linear_dampings()[slot] == doctest::Approx(0.75f));
+	CHECK(core->bodies.angular_dampings()[slot] == doctest::Approx(0.45f));
+
+	REQUIRE(core->bodies.set_motion_type(bh, boil::matter::MotionType::Kinematic).ok());
+	CHECK(core->bodies.linear_dampings()[slot] == doctest::Approx(0.75f));
+	CHECK(core->bodies.angular_dampings()[slot] == doctest::Approx(0.45f));
+
+	REQUIRE(core->bodies.set_motion_type(bh, boil::matter::MotionType::Dynamic, 2.0f, {1.0f, 1.0f, 1.0f}).ok());
+	CHECK(core->bodies.linear_dampings()[slot] == doctest::Approx(0.75f));
+	CHECK(core->bodies.angular_dampings()[slot] == doctest::Approx(0.45f));
+
+	// Verify restored damping actually decays velocity during stepping.
+	REQUIRE(boil::world::run_step(*core, 0.5, 1u).ok());
+	CHECK(core->bodies.linear_velocities()[slot].x() == doctest::Approx(10.0 * std::exp(-0.75 * 0.5)).epsilon(1e-4));
+	CHECK(core->bodies.angular_velocities()[slot].y() == doctest::Approx(4.0 * std::exp(-0.45 * 0.5)).epsilon(1e-4));
+	boil::world::destroy_world_core(core);
+}
+
+TEST_CASE("TrackA_CheckpointV5Met1RewindTornClothGravityWindDeflectionsAndBodyOverrides") {
+	boil::WorldDesc wd{};
+	wd.enable_metal_gpu = false;
+	wd.power_profile = boil::PowerProfile::CpuOnly;
+	wd.worker_threads = 1u;
+	wd.uniform_gravity = {0.0, 0.0, 0.0};
+	auto core_res = boil::world::create_world_core(wd);
+	REQUIRE(core_res.ok());
+	boil::world::WorldCore *core = core_res.value();
+
+	// Shapes & body with runtime overrides (will flip shape, motion_type, group/subgroup, sensor, solver overrides).
+	const auto box_a = core->shapes.add_primitive(boil::geom::ConvexPrimitive::make_box({0.5f, 0.5f, 0.5f}, 0.01f)).value();
+	const auto sph_b = core->shapes.add_primitive(boil::geom::ConvexPrimitive::make_sphere(0.75f)).value();
+	boil::BodyDesc bd{};
+	bd.shape = box_a;
+	bd.motion_type = boil::MotionType::Dynamic;
+	bd.mass = 2.0f;
+	bd.inertia_diag = {1.0f, 1.0f, 1.0f};
+	bd.position = boil::WorldPos::from_meters(0.0, 1.0, 0.0);
+	bd.collision_group = 11u;
+	bd.collision_subgroup = 22u;
+	bd.is_sensor = true;
+	bd.min_velocity_iters = 12u;
+	bd.min_position_iters = 6u;
+	bd.min_substeps = 3u;
+	const auto bh = boil::world::core_create_body(*core, bd).value();
+
+	// Gravity source
+	boil::matter::GravitySource gs{};
+	gs.center = boil::matter::SpacePos::from_cell_and_local(0, 0, 0, 5.0, 0.0, 0.0);
+	gs.mu_gm = 1.0e4;
+	gs.active = true;
+	const uint32_t gid = core->gravity.add_source(gs).value();
+
+	// Atmosphere + ambient wind + aero surface deflection
+	boil::AtmosphereDesc ad{};
+	ad.sea_level_density = 1.225;
+	ad.ambient_wind = {4.0f, -1.0f, 2.0f};
+	REQUIRE(boil::world::core_set_atmosphere(*core, ad).ok());
+	boil::AeroSurfaceDesc aero{};
+	aero.body = bh;
+	aero.area = 1.5f;
+	aero.control_deflection_rad = 0.25f;
+	const uint32_t aero_idx = boil::world::core_add_aero_surface_ex(*core, aero).value();
+
+	// Water + hydro surface deflection
+	boil::WaterDesc water_d{};
+	water_d.dim_x = 16u;
+	water_d.dim_y = 8u;
+	water_d.dim_z = 16u;
+	water_d.surface_y = 0.0f;
+	water_d.enable_3d_gpu = false;
+	const auto wh = boil::world::core_create_water_volume(*core, water_d).value();
+	boil::fluid::HydroSurface hs{};
+	hs.body = bh;
+	hs.spec.area = 1.0f;
+	hs.spec.control_deflection_rad = -0.3f;
+	const uint32_t hydro_idx = core->waters.find(wh)->add_hydro_surface(hs).value();
+
+	// Tearable cloth (starts with 0 torn edges at checkpoint time)
+	const auto sb = boil::world::core_create_cloth_grid(
+		*core, boil::WorldPos::from_meters(0.0, 4.0, 0.0), 4u, 4u, 0.5f, 1.0f, true, false).value();
+	REQUIRE(boil::world::core_set_soft_body_tear_strain(*core, sb, 0.05f).ok());
+	REQUIRE(boil::world::core_soft_body_torn_edge_count(*core, sb) == 0u);
+
+	// Export BCK1 v5 + MET1 checkpoint before mutating everything & tearing cloth.
+	const uint32_t ck_sz = boil::world::core_export_checkpoint(*core, {}).value();
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil::world::core_export_checkpoint(*core, ck).value() == ck_sz);
+
+	// Mutate runtime state across every MET1 section + tear the cloth!
+	REQUIRE(core->gravity.set_source_center(gid, boil::matter::SpacePos::from_cell_and_local(0, 0, 0, -50.0, 10.0, 0.0)).ok());
+	REQUIRE(core->gravity.set_source_active(gid, false).ok());
+	core->air.set_ambient_wind({-9.0f, 3.0f, -7.0f});
+	REQUIRE(core->air.set_aero_surface_deflection(aero_idx, -0.9f));
+	REQUIRE(core->waters.find(wh)->set_hydro_surface_deflection(hydro_idx, 0.8f));
+	REQUIRE(core->bodies.set_motion_type(bh, boil::matter::MotionType::Static).ok());
+	REQUIRE(core->bodies.set_shape(bh, sph_b));
+	REQUIRE(core->bodies.set_collision_group_subgroup(bh, 99u, 88u));
+	REQUIRE(core->bodies.set_is_sensor(bh, false));
+	REQUIRE(core->bodies.set_solver_overrides(bh, 1u, 1u, 1u));
+	REQUIRE(boil::world::core_apply_soft_body_impulse(*core, sb, 13u, {0.0f, -40.0f, 0.0f}).ok());
+	REQUIRE(boil::world::core_apply_soft_body_impulse(*core, sb, 14u, {0.0f, -40.0f, 0.0f}).ok());
+	for (int i = 0; i < 6; ++i) REQUIRE(boil::world::run_step(*core, 1.0 / 60.0, 1u).ok());
+	REQUIRE(boil::world::core_soft_body_torn_edge_count(*core, sb) > 0u);
+
+	// Rewind from checkpoint: verify every single MET1 field is restored cleanly!
+	REQUIRE(boil::world::core_import_checkpoint(*core, ck).ok());
+	CHECK(boil::world::core_soft_body_torn_edge_count(*core, sb) == 0u);
+	for (const auto &e : core->soft_bodies.find(sb)->edges()) CHECK_FALSE(e.torn);
+
+	const auto gs_rest = core->gravity.source(gid).value();
+	CHECK(gs_rest.center.lx == doctest::Approx(5.0));
+	CHECK(gs_rest.active);
+
+	const auto wind_rest = core->air.atmosphere().ambient_wind;
+	CHECK(wind_rest.x() == doctest::Approx(4.0f));
+	CHECK(wind_rest.y() == doctest::Approx(-1.0f));
+	CHECK(wind_rest.z() == doctest::Approx(2.0f));
+	CHECK(core->air.aero_surfaces()[aero_idx].control_deflection_rad == doctest::Approx(0.25f));
+	CHECK(core->waters.find(wh)->hydro_surface_deflection(hydro_idx) == doctest::Approx(-0.3f));
+
+	const uint32_t slot = core->bodies.slot_of(bh);
+	CHECK(core->bodies.motion_types()[slot] == static_cast<uint8_t>(boil::matter::MotionType::Dynamic));
+	CHECK(core->bodies.active_flags()[slot] == 1u);
+	CHECK(core->bodies.shapes()[slot] == box_a);
+	CHECK(core->bodies.collision_groups()[slot] == 11u);
+	CHECK(core->bodies.collision_subgroups()[slot] == 22u);
+	CHECK(core->bodies.is_sensor_flags()[slot] == 1u);
+	CHECK(core->bodies.solver_overrides()[slot] == boil::matter::BodyStore::pack_solver_overrides(12u, 6u, 3u));
+
+	// Verify backward-compat: strip optional MET1 trailer from v5 checkpoint and confirm it still imports cleanly!
+	constexpr uint32_t kExtMetaMagic = 0x4D455431u;
+	std::size_t meta_off = 0u;
+	for (std::size_t i = 64u; i + 4u <= ck.size(); ++i) {
+		uint32_t m = 0u;
+		std::memcpy(&m, ck.data() + i, 4u);
+		if (m == kExtMetaMagic) { meta_off = i; break; }
+	}
+	REQUIRE(meta_off >= 64u);
+	std::vector<uint8_t> ck_nometa(ck.begin(), ck.begin() + static_cast<std::ptrdiff_t>(meta_off));
+	const uint64_t new_pay = ck_nometa.size() - 64u;
+	const uint32_t pay_lo = static_cast<uint32_t>(new_pay & 0xFFFFFFFFull);
+	const uint32_t rsv = static_cast<uint32_t>((new_pay >> 32u) & 0xFFFFu);
+	const uint64_t cs = boil::core::xxh3_64(std::span<const uint8_t>(ck_nometa.data() + 64u, static_cast<std::size_t>(new_pay)));
+	std::memcpy(ck_nometa.data() + 8u, &pay_lo, 4u);
+	std::memcpy(ck_nometa.data() + 12u, &cs, 8u);
+	std::memcpy(ck_nometa.data() + 60u, &rsv, 4u);
+	REQUIRE(boil::world::core_import_checkpoint(*core, ck_nometa).ok());
+
+	boil::world::destroy_world_core(core);
+}
+
+TEST_CASE("FirstPrinciples_OpenDuctAirBreathingAndWakeMomentum") {
+	auto setup_airframe = [](BoilWorld *w, BoilHandle &out_body) {
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilAtmosphereDesc ad{};
+		ad.sea_level_density = 1.225;
+		ad.scale_height = 8500.0;
+		ad.vacuum_cutoff_altitude = 120000.0;
+		ad.ambient_wind = BoilVec3f{0.0f, 0.0f, 0.0f};
+		ad.enable_3d_wake_grid = true;
+		ad.wake_origin = make_pos(-16.0, -8.0, -16.0);
+		ad.wake_cell_size = 2.0f;
+		ad.wake_dim = 16u;
+		REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+		BoilHandle box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 0.5f, 2.0f}, 0.02f, &box) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = box;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 1000.0f;
+		bd.inertia_diag = BoilVec3f{500.0f, 800.0f, 500.0f};
+		bd.linear_damping = 0.0f;
+		bd.angular_damping = 0.0f;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &out_body) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, out_body, false) == BOIL_OK);
+	};
+
+	auto make_balanced_cpu_world = []() {
+		BoilWorldDesc desc = boil_world_desc_default();
+		desc.enable_metal_gpu = false;
+		desc.power_profile = BOIL_POWER_BALANCED;
+		desc.worker_threads = 1u;
+		BoilWorld *w = nullptr;
+		REQUIRE(boil_world_create(&desc, &w) == BOIL_OK);
+		REQUIRE(w != nullptr);
+		return w;
+	};
+	BoilWorld *w1 = make_balanced_cpu_world();
+	BoilWorld *w4 = make_balanced_cpu_world();
+	BoilHandle b1{}, b4{}, static_b{};
+	setup_airframe(w1, b1);
+	setup_airframe(w4, b4);
+
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w1, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc sbd = boil_body_desc_default();
+	sbd.shape = sph;
+	sbd.motion_type = BOIL_MOTION_STATIC;
+	sbd.position = make_pos(50.0, 0.0, 0.0);
+	REQUIRE(boil_body_create(w1, &sbd, &static_b) == BOIL_OK);
+
+	// Error handling checks
+	const BoilHandle bad_h{0xFFFFu, 99u};
+	const BoilVec3d thrust{10000.0, 0.0, 0.0};
+	const BoilVec3d nacelle_off{0.0, -1.5, 0.0}; // underwing nacelle: r x F = (0,-1.5,0) x (10000,0,0) = (0,0,+15000) N*m
+	CHECK(boil_body_apply_force_at_offset(w1, bad_h, thrust, nacelle_off) == BOIL_ERR_INVALID_HANDLE);
+	CHECK(boil_body_apply_force_at_offset(w1, static_b, thrust, nacelle_off) == BOIL_ERR_INVALID_STATE);
+	CHECK(boil_body_apply_force_at_offset(w1, b1, BoilVec3d{NAN, 0.0, 0.0}, nacelle_off) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_body_apply_force_at_offset(w1, b1, thrust, BoilVec3d{0.0, INFINITY, 0.0}) == BOIL_ERR_INVALID_ARGUMENT);
+
+	// Exact linear + angular acceleration and multi-substep invariance
+	constexpr double dt = 0.05;
+	REQUIRE(boil_body_apply_force_at_offset(w1, b1, thrust, nacelle_off) == BOIL_OK);
+	REQUIRE(boil_body_apply_force_at_offset(w4, b4, thrust, nacelle_off) == BOIL_OK);
+	REQUIRE(boil_world_step(w1, dt, 1u) == BOIL_OK);
+	REQUIRE(boil_world_step(w4, dt, 4u) == BOIL_OK);
+
+	BoilVec3d lv1{}, av1{}, lv4{}, av4{};
+	REQUIRE(boil_body_get_velocity(w1, b1, &lv1, &av1) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w4, b4, &lv4, &av4) == BOIL_OK);
+	// a_x = 10000 / 1000 = 10 m/s^2 -> dv_x = 0.5 m/s; alpha_z = 15000 / 500 = 30 rad/s^2 -> dw_z = 1.5 rad/s (minus tiny aero drag)
+	CHECK(lv1.x == doctest::Approx(0.5).epsilon(5e-3));
+	CHECK(av1.z == doctest::Approx(1.5).epsilon(5e-3));
+	CHECK(lv4.x == doctest::Approx(lv1.x).epsilon(1e-2));
+	CHECK(av4.z == doctest::Approx(av1.z).epsilon(1e-2));
+
+	// Wake grid validation, momentum + impulse injection, and integer-cell origin scrolling preservation
+	CHECK(boil_air_inject_wake_momentum(w1, make_pos(0.0, 0.0, 0.0), BoilVec3f{-200.0f, 0.0f, 0.0f}, 0.0f, 4.0f) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_air_inject_wake_impulse(w1, make_pos(0.0, 0.0, 0.0), BoilVec3f{-5.0f, 0.0f, 0.0f}, -1.0f) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_air_set_wake_origin(w1, make_pos(NAN, 0.0, 0.0)) == BOIL_ERR_INVALID_ARGUMENT);
+
+	const BoilWorldPos exhaust_pt = make_pos(0.0, 0.0, 0.0);
+	REQUIRE(boil_air_inject_wake_momentum(w1, exhaust_pt, BoilVec3f{-2000.0f, 0.0f, 0.0f}, 1.225f, 4.0f) == BOIL_OK);
+	REQUIRE(boil_air_inject_wake_impulse(w1, exhaust_pt, BoilVec3f{-6.0f, 0.0f, 0.0f}, 4.0f) == BOIL_OK);
+
+	BoilAirSampleEx smp_before{};
+	REQUIRE(boil_air_sample_ex(w1, exhaust_pt, &smp_before) == BOIL_OK);
+	CHECK(smp_before.wind_velocity.x < -5.0f);
+
+	REQUIRE(boil_air_set_wake_origin(w1, make_pos(-12.0, -8.0, -16.0)) == BOIL_OK); // +4.0 m (+2 cells) in X
+	BoilAirSampleEx smp_after{};
+	REQUIRE(boil_air_sample_ex(w1, exhaust_pt, &smp_after) == BOIL_OK);
+	CHECK(smp_after.wind_velocity.x == doctest::Approx(smp_before.wind_velocity.x).epsilon(1e-2));
+
+	// Missing atmosphere returns BOIL_ERR_INVALID_STATE
+	BoilWorld *w_vac = make_cpu_world();
+	CHECK(boil_air_set_wake_origin(w_vac, make_pos(0.0, 0.0, 0.0)) == BOIL_ERR_INVALID_STATE);
+	CHECK(boil_air_inject_wake_impulse(w_vac, exhaust_pt, BoilVec3f{1.0f, 0.0f, 0.0f}, 2.0f) == BOIL_ERR_INVALID_STATE);
+	CHECK(boil_air_inject_wake_momentum(w_vac, exhaust_pt, BoilVec3f{1.0f, 0.0f, 0.0f}, 1.2f, 2.0f) == BOIL_ERR_INVALID_STATE);
+	BoilAeroSurfaceExDesc dummy = boil_aero_surface_ex_desc_default();
+	CHECK(boil_aero_set_surface(w_vac, 0u, &dummy) == BOIL_ERR_INVALID_STATE);
+	CHECK(boil_aero_deactivate_surface(w_vac, 0u) == BOIL_ERR_INVALID_STATE);
+	boil_world_destroy(w_vac);
+
+	boil_world_destroy(w1);
+	boil_world_destroy(w4);
+}
+
+TEST_CASE("FirstPrinciples_AeroSurfaceMutationAndDeactivation") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{0.0f, 0.0f, 0.0f};
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 0.1f, 2.0f}, 0.01f, &box) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 200.0f;
+	bd.inertia_diag = BoilVec3f{100.0f, 200.0f, 100.0f};
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = make_pos(0.0, 10.0, 0.0);
+	bd.linear_velocity = BoilVec3d{40.0, 0.0, 0.0};
+	// Positive pitch (+8 deg around +Z rotates +X nose up toward +Y)
+	const double half_aoa = 0.5 * (8.0 * 3.14159265358979323846 / 180.0);
+	bd.rotation = BoilQuatd{0.0, 0.0, std::sin(half_aoa), std::cos(half_aoa)};
+	BoilHandle wing{};
+	REQUIRE(boil_body_create(w, &bd, &wing) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, wing, false) == BOIL_OK);
+
+	BoilAeroSurfaceExDesc surf = boil_aero_surface_ex_desc_default();
+	surf.body = wing;
+	surf.area = 2.0f;
+	uint32_t surf_idx = 0u;
+	REQUIRE(boil_aero_add_surface_ex(w, &surf, &surf_idx) == BOIL_OK);
+
+	// Out-of-range and invalid-argument checks
+	CHECK(boil_aero_set_surface(w, surf_idx + 1u, &surf) == BOIL_ERR_OUT_OF_CAPACITY);
+	CHECK(boil_aero_deactivate_surface(w, surf_idx + 1u) == BOIL_ERR_OUT_OF_CAPACITY);
+
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilAeroSurfaceDiag diag1{};
+	REQUIRE(boil_aero_get_surface_diag(w, surf_idx, &diag1) == BOIL_OK);
+	REQUIRE(diag1.valid);
+	CHECK(diag1.lift_world.y > 0.0);
+
+	// Double surface area and verify lift increases > 1.5x
+	surf.area = 4.0f;
+	REQUIRE(boil_aero_set_surface(w, surf_idx, &surf) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilAeroSurfaceDiag diag2{};
+	REQUIRE(boil_aero_get_surface_diag(w, surf_idx, &diag2) == BOIL_OK);
+	REQUIRE(diag2.valid);
+	CHECK(diag2.lift_world.y > 1.5 * diag1.lift_world.y);
+
+	// Deactivate surface and step 3 times: must remain deactivated (aero_meta updated) and impart zero lift
+	REQUIRE(boil_aero_deactivate_surface(w, surf_idx) == BOIL_OK);
+	REQUIRE(boil_body_set_velocity(w, wing, BoilVec3d{40.0, 0.0, 0.0}, BoilVec3d{0.0, 0.0, 0.0}, true) == BOIL_OK);
+	for (int i = 0; i < 3; ++i) {
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilAeroSurfaceDiag d{};
+		REQUIRE(boil_aero_get_surface_diag(w, surf_idx, &d) == BOIL_OK);
+		CHECK_FALSE(d.valid);
+	}
+	BoilVec3d lv_end{}, av_end{};
+	REQUIRE(boil_body_get_velocity(w, wing, &lv_end, &av_end) == BOIL_OK);
+	CHECK(lv_end.y == doctest::Approx(0.0).epsilon(1e-6));
+
+	boil_world_destroy(w);
 }
 
 } // TEST_SUITE("L7_C_API_EXT")

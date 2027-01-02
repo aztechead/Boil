@@ -492,7 +492,7 @@ struct BoilExemplarsAndMetal4Tests {
 				metallibPath: metallibPath
 			))
 			let ws = try w.createWater(
-				origin: WorldPos.meters(-16.0, 0.0, -16.0),
+				origin: WorldPos.meters(0.0, 0.0, 0.0),
 				cellSize: 1.0,
 				dimX: 32,
 				dimY: 16,
@@ -529,6 +529,118 @@ struct BoilExemplarsAndMetal4Tests {
 		let asyncSample = try asyncPair.world.sampleWater(asyncPair.water, at: samplePoint)
 		#expect(abs(syncSample.surfaceY - asyncSample.surfaceY) < 1.0e-5)
 		#expect(abs(syncSample.depth - asyncSample.depth) < 1.0e-5)
+
+		let syncVelBuf = try Metal4DomainGpuBuffer.acquire(
+			from: syncPair.world,
+			kind: .water3DVelocity,
+			handle: syncPair.water,
+			channel: 0
+		)
+		let asyncVelBuf = try Metal4DomainGpuBuffer.acquire(
+			from: asyncPair.world,
+			kind: .water3DVelocity,
+			handle: asyncPair.water,
+			channel: 0
+		)
+		#expect(syncVelBuf.gpuReady && asyncVelBuf.gpuReady)
+		#expect(syncVelBuf.byteLength > 0)
+		#expect(syncVelBuf.byteLength == asyncVelBuf.byteLength)
+		#expect(syncVelBuf.activeDimX == asyncVelBuf.activeDimX)
+		#expect(syncVelBuf.activeDimY == asyncVelBuf.activeDimY)
+		#expect(syncVelBuf.activeDimZ == asyncVelBuf.activeDimZ)
+		#expect(syncVelBuf.buffer.storageMode == .shared && asyncVelBuf.buffer.storageMode == .shared)
+		let velByteCount = Int(syncVelBuf.byteLength)
+		#expect(syncVelBuf.buffer.length >= velByteCount && asyncVelBuf.buffer.length >= velByteCount)
+		let syncHasNonZero = UnsafeRawBufferPointer(start: syncVelBuf.buffer.contents(), count: velByteCount).contains { $0 != 0 }
+		#expect(syncHasNonZero, "Expected non-trivial 3D FP16 water velocity field after 20 steps")
+		#expect(memcmp(syncVelBuf.buffer.contents(), asyncVelBuf.buffer.contents(), velByteCount) == 0)
+	}
+
+	@Test("Metal4ExternalBufferCache ping-pong retains 2 resident buffers with zero eviction churn")
+	func externalBufferCachePingPongHasZeroChurn() throws {
+		let context = try Metal4DeviceContext(label: "BoilExternalCachePingPongTest")
+		let cache = Metal4ExternalBufferCache()
+		let bufA = try #require(context.device.makeBuffer(length: 1024, options: [.storageModeShared]))
+		let bufB = try #require(context.device.makeBuffer(length: 1024, options: [.storageModeShared]))
+		let bufC = try #require(context.device.makeBuffer(length: 1024, options: [.storageModeShared]))
+
+		func makeDomainBuffer(_ buffer: any MTLBuffer, allocationID: UInt64) -> Metal4DomainGpuBuffer {
+			Metal4DomainGpuBuffer(
+				buffer: buffer,
+				gpuAddress: buffer.gpuAddress,
+				byteLength: UInt64(buffer.length),
+				allocationID: allocationID,
+				activeDimX: 8,
+				activeDimY: 4,
+				activeDimZ: 4,
+				allocDimX: 8,
+				allocDimY: 4,
+				allocDimZ: 4,
+				elementFormat: .float16x4,
+				channel: 0,
+				gpuReady: true
+			)
+		}
+
+		let domA = makeDomainBuffer(bufA, allocationID: 1)
+		let domB = makeDomainBuffer(bufB, allocationID: 2)
+		let domC = makeDomainBuffer(bufC, allocationID: 3)
+		let key: UInt64 = 42
+
+		let firstA = cache.register(domA, forKey: key, context: context)
+		let firstB = cache.register(domB, forKey: key, context: context)
+		#expect(ObjectIdentifier(firstA) == ObjectIdentifier(bufA))
+		#expect(ObjectIdentifier(firstB) == ObjectIdentifier(bufB))
+		#expect(context.isResidencyDirty)
+		context.commitResidencyIfNeeded()
+		#expect(!context.isResidencyDirty)
+		#expect(cache.count == 1)
+		#expect(cache.residentEntryCount == 2)
+		#expect(cache.retiredCount == 0)
+		#expect(context.residencySet.allocationCount == 2)
+		#expect(context.residencySet.containsAllocation(bufA))
+		#expect(context.residencySet.containsAllocation(bufB))
+
+		// Alternating between the 2 resident buffers must hit with zero residency mutations or retirements.
+		for i in 0..<20 {
+			let expected = (i % 2 == 0) ? bufA : bufB
+			let dom = (i % 2 == 0) ? domA : domB
+			let resolved = cache.register(dom, forKey: key, context: context)
+			#expect(ObjectIdentifier(resolved) == ObjectIdentifier(expected))
+			#expect(!context.isResidencyDirty)
+			#expect(cache.retiredCount == 0)
+			#expect(cache.residentEntryCount == 2)
+			#expect(context.residencySet.allocationCount == 2)
+		}
+
+		// A 3rd distinct allocation evicts the LRU buffer (bufA; bufB was most recently used).
+		let firstC = cache.register(domC, forKey: key, context: context)
+		#expect(ObjectIdentifier(firstC) == ObjectIdentifier(bufC))
+		#expect(cache.count == 1)
+		#expect(cache.residentEntryCount == 2)
+		#expect(cache.retiredCount == 1)
+		#expect(context.isResidencyDirty)
+
+		cache.reclaim(context: context)
+		context.commitResidencyIfNeeded()
+		#expect(cache.retiredCount == 0)
+		#expect(context.residencySet.allocationCount == 2)
+		#expect(!context.residencySet.containsAllocation(bufA))
+		#expect(context.residencySet.containsAllocation(bufB))
+		#expect(context.residencySet.containsAllocation(bufC))
+
+		// bufB remains resident and hits with zero residency churn.
+		let hitB = cache.register(domB, forKey: key, context: context)
+		#expect(ObjectIdentifier(hitB) == ObjectIdentifier(bufB))
+		#expect(!context.isResidencyDirty)
+		#expect(cache.retiredCount == 0)
+
+		cache.clear(context: context)
+		context.commitResidencyIfNeeded()
+		#expect(cache.count == 0)
+		#expect(cache.residentEntryCount == 0)
+		#expect(cache.retiredCount == 0)
+		#expect(context.residencySet.allocationCount == 0)
 	}
 
 	@Test("Exemplar 1: Rigid bodies, CCD & all 12 joints")

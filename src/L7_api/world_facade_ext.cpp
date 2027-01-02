@@ -563,7 +563,12 @@ void fill_render_shape_params(
 	case geom::ShapeKind::TaperedCylinder: { const float tr = p.tapered_cylinder.top_radius * radial_s, br = p.tapered_cylinder.bottom_radius * radial_s, hh = p.tapered_cylinder.half_height * height_s, mr = std::max(tr, br); out_inst.half_extents = {mr, hh, mr}; out_inst.param0 = tr; out_inst.param1 = br; break; }
 	case geom::ShapeKind::Plane: out_inst.half_extents = world::to_vec3f(p.plane.normal); out_inst.param0 = p.plane.constant; break;
 	case geom::ShapeKind::Empty: break;
-	default: if (rec->local_bounds.is_valid()) out_inst.half_extents = world::to_vec3f(rec->local_bounds.half_extents() * abs_s); break;
+	default:
+		if (rec->local_bounds.is_valid()) {
+			out_local_pos += out_local_rot.rotate(math::SimdDVec3::from_vec3f(scale * rec->local_bounds.center()));
+			out_inst.half_extents = world::to_vec3f(rec->local_bounds.half_extents() * abs_s);
+		}
+		break;
 	}
 }
 
