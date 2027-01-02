@@ -97,7 +97,8 @@ Render queue: waitForEvent(boilSyncEvent, value: physicsReady)
            ──► signals context.frameEvent (renderFinished = frameIndex)
                                               │
 Physics queue: setGpuReadFence(sharedEventRaw:raw, value:renderFinished)
-           ──► waits on GPU/CPU before mutating or destroying exported buffers
+           ──► wait_pending_async_only() at step entry -> GPU [mtl4_queue waitForEvent:]
+               (zero CPU stall unless CPU writes mutate an exported buffer)
 ```
 
 Implemented in [Metal4GpuInterop.swift](../../../swift/Sources/BoilMetal4/Metal4GpuInterop.swift) and `Metal4SceneRenderer.{renderToLayer,renderOffscreen}`:
@@ -114,7 +115,7 @@ Implemented in [Metal4GpuInterop.swift](../../../swift/Sources/BoilMetal4/Metal4
 
 - **Why soft cloth is excluded:** `step_domains_and_actors` ([src/L6_world/domain_stage.cpp](../../../src/L6_world/domain_stage.cpp)) runs CPU soft-soft pair collisions, `resolve_soft_body_rigid_collisions(...)`, and `enforce_floor_cpu()` every substep, and `SoftBodySim` remains on CPU whenever pins, volumes, pressure, adiabatic gas, water, or breakable edges are active. Because soft cloth requires CPU readback sync every step, exporting a raw persistent GPU buffer would mislead callers.
 - **Ownership & residency caching:** `try Metal4DomainGpuBuffer.acquire(from: world, kind:handle:channel:)` transfers the `+1` CF-retained native `MTLBuffer` from `RawDomainGpuBufferLease` straight into Swift ARC (`takeRetainedValue()`). Register it in `Metal4ExternalBufferCache` keyed by `(kind, generation, index)` — it tracks `allocationID` changes, commits new allocations immediately to `context.residencySet`, and defers removing replaced buffers until `context.frameEvent.signaledValue >= afterEventValue`.
-- **Bridge helpers:** `Metal4GpuSyncBridge.boilSyncEvent(for: world)` returns `(event, value)` when `signaledValue > 0`; `Metal4GpuSyncBridge.recordRenderReadFence(on: world, event: context.frameEvent, value: context.frameIndex)` registers the reverse fence so Boil never overwrites in-flight render reads. `Metal4RenderStats` reports both `usedDirectGpuBuffer` and `waitedOnBoilSyncEvent`.
+- **Bridge helpers & non-blocking GPU-side read fence:** `Metal4GpuSyncBridge.boilSyncEvent(for: world)` returns `(event, value)` when `signaledValue > 0`; `Metal4GpuSyncBridge.recordRenderReadFence(on: world, event: context.frameEvent, value: context.frameIndex)` registers the reverse fence. Because `step_pipeline.cpp` uses **`wait_pending_async_only()`** at step entry (not `wait_pending_async()`), Boil emits **`[mtl4_queue waitForEvent:ext_ev value:ext_val]`** directly on the physics GPU queue with **zero CPU stall** whenever no CPU write mutates exported GPU buffers. Targeted CPU guards (`AirWakeGrid::wait_gpu_before_write()`, `MetalRuntime::buffer_contents()`, and `destroy_buffer()`) call `wait_if_buffer_externally_read(handle)` before mutating or freeing exported allocations, and `world.stateHash` (`World::state_hash()`) guards async reads automatically via `wait_if_pending_async_only()`. `Metal4RenderStats` reports both `usedDirectGpuBuffer` and `waitedOnBoilSyncEvent`.
 
 ## ProMotion `FixedTimestepClock` & Floating-Origin `PoseInterpolator`
 
@@ -124,11 +125,21 @@ Reference implementations: [FixedTimestepClock.swift](../../../swift/Sources/Boi
   - Single-owner accumulator driven by `clock.advance(nowSeconds: CACurrentMediaTime())`.
   - First call after `init` or `reset()` establishes baseline and returns `stepsToRun == 0, interpolationAlpha == 1.0`.
   - Clamps frame delta against `maxFrameDelta` and drops leftover accumulator beyond `maxSubstepsPerFrame` to eliminate spiral-of-death. Call `clock.reset()` on pause/resume, scene switch, checkpoint restore, or manual single-step.
-- **`PoseInterpolator(initialCapacity:)`** (default `256`, `teleportSnapDistance: Float = 8.0`):
+- **`PoseInterpolator(initialCapacity:teleportSnapDistance:)`** (defaults: `256`, **`teleportSnapDistance: Float = .greatestFiniteMagnitude`**):
+  - **High-speed aerospace/orbital default:** Auto-snapping is disabled by default because aerospace/orbital/reentry craft travel up to `7,500 m/s` (`62.5 m/tick` at 120 Hz). For ground games, explicitly opt in via `PoseInterpolator(teleportSnapDistance: 8.0)`.
+  - **Catch-up spike capture:** During `FixedTimestepClock` catch-up loops (`tick.stepsToRun > 1`), capture only the **final 2 substeps** so intermediate snapshots are not wasted:
+    ```swift
+    for i in 0..<tick.stepsToRun {
+    	try world.step(dt: clock.fixedDt, substeps: 1)
+    	if i >= tick.stepsToRun - 2 {
+    		try poseInterpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+    	}
+    }
+    ```
   - Generational handle map (`(UInt64(handle.generation) << 32) | UInt64(handle.index)`) survives `BodyStore` swap-remove without smearing unrelated bodies.
   - Shifts previous and current snapshots across camera cell moves via `prevCameraOrigin.relativeOffset(from: cameraOrigin)` and `currCameraOrigin.relativeOffset(from: cameraOrigin)`.
-  - Uses shortest-arc `simd_slerp` (flips `q1` when `simd_dot(q0, q1) < 0`), snaps automatically on shape changes or jumps `> teleportSnapDistance`, and writes straight into `MTLBuffer.contents()` via `writeInterpolated(into:cameraOrigin:alpha:)`.
-  - Lifecycle: `captureInitial(world:cameraOrigin:)` on init/reset/checkpoint restore; `captureAfterStep(world:cameraOrigin:)` after each fixed step; `snap()` after manual step or primary action; `invalidate()` to clear while retaining capacity.
+  - Uses shortest-arc `simd_slerp` (flips `q1` when `simd_dot(q0, q1) < 0`), snaps automatically on shape changes (or jumps `> teleportSnapDistance` when explicitly lowered), and writes straight into `MTLBuffer.contents()` via `writeInterpolated(into:cameraOrigin:alpha:)`.
+  - Lifecycle: `captureInitial(world:cameraOrigin:)` on init/reset/teleport/Kepler warp/checkpoint restore; `captureAfterStep(world:cameraOrigin:)` on the final 2 fixed substeps; `snap()` after manual step or primary action; `invalidate()` to clear while retaining capacity.
 
 ## Floating-Origin Interstellar Camera
 
@@ -153,22 +164,29 @@ Reference: `Metal4SceneRenderer.renderOffscreen(world:frame:width:height:)` in [
 
 ## Shipping Bundle Integration: BoilMetallibLocator & Metal4PowerCoordinator
 
-Both live in [swift/Sources/BoilMetal4/Metal4DeviceContext.swift](../../../swift/Sources/BoilMetal4/Metal4DeviceContext.swift):
+`BoilMetallibLocator` lives directly in **`Boil`** ([swift/Sources/Boil/](../../../swift/Sources/Boil/)), and `Metal4PowerCoordinator` lives in [swift/Sources/BoilMetal4/Metal4DeviceContext.swift](../../../swift/Sources/BoilMetal4/Metal4DeviceContext.swift):
 
-- **`BoilMetallibLocator.locate(explicitPath:)`** checks in exact order:
+- **`BoilMetallibLocator.locate(explicitPath:)`** checks `Bundle.main` first among automatic discovery paths (with explicit arg & `BOIL_METALLIB_PATH` overrides):
   1. Non-empty `explicitPath` (if readable)
   2. `BOIL_METALLIB_PATH` environment variable
-  3. `Bundle.main.url(forResource: "boil", withExtension: "metallib")` *(bundle `boil.metallib` as a resource in shipping macOS/iOS apps)*
-  4. Up to 7 parent directories from `cwd`, `Bundle.main.bundleURL`, and `argv[0]` looking for platform-matched candidates (`dist/boil.metallib`, `.build/release/boil.metallib`, `dist/Boil.xcframework/macos-arm64/boil.metallib` on macOS; `ios-arm64/boil.metallib` on iPhone device; `ios-arm64-simulator/boil.metallib` on iOS Simulator).
+  3. `Bundle.main.url(forResource: "boil", withExtension: "metallib")` *(shipping `.app` bundles always resolve their embedded slice first)*
+  4. Up to 7 parent directories from `cwd`, `Bundle.main.bundleURL`, and `argv[0]` looking for platform-matched repo/build candidates (`dist/Boil.xcframework/macos-arm64/boil.metallib`, `dist/boil.metallib`, `.build/cmake-release/boil.metallib`, `.build/release/boil.metallib` on macOS; `ios-arm64/boil.metallib` on iPhone device; `ios-arm64-simulator/boil.metallib` on iOS Simulator).
+- **Local submodule vs. Release `.xcframework.zip` SwiftPM consumption:** This repo's `Package.swift` uses a local `.binaryTarget(name: "BoilC", path: "dist/Boil.xcframework")` suitable for submodule or monorepo checkouts after running `./tools/build_xcframework.sh`. External consumer apps that do not vendor Boil's C++ build can instead reference a versioned Release `Boil.xcframework.zip` via `.binaryTarget(name: "BoilC", url: ..., checksum: ...)` (carrying the exact same per-slice `boil.metallib` files inside `Boil.xcframework/<slice>/`).
 - **`Metal4PowerCoordinator`:**
   - `recommendedProfile(thermalState:lowPowerMode:preferred:)`: preserves `.cpuOnly`, forces `.batterySaver` when Low Power Mode is on, maps `.critical → .cpuOnly`, `.serious → .batterySaver`, `.fair` downgrades `.performance → .balanced`, `.nominal → preferred`.
   - `apply(to: world, gpuRenderActive: true, preferredProfile:)`: calls both `world.setGpuRenderActive(...)` and `world.setPowerProfile(...)` so the C++ `ThermalGovernor` stays aligned with the Swift host.
   - `allows3DGpuWater(for: profile, lowPowerMode:)`: returns `true` only when `!lowPowerMode && (profile == .performance || profile == .balanced)`. If this flips at runtime, tear down/rebuild 3D water volumes into 2.5D shallow-water mode (matching `ShowcaseViewModel.applyPowerProfile`).
 
-### iOS 26 Shipping Checklist
+### Shipping & iOS 26 Checklist (Portable Baseline + `boil.metallib` Run Script)
 
-1. Build multi-platform XCFramework slices: `./tools/build_xcframework.sh --ios` (produces `macos-arm64`, `ios-arm64`, and `ios-arm64-simulator` slices with per-slice `boil.metallib` and all 3 C11 headers + `module.modulemap`).
-2. Add the platform-matched `boil.metallib` (e.g., `dist/Boil.xcframework/ios-arm64/boil.metallib` for device builds) to the app target's **Copy Bundle Resources** phase so `Bundle.main.url(forResource: "boil", withExtension: "metallib")` succeeds at runtime.
+1. **Portable Apple Silicon baseline:** `./tools/build_xcframework.sh --ios` defaults to **`--cpu apple-m1`** (portable across **M1–M5 Macs and A14–A20 iOS devices** while runtime-probing `FEAT_WFxT` and `FEAT_SME2` on M4/M5/A19/A20 — preventing `SIGILL` on older chips). Pass `--cpu apple-m5` **only** for single-machine local benchmarks. Produces `macos-arm64`, `ios-arm64`, and `ios-arm64-simulator` slices with per-slice `boil.metallib`, all 3 C11 headers, and `module.modulemap`.
+2. **Exact 4-line Xcode Run Script build phase** (embeds the slice-matched `boil.metallib` for both local submodule and SwiftPM `.xcframework.zip` checkouts so `Bundle.main` always finds it):
+   ```sh
+   SLICE="macos-arm64"; [ "${PLATFORM_NAME}" = "iphoneos" ] && SLICE="ios-arm64"; [ "${PLATFORM_NAME}" = "iphonesimulator" ] && SLICE="ios-arm64-simulator"
+   XCF_SRC="$(find "${BUILD_DIR%/Build/*}" "${SRCROOT}" -maxdepth 6 -path "*/Boil.xcframework/${SLICE}/boil.metallib" -print -quit)"
+   [ -n "${XCF_SRC}" ] || { echo "error: Boil slice metallib missing for ${SLICE}" >&2; exit 1; }
+   cp -f "${XCF_SRC}" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/boil.metallib"
+   ```
 3. Add `CADisableMinimumFrameDurationOnPhone = true` (`Bool`) to `Info.plist` on iPhone to unlock 60–120 Hz ProMotion `CADisplayLink` pacing.
 4. Keep `preferredProfile: .balanced` (never force `.performance` on handheld iOS) and call `Metal4PowerCoordinator.apply(to: world, gpuRenderActive: true, preferredProfile: ...)` whenever thermal state or Low Power Mode changes.
-5. **Simulator Metal 4 boundary:** Boil's C++ compute runtime (`src/L1_substrate/metal_runtime_internal.hpp`) compiles with `BOIL_HAS_METAL4_SDK 0` on `TARGET_OS_SIMULATOR` and falls back to Metal 3.2 compute, whereas `BoilMetal4` strictly requires `device.supportsFamily(.metal4)` on real Apple Silicon macOS 26 / iOS 26 hardware.
+5. **iOS Simulator Metal 4 boundary:** On iOS Simulator, Boil's C++ compute runtime (`src/L1_substrate/metal_runtime_internal.hpp`) compiles with **`BOIL_HAS_METAL4_SDK == 0`** (`sync_event == nil`, Metal 3.2 compute fallback inside `libboil.a`), while **`BoilMetal4` strictly requires physical Metal 4 hardware** (`device.supportsFamily(.metal4)` on macOS 26+ / iOS 26+).

@@ -12,18 +12,18 @@ description: Integrate and maximize the Boil Apple Silicon physics engine in Swi
 
 ## Canonical 10/10 Integration Architecture (Obvious Default)
 
-1. **Link `Boil` (Swift 6 over `BoilC` XCFramework, 235/235 C11 ABI v2)** — never use Swift/C++ interop. Treat `BoilMetal4` as your copy-from Metal 4 blueprint while building your app's own Metal 4 renderer.
-2. **ProMotion 60–120 Hz loop:** Confine a single-owner `BoilWorld` to `@MainActor` (or a dedicated actor) driven by `FixedTimestepClock(fixedDt: preferredDt)` (clamped `CACurrentMediaTime()` accumulator) + `PoseInterpolator` (generational handle match, floating-origin `prevCameraOrigin` shift, shortest-arc `slerp`, snap on teleport/checkpoint).
+1. **Link `Boil` (Swift 6 over `BoilC` XCFramework, 243/243 C11 ABI v2: 194 core + 41 parity + 8 GPU interop)** — never use Swift/C++ interop. Treat `BoilMetal4` as your copy-from Metal 4 blueprint while building your app's own Metal 4 renderer.
+2. **ProMotion 60–120 Hz loop:** Confine a single-owner `BoilWorld` to `@MainActor` (or a dedicated actor) driven by `FixedTimestepClock(fixedDt: preferredDt)` (clamped `CACurrentMediaTime()` accumulator) + `PoseInterpolator` (default `teleportSnapDistance: .greatestFiniteMagnitude` for `7,500 m/s` aerospace/orbital craft; opt into `8.0` for ground games; capture only final 2 substeps `if i >= tick.stepsToRun - 2` on catch-up spikes).
 3. **Direct zero-alloc UMA staging:** Write 80-byte floating-origin `BoilBodyRenderInstance` records directly into triple-buffered `MTLStorageModeShared` `MTLBuffer.contents()`, triple-buffer dynamic grid buffers, and defer residency retirement via `MTLSharedEvent` (`retireBuffer` / `retireTexture` / `reclaimRetiredResources`).
 4. **Honest GPU sync boundary:** Keep `world.step()` **synchronous by default** for `< 10k` rigids & general scenes. Opt into **bidirectional `MTLSharedEvent` GPU-to-GPU handoff** (`Metal4DeviceContext(world:)`, `setAsyncGpuStep(true)`, `Metal4DomainGpuBuffer.acquire`, `renderQueue.waitForEvent(boilSyncEvent, value:)` + reverse `setGpuReadFence`) **only** when shading directly from GPU-resident **3D FP16 water (`vel`/`pressure`), 3D air wake (`vel`), or GPU hair (`pos_x/y/z`)**.
-5. **Shipping Apple Silicon hygiene:** Bundle platform-matched `boil.metallib` (Copy Bundle Resources phase on iOS/macOS), set `CADisableMinimumFrameDurationOnPhone = true` on iPhone, set `gpuRenderActive = true` while rendering, and govern `PowerProfile` via `Metal4PowerCoordinator`.
+5. **Shipping Apple Silicon hygiene:** `tools/build_xcframework.sh` defaults to portable `--cpu apple-m1` (M1–M5 / A14–A20 with runtime WFxT/SME2 probes — prevents `SIGILL` on older chips; use `--cpu apple-m5` only for single-machine local benchmarks). `BoilMetallibLocator` lives directly in `Boil` and checks `Bundle.main` first; embed the slice-matched `boil.metallib`, set `CADisableMinimumFrameDurationOnPhone = true` on iPhone, set `gpuRenderActive = true` while rendering, and govern `PowerProfile` via `Metal4PowerCoordinator`.
 
 ## Write this / Not
 
 | Write this | Not | Why |
 | :--- | :--- | :--- |
 | `Metal4DeviceContext(world: world, label: "MyApp")` | `Metal4DeviceContext(label:)` when using GPU interop | Guarantees renderer shares Boil's exact `MTLDevice` for `MTLSharedEvent` handoff |
-| `FixedTimestepClock` + `PoseInterpolator` (`captureInitial` / `captureAfterStep` / `snap`) | Raw `world.step(dt: frameDt)` on `CADisplayLink` | Prevents spiral-of-death & stutter across 60–120 Hz ProMotion displays |
+| `FixedTimestepClock` + `PoseInterpolator()` (opt-in `teleportSnapDistance: 8.0` for ground) | Raw `world.step(dt:)` or low default snap distance on orbital craft | Prevents spiral-of-death & snapping `7,500 m/s` craft; capture `if i >= tick.stepsToRun - 2` |
 | `world.step()` synchronous default; `setAsyncGpuStep(true)` + `setGpuReadFence` only for direct 3D GPU reads | Enabling `asyncGpuStep` globally or without reverse read fence | Avoids overwriting in-flight GPU buffers and pointless fence overhead on CPU-staged scenes |
 | `WorldPos` + `pos.relativeOffset(from: cam.origin)` (`SIMD3<Float>`) | `pos.toSIMD3Double()` cast to `SIMD3<Float>` | Subtracting `int64` 4,096 m cells first keeps sub-mm precision at `10¹⁵ m` |
 | `world.snapshotRenderInstances(cameraOrigin:activeOnly:into: buf)` into `MTLBuffer.contents()` | Allocating `[BoilBodyRenderInstance]` arrays per frame | Zero-copy unified memory into triple-buffered `MTLStorageModeShared` |
@@ -38,7 +38,7 @@ description: Integrate and maximize the Boil Apple Silicon physics engine in Swi
 | `softOrigin`/`femOrigin`/`hairOrigin` + local vertices; `floorY: -Float(origin.localY)` | Passing local vertices as world coords or world `y` as `floorY` | Soft, FEM, and hair coords and floors are local to their live origin |
 | `world.optimizeBroadphase()` after bulk spawns; `destroyJoint` **before** `splitBodyConserving` | Stepping unsorted bulk inserts or splitting with live joints | Tightens TLAS/BLAS and prevents stale joint bindings |
 | `DofMask` (`1` = **FREE**) vs `JointDofLockMask` (`1` = **LOCKED**); `.inAir` (`rawValue == 3`) | Treating both masks identically or hardcoding `0`/`2` for airborne | Avoids inverted axis locks and misclassified ground state |
-| Vehicle chassis facing local **`+Z`**; `.linkedLibrary("c++")`; `BoilMetallibLocator.locate()` | `-Z` chassis, missing `libc++`, or hardcoded `.build/release/boil.metallib` | Correct steering, static `libboil.a` link, and bundle-safe metallib loading |
+| Vehicle chassis facing local **`+Z`**; `.linkedLibrary("c++")`; `Boil.BoilMetallibLocator.locate()` | `-Z` chassis, missing `libc++`, or hardcoded `.build/release/boil.metallib` | Correct steering, static `libboil.a` link, and `Bundle.main`-first metallib loading |
 | `bodyDesc.userData = (UInt64(r) << 16) \| (UInt64(g) << 8) \| UInt64(b)` | Forking `Metal4ShaderSource` per body material | Built-in shader reads packed 24-bit sRGB tint from `BoilBodyRenderInstance` |
 
 ## Quick Start (SwiftPM + Metal 4+)
@@ -63,9 +63,11 @@ world.optimizeBroadphase()
 try interpolator.captureInitial(world: world, cameraOrigin: camera.origin)
 
 let tick = clock.advance(nowSeconds: CACurrentMediaTime())
-for _ in 0..<tick.stepsToRun {
+for i in 0..<tick.stepsToRun {
 	try world.step(dt: clock.fixedDt, substeps: 1)
-	try interpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+	if i >= tick.stepsToRun - 2 {
+		try interpolator.captureAfterStep(world: world, cameraOrigin: camera.origin)
+	}
 }
 var frame = Metal4FrameDescriptor(camera: camera)
 frame.interpolationAlpha = tick.interpolationAlpha
@@ -81,17 +83,17 @@ try renderer.renderToLayer(metalLayer, world: world, frame: frame, poseInterpola
 | Heavy burst (`100k+` rigids / `128×64×128` water, macOS/plugged-in) | `.performance` | `true` | Dual-pool P/E fanout + `6k` rigid / `3k` soft GPU thresholds (`Nominal`) |
 | Headless server / test / Low Power Mode / `.serious` thermal | `.batterySaver` / `.cpuOnly` | `false` | Thresholds doubled (or GPU disabled); 2.5D shallow water fallback |
 
-## Core API Surface Cheat Sheet (235/235 C11 ABI v2)
+## Core API Surface Cheat Sheet (243/243 C11 ABI v2)
 
-All methods live on single-owner `BoilWorld` (throwing methods use typed `throws(BoilError)`):
+All methods live on single-owner `BoilWorld` (throwing methods use typed `throws(BoilError)`); `BoilMetallibLocator` lives directly in `Boil` (checks `Bundle.main` first!):
 
 - **Lifecycle & GPU interop:** `init(desc:)`, `step(dt:substeps:)`, `stepCount`, `setPowerProfile(_:)`, `setGpuRenderActive(_:)`, `optimizeBroadphase()`, `telemetry()`, `gpuStatus()`, `gpuDeviceInfo()`, `metalDeviceRawPointer()`, `setAsyncGpuStep(_:)`, `isAsyncGpuStepEnabled`, `waitGpuIdle()`, `gpuSyncEvent()`, `setGpuReadFence(sharedEventRaw:value:)`, `acquireDomainGpuBuffer(kind:handle:channel:)`, `releaseNativeGpuObject(_:)`, `drainContacts(maxEvents:)`, `exportCheckpoint()`, `importCheckpoint(_:)`, `stateHash`.
 - **Shapes & rigid bodies:** `createSphereShape`, `createBoxShape`, `createCapsuleShape`, `createTaperedCapsuleShape`, `createCylinderShape`, `createTaperedCylinderShape`, `createPlaneShape`, `createConvexHullShape`, `createMeshShape`, `createCompoundShape`, `createOffsetComShape`, `createScaledShape`, `createTransformedShape`, `registerMaterial`, `createBody`, `createBodiesBatch`, `destroyBodiesBatch`, `isBodyAlive`, `setBodyCanSleep`, `setBodyIsSensor`, `setBodyCollisionGroup`, `setBodyDofMask`, `setBodySolverOverrides`, `splitBodyConserving`, `weldBodiesConserving`, `ejectBodyMass`, `captureBodyMass`, `setBodyThermalAblation`.
 - **Joints (12 kinds):** `createJoint`, `destroyJoint`, `isJointBroken`, `jointReaction`, `jointReactionEx`, `setJointEnabled`, `setJointMotor`, `setJointDofMotor`, `setJointLimits`, `setJointFatigueYield`, `setJointCollideConnected`, `setJointSixDofLimits`, `rebindJoint` — kinds: `fixed`, `point`, `distance`, `hinge`, `slider`, `cone`, `swingTwist`, `sixDof`, `gear`, `rackAndPinion`, `pulley`, `path`.
-- **Space, frames & fields:** `setUniformGravity`, `addGravitySource`, `addGravitySourceEx`, `setGravitySourceActive`, `setGravitySourceCenter`, `sampleGravity`, `createFrame`, `destroyFrame`, `reparentFrame`, `frameWorldState`, `setFrameKinematics`, `freezeToOrbitalRails`, `thawFromOrbitalRails`, `setRelativity`, `setEmBody`, `addEmFieldRegion`, `sampleEmField`, `setThermalBody`, `addThermalStar`, `addThermalOccluder`, `addThermalLink`, `thermalTemperature`, `isInEclipse`.
-- **Terrain, water & air:** `createTerrain`, `createTerrainEx`, `applyTerrainCrater`, `carveTerrainTunnel`, `relaxTerrainTalus`, `applyTerrainLevelPad`, `carveTerrainRut`, `evaluatePlumeScour`, `exportTerrainEditLog`, `replayTerrainEditLog`, `createSphericalTerrain`, `applySphericalTerrainCrater`, `createWater`, `sampleWater`, `setWaterAutoAddedMass`, `addHydroSurface`, `setHydroSurfaceDeflection`, `setBodyBuoyancyParams`, `bodySubmergedVolume`, `setPlanetaryAtmosphere`, `setAtmosphereEx`, `sampleAir`, `addAeroSurface`, `addAeroSurfaceEx`, `evaluateWakeOcclusion`.
+- **Space, frames & fields:** `setUniformGravity`, `addGravitySource`, `addGravitySourceEx`, `setGravitySourceActive`, `setGravitySourceCenter`, `sampleGravity`, `createFrame`, `destroyFrame`, `reparentFrame`, `frameWorldState`, `setFrameKinematics`, `freezeToOrbitalRails`, `thawFromOrbitalRails`, `computeOrbitalElements`, `setRelativity`, `setEmBody`, `addEmFieldRegion`, `sampleEmField`, `setThermalBody`, `addThermalStar`, `addThermalOccluder`, `addThermalLink`, `thermalTemperature`, `isInEclipse`.
+- **Terrain, water & air:** `createTerrain`, `createTerrainEx`, `applyTerrainCrater`, `carveTerrainTunnel`, `relaxTerrainTalus`, `applyTerrainLevelPad`, `carveTerrainRut`, `evaluatePlumeScour`, `exportTerrainEditLog`, `replayTerrainEditLog`, `createSphericalTerrain`, `applySphericalTerrainCrater`, `createWater`, `createWaterEx`, `sampleWater`, `sampleWaterEx`, `setWaterAutoAddedMass`, `addHydroSurface`, `setHydroSurfaceDeflection`, `setBodyBuoyancyParams`, `bodySubmergedVolume`, `setPlanetaryAtmosphere`, `setAtmosphereEx`, `setAtmosphereGasAndGusts`, `sampleAir`, `sampleAirEx`, `addAeroSurface`, `addAeroSurfaceEx`, `evaluateWakeOcclusion`.
 - **Soft, FEM, hair & actors:** `createCloth`, `createCable`, `softVertexCount`, `setSoftSleeping`, `isSoftSleeping`, `addSoftIgnoredBody`, `setSoftFloor`, `pinSoftVertex`, `tetherSoftVertex`, `setSoftWaterBuoyancy`, `softOrigin`, `softVertices`, `createFemBox`, `femOrigin`, `femVertices`, `femStats`, `createHairGrid`, `setHairHeadCollider`, `hairOrigin`, `hairVertices`, `createCharacter`, `applyCharacterForce`, `setCharacterMass`, `setCharacterIgnoredBodies`, `characterState`, `characterStateEx`, `setCharacterFrame`, `solveCharacterTether`, `createVehicle`, `createVehicleEx`, `setVehicleInput`, `vehicleWheels`, `createHumanoidRagdoll16`, `ragdollBones`.
-- **Queries & zero-copy snapshots:** `QueryFilter`, `rayCast`, `rayCast(origin:direction:maxDistance:filter:)`, `rayCastAll`, `overlapSphere`, `overlapSphereDetailed`, `overlapCapsule`, `shapeCastCapsule`, `closestPoint`, `snapshotRenderInstanceCount`, `snapshotRenderInstances(cameraOrigin:activeOnly:into:)`, `terrainGridInfo`, `copyTerrainHeights(_:into:)`, `waterGridInfo`, `copyWaterSurface(_:into:)`, `copySoftVertices(_:into:)`, `copySoftTriangles(_:into:)`, `copySoftEdges(_:into:)`, `copyFemVertices(_:into:)`, `copyFemSurfaceTriangles(_:into:)`, `copyHairVertices(_:into:)`, `copyHairStrandOffsets(_:into:)`.
+- **Queries & zero-copy snapshots:** `QueryFilter` (`includeSensors` honored across all queries), `rayCast`, `rayCast(origin:direction:maxDistance:filter:)`, `rayCastAll`, `overlapSphere`, `overlapSphereDetailed`, `overlapCapsule`, `shapeCastCapsule`, `shapeCastCapsule(filter:)`, `closestPoint`, `closestPoint(filter:)`, `snapshotRenderInstanceCount`, `snapshotRenderInstances(cameraOrigin:activeOnly:into:)`, `terrainGridInfo`, `copyTerrainHeights(_:into:)`, `waterGridInfo`, `copyWaterSurface(_:into:)`, `copySoftVertices(_:into:)`, `copySoftTriangles(_:into:)`, `copySoftEdges(_:into:)`, `copyFemVertices(_:into:)`, `copyFemSurfaceTriangles(_:into:)`, `copyHairVertices(_:into:)`, `copyHairStrandOffsets(_:into:)`.
 
 ## Progressive-Disclosure Routing Table
 

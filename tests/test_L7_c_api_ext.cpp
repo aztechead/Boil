@@ -1,11 +1,16 @@
 // Boil Physics Engine — Layer 7 C11 ABI v2 Wave 2A Parity & Metal 4 GPU Interop Tests
 // SPDX-License-Identifier: MIT
 
+#include <boil/boil.hpp>
 #include <boil/boil_c.h>
+#include "L1_substrate/metal_runtime.hpp"
+#include "L5_domains/fluid/air_wake_grid.hpp"
 #include "doctest.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 #ifndef BOIL_TEST_METALLIB_PATH
@@ -475,6 +480,343 @@ TEST_CASE("Metal4GpuInteropAndSyncVsAsyncDeterminism") {
 
 	boil_world_destroy(w_sync);
 	boil_world_destroy(w_async);
+}
+
+TEST_CASE("MarsAtmosphereGustsWaterExAndKeplerElements") {
+	BoilWorld *w = make_cpu_world();
+
+	// Set up Mars CO2 atmosphere (P0 = 610 Pa, R = 188.9 J/kg*K, T0 = 210 K, gamma = 1.29)
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 10.0f;
+	bd.position = make_pos(0.0, 2.0, 0.0);
+	BoilHandle craft{};
+	REQUIRE(boil_body_create(w, &bd, &craft) == BOIL_OK);
+
+	BoilAtmosphereDesc ad{};
+	ad.sea_level_density = 0.020;
+	ad.scale_height = 11100.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{0.0f, 0.0f, 0.0f};
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	BoilAeroSurfaceExDesc surf = boil_aero_surface_ex_desc_default();
+	surf.body = craft;
+	surf.area = 2.0f;
+	uint32_t surf_idx = 0u;
+	REQUIRE(boil_aero_add_surface_ex(w, &surf, &surf_idx) == BOIL_OK);
+
+	// Invalid gas constant rejected
+	CHECK(boil_atmosphere_set_gas_and_gusts(w, 610.0, -10.0, 210.0, 1.29, 3.0f, 0.25f, 8u, 0.25f) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_atmosphere_set_gas_and_gusts(w, 610.0, 188.9, 210.0, 1.29, 3.0f, 0.25f, 0u, 0.25f) == BOIL_ERR_INVALID_ARGUMENT);
+
+	REQUIRE(boil_atmosphere_set_gas_and_gusts(w, 610.0, 188.9, 210.0, 1.29, 3.5f, 0.25f, 8u, 0.25f) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	// Existing aero surface survived gas/gust update
+	BoilAeroSurfaceDiag diag{};
+	REQUIRE(boil_aero_get_surface_diag(w, surf_idx, &diag) == BOIL_OK);
+	CHECK(diag.valid);
+
+	BoilAirSampleEx air{};
+	REQUIRE(boil_air_sample_ex(w, make_pos(0.0, 0.0, 0.0), &air) == BOIL_OK);
+	CHECK(air.temperature_k == doctest::Approx(210.0f).epsilon(1e-3));
+	CHECK(air.pressure == doctest::Approx(610.0f).epsilon(1e-3));
+	const float expected_a = std::sqrt(1.29f * 188.9f * 210.0f);
+	CHECK(air.speed_of_sound == doctest::Approx(expected_a).epsilon(1e-3));
+	const float gust_mag = std::sqrt(
+		air.wind_velocity.x * air.wind_velocity.x +
+		air.wind_velocity.y * air.wind_velocity.y +
+		air.wind_velocity.z * air.wind_velocity.z);
+	CHECK(gust_mag > 0.0f);
+
+	// Extended water creation + absolute pressure_pa sample
+	BoilWaterDescEx wd = boil_water_desc_ex_default();
+	wd.cell_size = 1.0f;
+	wd.dim_x = 16u;
+	wd.dim_y = 8u;
+	wd.dim_z = 16u;
+	wd.surface_y = 2.0f;
+	wd.rest_depth = 5.0f;
+	wd.viscosity = 0.1f;
+	wd.enable_3d_gpu = false;
+	wd.auto_added_mass = true;
+	BoilHandle water{};
+	REQUIRE(boil_water_create_ex(w, &wd, &water) == BOIL_OK);
+
+	BoilWaterSampleEx ws{};
+	REQUIRE(boil_water_sample_ex(w, water, make_pos(0.0, 0.0, 0.0), &ws) == BOIL_OK);
+	CHECK(ws.submerged);
+	CHECK(ws.depth == doctest::Approx(2.0f).epsilon(1e-3));
+	CHECK(ws.pressure_pa > 101325.0f);
+	CHECK(ws.pressure_pa == doctest::Approx(101325.0f + wd.density * 9.80665f * 2.0f).epsilon(1e-2));
+
+	// Circular orbit Kepler elements
+	constexpr double kMu = 3.986004418e14;
+	constexpr double kR = 7.0e6;
+	const double v_circ = std::sqrt(kMu / kR);
+	bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.position = make_pos(kR, 0.0, 0.0);
+	bd.linear_velocity = BoilVec3d{0.0, v_circ, 0.0};
+	BoilHandle sat{};
+	REQUIRE(boil_body_create(w, &bd, &sat) == BOIL_OK);
+
+	BoilKeplerElements el{};
+	REQUIRE(boil_orbital_compute_elements(w, sat, make_pos(0.0, 0.0, 0.0), BoilVec3d{0.0, 0.0, 0.0}, kMu, &el) == BOIL_OK);
+	CHECK(el.semi_major_axis == doctest::Approx(kR).epsilon(1e-6));
+	CHECK(el.eccentricity < 1.0e-6);
+	CHECK(el.periapsis_r == doctest::Approx(kR).epsilon(1e-6));
+	CHECK(el.apoapsis_r == doctest::Approx(kR).epsilon(1e-6));
+	const double expected_t = 2.0 * 3.14159265358979323846 * std::sqrt((kR * kR * kR) / kMu);
+	CHECK(el.period_s == doctest::Approx(expected_t).epsilon(1e-6));
+	CHECK(el.specific_energy == doctest::Approx(-kMu / (2.0 * kR)).epsilon(1e-6));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("IncludeSensorsHonoredAcrossAllCppAndC11Queries") {
+	boil::WorldDesc wd{};
+	wd.enable_metal_gpu = false;
+	wd.power_profile = boil::PowerProfile::CpuOnly;
+	wd.worker_threads = 1u;
+	auto w_res = boil::World::create(wd);
+	REQUIRE(w_res.ok());
+	boil::World *cw = w_res.value();
+
+	auto sph_res = cw->create_sphere_shape(0.5f);
+	REQUIRE(sph_res.ok());
+	boil::BodyDesc bd{};
+	bd.shape = sph_res.value();
+	bd.motion_type = boil::MotionType::Static;
+	bd.position = boil::WorldPos::from_meters(2.0, 0.0, 0.0);
+	bd.is_sensor = true;
+	auto sen_res = cw->create_body(bd);
+	REQUIRE(sen_res.ok());
+
+	bd.position = boil::WorldPos::from_meters(5.0, 0.0, 0.0);
+	bd.is_sensor = false;
+	auto sol_res = cw->create_body(bd);
+	REQUIRE(sol_res.ok());
+
+	boil::QueryFilterDesc qf_all{};
+	qf_all.include_sensors = true;
+	boil::QueryFilterDesc qf_no_sen{};
+	qf_no_sen.include_sensors = false;
+
+	// C++ ray_cast
+	const auto r_all = cw->ray_cast(boil::WorldPos::from_meters(0.0, 0.0, 0.0), boil::Vec3d{1.0, 0.0, 0.0}, 10.0, qf_all);
+	const auto r_no = cw->ray_cast(boil::WorldPos::from_meters(0.0, 0.0, 0.0), boil::Vec3d{1.0, 0.0, 0.0}, 10.0, qf_no_sen);
+	REQUIRE(r_all.hit);
+	CHECK(r_all.body == sen_res.value());
+	REQUIRE(r_no.hit);
+	CHECK(r_no.body == sol_res.value());
+
+	// C++ overlap_sphere
+	boil::BodyHandle ov[4]{};
+	CHECK(cw->overlap_sphere(boil::WorldPos::from_meters(3.5, 0.0, 0.0), 2.5, qf_all, ov) == 2u);
+	const uint32_t ov_no = cw->overlap_sphere(boil::WorldPos::from_meters(3.5, 0.0, 0.0), 2.5, qf_no_sen, ov);
+	REQUIRE(ov_no == 1u);
+	CHECK(ov[0] == sol_res.value());
+
+	// C++ shape_cast_capsule
+	const auto sc_all = cw->shape_cast_capsule(
+		boil::WorldPos::from_meters(0.0, 0.0, 0.0), boil::Quatd::identity(), 0.25f, 0.25f, boil::Vec3d{10.0, 0.0, 0.0}, qf_all);
+	const auto sc_no = cw->shape_cast_capsule(
+		boil::WorldPos::from_meters(0.0, 0.0, 0.0), boil::Quatd::identity(), 0.25f, 0.25f, boil::Vec3d{10.0, 0.0, 0.0}, qf_no_sen);
+	REQUIRE(sc_all.hit);
+	CHECK(sc_all.body == sen_res.value());
+	REQUIRE(sc_no.hit);
+	CHECK(sc_no.body == sol_res.value());
+
+	// C++ closest_point (probe right next to sensor at x=2.0, farther from solid at x=5.0)
+	const auto cp_all = cw->closest_point(boil::WorldPos::from_meters(2.1, 0.0, 0.0), 5.0, qf_all);
+	const auto cp_no = cw->closest_point(boil::WorldPos::from_meters(2.1, 0.0, 0.0), 5.0, qf_no_sen);
+	REQUIRE(cp_all.hit);
+	CHECK(cp_all.body == sen_res.value());
+	REQUIRE(cp_no.hit);
+	CHECK(cp_no.body == sol_res.value());
+
+	boil::World::destroy(cw);
+
+	// C11 filtered capsule sweep & closest point
+	BoilWorld *w = make_cpu_world();
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc cbd = boil_body_desc_default();
+	cbd.shape = sph;
+	cbd.motion_type = BOIL_MOTION_STATIC;
+	cbd.position = make_pos(2.0, 0.0, 0.0);
+	BoilHandle c_sen{}, c_sol{};
+	REQUIRE(boil_body_create(w, &cbd, &c_sen) == BOIL_OK);
+	REQUIRE(boil_body_set_is_sensor(w, c_sen, true) == BOIL_OK);
+	cbd.position = make_pos(5.0, 0.0, 0.0);
+	REQUIRE(boil_body_create(w, &cbd, &c_sol) == BOIL_OK);
+
+	BoilQueryFilter cf = boil_query_filter_default();
+	BoilRayHit csc{};
+	REQUIRE(boil_query_shape_cast_capsule_filtered(
+		w, make_pos(0.0, 0.0, 0.0), BoilQuatd{0.0, 0.0, 0.0, 1.0}, 0.25f, 0.25f, BoilVec3d{10.0, 0.0, 0.0}, &cf, &csc) == BOIL_OK);
+	REQUIRE(csc.hit);
+	CHECK(csc.body.index == c_sen.index);
+
+	BoilOverlapHit ccp{};
+	bool found = false;
+	REQUIRE(boil_query_closest_point_filtered(w, make_pos(2.1, 0.0, 0.0), 5.0, &cf, &ccp, &found) == BOIL_OK);
+	REQUIRE(found);
+	CHECK(ccp.body.index == c_sen.index);
+
+	cf.include_sensors = false;
+	REQUIRE(boil_query_shape_cast_capsule_filtered(
+		w, make_pos(0.0, 0.0, 0.0), BoilQuatd{0.0, 0.0, 0.0, 1.0}, 0.25f, 0.25f, BoilVec3d{10.0, 0.0, 0.0}, &cf, &csc) == BOIL_OK);
+	REQUIRE(csc.hit);
+	CHECK(csc.body.index == c_sol.index);
+
+	REQUIRE(boil_query_closest_point_filtered(w, make_pos(2.1, 0.0, 0.0), 5.0, &cf, &ccp, &found) == BOIL_OK);
+	REQUIRE(found);
+	CHECK(ccp.body.index == c_sol.index);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("ExternalReadFenceNonBlockingGpuWaitAndAirWakeGuard") {
+	auto rt_res = boil::gpu::MetalRuntime::create();
+	auto ext_res = boil::gpu::MetalRuntime::create();
+	if (!rt_res.ok() || !ext_res.ok()) {
+		if (rt_res.ok()) boil::gpu::MetalRuntime::destroy(rt_res.value());
+		if (ext_res.ok()) boil::gpu::MetalRuntime::destroy(ext_res.value());
+		return;
+	}
+	boil::gpu::MetalRuntime *rt = rt_res.value();
+	boil::gpu::MetalRuntime *ext_rt = ext_res.value();
+	if (!rt->using_metal4_path() || !ext_rt->using_metal4_path()) {
+		boil::gpu::MetalRuntime::destroy(rt);
+		boil::gpu::MetalRuntime::destroy(ext_rt);
+		return;
+	}
+
+	constexpr const char *kIncMsl = R"(
+		#include <metal_stdlib>
+		using namespace metal;
+		kernel void boil_test_inc(device uint *buf [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+			if (id == 0) { buf[0] += 1; }
+		}
+	)";
+	REQUIRE(rt->load_library_from_source(kIncMsl).ok());
+	REQUIRE(ext_rt->load_library_from_source(kIncMsl).ok());
+	auto pso = rt->create_pipeline("boil_test_inc");
+	auto ext_pso = ext_rt->create_pipeline("boil_test_inc");
+	REQUIRE(pso.ok());
+	REQUIRE(ext_pso.ok());
+
+	auto buf_priv = rt->create_shared_buffer(sizeof(uint32_t));
+	auto buf_exp = rt->create_shared_buffer(sizeof(uint32_t));
+	auto buf_ext = ext_rt->create_shared_buffer(sizeof(uint32_t));
+	REQUIRE(buf_priv.ok());
+	REQUIRE(buf_exp.ok());
+	REQUIRE(buf_ext.ok());
+	*static_cast<uint32_t *>(rt->buffer_contents(buf_priv.value())) = 0u;
+	*static_cast<uint32_t *>(rt->buffer_contents(buf_exp.value())) = 0u;
+	*static_cast<uint32_t *>(ext_rt->buffer_contents(buf_ext.value())) = 0u;
+
+	uint64_t addr = 0u, len = 0u, aid = 0u;
+	void *retained = rt->retain_native_buffer(buf_exp.value(), &addr, &len, &aid);
+	REQUIRE(retained != nullptr);
+
+	auto signal_ext_async = [&](uint64_t delay_ms) {
+		return std::thread([=]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+			boil::gpu::BufferBinding b{0u, buf_ext.value(), 0u};
+			boil::gpu::DispatchDesc d{};
+			d.pipeline = ext_pso.value();
+			d.buffers = &b;
+			d.buffer_count = 1u;
+			(void)ext_rt->dispatch_batch_sync(&d, 1u);
+		});
+	};
+
+	void *ext_ev = ext_rt->native_sync_event_unretained();
+	REQUIRE(ext_ev != nullptr);
+	rt->set_external_read_fence(ext_ev, 1u);
+
+	// 1. wait_pending_async_only, unexported mutable buffer_contents, and const buffer_contents MUST NOT stall on ext_ev.
+	const auto t0 = std::chrono::steady_clock::now();
+	REQUIRE(rt->wait_pending_async_only().ok());
+	REQUIRE(rt->buffer_contents(buf_priv.value()) != nullptr);
+	REQUIRE(static_cast<const boil::gpu::MetalRuntime *>(rt)->buffer_contents(buf_exp.value()) != nullptr);
+	const auto non_stall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	CHECK(non_stall_ms < 50);
+
+	// 2. Async GPU dispatch issues [mtl4_queue waitForEvent:ext_ev value:1] on GPU without CPU blocking!
+	rt->begin_deferred_batch();
+	boil::gpu::BufferBinding b_priv{0u, buf_priv.value(), 0u};
+	boil::gpu::DispatchDesc d_priv{};
+	d_priv.pipeline = pso.value();
+	d_priv.buffers = &b_priv;
+	d_priv.buffer_count = 1u;
+	REQUIRE(rt->dispatch_batch_sync(&d_priv, 1u).ok());
+	const auto t_sub = std::chrono::steady_clock::now();
+	auto sig_res = rt->flush_deferred_batch_async();
+	const auto sub_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_sub).count();
+	REQUIRE(sig_res.ok());
+	CHECK(sub_ms < 50);
+	CHECK(rt->external_read_gpu_wait_count() == 1u);
+	CHECK(rt->external_read_gpu_waited_value() == 1u);
+	CHECK(rt->has_pending_async());
+	CHECK(ext_rt->last_signaled_sync_value() == 0u);
+
+	// Signal ext_ev = 1 from another thread and verify Boil's queued dispatch unblocks and runs.
+	std::thread sig1 = signal_ext_async(50);
+	REQUIRE(rt->wait_pending_async().ok());
+	sig1.join();
+	CHECK(*static_cast<uint32_t *>(rt->buffer_contents(buf_priv.value())) == 1u);
+	boil::gpu::MetalRuntime::release_native_object(retained);
+
+	// 3. AirWakeGrid::clear() and set_origin() safely wait on external_read_fence for exported wake buffers.
+	boil::fluid::AirWakeGrid wake;
+	boil::fluid::AirWakeGridDesc wdesc{};
+	wdesc.nx = 8u;
+	wdesc.ny = 8u;
+	wdesc.nz = 8u;
+	wdesc.cell_size = 1.0f;
+	REQUIRE(wake.init(wdesc, rt, BOIL_TEST_METALLIB_PATH).ok());
+	REQUIRE(wake.has_gpu_pipeline());
+
+	void *wake_ret1 = rt->retain_native_buffer(wake.gpu_active_vel_buffer(), &addr, &len, &aid);
+	REQUIRE(wake_ret1 != nullptr);
+	rt->set_external_read_fence(ext_ev, 2u);
+	std::thread sig2 = signal_ext_async(50);
+	const auto tc0 = std::chrono::steady_clock::now();
+	wake.clear();
+	const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0).count();
+	sig2.join();
+	CHECK(clear_ms >= 35);
+	CHECK(ext_rt->last_signaled_sync_value() == 2u);
+	boil::gpu::MetalRuntime::release_native_object(wake_ret1);
+
+	void *wake_ret2 = rt->retain_native_buffer(wake.gpu_active_vel_buffer(), &addr, &len, &aid);
+	REQUIRE(wake_ret2 != nullptr);
+	rt->set_external_read_fence(ext_ev, 3u);
+	std::thread sig3 = signal_ext_async(50);
+	const auto ts0 = std::chrono::steady_clock::now();
+	wake.set_origin(boil::matter::SpacePos::from_cell_and_local(0, 0, 0, 2.0, 0.0, 0.0));
+	const auto scroll_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ts0).count();
+	sig3.join();
+	CHECK(scroll_ms >= 35);
+	CHECK(ext_rt->last_signaled_sync_value() == 3u);
+	boil::gpu::MetalRuntime::release_native_object(wake_ret2);
+
+	wake.shutdown();
+	rt->destroy_buffer(buf_priv.value());
+	rt->destroy_buffer(buf_exp.value());
+	ext_rt->destroy_buffer(buf_ext.value());
+	boil::gpu::MetalRuntime::destroy(rt);
+	boil::gpu::MetalRuntime::destroy(ext_rt);
 }
 
 } // TEST_SUITE("L7_C_API_EXT")

@@ -24,73 +24,8 @@ public enum Metal4Error: Error, Sendable, Equatable {
 	case gpuExecutionFailed(String)
 }
 
-/// Locates Boil's precompiled `boil.metallib` across standard bundle, env, and build paths.
-public enum BoilMetallibLocator {
-	private static let relativeCandidates: [String] = {
-		#if os(iOS)
-		#if targetEnvironment(simulator)
-		return [
-			"dist/Boil.xcframework/ios-arm64-simulator/boil.metallib",
-			"dist/Boil.xcframework/ios-arm64/boil.metallib",
-			"dist/boil.metallib",
-			".build/release/boil.metallib",
-		]
-		#else
-		return [
-			"dist/Boil.xcframework/ios-arm64/boil.metallib",
-			"dist/boil.metallib",
-			".build/release/boil.metallib",
-		]
-		#endif
-		#else
-		return [
-			"dist/boil.metallib",
-			".build/release/boil.metallib",
-			"dist/Boil.xcframework/macos-arm64/boil.metallib",
-		]
-		#endif
-	}()
-
-	public static func locate(explicitPath: String? = nil) -> String? {
-		let fm = FileManager.default
-		if let explicitPath, !explicitPath.isEmpty, fm.isReadableFile(atPath: explicitPath) {
-			return explicitPath
-		}
-		if let envPath = ProcessInfo.processInfo.environment["BOIL_METALLIB_PATH"],
-			!envPath.isEmpty, fm.isReadableFile(atPath: envPath)
-		{
-			return envPath
-		}
-		if let bundled = Bundle.main.url(forResource: "boil", withExtension: "metallib")?.path,
-			fm.isReadableFile(atPath: bundled)
-		{
-			return bundled
-		}
-
-		var roots: [URL] = [URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)]
-		roots.append(Bundle.main.bundleURL)
-		if let arg0 = ProcessInfo.processInfo.arguments.first, !arg0.isEmpty {
-			let execURL = URL(fileURLWithPath: arg0).standardizedFileURL
-			roots.append(execURL.deletingLastPathComponent())
-		}
-
-		for root in roots {
-			var cursor = root.standardizedFileURL
-			for _ in 0..<7 {
-				for rel in relativeCandidates {
-					let candidate = cursor.appendingPathComponent(rel).path
-					if fm.isReadableFile(atPath: candidate) {
-						return candidate
-					}
-				}
-				let parent = cursor.deletingLastPathComponent()
-				if parent.path == cursor.path { break }
-				cursor = parent
-			}
-		}
-		return nil
-	}
-}
+/// Compatibility alias forwarding to `Boil.BoilMetallibLocator`.
+public typealias BoilMetallibLocator = Boil.BoilMetallibLocator
 
 /// Synchronizes macOS thermal pressure and Low Power Mode state with a `BoilWorld`.
 public enum Metal4PowerCoordinator {

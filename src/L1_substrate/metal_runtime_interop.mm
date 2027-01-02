@@ -271,6 +271,41 @@ Result<void> MetalRuntime::wait_pending_async() noexcept {
 	}
 }
 
+Result<void> MetalRuntime::wait_pending_async_only() noexcept {
+	@autoreleasepool {
+		return (m_impl != nullptr) ? m_impl->wait_pending_async_impl(false) : Result<void>::success();
+	}
+}
+
+void MetalRuntime::wait_if_buffer_externally_read(BufferHandle handle) noexcept {
+	if (m_impl == nullptr) { return; }
+	BufferSlot *slot = lookup_slot(m_impl->buffers, handle);
+	if (slot == nullptr) { return; }
+	bool exported = false;
+	{
+		std::lock_guard<std::mutex> lock(m_impl->fence_mutex);
+		exported = slot->externally_exported;
+	}
+	if (!exported) { return; }
+	@autoreleasepool {
+		const Result<void> res = m_impl->wait_external_read_fence();
+		if (res.ok()) {
+			std::lock_guard<std::mutex> lock(m_impl->fence_mutex);
+			slot->externally_exported = false;
+		}
+	}
+}
+
+uint64_t MetalRuntime::external_read_gpu_wait_count() const noexcept {
+	return (m_impl != nullptr) ? m_impl->external_read_gpu_wait_count.load(std::memory_order_relaxed) : 0u;
+}
+
+uint64_t MetalRuntime::external_read_gpu_waited_value() const noexcept {
+	if (m_impl == nullptr) { return 0u; }
+	std::lock_guard<std::mutex> lock(m_impl->fence_mutex);
+	return m_impl->external_read_gpu_waited_value;
+}
+
 void *MetalRuntime::native_device_unretained() const noexcept {
 	return (m_impl != nullptr && m_impl->device != nil) ? (__bridge void *)m_impl->device : nullptr;
 }
@@ -298,6 +333,10 @@ void *MetalRuntime::retain_native_buffer(
 	if (out_gpu_address != nullptr) { *out_gpu_address = static_cast<uint64_t>([slot->buffer gpuAddress]); }
 	if (out_byte_length != nullptr) { *out_byte_length = static_cast<uint64_t>([slot->buffer length]); }
 	if (out_allocation_id != nullptr) { *out_allocation_id = slot->allocation_id; }
+	{
+		std::lock_guard<std::mutex> lock(m_impl->fence_mutex);
+		slot->externally_exported = true;
+	}
 	return const_cast<void *>(CFBridgingRetain(slot->buffer));
 }
 

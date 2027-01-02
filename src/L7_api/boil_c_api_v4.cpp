@@ -348,14 +348,8 @@ BOIL_C_API BoilStatus boil_query_ray_filtered(
 		return BOIL_ERR_INVALID_ARGUMENT;
 	}
 	const boil::QueryFilterDesc qf = from_c_query_filter(filter);
-	boil::RayHitReport r{};
-	if (qf.include_sensors) {
-		r = world->world->ray_cast(from_c_pos(origin), from_c_vec3d(direction), max_distance, qf);
-	} else {
-		(void)world->world->ray_cast_all(
-			from_c_pos(origin), from_c_vec3d(direction), max_distance, qf,
-			std::span<boil::RayHitReport>(&r, 1u));
-	}
+	const boil::RayHitReport r = world->world->ray_cast(
+		from_c_pos(origin), from_c_vec3d(direction), max_distance, qf);
 	write_ray_hit_v4(r, out_hit);
 	return BOIL_OK;
 }
@@ -433,6 +427,146 @@ BOIL_C_API BoilStatus boil_query_overlap_capsule(
 		alloc_cap);
 	for (uint32_t i = 0u; i < n; ++i) write_overlap_hit_v4(buf.data()[i], &out_hits[i]);
 	*out_count = n;
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_query_shape_cast_capsule_filtered(
+	const BoilWorld *world, BoilWorldPos origin, BoilQuatd rotation, float half_height, float radius,
+	BoilVec3d displacement, const BoilQueryFilter *filter, BoilRayHit *out_hit) {
+	if (out_hit) {
+		*out_hit = BoilRayHit{};
+		out_hit->body = invalid_c_handle();
+		out_hit->sub_shape_id = boil::kEmptySubShapeId;
+	}
+	if (!valid_world(world) || !out_hit) return BOIL_ERR_INVALID_ARGUMENT;
+	const boil::QueryFilterDesc qf = from_c_query_filter(filter);
+	const boil::RayHitReport r = world->world->shape_cast_capsule(
+		from_c_pos(origin), from_c_quatd(rotation), half_height, radius, from_c_vec3d(displacement), qf);
+	write_ray_hit_v4(r, out_hit);
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_query_closest_point_filtered(
+	const BoilWorld *world, BoilWorldPos probe, double max_radius,
+	const BoilQueryFilter *filter, BoilOverlapHit *out_hit, bool *out_found) {
+	if (out_found) *out_found = false;
+	if (out_hit) {
+		*out_hit = BoilOverlapHit{};
+		out_hit->body = invalid_c_handle();
+		out_hit->sub_shape = boil::kEmptySubShapeId;
+	}
+	if (!valid_world(world) || !out_hit || !out_found) return BOIL_ERR_INVALID_ARGUMENT;
+	const boil::QueryFilterDesc qf = from_c_query_filter(filter);
+	const boil::ClosestPointReport r = world->world->closest_point(from_c_pos(probe), max_radius, qf);
+	*out_found = r.hit;
+	if (r.hit) {
+		out_hit->body = to_c_handle(r.body);
+		out_hit->sub_shape = r.sub_shape.bits;
+		out_hit->material_id = r.material;
+		out_hit->point = to_c_pos(r.point);
+		out_hit->normal = to_c_vec3f(r.normal);
+		out_hit->penetration = static_cast<float>(r.distance);
+	}
+	return BOIL_OK;
+}
+
+/* Atmosphere Gas Constants, Gusts & Extended Air/Water/Orbital Parity */
+BOIL_C_API BoilStatus boil_atmosphere_set_gas_and_gusts(
+	BoilWorld *world, double sea_level_pressure_pa, double gas_constant_r, double temperature_k,
+	double adiabatic_index, float gust_strength, float gust_frequency_hz,
+	uint32_t wake_jacobi_iterations, float default_magnus_coeff) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->set_atmosphere_gas_and_gusts(
+		sea_level_pressure_pa, gas_constant_r, temperature_k, adiabatic_index,
+		gust_strength, gust_frequency_hz, wake_jacobi_iterations, default_magnus_coeff));
+}
+
+BOIL_C_API BoilStatus boil_air_sample_ex(const BoilWorld *world, BoilWorldPos pos, BoilAirSampleEx *out_sample) {
+	if (out_sample) *out_sample = BoilAirSampleEx{};
+	if (!valid_world(world) || !out_sample) return BOIL_ERR_INVALID_ARGUMENT;
+	const boil::AirSampleReport r = world->world->sample_air(from_c_pos(pos));
+	*out_sample = BoilAirSampleEx{
+		r.altitude,
+		r.density,
+		r.pressure,
+		r.speed_of_sound,
+		r.temperature_k,
+		to_c_vec3f(r.wind_velocity),
+	};
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilWaterDescEx boil_water_desc_ex_default(void) {
+	const boil::WaterDesc d{};
+	return BoilWaterDescEx{
+		to_c_pos(d.origin),
+		d.cell_size,
+		d.dim_x,
+		d.dim_y,
+		d.dim_z,
+		d.surface_y,
+		d.rest_depth,
+		d.density,
+		d.viscosity,
+		d.enable_3d_gpu,
+		d.auto_added_mass,
+	};
+}
+
+BOIL_C_API BoilStatus boil_water_create_ex(BoilWorld *world, const BoilWaterDescEx *desc, BoilHandle *out_water) {
+	if (out_water) *out_water = invalid_c_handle();
+	if (!valid_world(world) || !desc || !out_water) return BOIL_ERR_INVALID_ARGUMENT;
+	boil::WaterDesc wd{};
+	wd.origin = from_c_pos(desc->origin);
+	wd.cell_size = desc->cell_size;
+	wd.dim_x = desc->dim_x;
+	wd.dim_y = desc->dim_y;
+	wd.dim_z = desc->dim_z;
+	wd.surface_y = desc->surface_y;
+	wd.rest_depth = desc->rest_depth;
+	wd.density = desc->density;
+	wd.viscosity = desc->viscosity;
+	wd.enable_3d_gpu = desc->enable_3d_gpu;
+	wd.auto_added_mass = desc->auto_added_mass;
+	return finish_handle(world->world->create_water_volume(wd), out_water);
+}
+
+BOIL_C_API BoilStatus boil_water_sample_ex(
+	const BoilWorld *world, BoilHandle water, BoilWorldPos pos, BoilWaterSampleEx *out_sample) {
+	if (out_sample) *out_sample = BoilWaterSampleEx{};
+	if (!valid_world(world) || !out_sample) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->sample_water(from_c_handle<boil::FluidTag>(water), from_c_pos(pos));
+	if (!res.ok()) return to_status(res.error());
+	const boil::WaterSampleReport &r = res.value();
+	*out_sample = BoilWaterSampleEx{
+		r.surface_y,
+		r.depth,
+		to_c_vec3f(r.velocity),
+		r.pressure,
+		r.pressure_pa,
+		r.submerged,
+	};
+	return BOIL_OK;
+}
+
+BOIL_C_API BoilStatus boil_orbital_compute_elements(
+	const BoilWorld *world, BoilHandle body, BoilWorldPos primary_pos, BoilVec3d primary_vel,
+	double mu_gm, BoilKeplerElements *out_elements) {
+	if (out_elements) *out_elements = BoilKeplerElements{};
+	if (!valid_world(world) || !out_elements) return BOIL_ERR_INVALID_ARGUMENT;
+	const auto res = world->world->compute_orbital_elements(
+		from_c_handle<boil::BodyTag>(body), from_c_pos(primary_pos), from_c_vec3d(primary_vel), mu_gm);
+	if (!res.ok()) return to_status(res.error());
+	const boil::KeplerElementsReport &e = res.value();
+	*out_elements = BoilKeplerElements{
+		e.semi_major_axis,
+		e.eccentricity,
+		e.inclination_rad,
+		e.periapsis_r,
+		e.apoapsis_r,
+		e.period_s,
+		e.specific_energy,
+	};
 	return BOIL_OK;
 }
 

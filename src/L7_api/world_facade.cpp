@@ -326,6 +326,7 @@ Result<float> World::get_body_surface_temp_k(BodyHandle body) const noexcept {
 }
 
 uint64_t World::state_hash() const noexcept {
+	world::wait_if_pending_async_only(*m_impl->core);
 	return world::core_world_state_hash(*m_impl->core);
 }
 

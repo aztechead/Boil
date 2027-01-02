@@ -257,9 +257,20 @@ void AirWakeGrid::clear_storage() noexcept {
 	m_has_projection_div = false;
 }
 
+void AirWakeGrid::wait_gpu_before_write() noexcept {
+	if (!m_metal) return;
+	(void)m_metal->wait_pending_async_only();
+	if (m_gpu_vel[0].is_valid()) m_metal->wait_if_buffer_externally_read(m_gpu_vel[0]);
+	if (m_gpu_vel[1].is_valid()) m_metal->wait_if_buffer_externally_read(m_gpu_vel[1]);
+	if (m_gpu_div.is_valid()) m_metal->wait_if_buffer_externally_read(m_gpu_div);
+	if (m_gpu_p[0].is_valid()) m_metal->wait_if_buffer_externally_read(m_gpu_p[0]);
+	if (m_gpu_p[1].is_valid()) m_metal->wait_if_buffer_externally_read(m_gpu_p[1]);
+}
+
 void AirWakeGrid::clear() noexcept {
 	if (!m_has_storage) return;
 	if (m_metal && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+	wait_gpu_before_write();
 	clear_storage();
 }
 
@@ -280,6 +291,7 @@ void AirWakeGrid::set_origin(const matter::SpacePos &new_origin) noexcept {
 		clear(); m_desc.origin = new_origin; return;
 	}
 	if (m_metal && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+	wait_gpu_before_write();
 	const AirWakeCell *src = active_cells(); AirWakeCell *dst = scratch_cells_mut();
 	if (!src || !dst) return;
 	for_each_cell(nx, ny, nz, [&](uint32_t x, uint32_t y, uint32_t z, uint64_t idx) noexcept {
@@ -304,6 +316,7 @@ math::SimdVec3 AirWakeGrid::sample_active_trilinear(const matter::SpacePos &worl
 
 void AirWakeGrid::inject_velocity_impulse(const matter::SpacePos &world_pos, math::SimdVec3 delta_velocity, float radius_m) noexcept {
 	if (!m_active || !world_pos.is_finite() || !delta_velocity.is_finite() || !std::isfinite(radius_m)) return;
+	wait_gpu_before_write();
 	AirWakeCell *field = active_cells_mut();
 	const double cell_sz = active_cell_size();
 	if (!field || cell_sz <= 0.0) return;
@@ -316,6 +329,7 @@ void AirWakeGrid::inject_velocity_impulse(const matter::SpacePos &world_pos, mat
 
 void AirWakeGrid::inject_momentum_impulse(const matter::SpacePos &world_pos, math::SimdVec3 impulse_newton_s, float rho_kg_m3, float radius_m) noexcept {
 	if (!m_active || !world_pos.is_finite() || !impulse_newton_s.is_finite() || !std::isfinite(rho_kg_m3) || rho_kg_m3 <= 0.0f || !std::isfinite(radius_m)) return;
+	wait_gpu_before_write();
 	AirWakeCell *field = active_cells_mut();
 	const double cell_sz = active_cell_size();
 	if (!field || cell_sz <= 0.0) return;
@@ -336,6 +350,7 @@ void AirWakeGrid::inject_momentum_impulse(const matter::SpacePos &world_pos, mat
 
 void AirWakeGrid::resample_grid(uint32_t nx, uint32_t ny, uint32_t nz) noexcept {
 	if (m_metal && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+	wait_gpu_before_write();
 	const AirWakeCell *src = active_cells(); AirWakeCell *dst = scratch_cells_mut();
 	if (!src || !dst || !m_active || m_active_nx == 0u) {
 		clear_storage(); m_active_nx = nx; m_active_ny = ny; m_active_nz = nz; m_active = true; return;
@@ -540,6 +555,7 @@ float AirWakeGrid::compute_cached_pre_div_rms() const noexcept {
 }
 
 void AirWakeGrid::measure_divergence(float &out_pre_rms, float &out_post_rms) const noexcept {
+	if (m_metal != nullptr && m_metal->has_pending_async()) (void)m_metal->wait_pending_async_only();
 	const float post_rms = compute_live_divergence_rms();
 	out_post_rms = post_rms;
 	const uint64_t need = static_cast<uint64_t>(m_active_nx) * m_active_ny * m_active_nz;
@@ -550,6 +566,7 @@ void AirWakeGrid::measure_divergence(float &out_pre_rms, float &out_post_rms) co
 }
 
 WakeGridStats AirWakeGrid::stats() const noexcept {
+	if (m_metal != nullptr && m_metal->has_pending_async()) (void)m_metal->wait_pending_async_only();
 	WakeGridStats s{};
 	const AirWakeCell *field = m_active ? active_cells() : nullptr;
 	s.cell_count = field ? (static_cast<uint64_t>(m_active_nx) * m_active_ny * m_active_nz) : 0u;

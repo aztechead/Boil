@@ -128,6 +128,15 @@ try world.thawFromOrbitalRails(
 	primaryPosEnd: planetCenter,
 	primaryVelEnd: .zero
 )
+
+// Osculating Keplerian orbital elements (`boil_orbital_compute_elements`)
+let elements: KeplerElements = try world.computeOrbitalElements(
+	satelliteBody,
+	primaryPosition: planetCenter,
+	primaryVelocity: .zero,
+	muGM: planetMuGM
+)
+// KeplerElements: semiMajorAxis, eccentricity, inclinationRad, periapsisR, apoapsisR, periodS, specificEnergy
 ```
 
 ---

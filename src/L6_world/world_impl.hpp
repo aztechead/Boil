@@ -395,7 +395,7 @@ struct WorldCore {
 
 [[nodiscard]] inline spatial::QueryFilter to_query_filter(const QueryFilterDesc &f) noexcept {
 	return spatial::QueryFilter{
-		f.layer_mask, f.ignore_body, f.include_static, f.include_dynamic, f.include_kinematic};
+		f.layer_mask, f.ignore_body, f.include_static, f.include_dynamic, f.include_kinematic, f.include_sensors};
 }
 
 // ---- WorldCore Lifecycle & Domain Operations ----

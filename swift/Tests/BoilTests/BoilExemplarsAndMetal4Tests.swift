@@ -163,8 +163,7 @@ struct BoilExemplarsAndMetal4Tests {
 			motionType: .kinematic
 		))
 
-		let interpolator = PoseInterpolator(initialCapacity: 8)
-		interpolator.teleportSnapDistance = 8.0
+		let interpolator = PoseInterpolator(initialCapacity: 8, teleportSnapDistance: 8.0)
 		try interpolator.captureInitial(world: world, cameraOrigin: originPrev)
 		#expect(interpolator.hasValidSnapshot)
 		#expect(interpolator.instanceCount == 3)
@@ -223,6 +222,38 @@ struct BoilExemplarsAndMetal4Tests {
 		interpolator.invalidate()
 		#expect(!interpolator.hasValidSnapshot)
 		#expect(interpolator.instanceCount == 0)
+
+		// 3. Default PoseInterpolator() smoothly interpolates a 7,500 m/s hypersonic craft (62.5 m/tick @ 120 Hz).
+		let hypersonicWorld = try BoilWorld(desc: WorldDesc(
+			maxBodies: 8,
+			maxContacts: 16,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let craftShape = try hypersonicWorld.createSphereShape(radius: 1.0)
+		let craft = try hypersonicWorld.createBody(BodyDesc(
+			shape: craftShape,
+			position: originPrev,
+			motionType: .kinematic
+		))
+		let defaultInterpolator = PoseInterpolator()
+		try defaultInterpolator.captureInitial(world: hypersonicWorld, cameraOrigin: originPrev)
+		let tickDisplacement = 7_500.0 / 120.0 // 62.5 m/tick
+		try hypersonicWorld.setBodyPose(
+			craft,
+			pose: WorldPose(position: originPrev.translated(by: SIMD3<Double>(tickDisplacement, 0.0, 0.0)))
+		)
+		try defaultInterpolator.captureAfterStep(world: hypersonicWorld, cameraOrigin: originPrev)
+		let hypersonicWritten = output.withUnsafeMutableBufferPointer { buf in
+			defaultInterpolator.writeInterpolated(into: buf, cameraOrigin: originPrev, alpha: 0.5)
+		}
+		#expect(hypersonicWritten == 1)
+		let craftInst = try #require(output.prefix(hypersonicWritten).first {
+			$0.body.index == craft.index && $0.body.generation == craft.generation
+		})
+		#expect(abs(craftInst.position_rel.x - Float(tickDisplacement * 0.5)) < 1.0e-3)
+		#expect(abs(craftInst.position_rel.x - Float(tickDisplacement)) > 20.0)
 	}
 
 	@Test("Non-uniform scaled ellipsoid renders with true 3D aspect ratio on Metal 4")

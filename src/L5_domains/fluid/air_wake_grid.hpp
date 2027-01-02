@@ -97,7 +97,7 @@ public:
 			return math::SimdVec3::zero();
 		}
 		if (m_metal != nullptr && m_metal->has_pending_async()) {
-			(void)m_metal->wait_pending_async();
+			(void)m_metal->wait_pending_async_only();
 		}
 		return sample_active_trilinear(world_pos);
 	}
@@ -170,6 +170,7 @@ private:
 	[[nodiscard]] AirWakeCell *scratch_cells_mut() noexcept;
 	[[nodiscard]] math::SimdVec3 sample_active_trilinear(const matter::SpacePos &world_pos) const noexcept;
 	void clear_storage() noexcept;
+	void wait_gpu_before_write() noexcept;
 	void resample_grid(uint32_t nx, uint32_t ny, uint32_t nz) noexcept;
 	void diffuse_cpu(float dt) noexcept;
 	void advect_vorticity_cpu(float dt, math::SimdVec3 ambient_wind) noexcept;

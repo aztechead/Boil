@@ -34,6 +34,22 @@ Result<void> World::set_joint_six_dof_limits(
 	return world::core_set_joint_six_dof_limits(*m_impl->core, joint, dof_limited_mask, dof_min, dof_max);
 }
 
+Result<void> World::set_atmosphere_gas_and_gusts(
+	double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index,
+	float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations,
+	float default_magnus_coeff) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_atmosphere_gas_and_gusts(
+		*m_impl->core, sea_level_pressure_pa, gas_constant_r, temperature_k, adiabatic_index,
+		gust_strength, gust_frequency_hz, wake_jacobi_iterations, default_magnus_coeff);
+}
+
+Result<KeplerElementsReport> World::compute_orbital_elements(
+	BodyHandle body, const WorldPos &primary_pos, Vec3d primary_vel, double mu_gm) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_compute_orbital_elements(*m_impl->core, body, primary_pos, primary_vel, mu_gm);
+}
+
 void World::set_async_gpu_step(bool enabled) noexcept {
 	if (m_impl == nullptr || m_impl->core == nullptr) return;
 	m_impl->core->async_gpu_step = enabled;

@@ -109,6 +109,19 @@ let water = try world.createWater(
 	enable3DGPU: allow3D
 )
 
+// Extended descriptor exposing restDepth, viscosity & autoAddedMass (`boil_water_create_ex`)
+let waterEx = try world.createWaterEx(WaterDescEx(
+	origin: .origin,
+	cellSize: 0.5,
+	dimX: 64, dimY: 32, dimZ: 64,
+	surfaceY: 0.0,
+	restDepth: 8.0,        // default 8.0 m
+	density: 1025.0,       // seawater
+	viscosity: 0.01,       // default 0.01
+	enable3DGPU: allow3D,
+	autoAddedMass: true    // default false
+))
+
 // Lamb-Kirchhoff added mass (virtual inertia resisting submerged acceleration)
 try world.setWaterAutoAddedMass(water, enabled: true)
 try world.setBodyAddedInertia(water, body: sphere, addedInertiaDiag: .zero, useAuto: true)
@@ -136,6 +149,8 @@ let waterOverlay = Metal4WaterOverlay(waterHandle: water, useDirect3DGpuVelocity
 // Queries & bulk Metal 4 surface readback
 let ws: WaterSample = try world.sampleWater(water, at: pos)
 // ws: surfaceY, depth, velocity, pressure, submerged
+let wsEx: WaterSampleEx = try world.sampleWaterEx(waterEx, at: pos)
+// wsEx: surfaceY, depth, velocity, pressure, pressurePa, submerged
 let wi: WaterGridInfo = try world.waterGridInfo(water)
 // wi: origin, surfaceY, shallowOriginX, shallowOriginZ, cellSize, dimX, dimZ,
 //     active3DDimX/Y/Z, gpu3DReady, shallowSampleCount
@@ -192,8 +207,24 @@ try world.configureAirPhysics(
 )
 try world.setAmbientWind(Vec3f(x: 3.6, y: 0.45, z: 1.15))
 
+// Planetary gas constants (Mars CO₂, Titan N₂/CH₄, Venus CO₂) + gust turbulence (`boil_atmosphere_set_gas_and_gusts`)
+// Requires setAtmosphereEx / setPlanetaryAtmosphere to have been called first!
+// Example: Mars CO₂ (P₀ ≈ 610 Pa, R ≈ 188.92 J/(kg·K), T₀ ≈ 210 K, γ ≈ 1.29)
+try world.setAtmosphereGasAndGusts(
+	seaLevelPressurePa: 610.0,
+	gasConstantR: 188.92,
+	temperatureK: 210.0,
+	adiabaticIndex: 1.29,
+	gustStrength: 6.0,
+	gustFrequencyHz: 0.35,
+	wakeJacobiIterations: 8,
+	defaultMagnusCoeff: 0.25
+)
+
 let air: AirSample = try world.sampleAir(at: WorldPos.meters(0, 200_000, 0))
 // air: altitude, density (exact 0.0 in orbit!), pressure, speedOfSound, windVelocity
+let airEx: AirSampleEx = try world.sampleAirEx(at: WorldPos.meters(0, 1_000, 0))
+// airEx: altitude, density, pressure, speedOfSound, temperatureK, windVelocity
 ```
 
 ### Lifting Surfaces, Downwash, Magnus & Wake Occlusion

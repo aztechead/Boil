@@ -242,7 +242,7 @@ _ = world.destroyJoint(j)                                   // live total: world
 
 ## Lock-Free Spatial Queries
 
-All spatial queries take `WorldPos` directly (full interstellar precision, safe concurrently with read-only stepping views).
+All spatial queries take `WorldPos` directly (full interstellar precision, safe concurrently with read-only stepping views). `QueryFilter.includeSensors` (default `true` in C++, `boil_query_filter_default()`, and Swift) is **honored uniformly across ALL C++ & C11/Swift queries** via `QueryEngine::passes_filter` — setting `includeSensors: false` skips sensor bodies in `rayCast`, `rayCastAll`, `overlapSphereDetailed`, `overlapCapsule`, `shapeCastCapsule(filter:)`, and `closestPoint(filter:)`.
 
 ```swift
 let filter = QueryFilter(
@@ -270,6 +270,12 @@ let sweep: RayHit = try world.shapeCastCapsule(
 	displacement: Vec3d(x: 0, y: 0, z: 8.0),
 	ignoreBody: .invalid
 )
+let filteredSweep: RayHit = try world.shapeCastCapsule(
+	origin: start, rotation: .identity,
+	halfHeight: 0.42, radius: 0.28,
+	displacement: Vec3d(x: 0, y: 0, z: 8.0),
+	filter: filter
+)
 
 let hits: [Handle] = world.overlapSphere(center: pos, radius: 2.0, maxBodies: 256)
 let detailedHits: [OverlapHit] = try world.overlapSphereDetailed(
@@ -281,6 +287,9 @@ let capsuleHits: [OverlapHit] = try world.overlapCapsule(
 
 let nearest: OverlapHit? = try world.closestPoint(
 	probe: probePos, maxRadius: 10.0, ignoreBody: .invalid
+)
+let filteredNearest: OverlapHit? = try world.closestPoint(
+	probe: probePos, maxRadius: 10.0, filter: filter
 )
 ```
 

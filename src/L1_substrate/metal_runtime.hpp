@@ -138,6 +138,18 @@ public:
 	/// and any registered external consumer read fence before returning control to the CPU.
 	[[nodiscard]] Result<void> wait_pending_async() noexcept;
 
+	/// Waits ONLY for Boil's own pending asynchronous GPU commit, never CPU-blocking on
+	/// an external consumer read fence (used at step start so GPU waitForEvent overlaps CPU).
+	[[nodiscard]] Result<void> wait_pending_async_only() noexcept;
+
+	/// If `handle` was exported to an external GPU consumer via retain_native_buffer(),
+	/// CPU-waits on any registered external read fence and clears its exported flag once satisfied.
+	void wait_if_buffer_externally_read(BufferHandle handle) noexcept;
+
+	/// Diagnostic counters for GPU-side [MTL4CommandQueue waitForEvent:] submissions.
+	[[nodiscard]] uint64_t external_read_gpu_wait_count() const noexcept;
+	[[nodiscard]] uint64_t external_read_gpu_waited_value() const noexcept;
+
 	[[nodiscard]] bool is_deferred_batch_active() const noexcept;
 
 	/// Returns the unretained native MTLDevice pointer (void * for header hermeticity), or nullptr.

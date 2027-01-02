@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 WORK_DIR="${ROOT_DIR}/.build/xcframework"
 CONFIG="Release"
-TARGET_CPU="apple-m4"
+TARGET_CPU="apple-m1"
 BUILD_IOS=0
 
 while [[ $# -gt 0 ]]; do
@@ -18,7 +18,7 @@ while [[ $# -gt 0 ]]; do
 		--cpu) TARGET_CPU="$2"; shift 2 ;;
 		--out) DIST_DIR="$2"; shift 2 ;;
 		-h|--help)
-			echo "Usage: $0 [--ios] [--config Release|Debug] [--cpu apple-m4|apple-m5] [--out <dir>]"
+			echo "Usage: $0 [--ios] [--config Release|Debug] [--cpu apple-m1|apple-m4|apple-m5] [--out <dir>]"
 			exit 0
 			;;
 		*)

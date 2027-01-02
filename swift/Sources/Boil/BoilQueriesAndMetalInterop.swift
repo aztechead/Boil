@@ -284,12 +284,38 @@ public extension BoilWorld {
 		return RayHit(r)
 	}
 
+	func shapeCastCapsule(
+		origin: WorldPos,
+		rotation: Quatd = .identity,
+		halfHeight: Float,
+		radius: Float,
+		displacement: Vec3d,
+		filter: QueryFilter
+	) throws(BoilError) -> RayHit {
+		var rawFilter = filter.toRaw()
+		var r = BoilRayHit()
+		try BoilError.check(boil_query_shape_cast_capsule_filtered(
+			ptr, origin.raw, rotation.raw, halfHeight, radius, displacement.raw, &rawFilter, &r
+		))
+		return RayHit(r)
+	}
+
 	func closestPoint(
 		probe: WorldPos, maxRadius: Double, ignoreBody: Handle = .invalid
 	) throws(BoilError) -> OverlapHit? {
 		var hit = BoilOverlapHit()
 		var found = false
 		try BoilError.check(boil_query_closest_point(ptr, probe.raw, maxRadius, ignoreBody.raw, &hit, &found))
+		return found ? OverlapHit(hit) : nil
+	}
+
+	func closestPoint(
+		probe: WorldPos, maxRadius: Double, filter: QueryFilter
+	) throws(BoilError) -> OverlapHit? {
+		var rawFilter = filter.toRaw()
+		var hit = BoilOverlapHit()
+		var found = false
+		try BoilError.check(boil_query_closest_point_filtered(ptr, probe.raw, maxRadius, &rawFilter, &hit, &found))
 		return found ? OverlapHit(hit) : nil
 	}
 

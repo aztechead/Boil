@@ -159,6 +159,7 @@ struct QueryFilter {
 	bool include_static = true;
 	bool include_dynamic = true;
 	bool include_kinematic = true;
+	bool include_sensors = true;
 };
 
 struct CcdHit {
