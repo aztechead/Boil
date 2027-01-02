@@ -225,7 +225,24 @@ let air: AirSample = try world.sampleAir(at: WorldPos.meters(0, 200_000, 0))
 // air: altitude, density (exact 0.0 in orbit!), pressure, speedOfSound, windVelocity
 let airEx: AirSampleEx = try world.sampleAirEx(at: WorldPos.meters(0, 1_000, 0))
 // airEx: altitude, density, pressure, speedOfSound, temperatureK, windVelocity
+
+// Scrolling 3D wake grid: recenter by integer cell shift (preserving world-space wake cells)
+// and inject velocity perturbations or exact volume-normalized momentum impulses (N·s).
+try world.setAirWakeOrigin(WorldPos.meters(-12, 0, -16))
+try world.injectAirWakeImpulse(
+	at: WorldPos.meters(0, 16, 0),
+	deltaVelocity: Vec3f(x: -2.0, y: 0.0, z: 0.0),
+	radiusMeters: 3.0
+)
+try world.injectAirWakeMomentum(
+	at: WorldPos.meters(0, 16, 0),
+	impulseNs: Vec3f(x: -500.0, y: 0.0, z: 0.0),
+	rhoKgM3: airEx.density,
+	radiusMeters: 3.0
+)
 ```
+
+> **Gotcha — Wake Grid Under `.cpuOnly`:** `ThermalGovernor` sets `fluid_grid_max_dim = 0` under `.cpuOnly` (and `.critical` thermal), which suspends the 3D wake grid so `injectAirWake*` and wake sampling become no-ops. Keep `powerProfile: .balanced` (or `.performance`) when using `AirWakeGrid`.
 
 ### Lifting Surfaces, Downwash, Magnus & Wake Occlusion
 
@@ -251,6 +268,9 @@ let tailIdx: UInt32 = try world.addAeroSurfaceEx(AeroSurfaceExDesc(
 	downwashFactor: 0.38
 ))
 try world.setAeroSurfaceDeflection(surfaceIndex: tailIdx, deflectionRad: 0.02)
+// Live reconfiguration (variable sweep, flap/slat area change) and separation/folding
+try world.setAeroSurface(surfaceIndex: mainWingIdx, surface: updatedMainWingDesc)
+try world.deactivateAeroSurface(surfaceIndex: tailIdx) // subsequent step reports diag.valid == false
 let diag: AeroSurfaceDiag = try world.aeroSurfaceDiag(surfaceIndex: mainWingIdx)
 // diag: forceWorld, liftWorld, dragWorld, cl, cd, aoaRad, qDyn, valid
 
@@ -265,3 +285,24 @@ let occlusion: Float = world.evaluateWakeOcclusion(target: probe, flowDirWorld: 
 ```
 
 Basic surface shorthand: `addAeroSurface(body:localCp:localNormal:localChord:area:clSlope:stallAngleRad:cd0:aspectRatio:)`.
+
+---
+
+## First-Principles Atmospheric Flight, Air-Breathing Engines & Powered Rotors
+
+1. **Air-breathing engines (turbofan / turbojet / ramjet — Reynolds Transport Theorem open control volume):**
+   - Sample local `AirSampleEx` (`density`, `pressure`, `temperatureK`, `speedOfSound`, `windVelocity`) at the inlet capture plane `inletWorldPos`.
+   - Check masked or occluded inlets with `rayCast(origin:direction:maxDistance:filter:)` upstream along `-vRel` or via `evaluateWakeOcclusion(target:flowDirWorld:)`.
+   - Apply **inlet ram force** `F_ram = mdot_air * (v_air - v_inlet)` at local offset `r_inlet` via `applyForceAtOffset(_:forceWorld:localOffset:)` to capture both axial ram drag and off-axis crossflow pitch/yaw moments.
+   - Apply **exit gross + pressure thrust** `F_exit = (mdot_exit * V_exit_rel + (P_exit - P_0) * A_exit) * (-exitDir)` at each exit plane (`r_bypass`, `r_core`) via `applyForceAtOffset`.
+   - **Critical first-principles gotcha:** NEVER pair `captureBodyMass(dm_air, r_inlet)` + `ejectBodyMass(dm_air + dm_fuel, r_exit)` for continuous air-breathing duct flow — `capture_mass_packet` / `eject_mass_packet` shift the rigid-body CoM by `(r_inlet - r_exit) * dm_air / m` each step (modeling stuck/detached solid mass and causing phantom drift). Instead, subtract **only consumed onboard fuel** (`dm_fuel`) from the tank CoM via `setBodyMassPropsConserving` (or update off-diagonal terms with `setBodyInertiaTensor3x3`), while applying open-duct momentum and pressure wrenches via `applyForceAtOffset`.
+   - Drive fan and turbine shaft gyroscopic coupling with `setBodyInternalAngularMomentum(_:localL:)` (`L_shaft = I_fan * omega_fan + I_turb * omega_turb`) plus spool reaction torque `-dL_shaft/dt` via `applyTorque`.
+   - Inject Newton 3rd-law exhaust momentum into the 3D `AirWakeGrid` via `injectAirWakeMomentum(at:impulseNs:rhoKgM3:radiusMeters:)` and scroll the grid with the aircraft via `setAirWakeOrigin(_:)`.
+2. **Electric propulsion (ion / Hall thruster):**
+   - Onboard propellant exits at high exhaust speed `V_e` (e.g., 30 km/s), with `P_jet = eta * P_elec = 0.5 * mdot * V_e^2` giving `F = 2 * eta * P_elec / V_e`.
+   - Apply off-center recoil via `ejectBodyMass` (or `applyForceAtOffset` + fuel-only `setBodyMassPropsConserving`) and reject residual waste heat `(1 - eta) * P_elec` via `setThermalBody`.
+3. **Powered helicopter rotors (BEMT + wake coupling):**
+   - Evaluate blade-element inflow against `sampleAirEx(at:)`, apply cyclic/collective thrust and hub moments via `applyForceAtOffset`, balance main-rotor shaft torque with the tail rotor, couple spinning-rotor precession via `setBodyInternalAngularMomentum`, and inject rotor downwash via `injectAirWakeMomentum` (feeding real 3D wake and ground-effect recirculation).
+4. **Swept & modular lifting surfaces (`AeroSurfaceExDesc`):**
+   - Boil's `fluid_surface.cpp` automatically decomposes relative airspeed into chord-normal (`V cos Λ`, governing Prandtl-Glauert/Ackeret `M cos Λ` compressibility and transonic wave drag) and spanwise (`V sin Λ`) components when `localChord` is oriented perpendicular to the quarter-chord sweep line.
+   - For multi-panel modular wings, pass the **connected wing's effective `aspectRatio = b_total^2 / S_total`** on each panel so splitting a wing into `N` panels preserves invariant total lift and induced drag; use `setAeroSurface(surfaceIndex:surface:)` and `deactivateAeroSurface(surfaceIndex:)` for variable sweep, flap/slat area changes, folding, or panel separation.

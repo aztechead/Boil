@@ -16,8 +16,11 @@ namespace {
 inline constexpr uint64_t kHandleBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kSpacePosBytes = 3u * sizeof(int64_t) + 3u * sizeof(double);
 inline constexpr uint64_t kExtHeaderBytes = 6u * sizeof(uint32_t);
+inline constexpr uint32_t kExtMetaMagic = 0x4D455431u; // "MET1" optional v5 metadata trailer
 inline constexpr uint64_t kV5TrailerHeaderBytes = 2u * sizeof(uint32_t);
 inline constexpr uint64_t kV5SectionEntryHeaderBytes = kHandleBytes + sizeof(uint64_t);
+inline constexpr uint64_t kMetaGravitySourceBytes = kSpacePosBytes + sizeof(uint8_t);
+inline constexpr uint64_t kMetaBodyOverrideBytes = 2u * sizeof(uint8_t) + kHandleBytes + 3u * sizeof(uint32_t);
 inline constexpr uint64_t kFemHeaderBytes = kHandleBytes + kSpacePosBytes + 2u * sizeof(uint32_t);
 inline constexpr uint64_t kFemVertexBytes = 7u * sizeof(float);
 inline constexpr uint64_t kFemTetBytes = 14u * sizeof(float);
@@ -277,6 +280,127 @@ template <bool Apply>
 	return ErrorCode::Ok;
 }
 
+[[nodiscard]] bool write_ext_meta(const WorldCore &core, ExtWriter &w) noexcept {
+	w.u32(kExtMetaMagic);
+	for (const soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+		const uint32_t ec = sb.edge_count();
+		const uint32_t mb = static_cast<uint32_t>((static_cast<uint64_t>(ec) + 7u) >> 3u);
+		w.u32(ec);
+		if (!w.ok || mb > w.cap - w.pos) { w.ok = false; return false; }
+		if (mb > 0u) { (void)sb.export_torn_mask(std::span<uint8_t>(w.dst + w.pos, mb)); w.pos += mb; }
+	}
+	const uint32_t gn = core.gravity.source_count();
+	w.u32(gn);
+	for (uint32_t i = 0u; i < gn; ++i) {
+		const auto sr = core.gravity.source(i);
+		if (!sr.ok()) { w.ok = false; return false; }
+		w.pos_w(sr.value().center);
+		w.u8(sr.value().active ? 1u : 0u);
+	}
+	w.v3(core.air.atmosphere().ambient_wind);
+	const auto &aeros = core.air.aero_surfaces();
+	w.u32(static_cast<uint32_t>(aeros.size()));
+	for (const fluid::AeroSurface &sf : aeros) w.f32(sf.control_deflection_rad);
+	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+		const uint32_t hn = ws.hydro_surface_count();
+		w.u32(hn);
+		for (uint32_t hi = 0u; hi < hn; ++hi) w.f32(ws.hydro_surface_deflection(hi));
+	}
+	const auto &b = core.bodies;
+	const uint32_t bn = static_cast<uint32_t>(b.size());
+	w.u32(bn);
+	for (uint32_t s = 0u; s < bn; ++s) {
+		const uint8_t flags = (b.is_sensor_flags()[s] != 0u ? 1u : 0u) | (b.active_flags()[s] != 0u ? 2u : 0u);
+		w.u8(b.motion_types()[s]); w.u8(flags); w.h(b.shapes()[s]);
+		w.u32(b.collision_groups()[s]); w.u32(b.collision_subgroups()[s]); w.u32(b.solver_overrides()[s]);
+	}
+	return w.ok;
+}
+
+template <bool Apply>
+[[nodiscard]] ErrorCode process_ext_meta(WorldCore &core, ExtReader &r) noexcept {
+	for (soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+		uint32_t ec = 0u;
+		if (!r.u32(ec)) return ErrorCode::InvalidArgument;
+		const uint64_t mb64 = (static_cast<uint64_t>(ec) + 7u) >> 3u;
+		if (mb64 > r.size - r.pos) return ErrorCode::InvalidArgument;
+		const std::size_t mb = static_cast<std::size_t>(mb64);
+		if constexpr (!Apply) {
+			if (ec != sb.edge_count()) return ErrorCode::InvalidState;
+			if ((ec & 7u) != 0u && mb > 0u && (r.src[r.pos + mb - 1u] >> (ec & 7u)) != 0u) return ErrorCode::InvalidArgument;
+			r.pos += mb;
+		} else {
+			if (!sb.import_torn_mask(std::span<const uint8_t>(r.src + r.pos, mb), ec)) return ErrorCode::InvalidState;
+			r.pos += mb;
+		}
+	}
+	uint32_t gn = 0u;
+	if (!r.u32(gn)) return ErrorCode::InvalidArgument;
+	if constexpr (!Apply) { if (gn != core.gravity.source_count()) return ErrorCode::InvalidState; }
+	for (uint32_t i = 0u; i < gn; ++i) {
+		matter::SpacePos ctr{}; uint8_t act = 0u;
+		if (!r.pos_r(ctr) || !r.u8(act)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (act > 1u || !fin_pos(ctr)) return ErrorCode::InvalidArgument;
+		} else {
+			(void)core.gravity.set_source_center(i, ctr);
+			(void)core.gravity.set_source_active(i, act != 0u);
+		}
+	}
+	math::SimdVec3 wind{}; uint32_t an = 0u;
+	if (!r.v3(wind) || !r.u32(an)) return ErrorCode::InvalidArgument;
+	if constexpr (!Apply) {
+		if (!fin_v3(wind)) return ErrorCode::InvalidArgument;
+		if (an != static_cast<uint32_t>(core.air.aero_surfaces().size())) return ErrorCode::InvalidState;
+	} else {
+		core.air.set_ambient_wind(wind);
+	}
+	for (uint32_t i = 0u; i < an; ++i) {
+		float d = 0.0f;
+		if (!r.f32(d)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) { if (!fin_f(d)) return ErrorCode::InvalidArgument; }
+		else { (void)core.air.set_aero_surface_deflection(i, d); }
+	}
+	for (fluid::WaterSolver &ws : core.waters.dense_span()) {
+		uint32_t hn = 0u;
+		if (!r.u32(hn)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) { if (hn != ws.hydro_surface_count()) return ErrorCode::InvalidState; }
+		for (uint32_t hi = 0u; hi < hn; ++hi) {
+			float d = 0.0f;
+			if (!r.f32(d)) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) { if (!fin_f(d)) return ErrorCode::InvalidArgument; }
+			else { (void)ws.set_hydro_surface_deflection(hi, d); }
+		}
+	}
+	uint32_t bn = 0u;
+	if (!r.u32(bn)) return ErrorCode::InvalidArgument;
+	auto &b = core.bodies;
+	if constexpr (!Apply) { if (bn != static_cast<uint32_t>(b.size())) return ErrorCode::InvalidState; }
+	for (uint32_t s = 0u; s < bn; ++s) {
+		uint8_t mt = 0u, flags = 0u; ShapeHandle sh{}; uint32_t grp = 0u, subgrp = 0u, ov = 0u;
+		if (!r.u8(mt) || !r.u8(flags) || !r.h(sh) || !r.u32(grp) || !r.u32(subgrp) || !r.u32(ov)) return ErrorCode::InvalidArgument;
+		if constexpr (!Apply) {
+			if (mt > static_cast<uint8_t>(matter::MotionType::Dynamic) || (flags & ~0x03u) != 0u || (ov >> 24u) != 0u) return ErrorCode::InvalidArgument;
+			if (mt == static_cast<uint8_t>(matter::MotionType::Static) && (flags & 2u) != 0u) return ErrorCode::InvalidState;
+			if (sh.is_valid() && core.shapes.find(sh) == nullptr) return ErrorCode::InvalidState;
+		} else {
+			const BodyHandle bh = b.handle_at_slot(s);
+			const float saved_slp = b.sleep_timers()[s];
+			b.restore_motion_type_raw(s, static_cast<matter::MotionType>(mt));
+			if (mt != static_cast<uint8_t>(matter::MotionType::Static) && (flags & 2u) != 0u) {
+				(void)b.activate(bh);
+				b.sleep_timers()[s] = saved_slp;
+			}
+			(void)b.set_shape(bh, sh);
+			(void)b.set_collision_group_subgroup(bh, grp, subgrp);
+			(void)b.set_is_sensor(bh, (flags & 1u) != 0u);
+			(void)b.set_solver_overrides(bh, static_cast<uint8_t>(ov & 0xFFu),
+				static_cast<uint8_t>((ov >> 8u) & 0xFFu), static_cast<uint8_t>((ov >> 16u) & 0xFFu));
+		}
+	}
+	return ErrorCode::Ok;
+}
+
 } // namespace
 
 Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
@@ -316,6 +440,28 @@ Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
 		if (!checked_add(total, kV5SectionEntryHeaderBytes, total) || !checked_add(total, wb.value(), total)) {
 			return ErrorCode::OutOfCapacity;
 		}
+	}
+	// Optional v5 MET1 metadata trailer (soft torn edges, gravity sources, wind/deflections, body overrides).
+	if (!checked_add(total, sizeof(uint32_t), total)) return ErrorCode::OutOfCapacity;
+	for (const soft::SoftBodySim &sb : core.soft_bodies.dense_span()) {
+		const uint64_t mb = (static_cast<uint64_t>(sb.edge_count()) + 7u) >> 3u;
+		if (!checked_add(total, sizeof(uint32_t), total) || !checked_add(total, mb, total)) return ErrorCode::OutOfCapacity;
+	}
+	if (!checked_add(total, sizeof(uint32_t), total) ||
+	    !checked_mul(core.gravity.source_count(), kMetaGravitySourceBytes, prod) || !checked_add(total, prod, total) ||
+	    !checked_add(total, 3u * sizeof(float) + sizeof(uint32_t), total) ||
+	    !checked_mul(core.air.aero_surface_count(), sizeof(float), prod) || !checked_add(total, prod, total)) {
+		return ErrorCode::OutOfCapacity;
+	}
+	for (const fluid::WaterSolver &ws : core.waters.dense_span()) {
+		if (!checked_add(total, sizeof(uint32_t), total) ||
+		    !checked_mul(ws.hydro_surface_count(), sizeof(float), prod) || !checked_add(total, prod, total)) {
+			return ErrorCode::OutOfCapacity;
+		}
+	}
+	if (!checked_add(total, sizeof(uint32_t), total) ||
+	    !checked_mul(core.bodies.size(), kMetaBodyOverrideBytes, prod) || !checked_add(total, prod, total)) {
+		return ErrorCode::OutOfCapacity;
 	}
 	return total;
 }
@@ -420,6 +566,7 @@ bool write_checkpoint_ext(const WorldCore &core, uint8_t *dst, std::size_t cap, 
 		std::memcpy(w.dst + len_off, &n, sizeof(n));
 		w.pos += static_cast<std::size_t>(n);
 	}
+	if (w.ok) (void)write_ext_meta(core, w);
 	io_pos = w.pos;
 	return w.ok;
 }
@@ -432,7 +579,7 @@ ErrorCode validate_checkpoint_ext(
 	if (const ErrorCode err = process_ext<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) {
 		io_pos = r.pos; return err;
 	}
-	if (out_plans != nullptr) { out_plans->sdf_plans.clear(); out_plans->water_plans.clear(); out_plans->end_pos = r.pos; }
+	if (out_plans != nullptr) { out_plans->sdf_plans.clear(); out_plans->water_plans.clear(); out_plans->meta_offset = 0u; out_plans->has_meta = false; out_plans->end_pos = r.pos; }
 	if (version == 5u) {
 		uint32_t sdf_n = 0u, w3d_n = 0u;
 		if (!r.u32(sdf_n) || !r.u32(w3d_n)) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
@@ -477,6 +624,15 @@ ErrorCode validate_checkpoint_ext(
 			next_wi = match_wi + 1u;
 			r.pos += static_cast<std::size_t>(sec_len);
 		}
+		if (r.pos < r.size) {
+			const std::size_t meta_off = r.pos;
+			uint32_t magic = 0u;
+			if (!r.u32(magic) || magic != kExtMetaMagic) { io_pos = r.pos; return ErrorCode::InvalidArgument; }
+			if (const ErrorCode err = process_ext_meta<false>(const_cast<WorldCore &>(core), r); err != ErrorCode::Ok) {
+				io_pos = r.pos; return err;
+			}
+			if (out_plans != nullptr) { out_plans->has_meta = true; out_plans->meta_offset = meta_off; }
+		}
 	}
 	if (out_plans != nullptr) out_plans->end_pos = r.pos;
 	io_pos = r.pos;
@@ -517,6 +673,14 @@ ErrorCode apply_checkpoint_ext(
 				fluid::apply_water_3d_checkpoint(water_span[wi], std::span<const uint8_t>(src + we.blob_offset, we.blob_bytes));
 			} else if (water_span[wi].gpu_ready()) {
 				fluid::clear_water_3d_state(water_span[wi]);
+			}
+		}
+		if (plans->has_meta) {
+			ExtReader mr{src, size, plans->meta_offset};
+			uint32_t magic = 0u;
+			if (!mr.u32(magic) || magic != kExtMetaMagic) { io_pos = mr.pos; return ErrorCode::InvalidArgument; }
+			if (const ErrorCode merr = process_ext_meta<true>(core, mr); merr != ErrorCode::Ok) {
+				io_pos = mr.pos; return merr;
 			}
 		}
 		io_pos = plans->end_pos;

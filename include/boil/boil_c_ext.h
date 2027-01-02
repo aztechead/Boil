@@ -134,6 +134,14 @@ BOIL_C_API BoilStatus boil_water_create_ex(BoilWorld *world, const BoilWaterDesc
 BOIL_C_API BoilStatus boil_water_sample_ex(const BoilWorld *world, BoilHandle water, BoilWorldPos pos, BoilWaterSampleEx *out_sample);
 BOIL_C_API BoilStatus boil_orbital_compute_elements(const BoilWorld *world, BoilHandle body, BoilWorldPos primary_pos, BoilVec3d primary_vel, double mu_gm, BoilKeplerElements *out_elements);
 
+/* Atmospheric Flight, Open-Duct Propulsion & 3D Wake-Grid Controls */
+BOIL_C_API BoilStatus boil_body_apply_force_at_offset(BoilWorld *world, BoilHandle body, BoilVec3d force_world, BoilVec3d local_offset);
+BOIL_C_API BoilStatus boil_air_set_wake_origin(BoilWorld *world, BoilWorldPos origin);
+BOIL_C_API BoilStatus boil_air_inject_wake_impulse(BoilWorld *world, BoilWorldPos world_pos, BoilVec3f delta_velocity, float radius_m);
+BOIL_C_API BoilStatus boil_air_inject_wake_momentum(BoilWorld *world, BoilWorldPos world_pos, BoilVec3f impulse_ns, float rho_kg_m3, float radius_m);
+BOIL_C_API BoilStatus boil_aero_set_surface(BoilWorld *world, uint32_t surface_index, const BoilAeroSurfaceExDesc *surface);
+BOIL_C_API BoilStatus boil_aero_deactivate_surface(BoilWorld *world, uint32_t surface_index);
+
 #ifdef __cplusplus
 }
 #endif

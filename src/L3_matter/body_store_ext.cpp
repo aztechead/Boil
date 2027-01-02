@@ -253,6 +253,35 @@ bool BodyStore::set_collision_group_subgroup(BodyHandle h, uint32_t group, uint3
 	return true;
 }
 
+bool BodyStore::apply_force_at_offset(
+	BodyHandle handle,
+	math::SimdDVec3 force,
+	math::SimdDVec3 world_offset_from_com,
+	bool wake) noexcept {
+	const uint32_t slot = slot_of(handle);
+	if (slot == kInvalidIndex || m_motion_type[slot] != static_cast<uint8_t>(MotionType::Dynamic) ||
+	    !is_safe_vec3d_ext(force) || !is_safe_vec3d_ext(world_offset_from_com)) {
+		return false;
+	}
+	const uint8_t dof = m_dof_mask[slot];
+	const math::SimdDVec3 f_masked = mask_lin(force, dof);
+	const math::SimdDVec3 t_masked = mask_ang(math::SimdDVec3::cross(world_offset_from_com, force), dof);
+	if (!f_masked.is_finite() || !t_masked.is_finite()) {
+		return false;
+	}
+	const math::SimdDVec3 next_f = m_force[slot] + f_masked;
+	const math::SimdDVec3 next_t = m_torque[slot] + t_masked;
+	if (!next_f.is_finite() || !next_t.is_finite()) {
+		return false;
+	}
+	m_force[slot] = next_f;
+	m_torque[slot] = next_t;
+	if (wake && (f_masked.length_sq() > 0.0 || t_masked.length_sq() > 0.0)) {
+		(void)activate_slot(slot);
+	}
+	return true;
+}
+
 bool BodyStore::set_thermal_ablation_params(
 	BodyHandle h, bool enabled, float nose_radius, float area_m2, float ablation_temp_k,
 	float heat_of_ablation, float specific_heat, float emissivity, float min_dry_mass_kg) noexcept {
@@ -304,7 +333,6 @@ Result<void> BodyStore::set_motion_type(
 	m_motion_type[s] = static_cast<uint8_t>(type);
 	m_inv_mass[s] = 0.0f; m_inv_inertia_diag[s] = math::SimdVec3::zero(); m_inertia_rot[s] = math::SimdQuat::identity();
 	m_force[s] = math::SimdDVec3::zero(); m_torque[s] = math::SimdDVec3::zero();
-	m_linear_damping[s] = 0.0f; m_angular_damping[s] = 0.0f;
 	if (type == MotionType::Static) {
 		deactivate_slot(s);
 		m_lin_vel[s] = math::SimdDVec3::zero(); m_ang_vel[s] = math::SimdDVec3::zero(); m_internal_ang_mom[s] = math::SimdDVec3::zero();

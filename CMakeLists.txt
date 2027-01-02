@@ -20,7 +20,7 @@ option(BOIL_BUILD_TESTS "Build Boil unit and integration tests" ON)
 option(BOIL_BUILD_BENCHMARKS "Build Boil performance and scale benchmarks" ON)
 option(BOIL_ENABLE_LTO "Enable ThinLTO in Release builds" ON)
 option(BOIL_DETERMINISTIC_FP "Disable FP contraction (-ffp-contract=off) for cross-chip ARM64 replay parity" ON)
-set(BOIL_TARGET_CPU "apple-m4" CACHE STRING "Target Apple Silicon CPU baseline (apple-m4 or apple-m5)")
+set(BOIL_TARGET_CPU "apple-m1" CACHE STRING "Target Apple Silicon CPU baseline (apple-m1, apple-m4, or apple-m5)")
 
 # Apple Silicon compiler flags (ARMv8.7-A+ / NEON / FP16 / DotProd / LSE2 / FMA)
 set(BOIL_COMPILE_OPTIONS
@@ -53,6 +53,13 @@ function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
 	if(NOT SHADER_FILES)
 		return()
 	endif()
+	set(BOIL_METAL_SDK "macosx")
+	string(TOLOWER "${CMAKE_OSX_SYSROOT}" _boil_sysroot_lower)
+	if(_boil_sysroot_lower MATCHES "iphonesimulator")
+		set(BOIL_METAL_SDK "iphonesimulator")
+	elseif(_boil_sysroot_lower MATCHES "iphoneos")
+		set(BOIL_METAL_SDK "iphoneos")
+	endif()
 	set(AIR_FILES "")
 	foreach(SHADER ${SHADER_FILES})
 		get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
@@ -60,7 +67,7 @@ function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
 		add_custom_command(
 			OUTPUT "${AIR_OUT}"
 			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-			COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -std=metal3.2 -O2 -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -c "${SHADER}" -o "${AIR_OUT}"
+			COMMAND ${XCRUN_EXECUTABLE} -sdk ${BOIL_METAL_SDK} metal -std=metal3.2 -O2 -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" -c "${SHADER}" -o "${AIR_OUT}"
 			DEPENDS "${SHADER}"
 			COMMENT "Compiling Metal shader ${SHADER_NAME}.metal"
 			VERBATIM
@@ -70,7 +77,7 @@ function(boil_compile_metallib TARGET_NAME OUT_METALLIB)
 
 	add_custom_command(
 		OUTPUT "${OUT_METALLIB}"
-		COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${AIR_FILES} -o "${OUT_METALLIB}"
+		COMMAND ${XCRUN_EXECUTABLE} -sdk ${BOIL_METAL_SDK} metallib ${AIR_FILES} -o "${OUT_METALLIB}"
 		DEPENDS ${AIR_FILES}
 		COMMENT "Linking Boil Metal library ${OUT_METALLIB}"
 		VERBATIM
@@ -253,13 +260,12 @@ if(BOIL_DETERMINISTIC_FP)
 	target_compile_options(boil PRIVATE -ffp-contract=off)
 endif()
 
-if(BOIL_ENABLE_LTO)
-	target_link_options(boil INTERFACE $<$<CONFIG:Release>:-flto=thin>)
-endif()
-
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
 find_library(METAL_FRAMEWORK Metal REQUIRED)
 target_link_libraries(boil PUBLIC ${FOUNDATION_FRAMEWORK} ${METAL_FRAMEWORK})
+
+install(TARGETS boil ARCHIVE DESTINATION lib)
+install(DIRECTORY include/boil DESTINATION include)
 
 # Architecture linter custom target
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

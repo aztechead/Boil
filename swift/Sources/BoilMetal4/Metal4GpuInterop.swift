@@ -117,6 +117,9 @@ public struct Metal4DomainGpuBuffer {
 /// External buffers are not allocated through `Metal4DeviceContext.makeSharedBuffer`, so this cache
 /// owns their `residencySet` membership directly until `context.frameEvent` passes each retired fence value.
 public final class Metal4ExternalBufferCache {
+	/// Maximum resident external buffers kept per logical key (covers double-buffered ping-pong without churn).
+	public static let maxEntriesPerKey = 2
+
 	private struct CachedEntry {
 		let allocationID: UInt64
 		let buffer: any MTLBuffer
@@ -127,7 +130,7 @@ public final class Metal4ExternalBufferCache {
 		let afterEventValue: UInt64
 	}
 
-	private var entries: [UInt64: CachedEntry] = [:]
+	private var entries: [UInt64: [CachedEntry]] = [:]
 	private var retired: [RetiredEntry] = []
 
 	public init() {}
@@ -135,14 +138,22 @@ public final class Metal4ExternalBufferCache {
 	/// Number of active logical buffer keys currently registered.
 	public var count: Int { entries.count }
 
+	/// Total number of resident cached buffer entries across all logical keys.
+	public var residentEntryCount: Int {
+		entries.values.reduce(0) { $0 + $1.count }
+	}
+
 	/// Number of replaced or cleared external buffers awaiting GPU completion before residency removal.
 	public var retiredCount: Int { retired.count }
 
-	/// Registers or returns the resident external `MTLBuffer` associated with `key`.
+	/// Registers or returns a resident external `MTLBuffer` associated with `key`.
 	///
-	/// When `gpuBuffer.allocationID` changes for `key`, the new buffer is added to `context.residencySet`
-	/// and committed immediately, while the previous buffer is retired until `context.frameEvent` reaches
-	/// the current `context.frameIndex`.
+	/// Retains up to `maxEntriesPerKey` (2) resident buffers per logical key so double-buffered ping-pong
+	/// domains hit the cache with zero residency-set mutations. On a miss, the new buffer is added to
+	/// `context.residencySet` and `context.markResidencyDirty()` is called (batched into the next
+	/// `context.commitResidencyIfNeeded()` before `queue.commit(...)`); if the key already holds
+	/// `maxEntriesPerKey` entries, the least recently used buffer is retired until `context.frameEvent`
+	/// reaches `context.frameIndex`.
 	@discardableResult
 	public func register(
 		_ gpuBuffer: Metal4DomainGpuBuffer,
@@ -150,16 +161,29 @@ public final class Metal4ExternalBufferCache {
 		context: Metal4DeviceContext
 	) -> any MTLBuffer {
 		reclaim(context: context)
-		if let existing = entries[key], existing.allocationID == gpuBuffer.allocationID {
-			return existing.buffer
+		if var bucket = entries[key],
+			let hitIndex = bucket.firstIndex(where: { $0.allocationID == gpuBuffer.allocationID })
+		{
+			let hit = bucket[hitIndex]
+			if hitIndex != bucket.count - 1 {
+				bucket.remove(at: hitIndex)
+				bucket.append(hit)
+				entries[key] = bucket
+			}
+			return hit.buffer
 		}
-		if let old = entries.removeValue(forKey: key) {
-			retired.append(RetiredEntry(buffer: old.buffer, afterEventValue: context.frameIndex))
+		var bucket = entries[key] ?? []
+		if bucket.count >= Self.maxEntriesPerKey {
+			let oldest = bucket.removeFirst()
+			entries[key] = bucket
+			retired.append(RetiredEntry(buffer: oldest.buffer, afterEventValue: context.frameIndex))
 		}
 		let newID = ObjectIdentifier(gpuBuffer.buffer)
-		let alreadyResident = entries.values.contains { ObjectIdentifier($0.buffer) == newID }
-			|| retired.contains { ObjectIdentifier($0.buffer) == newID }
-		entries[key] = CachedEntry(allocationID: gpuBuffer.allocationID, buffer: gpuBuffer.buffer)
+		let alreadyResident = entries.values.contains { list in
+			list.contains { ObjectIdentifier($0.buffer) == newID }
+		} || retired.contains { ObjectIdentifier($0.buffer) == newID }
+		bucket.append(CachedEntry(allocationID: gpuBuffer.allocationID, buffer: gpuBuffer.buffer))
+		entries[key] = bucket
 		if !alreadyResident {
 			context.residencySet.addAllocation(gpuBuffer.buffer)
 			context.markResidencyDirty()
@@ -167,7 +191,9 @@ public final class Metal4ExternalBufferCache {
 		return gpuBuffer.buffer
 	}
 
-	/// Removes retired external buffers whose fence values have completed on `context.frameEvent`.
+	/// Removes retired external buffers whose fence values have completed on `context.frameEvent`,
+	/// calling `context.markResidencyDirty()` (batched into the next `context.commitResidencyIfNeeded()`
+	/// before `queue.commit(...)`) when any allocation is removed.
 	public func reclaim(context: Metal4DeviceContext) {
 		guard !retired.isEmpty else { return }
 		let signaled = context.frameEvent.signaledValue
@@ -185,8 +211,10 @@ public final class Metal4ExternalBufferCache {
 		retired = keep
 
 		var stillReferenced = Set<ObjectIdentifier>()
-		for entry in entries.values {
-			stillReferenced.insert(ObjectIdentifier(entry.buffer))
+		for bucket in entries.values {
+			for entry in bucket {
+				stillReferenced.insert(ObjectIdentifier(entry.buffer))
+			}
 		}
 		for item in retired {
 			stillReferenced.insert(ObjectIdentifier(item.buffer))
@@ -209,8 +237,10 @@ public final class Metal4ExternalBufferCache {
 	/// Safely retires all cached external buffers until `context.frameEvent` passes `context.frameIndex`.
 	public func clear(context: Metal4DeviceContext) {
 		let retireAfter = context.frameIndex
-		for entry in entries.values {
-			retired.append(RetiredEntry(buffer: entry.buffer, afterEventValue: retireAfter))
+		for bucket in entries.values {
+			for entry in bucket {
+				retired.append(RetiredEntry(buffer: entry.buffer, afterEventValue: retireAfter))
+			}
 		}
 		entries.removeAll()
 		reclaim(context: context)

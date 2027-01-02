@@ -57,4 +57,22 @@ inline void wait_if_pending_async_only(const WorldCore &core) noexcept {
 	uint32_t handle_index, uint32_t handle_gen, uint32_t channel,
 	DomainGpuBufferReport &out_report) noexcept;
 
+[[nodiscard]] Result<void> core_apply_force_at_offset(
+	WorldCore &core, BodyHandle body, Vec3d force_world, Vec3d local_offset) noexcept;
+
+[[nodiscard]] Result<void> core_set_air_wake_origin(
+	WorldCore &core, const WorldPos &origin) noexcept;
+
+[[nodiscard]] Result<void> core_inject_air_wake_impulse(
+	WorldCore &core, const WorldPos &world_pos, Vec3f delta_velocity, float radius_m) noexcept;
+
+[[nodiscard]] Result<void> core_inject_air_wake_momentum(
+	WorldCore &core, const WorldPos &world_pos, Vec3f impulse_ns, float rho_kg_m3, float radius_m) noexcept;
+
+[[nodiscard]] Result<void> core_set_aero_surface(
+	WorldCore &core, uint32_t surface_index, const AeroSurfaceDesc &surface) noexcept;
+
+[[nodiscard]] Result<void> core_deactivate_aero_surface(
+	WorldCore &core, uint32_t surface_index) noexcept;
+
 } // namespace boil::world

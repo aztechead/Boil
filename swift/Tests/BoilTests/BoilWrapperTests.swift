@@ -1295,4 +1295,230 @@ struct BoilWrapperTests {
 		))
 		#expect(closestNoSensors.body == solid)
 	}
+
+	@Test("setBodyMotionType defaults succeed when transitioning to dynamic")
+	func setBodyMotionTypeDefaultsToDynamic() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 16,
+			maxContacts: 64,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: Vec3d(x: 0.0, y: -9.81, z: 0.0)
+		))
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.5, y: 0.5, z: 0.5))
+		let body = try world.createBody(BodyDesc(
+			shape: box,
+			position: WorldPos.meters(0.0, 5.0, 0.0),
+			motionType: .static
+		))
+		try world.setBodyMotionType(body, motionType: .dynamic)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let pose = try world.bodyPose(body)
+		#expect(pose.position.localY < 5.0)
+	}
+
+	@Test("createCloth default arguments produce a pinned vertical cloth matching C++ defaults")
+	func createClothDefaultArgumentsMatchCpp() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 16,
+			maxContacts: 64,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: Vec3d(x: 0.0, y: -9.81, z: 0.0)
+		))
+		let origin = WorldPos.meters(0.0, 5.0, 0.0)
+		let nx: UInt32 = 4
+		let nz: UInt32 = 3
+		let spacing: Float = 0.5
+		let cloth = try world.createCloth(
+			origin: origin,
+			nx: nx,
+			nz: nz,
+			spacing: spacing,
+			totalMass: 2.0
+		)
+
+		let initial = try world.softVertices(cloth)
+		#expect(initial.count == Int(nx * nz))
+		// softVertices returns origin-relative local coordinates; horizontalXZ == false places rows along -Y with constant Z.
+		#expect(abs(initial[Int(nx)].y - (-spacing)) < 1.0e-4)
+		#expect(abs(initial[Int(nx)].z) < 1.0e-4)
+
+		for _ in 0..<30 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+
+		let stepped = try world.softVertices(cloth)
+		// pinTopCorners == true keeps indices 0 and nx - 1 pinned at local y == 0 while interior top vertices sag.
+		#expect(abs(stepped[0].y) < 1.0e-4)
+		#expect(abs(stepped[Int(nx - 1)].y) < 1.0e-4)
+		#expect(stepped[1].y < -1.0e-4)
+	}
+
+	@Test("Off-center compound snapshotRenderInstances shifts position_rel toward local bounds center")
+	func offCenterCompoundRenderInstancePositionShift() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 16,
+			maxContacts: 64,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.5, y: 0.5, z: 0.5))
+		let compound = try world.createCompoundShape(children: [
+			CompoundChildDesc(shape: box, localPos: Vec3f(x: 2.0, y: 0.0, z: 0.0)),
+			CompoundChildDesc(shape: box, localPos: Vec3f(x: 4.0, y: 0.0, z: 0.0)),
+		])
+		_ = try world.createBody(BodyDesc(
+			shape: compound,
+			position: WorldPos.meters(10.0, 0.0, 0.0),
+			motionType: .static
+		))
+
+		let instances = try world.snapshotRenderInstances(cameraOrigin: .origin, activeOnly: false)
+		#expect(instances.count == 1)
+		let inst = instances[0]
+		#expect(abs(inst.position_rel.x - 13.0) < 1.0e-3)
+		#expect(abs(inst.position_rel.y) < 1.0e-3)
+		#expect(abs(inst.position_rel.z) < 1.0e-3)
+		#expect(abs(inst.half_extents.x - 1.5) < 1.0e-2)
+	}
+
+	@Test("Open-duct force at offset, wake momentum/impulse injection, and origin recentering")
+	func openDuctAirBreathingForceAtOffsetAndWakeMomentum() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .balanced,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		try world.setAtmosphereEx(AtmosphereDesc(
+			spherical: false,
+			seaLevelY: 0.0,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffAltitude: 120_000.0,
+			ambientWind: .zero,
+			enable3DWakeGrid: true,
+			wakeOrigin: WorldPos.meters(-16.0, 0.0, -16.0),
+			wakeCellSize: 2.0,
+			wakeDim: 16
+		))
+
+		let airframeShape = try world.createBoxShape(halfExtents: Vec3f(x: 2.0, y: 0.5, z: 0.5))
+		let airframe = try world.createBody(BodyDesc(
+			shape: airframeShape,
+			position: WorldPos.meters(0.0, 16.0, 0.0),
+			rotation: .identity,
+			motionType: .dynamic,
+			mass: 100.0,
+			inertiaDiag: Vec3f(x: 40.0, y: 120.0, z: 120.0),
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(airframe, canSleep: false)
+
+		// Underwing thrust (+X) at offset (0, -1, 0) produces +X linear acceleration and +Z pitch torque (r x F).
+		try world.applyForceAtOffset(
+			airframe,
+			forceWorld: Vec3d(x: 600.0, y: 0.0, z: 0.0),
+			localOffset: Vec3d(x: 0.0, y: -1.0, z: 0.0)
+		)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+
+		let vel = try world.bodyVelocity(airframe)
+		#expect(vel.linear.x > 0.09)
+		#expect(vel.angular.z > 0.08)
+
+		let exhaustPos = WorldPos.meters(0.0, 16.0, 0.0)
+		try world.injectAirWakeMomentum(
+			at: exhaustPos,
+			impulseNs: Vec3f(x: -500.0, y: 0.0, z: 0.0),
+			rhoKgM3: 1.225,
+			radiusMeters: 3.0
+		)
+		try world.injectAirWakeImpulse(
+			at: exhaustPos,
+			deltaVelocity: Vec3f(x: -2.0, y: 0.0, z: 0.0),
+			radiusMeters: 3.0
+		)
+
+		let beforeShift = try world.sampleAirEx(at: exhaustPos)
+		#expect(beforeShift.windVelocity.x < -1.0)
+
+		// Shift wake origin by exact +2 cells (+4.0 m on X); world-space wake velocity is preserved.
+		try world.setAirWakeOrigin(WorldPos.meters(-12.0, 0.0, -16.0))
+		let afterShift = try world.sampleAirEx(at: exhaustPos)
+		#expect(afterShift.windVelocity.x < -1.0)
+		#expect(abs(afterShift.windVelocity.x - beforeShift.windVelocity.x) < 1.0e-2)
+	}
+
+	@Test("Aero surface live mutation and deactivation update lift diagnostics")
+	func aeroSurfaceMutationAndDeactivation() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .balanced,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		try world.setAtmosphereEx(AtmosphereDesc(
+			spherical: false,
+			seaLevelY: 0.0,
+			seaLevelDensity: 1.225,
+			scaleHeight: 8_500.0,
+			vacuumCutoffAltitude: 120_000.0,
+			ambientWind: .zero
+		))
+
+		let wingShape = try world.createBoxShape(halfExtents: Vec3f(x: 1.0, y: 0.1, z: 2.0))
+		let craft = try world.createBody(BodyDesc(
+			shape: wingShape,
+			position: WorldPos.meters(0.0, 100.0, 0.0),
+			rotation: .identity,
+			linearVelocity: Vec3d(x: 50.0, y: -5.0, z: 0.0),
+			motionType: .dynamic,
+			mass: 500.0,
+			linearDamping: 0.0,
+			angularDamping: 0.0
+		))
+		try world.setBodyCanSleep(craft, canSleep: false)
+
+		let baseSurface = AeroSurfaceExDesc(
+			body: craft,
+			localCp: .zero,
+			localNormal: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			localChord: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			area: 2.0,
+			clSlope: 5.5,
+			stallAngleRad: 0.26,
+			cd0: 0.02,
+			aspectRatio: 8.0,
+			oswaldEfficiency: 0.85,
+			chordLen: 0.5
+		)
+		let surfIdx = try world.addAeroSurfaceEx(baseSurface)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+
+		let baseDiag = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
+		#expect(baseDiag.valid)
+		#expect(baseDiag.aoaRad > 0.0)
+		#expect(baseDiag.liftWorld.y > 0.0)
+
+		var expandedSurface = baseSurface
+		expandedSurface.area = 6.0
+		try world.setAeroSurface(surfaceIndex: surfIdx, surface: expandedSurface)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+
+		let expandedDiag = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
+		#expect(expandedDiag.valid)
+		#expect(expandedDiag.liftWorld.y > baseDiag.liftWorld.y * 2.0)
+
+		try world.deactivateAeroSurface(surfaceIndex: surfIdx)
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+
+		let deactivatedDiag = try world.aeroSurfaceDiag(surfaceIndex: surfIdx)
+		#expect(!deactivatedDiag.valid)
+	}
 }

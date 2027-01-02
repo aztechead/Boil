@@ -838,6 +838,18 @@ public extension BoilWorld {
 		))
 	}
 
+	func setAirWakeOrigin(_ origin: WorldPos) throws(BoilError) {
+		try BoilError.check(boil_air_set_wake_origin(ptr, origin.raw))
+	}
+
+	func injectAirWakeImpulse(at worldPos: WorldPos, deltaVelocity: Vec3f, radiusMeters: Float) throws(BoilError) {
+		try BoilError.check(boil_air_inject_wake_impulse(ptr, worldPos.raw, deltaVelocity.raw, radiusMeters))
+	}
+
+	func injectAirWakeMomentum(at worldPos: WorldPos, impulseNs: Vec3f, rhoKgM3: Float, radiusMeters: Float) throws(BoilError) {
+		try BoilError.check(boil_air_inject_wake_momentum(ptr, worldPos.raw, impulseNs.raw, rhoKgM3, radiusMeters))
+	}
+
 	func sampleAir(at position: WorldPos) throws(BoilError) -> AirSample {
 		var sample = BoilAirSample()
 		try BoilError.check(boil_air_sample(ptr, position.raw, &sample))
@@ -872,6 +884,15 @@ public extension BoilWorld {
 		var index: UInt32 = 0
 		try BoilError.check(boil_aero_add_surface_ex(ptr, &raw, &index))
 		return index
+	}
+
+	func setAeroSurface(surfaceIndex: UInt32, surface: AeroSurfaceExDesc) throws(BoilError) {
+		var rawSurface = surface.toRaw()
+		try BoilError.check(boil_aero_set_surface(ptr, surfaceIndex, &rawSurface))
+	}
+
+	func deactivateAeroSurface(surfaceIndex: UInt32) throws(BoilError) {
+		try BoilError.check(boil_aero_deactivate_surface(ptr, surfaceIndex))
 	}
 
 	func setAeroSurfaceDeflection(surfaceIndex: UInt32, deflectionRad: Float) throws(BoilError) {

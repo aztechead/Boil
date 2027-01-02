@@ -2,7 +2,7 @@
 
 - **Hardware:** Apple M5 Max (18 CPU cores: 6 Super + 12 Performance, 40 GPU cores, Metal 4, 48 GiB UMA, SME2 `svl=64 B`)
 - **Compiler:** Apple Clang 21.0.0 (`arm64-apple-darwin27.3.0`), Release `-O3 -flto=thin -mcpu=apple-m5`
-- **Branch / Commit:** `perf/optimize-slow-tests` (`2a1a5641` + P5 craft spawn-lane cleanup)
+- **Benchmark Snapshot Baseline:** Measured on `perf/optimize-slow-tests` (`2a1a5641` + P5 craft spawn-lane cleanup) — **not** re-run in PR #8. Section 1 verification counts below are refreshed to the current repository state (`2027-01-02`, post-PR #7); Sections 2–6 preserve the uncontested M5 Max benchmark snapshot.
 - **Conditions:** Clean, uncontested idle runs (`Thermal: Nominal`, `uptime` load `4.90 / 2.30 / 1.87`), measured back-to-back against prebuilt Vanilla JoltPhysics `Distribution` (`dist_f64` & `dist_f32`) binaries on the same Apple M5 Max after all Wave 1–3b optimizations and double-audit hardening (thin-wall compound containment, unique mesh keys, ARM64 `WFE`/`SEV` scheduler, NaN-safe SIMD, 17-shape collision matrix, continuous 2-body CCD, 2-point capsule manifold, symmetric GPU rigid momentum, and deferred multi-domain Metal 4 batching).
 - **Power & Battery Estimations:** See [power_battery_report.md](power_battery_report.md) for macOS & iOS `Nominal` vs. `Maxxed-Out` wattage & battery drain estimates.
 
@@ -12,16 +12,16 @@
 
 | Metric | Verified Result |
 | :--- | :--- |
-| Total Boil source/header/shader files scanned (`check_architecture.py --strict-no-legacy --fail-on-warnings`) | **194 / 194 files** (`include/boil/`, `src/`, `shaders/`) |
-| Files exceeding 1,000 LOC hard cap / warnings `> 800` LOC | **0 violations / 0 warnings** (194/194 `<= 800` LOC) |
+| Total Boil source/header/shader files scanned (`check_architecture.py --strict-no-legacy --fail-on-warnings`) | **221 / 221 files** (`include/boil/`, `src/`, `shaders/`) |
+| Files exceeding 1,000 LOC hard cap / warnings `> 800` LOC | **0 violations / 0 warnings** (221/221 `<= 800` LOC) |
 | Upward layer dependencies / include cycles / sibling & `L5_actors ↔ L5_domains` violations | **0** |
 | Public header internal/platform leaks (`<arm_neon.h>`, Metal, ObjC) | **0** |
 | Legacy non-Apple platform tokens / `Jolt/` directory | **0** (100% retired) |
-| Invariant check (`tools/check_invariants.py --suite all`) | **4 / 4 suites PASSED** (93 sources, 6 shaders, 33 tests; 180 ABI / 178 Blood FFI / 22 Swift bindings; determinism, no-exc/rtti, `BodyStore` SoA `<=47`, 30 Metal kernels, 194 SPDX headers; 11 proof suites, 3 harnesses, 19-scene Blood inventory) |
-| CTest (`ctest --test-dir .build/release --output-on-failure`) | **2 / 2 PASSED** (`boil_unit_tests` `1.64 s`, `boil_arch_lint` `0.13 s`, total `1.77 s`) |
-| Automated C++ unit, 17-shape collision matrix, audit-regression & C11 ABI v2 tests (`boil_tests`) | **265 / 265 test cases, 1,246,032 assertions PASSED** (`0 failed, 0 skipped`) |
-| Standalone Blood `0.0.28` Showcase App (`examples/blood_showcase/`) | `blood check` OK, **`36 / 36` Blood tests PASSED** (`BLOOD_NO_VERDICT_CACHE=1`), incl. `2,909,600`-tri (`2,556,800` terrain + `352,800` wrecks) & `2,505,252`-tri Mega-Wayfarer 2× Driftfall mega-mesh tests |
-| Standalone Packaging (`./tools/build_xcframework.sh --ios && swift build`) | `dist/Boil.xcframework` (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`, **`180 / 180`** C11 ABI v2 `boil_*` symbols exported across all 3 slices, `missing=0, extra=0`) + `swift build` **PASS** (`3.43 s`) |
+| Invariant check (`tools/check_invariants.py --suite all`) | **5 / 5 suites PASSED** (107 sources, 6 shaders, 39 tests; **249/249** C11 ABI v2 ↔ Swift bindings, 180 Blood FFI; determinism, no-exc/rtti, `BodyStore` SoA `<=47`, 31 Metal kernels, 36 Metal4-only Swift files, 257 SPDX headers; 11 proof suites, 3 harnesses, 19-scene Blood inventory; 8 Swift exemplars, 7 skill references, 5 recipes, 66 markdown links) |
+| CTest (baseline snapshot at `2a1a5641`+; current build dir is `.build/cmake-release`) | **2 / 2 PASSED** (`boil_unit_tests` `1.64 s`, `boil_arch_lint` `0.13 s`, total `1.77 s`) |
+| Automated C++ unit, 17-shape collision matrix, audit-regression & C11 ABI v2 tests (baseline snapshot `boil_tests`) | **265 / 265 test cases, 1,246,032 assertions PASSED** (`0 failed, 0 skipped`) |
+| Standalone Blood `0.0.28` Showcase App (`examples/blood_showcase/`, baseline snapshot) | `blood check` OK, **`36 / 36` Blood tests PASSED** (`BLOOD_NO_VERDICT_CACHE=1`), incl. `2,909,600`-tri (`2,556,800` terrain + `352,800` wrecks) & `2,505,252`-tri Mega-Wayfarer 2× Driftfall mega-mesh tests |
+| Standalone Packaging (`./tools/build_xcframework.sh --ios`, portable `apple-m1` default) | `dist/Boil.xcframework` (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`, **`249 / 249`** C11 ABI v2 `boil_*` symbols exported across all 3 slices, **249/249** Swift bindings, `missing=0, extra=0`) |
 
 ---
 

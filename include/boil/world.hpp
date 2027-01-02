@@ -91,6 +91,7 @@ public:
 	Result<void> apply_torque(BodyHandle body, Vec3d torque) noexcept;
 	Result<void> apply_impulse(BodyHandle body, Vec3d impulse) noexcept;
 	Result<void> apply_impulse_at_offset(BodyHandle body, Vec3d impulse, Vec3d local_offset) noexcept;
+	Result<void> apply_force_at_offset(BodyHandle body, Vec3d force_world, Vec3d local_offset) noexcept;
 	[[nodiscard]] Result<void> set_body_solver_overrides(
 		BodyHandle body, uint8_t min_vel_iters, uint8_t min_pos_iters, uint8_t min_substeps = 0u) noexcept;
 	[[nodiscard]] Result<void> set_body_internal_angular_momentum(BodyHandle body, Vec3d local_L) noexcept;
@@ -207,8 +208,14 @@ public:
 	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] Result<uint32_t> add_aero_surface_ex(const AeroSurfaceDesc &surface) noexcept;
+	Result<void> set_aero_surface(uint32_t surface_index, const AeroSurfaceDesc &surface) noexcept;
+	Result<void> deactivate_aero_surface(uint32_t surface_index) noexcept;
 	[[nodiscard]] Result<void> set_aero_surface_deflection(uint32_t surface_index, float deflection_rad) noexcept;
 	[[nodiscard]] AeroSurfaceDiagReport get_aero_surface_diag(uint32_t surface_index) const noexcept;
+	Result<void> set_air_wake_origin(const WorldPos &origin) noexcept;
+	Result<void> inject_air_wake_impulse(const WorldPos &world_pos, Vec3f delta_velocity, float radius_m) noexcept;
+	Result<void> inject_air_wake_momentum(
+		const WorldPos &world_pos, Vec3f impulse_ns, float rho_kg_m3, float radius_m) noexcept;
 	Result<void> set_body_air_params(BodyHandle body, const AirBodyParamsDesc &params) noexcept;
 	Result<void> configure_air_physics(
 		uint8_t model, double lapse_rate, double tropopause_m, double surface_g,

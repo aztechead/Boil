@@ -319,8 +319,8 @@ public extension BoilWorld {
 		nz: UInt32,
 		spacing: Float,
 		totalMass: Float,
-		pinTopCorners: Bool = false,
-		horizontalXZ: Bool = true
+		pinTopCorners: Bool = true,
+		horizontalXZ: Bool = false
 	) throws(BoilError) -> Handle {
 		var h = BoilHandle()
 		try BoilError.check(boil_soft_create_cloth(ptr, origin.raw, nx, nz, spacing, totalMass, pinTopCorners, horizontalXZ, &h))

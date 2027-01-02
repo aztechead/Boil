@@ -305,6 +305,7 @@ void AirWakeGrid::set_origin(const matter::SpacePos &new_origin) noexcept {
 }
 
 math::SimdVec3 AirWakeGrid::sample_active_trilinear(const matter::SpacePos &world_pos) const noexcept {
+	if (m_metal != nullptr && m_metal->has_pending_async()) (void)m_metal->wait_pending_async_only();
 	const AirWakeCell *field = active_cells();
 	const float dx = active_cell_size();
 	if (!field || dx <= 0.0f || m_active_nx == 0u || !world_pos.is_finite()) return math::SimdVec3::zero();
@@ -526,6 +527,10 @@ Result<void> AirWakeGrid::step(double dt, math::SimdVec3 ambient_wind, const sub
 	if (m_gpu_ready && budget.allow_gpu_offload) {
 		if (const Result<void> res = step_gpu(dt_f, ambient_wind, out_gpu_ms); res.ok()) { m_last_step_used_gpu = true; return res; }
 	}
+	if (m_gpu_ready || m_metal != nullptr) {
+		if (m_metal != nullptr && m_metal->is_deferred_batch_active()) (void)m_metal->flush_deferred_batch();
+		wait_gpu_before_write();
+	}
 	if (m_desc.wake_viscosity > 0.0f) diffuse_cpu(dt_f);
 	advect_vorticity_cpu(dt_f, ambient_wind);
 	if (m_desc.enable_pressure_projection) project_cpu();
@@ -534,6 +539,7 @@ Result<void> AirWakeGrid::step(double dt, math::SimdVec3 ambient_wind, const sub
 }
 
 float AirWakeGrid::compute_live_divergence_rms() const noexcept {
+	if (m_metal != nullptr && m_metal->has_pending_async()) (void)m_metal->wait_pending_async_only();
 	const AirWakeCell *field = active_cells();
 	if (!m_active || !field) return 0.0f;
 	double sum_sq = 0.0; uint64_t count = 0u;

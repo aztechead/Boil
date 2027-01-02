@@ -10,13 +10,21 @@ DEBUG_DIR="${ROOT_DIR}/.build/out/Products/Debug"
 HEADERS_DIR="${ROOT_DIR}/dist/Boil.xcframework/macos-arm64/Headers"
 METALLIB_PATH="${ROOT_DIR}/dist/boil.metallib"
 BUILD_IOS=0
+FORCE_IOS=0
+MACOS_ONLY=0
 DEVICE_UDID=""
 SKIP_GUI=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--ios)
-			BUILD_IOS=1
+			FORCE_IOS=1
+			MACOS_ONLY=0
+			shift
+			;;
+		--macos-only)
+			MACOS_ONLY=1
+			FORCE_IOS=0
 			shift
 			;;
 		--device)
@@ -25,7 +33,8 @@ while [[ $# -gt 0 ]]; do
 				exit 1
 			fi
 			DEVICE_UDID="$2"
-			BUILD_IOS=1
+			FORCE_IOS=1
+			MACOS_ONLY=0
 			shift 2
 			;;
 		--skip-gui)
@@ -34,13 +43,13 @@ while [[ $# -gt 0 ]]; do
 			;;
 		-h|--help)
 			cat <<'EOF'
-Usage: ./tools/verify_local.sh [--ios] [--device <UDID>] [--skip-gui]
+Usage: ./tools/verify_local.sh [--ios | --macos-only] [--device <UDID>] [--skip-gui]
 
 Runs the full 9-stage Apple Silicon local verification pipeline:
   1. Architecture & ontology lint (strict, warnings as errors)
   2. Zero-build invariant suites (--suite all)
   3. Clean CMake Release build (.build/cmake-release) & CTest
-  4. XCFramework packaging (macOS arm64, optional iOS slices / device build)
+  4. XCFramework packaging (all 3 Apple Silicon slices when iOS SDK is available)
   5. Strict C11 & Clang module (@import BoilC;) syntax verification
   6. Swift 6 strict build (warnings as errors) & Metal-validated swift test
   7. Release BoilShowcaseApp --headless --steps 180 (+ optional 3s GUI smoke)
@@ -48,7 +57,8 @@ Runs the full 9-stage Apple Silicon local verification pipeline:
   9. External SwiftPM consumer app smoke test (Boil + BoilMetal4 + 3D GPU water)
 
 Options:
-  --ios            Also build ios-arm64 and ios-arm64-simulator XCFramework slices.
+  --ios            Force building macos-arm64, ios-arm64, and ios-arm64-simulator slices (default when iphoneos SDK is installed).
+  --macos-only     Build only the macos-arm64 XCFramework slice for fast inner loops.
   --device <UDID>  Implies --ios and verifies xcodebuild for the specified physical device.
   --skip-gui       Skip the 3-second interactive GUI smoke check in stage 7.
   -h, --help       Show this help text.
@@ -61,6 +71,17 @@ EOF
 			;;
 	esac
 done
+
+if [[ "${FORCE_IOS}" -eq 1 ]]; then
+	BUILD_IOS=1
+elif [[ "${MACOS_ONLY}" -eq 1 ]]; then
+	BUILD_IOS=0
+elif xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+	BUILD_IOS=1
+else
+	BUILD_IOS=0
+	echo "Note: iphoneos SDK unavailable; defaulting to macOS arm64 slice only."
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/boil_verify.XXXXXX")"
 MODCACHE_DIR="${TMP_DIR}/modcache"
@@ -125,11 +146,13 @@ cmake --build "${CMAKE_BUILD_DIR}" -j "$(sysctl -n hw.ncpu)"
 ctest --test-dir "${CMAKE_BUILD_DIR}" --output-on-failure
 end_stage 3
 
-# Stage 4: XCFramework packaging (+ optional iOS / physical device verification)
+# Stage 4: XCFramework packaging (all 3 slices by default when iphoneos SDK is available)
 begin_stage 4 "XCFramework packaging"
 if [[ "${BUILD_IOS}" -eq 1 ]]; then
+	echo "    Building macos-arm64, ios-arm64, and ios-arm64-simulator slices (--ios)."
 	./tools/build_xcframework.sh --ios
 else
+	echo "    Building macos-arm64 slice only (--macos-only / no iphoneos SDK)."
 	./tools/build_xcframework.sh
 fi
 if [[ -n "${DEVICE_UDID}" ]]; then
@@ -352,6 +375,12 @@ do {
 		gpuRenderActive: true,
 		metallibPath: metallibPath
 	))
+	let gpuStatus = try world.gpuStatus()
+	guard gpuStatus.libraryLoaded else {
+		fatalError(
+			"Expected boil.metallib to load (path=\(metallibPath), metalReady=\(gpuStatus.metalReady), libraryLoaded=\(gpuStatus.libraryLoaded))"
+		)
+	}
 
 	let floorShape = try world.createBoxShape(halfExtents: Vec3f(x: 16.0, y: 0.5, z: 16.0))
 	_ = try world.createBody(BodyDesc(
@@ -437,7 +466,9 @@ do {
 	}
 
 	print(
-		"External consumer smoke PASS: pixels=\(capture.nonBackgroundPixelCount), "
+		"External consumer smoke PASS: metallib=\(metallibPath), "
+			+ "libraryLoaded=\(gpuStatus.libraryLoaded), "
+			+ "pixels=\(capture.nonBackgroundPixelCount), "
 			+ "instances=\(capture.stats.instanceCount), "
 			+ "directGpu=\(capture.stats.usedDirectGpuBuffer), "
 			+ "syncWait=\(capture.stats.waitedOnBoilSyncEvent)"
@@ -451,7 +482,9 @@ EOF
 (
 	cd "${CONSUMER_DIR}"
 	swift build -Xswiftc -warnings-as-errors
-	BOIL_METALLIB_PATH="${METALLIB_PATH}" METAL_DEVICE_WRAPPER_TYPE=1 swift run
+	CONSUMER_BIN_DIR="$(swift build --show-bin-path)"
+	cp -f "${ROOT_DIR}/dist/Boil.xcframework/macos-arm64/boil.metallib" "${CONSUMER_BIN_DIR}/boil.metallib"
+	METAL_DEVICE_WRAPPER_TYPE=1 swift run --skip-build
 )
 end_stage 9
 

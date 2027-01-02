@@ -158,6 +158,10 @@ public:
 	/// Registers submarine dive planes, rudders, or hydrofoils evaluated during couple_bodies().
 	[[nodiscard]] Result<uint32_t> add_hydro_surface(const HydroSurface &s) noexcept;
 	bool set_hydro_surface_deflection(uint32_t idx, float rad) noexcept;
+	[[nodiscard]] uint32_t hydro_surface_count() const noexcept { return static_cast<uint32_t>(m_hydro_surfaces.size()); }
+	[[nodiscard]] float hydro_surface_deflection(uint32_t idx) const noexcept {
+		return (idx < m_hydro_surfaces.size()) ? m_hydro_surfaces[idx].spec.control_deflection_rad : 0.0f;
+	}
 	void clear_hydro_surfaces() noexcept { m_hydro_surfaces.clear(); }
 
 	/// Overrides displaced volume, ballast mass, COB offset, and added-mass damping for a body.

@@ -415,6 +415,10 @@ public extension BoilWorld {
 		try BoilError.check(boil_body_apply_force(ptr, body.raw, force.raw))
 	}
 
+	func applyForceAtOffset(_ body: Handle, forceWorld: Vec3d, localOffset: Vec3d) throws(BoilError) {
+		try BoilError.check(boil_body_apply_force_at_offset(ptr, body.raw, forceWorld.raw, localOffset.raw))
+	}
+
 	func applyTorque(_ body: Handle, torque: Vec3d) throws(BoilError) {
 		try BoilError.check(boil_body_apply_torque(ptr, body.raw, torque.raw))
 	}
@@ -430,8 +434,8 @@ public extension BoilWorld {
 	func setBodyMotionType(
 		_ body: Handle,
 		motionType: MotionType,
-		massIfDynamic: Float = 0,
-		inertiaIfDynamic: Vec3f = .zero
+		massIfDynamic: Float = 1.0,
+		inertiaIfDynamic: Vec3f = Vec3f(x: 1.0, y: 1.0, z: 1.0)
 	) throws(BoilError) {
 		try BoilError.check(boil_body_set_motion_type(ptr, body.raw, motionType.raw, massIfDynamic, inertiaIfDynamic.raw))
 	}
