@@ -392,4 +392,33 @@ Result<JointDofMotorTelemetryReport> World::get_joint_dof_motor_telemetry(
 	return out;
 }
 
+Result<void> World::update_planetary_atmosphere(
+	const WorldPos &planet_center, double planet_radius, double sea_level_density,
+	double scale_height, double vacuum_cutoff_m,
+	Vec3d planet_velocity, Vec3d planet_angular_velocity) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_update_planetary_atmosphere(
+		*m_impl->core, planet_center, planet_radius, sea_level_density,
+		scale_height, vacuum_cutoff_m, planet_velocity, planet_angular_velocity);
+}
+
+Result<void> World::bind_atmosphere_frame(FrameHandle frame) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_bind_atmosphere_frame(*m_impl->core, frame);
+}
+
+Result<void> World::transform_soft_body(
+	SoftBodyHandle sb, const WorldPos &old_pivot, const WorldPos &new_pivot,
+	Quatd turn_quat, Vec3d old_vel, Vec3d new_vel, Vec3d spin_delta) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_transform_soft_body(
+		*m_impl->core, sb, old_pivot, new_pivot, turn_quat, old_vel, new_vel, spin_delta);
+}
+
+Result<void> World::set_soft_body_vertices(
+	SoftBodyHandle sb, const WorldPos &new_origin, std::span<const Vec3f> local_pos) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_vertices(*m_impl->core, sb, new_origin, local_pos);
+}
+
 } // namespace boil

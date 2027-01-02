@@ -3803,11 +3803,17 @@ TEST_CASE("PR15_SoftBodyCheckpointAcrossOriginRecenterAndConfig") {
 		CHECK(got_verts[i].z == exp_verts[i].z);
 	}
 
-	// Legacy fallback: strip SFC1 trailer and confirm origin compensation still keeps floor at world Y = -400 m.
+	// Legacy fallback: strip SFC1 (and trailing AUX2) and confirm origin compensation still keeps floor at world Y = -400 m.
 	constexpr uint32_t kSfc1Magic = 0x53464331u;
+	constexpr uint32_t kAux2Magic = 0x41555832u;
 	constexpr std::size_t kExpectedSfc1Bytes = 8u + 91u + 4u; // header + 1 soft body (0 spheres) + 1 bend compliance
-	REQUIRE(ck.size() > 64u + kExpectedSfc1Bytes);
-	const std::size_t sfc_off = ck.size() - kExpectedSfc1Bytes;
+	constexpr std::size_t kExpectedAux2Bytes = 4u + 4u + 4u + 4u + (4u + 5u + 5u * 4u) + 1u + 4u + (4u + 8u);
+	REQUIRE(ck.size() > 64u + kExpectedSfc1Bytes + kExpectedAux2Bytes);
+	const std::size_t aux2_off = ck.size() - kExpectedAux2Bytes;
+	uint32_t aux2_tag = 0u;
+	std::memcpy(&aux2_tag, ck.data() + aux2_off, 4u);
+	REQUIRE(aux2_tag == kAux2Magic);
+	const std::size_t sfc_off = aux2_off - kExpectedSfc1Bytes;
 	uint32_t tag = 0u;
 	std::memcpy(&tag, ck.data() + sfc_off, 4u);
 	REQUIRE(tag == kSfc1Magic);
@@ -4909,6 +4915,563 @@ TEST_CASE("PR17_SixDofPerDofMotorTelemetryIsolation") {
 		CHECK(t4.positive_work_joules[inactive] == 0.0f);
 		CHECK(t4.impulse_sq_over_dt[inactive] == 0.0f);
 	}
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR18_CheckpointAux2AllFiveGroupsRewind") {
+	BoilWorld *w = make_cpu_world();
+	const BoilQuatd id_q{0.0, 0.0, 0.0, 1.0};
+	const BoilVec3d zero_d{0.0, 0.0, 0.0};
+
+	// Group 5: custom material with rolling/spin friction
+	uint32_t mat{};
+	BoilMaterialDesc md{0.6f, 0.5f, 0.0f, 1000.0f, 1.0e5f, 0.2f, 0.5f, 0.4f};
+	REQUIRE(boil_material_register(w, &md, &mat) == BOIL_OK);
+	REQUIRE(boil_material_set_rolling_spin(w, mat, 0.12f, 0.08f) == BOIL_OK);
+
+	// Shapes & floor
+	BoilHandle floor_sh{}, box_sh{}, sph_sh{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{50.0f, 0.5f, 50.0f}, 0.0f, &floor_sh) == BOIL_OK);
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.8f, 0.4f, 1.5f}, 0.02f, &box_sh) == BOIL_OK);
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph_sh) == BOIL_OK);
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = floor_sh;
+	bd.material_id = mat;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.position = make_pos(0.0, -0.5, 0.0);
+	BoilHandle floor_b{};
+	REQUIRE(boil_body_create(w, &bd, &floor_b) == BOIL_OK);
+
+	// Group 1: vehicle with active drive input
+	bd = boil_body_desc_default();
+	bd.shape = box_sh;
+	bd.material_id = mat;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 800.0f;
+	bd.position = make_pos(0.0, 0.9, 0.0);
+	BoilHandle chassis{};
+	REQUIRE(boil_body_create(w, &bd, &chassis) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, chassis, false) == BOIL_OK);
+
+	BoilWheelDesc wheels[4]{};
+	const BoilVec3f attach[4] = {
+		{-0.8f, -0.1f, 1.1f}, {0.8f, -0.1f, 1.1f},
+		{-0.8f, -0.1f, -1.1f}, {0.8f, -0.1f, -1.1f}};
+	for (int i = 0; i < 4; ++i) {
+		wheels[i] = boil_wheel_desc_default();
+		wheels[i].local_attach = attach[i];
+		wheels[i].max_steer_rad = (i < 2) ? 0.5f : 0.0f;
+	}
+	BoilHandle veh{};
+	REQUIRE(boil_vehicle_create(w, 0u, chassis, wheels, 4u, 2000.0f, &veh) == BOIL_OK);
+	REQUIRE(boil_vehicle_set_input(w, veh, BoilVehicleInput{0.75f, 0.0f, 0.2f, 0.0f}) == BOIL_OK);
+
+	// Group 2: motorized SixDof joint
+	bd = boil_body_desc_default();
+	bd.shape = sph_sh;
+	bd.motion_type = BOIL_MOTION_STATIC;
+	bd.position = make_pos(10.0, 5.0, 0.0);
+	BoilHandle j_anchor{};
+	REQUIRE(boil_body_create(w, &bd, &j_anchor) == BOIL_OK);
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 12.0f;
+	bd.inertia_diag = BoilVec3f{2.0f, 2.0f, 2.0f};
+	bd.position = make_pos(10.0, 4.9, 0.0);
+	BoilHandle j_hub{};
+	REQUIRE(boil_body_create(w, &bd, &j_hub) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, j_hub, false) == BOIL_OK);
+
+	BoilJointDesc jd = boil_joint_desc_default();
+	jd.kind = 7u;
+	jd.body_a = j_anchor;
+	jd.body_b = j_hub;
+	jd.dof_locked_mask = 0x25u;
+	BoilHandle joint{};
+	REQUIRE(boil_joint_create(w, &jd, &joint) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, joint, 1u, 2u, 0.0f, 400.0f, 180.0f, 20.0f) == BOIL_OK);
+	REQUIRE(boil_joint_set_dof_motor(w, joint, 3u, 1u, 10.0f, 200.0f, 0.0f, 0.0f) == BOIL_OK);
+
+	// Group 3: body with thermal ablation enabled
+	bd = boil_body_desc_default();
+	bd.shape = sph_sh;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 100.0f;
+	bd.linear_damping = 0.0f;
+	bd.position = make_pos(-15.0, 100.0, 0.0);
+	bd.linear_velocity = BoilVec3d{3500.0, 0.0, 0.0};
+	BoilHandle abl_b{};
+	REQUIRE(boil_body_create(w, &bd, &abl_b) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, abl_b, false) == BOIL_OK);
+	REQUIRE(boil_body_set_thermal_ablation(
+		w, abl_b, true, 0.5f, 1.2f, 320.0f, 1.0e7f, 900.0f, 0.85f, 10.0f) == BOIL_OK);
+
+	// Group 4: breakable cloth
+	BoilHandle cloth{};
+	REQUIRE(boil_soft_create_cloth(w, make_pos(-6.0, 4.0, 0.0), 4u, 4u, 0.5f, 2.0f, true, false, &cloth) == BOIL_OK);
+	REQUIRE(boil_soft_set_tear_strain(w, cloth, 0.35f) == BOIL_OK);
+	uint32_t edge_idx_len = 0u;
+	REQUIRE(boil_soft_get_edges(w, cloth, nullptr, 0u, &edge_idx_len) == BOIL_OK);
+	const uint32_t cloth_edge_count = edge_idx_len / 2u;
+
+	// Group 5: planetary atmosphere + water volume
+	constexpr double kR = 6.371e6;
+	BoilAtmosphereDesc ad{};
+	ad.spherical = true;
+	ad.planet_center = make_pos(0.0, -kR, 0.0);
+	ad.planet_radius = kR;
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.ambient_wind = BoilVec3f{3.0f, 0.0f, -1.0f};
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+	REQUIRE(boil_atmosphere_set_gas_and_gusts(w, 101325.0, 287.05, 288.15, 1.4, 2.5f, 0.3f, 8u, 0.2f) == BOIL_OK);
+	REQUIRE(boil_atmosphere_update_planetary(
+		w, make_pos(0.0, -kR, 0.0), kR, 1.225, 8500.0, 120000.0,
+		BoilVec3d{120.0, 0.0, -30.0}, BoilVec3d{0.0, 7.2921e-5, 0.0}) == BOIL_OK);
+
+	BoilHandle water{};
+	REQUIRE(boil_water_create(w, make_pos(25.0, 0.0, 0.0), 1.0f, 8u, 4u, 8u, 1.0f, 1025.0f, false, &water) == BOIL_OK);
+	REQUIRE(boil_water_set_auto_added_mass(w, water, true) == BOIL_OK);
+
+	// Step to populate dof_telemetry and export BCK1 v5 checkpoint
+	constexpr double kDt = 1.0 / 60.0;
+	for (int i = 0; i < 4; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+
+	BoilJointDofMotorTelemetry dof_ck{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, joint, &dof_ck) == BOIL_OK);
+	REQUIRE(dof_ck.solved);
+	CHECK(dof_ck.impulse_sq_over_dt[3] > 0.0f);
+
+	const BoilWorldPos air_probe = make_pos(0.0, 50.0, 0.0);
+	BoilAirSampleEx air_ck{};
+	REQUIRE(boil_air_sample_ex(w, air_probe, &air_ck) == BOIL_OK);
+
+	uint32_t ck_size = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_size) == BOIL_OK);
+	std::vector<uint8_t> ck(ck_size);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_size, &ck_size) == BOIL_OK);
+
+	// Record post-checkpoint 10-step reference trajectory & hash
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	const uint64_t hash_ref = boil_world_state_hash(w);
+	BoilWorldPose chassis_ref{}, abl_ref{};
+	REQUIRE(boil_body_get_pose(w, chassis, &chassis_ref) == BOIL_OK);
+	REQUIRE(boil_body_get_pose(w, abl_b, &abl_ref) == BOIL_OK);
+	uint32_t cv_cnt = 0u;
+	REQUIRE(boil_soft_get_vertices(w, cloth, nullptr, 0u, &cv_cnt) == BOIL_OK);
+	std::vector<BoilVec3f> cloth_ref(cv_cnt);
+	REQUIRE(boil_soft_get_vertices(w, cloth, cloth_ref.data(), cv_cnt, &cv_cnt) == BOIL_OK);
+
+	// Mutate ALL 5 groups
+	REQUIRE(boil_vehicle_set_input(w, veh, BoilVehicleInput{-0.8f, 1.0f, -0.9f, 1.0f}) == BOIL_OK);
+	for (int i = 0; i < 5; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	REQUIRE(boil_body_set_thermal_ablation(
+		w, abl_b, false, 0.1f, 0.1f, 5000.0f, 1.0e8f, 1200.0f, 0.2f, 50.0f) == BOIL_OK);
+	REQUIRE(boil_soft_set_tear_strain(w, cloth, 0.0f) == BOIL_OK);
+	REQUIRE(boil_atmosphere_set_gas_and_gusts(w, 610.0, 188.9, 210.0, 1.29, 9.0f, 1.2f, 4u, 0.8f) == BOIL_OK);
+	REQUIRE(boil_atmosphere_update_planetary(
+		w, make_pos(0.0, -kR, 0.0), kR, 0.02, 11100.0, 90000.0,
+		BoilVec3d{-400.0, 10.0, 50.0}, BoilVec3d{0.0, -2.0e-4, 0.0}) == BOIL_OK);
+	REQUIRE(boil_water_set_auto_added_mass(w, water, false) == BOIL_OK);
+	REQUIRE(boil_material_set_rolling_spin(w, mat, 0.9f, 0.7f) == BOIL_OK);
+
+	BoilAirSampleEx air_mut{};
+	REQUIRE(boil_air_sample_ex(w, air_probe, &air_mut) == BOIL_OK);
+	CHECK(air_mut.density != air_ck.density);
+	CHECK(air_mut.wind_velocity.x != air_ck.wind_velocity.x);
+
+	// Import checkpoint -> immediate exact restoration of dof_telemetry & air sample
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_size) == BOIL_OK);
+	BoilJointDofMotorTelemetry dof_restored{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, joint, &dof_restored) == BOIL_OK);
+	CHECK(dof_restored.solved == dof_ck.solved);
+	for (uint32_t k = 0u; k < 6u; ++k) {
+		CHECK(dof_restored.impulse[k] == dof_ck.impulse[k]);
+		CHECK(dof_restored.work_joules[k] == dof_ck.work_joules[k]);
+		CHECK(dof_restored.positive_work_joules[k] == dof_ck.positive_work_joules[k]);
+		CHECK(dof_restored.impulse_sq_over_dt[k] == dof_ck.impulse_sq_over_dt[k]);
+	}
+	BoilAirSampleEx air_restored{};
+	REQUIRE(boil_air_sample_ex(w, air_probe, &air_restored) == BOIL_OK);
+	CHECK(air_restored.density == air_ck.density);
+	CHECK(air_restored.pressure == air_ck.pressure);
+	CHECK(air_restored.temperature_k == air_ck.temperature_k);
+	CHECK(air_restored.speed_of_sound == air_ck.speed_of_sound);
+	CHECK(air_restored.wind_velocity.x == air_ck.wind_velocity.x);
+	CHECK(air_restored.wind_velocity.y == air_ck.wind_velocity.y);
+	CHECK(air_restored.wind_velocity.z == air_ck.wind_velocity.z);
+
+	// Stepping 10 steps reproduces bit-exact hash & trajectories across all domains
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	CHECK(boil_world_state_hash(w) == hash_ref);
+	BoilWorldPose chassis_got{}, abl_got{};
+	REQUIRE(boil_body_get_pose(w, chassis, &chassis_got) == BOIL_OK);
+	REQUIRE(boil_body_get_pose(w, abl_b, &abl_got) == BOIL_OK);
+	CHECK(chassis_got.position.local_x == chassis_ref.position.local_x);
+	CHECK(chassis_got.position.local_y == chassis_ref.position.local_y);
+	CHECK(chassis_got.position.local_z == chassis_ref.position.local_z);
+	CHECK(abl_got.position.local_x == abl_ref.position.local_x);
+	std::vector<BoilVec3f> cloth_got(cv_cnt);
+	REQUIRE(boil_soft_get_vertices(w, cloth, cloth_got.data(), cv_cnt, &cv_cnt) == BOIL_OK);
+	for (uint32_t v = 0u; v < cv_cnt; ++v) {
+		CHECK(cloth_got[v].x == cloth_ref[v].x);
+		CHECK(cloth_got[v].y == cloth_ref[v].y);
+		CHECK(cloth_got[v].z == cloth_ref[v].z);
+	}
+
+	// Strip trailing AUX2 block (legacy v5 checkpoint without AUX2): must succeed and zero stale dof_telemetry
+	uint32_t body_count = 0u, con_count = 0u, soft_count = 0u, water_count = 0u;
+	std::memcpy(&body_count, ck.data() + 28u, sizeof(uint32_t));
+	std::memcpy(&con_count, ck.data() + 32u, sizeof(uint32_t));
+	std::memcpy(&soft_count, ck.data() + 36u, sizeof(uint32_t));
+	std::memcpy(&water_count, ck.data() + 52u, sizeof(uint32_t));
+	REQUIRE(con_count == 1u);
+	REQUIRE(soft_count == 1u);
+	REQUIRE(water_count == 1u);
+	const uint32_t mat_count = mat + 1u;
+	const size_t aux2_bytes =
+		4u + (4u + 25u) + (4u + 257u) + (4u + static_cast<size_t>(body_count) * 29u) +
+		(4u + 5u + static_cast<size_t>(cloth_edge_count) * 4u) +
+		(1u + 234u) + (4u + static_cast<size_t>(water_count)) +
+		(4u + static_cast<size_t>(mat_count) * 8u);
+	REQUIRE(ck.size() > 64u + aux2_bytes);
+	uint32_t magic = 0u;
+	std::memcpy(&magic, ck.data() + (ck.size() - aux2_bytes), sizeof(uint32_t));
+	REQUIRE(magic == 0x41555832u); // "AUX2"
+
+	std::vector<uint8_t> legacy_ck(ck.begin(), ck.end() - static_cast<std::ptrdiff_t>(aux2_bytes));
+	const uint64_t new_payload_bytes = legacy_ck.size() - 64u;
+	const uint32_t payload_lo = static_cast<uint32_t>(new_payload_bytes & 0xFFFFFFFFull);
+	const uint32_t payload_hi = static_cast<uint32_t>((new_payload_bytes >> 32u) & 0xFFFFu);
+	std::memcpy(legacy_ck.data() + 8u, &payload_lo, sizeof(uint32_t));
+	std::memcpy(legacy_ck.data() + 60u, &payload_hi, sizeof(uint32_t));
+	const uint64_t new_csum = boil::core::xxh3_64(std::span<const uint8_t>(legacy_ck.data() + 64u, new_payload_bytes));
+	std::memcpy(legacy_ck.data() + 12u, &new_csum, sizeof(uint64_t));
+
+	BoilJointDofMotorTelemetry dof_post{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, joint, &dof_post) == BOIL_OK);
+	REQUIRE(dof_post.solved);
+	CHECK(dof_post.impulse_sq_over_dt[3] > 0.0f);
+
+	REQUIRE(boil_world_import_checkpoint(w, legacy_ck.data(), static_cast<uint32_t>(legacy_ck.size())) == BOIL_OK);
+	BoilJointDofMotorTelemetry dof_legacy{};
+	REQUIRE(boil_joint_get_dof_motor_telemetry(w, joint, &dof_legacy) == BOIL_OK);
+	CHECK_FALSE(dof_legacy.solved);
+	for (uint32_t k = 0u; k < 6u; ++k) {
+		CHECK(dof_legacy.impulse[k] == 0.0f);
+		CHECK(dof_legacy.work_joules[k] == 0.0f);
+		CHECK(dof_legacy.positive_work_joules[k] == 0.0f);
+		CHECK(dof_legacy.impulse_sq_over_dt[k] == 0.0f);
+	}
+	(void)id_q;
+	(void)zero_d;
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR18_CoRotatingPlanetaryAtmosphereAndNonDestructiveUpdate") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	const BoilHandle invalid_h{0xFFFFFFFFu, 0u};
+	const BoilQuatd id_q{0.0, 0.0, 0.0, 1.0};
+	const BoilVec3d zero_d{0.0, 0.0, 0.0};
+
+	// Before atmosphere exists, update/bind return invalid state
+	CHECK(boil_atmosphere_update_planetary(
+		w, make_pos(0.0, 0.0, 0.0), 6.371e6, 1.225, 8500.0, 120000.0, zero_d, zero_d) != BOIL_OK);
+	CHECK(boil_atmosphere_bind_frame(w, invalid_h) != BOIL_OK);
+
+	constexpr double kR = 6.371e6;
+	constexpr double kOmegaY = 7.2921e-5;
+	constexpr double kEqX = kR + 1000.0;
+	const BoilWorldPos eq_wake = make_pos(kEqX, 0.0, 0.0);
+	const BoilWorldPos eq_cruise = make_pos(kEqX, 100.0, 0.0);
+
+	BoilAtmosphereDesc ad{};
+	ad.spherical = true;
+	ad.planet_center = make_pos(0.0, 0.0, 0.0);
+	ad.planet_radius = kR;
+	ad.sea_level_density = 1.225;
+	ad.scale_height = 8500.0;
+	ad.vacuum_cutoff_altitude = 120000.0;
+	ad.enable_3d_wake_grid = true;
+	ad.wake_origin = make_pos(kEqX - 8.0, -8.0, -8.0);
+	ad.wake_cell_size = 1.0f;
+	ad.wake_dim = 16u;
+	REQUIRE(boil_atmosphere_set_ex(w, &ad) == BOIL_OK);
+
+	BoilHandle sph{};
+	REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = sph;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 500.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = eq_cruise;
+	const double v_corot_z = -kOmegaY * kEqX; // (~ -464.6526 m/s)
+	const BoilVec3d v_corot{1000.0, 0.0, v_corot_z};
+	bd.linear_velocity = v_corot;
+	BoilHandle cruiser{};
+	REQUIRE(boil_body_create(w, &bd, &cruiser) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, cruiser, false) == BOIL_OK);
+
+	// Winged aircraft with aero surface and airspeed relative to co-rotating air
+	bd.position = make_pos(kEqX, 200.0, 0.0);
+	bd.linear_velocity = BoilVec3d{1080.0, 0.0, v_corot_z};
+	BoilHandle glider{};
+	REQUIRE(boil_body_create(w, &bd, &glider) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, glider, false) == BOIL_OK);
+	BoilAeroSurfaceExDesc surf = boil_aero_surface_ex_desc_default();
+	surf.body = glider;
+	surf.area = 10.0f;
+	surf.alpha0_rad = -0.08f; // nonzero lift at zero geometric AoA
+	surf.local_normal = BoilVec3f{0.0f, 1.0f, 0.0f};
+	surf.local_chord = BoilVec3f{1.0f, 0.0f, 0.0f};
+	uint32_t surf_idx = 0u;
+	REQUIRE(boil_aero_add_surface_ex(w, &surf, &surf_idx) == BOIL_OK);
+
+	// Inject wake impulse at equator
+	REQUIRE(boil_air_inject_wake_impulse(w, eq_wake, BoilVec3f{0.0f, 15.0f, 0.0f}, 4.0f) == BOIL_OK);
+	BoilAirSampleEx pre_wake{};
+	REQUIRE(boil_air_sample_ex(w, eq_wake, &pre_wake) == BOIL_OK);
+	REQUIRE(pre_wake.wind_velocity.y > 1.0f);
+
+	// Non-destructive update adding planet translation + Earth sidereal spin
+	REQUIRE(boil_atmosphere_update_planetary(
+		w, make_pos(0.0, 0.0, 0.0), kR, 1.225, 8500.0, 120000.0,
+		BoilVec3d{1000.0, 0.0, 0.0}, BoilVec3d{0.0, kOmegaY, 0.0}) == BOIL_OK);
+
+	BoilAirSampleEx post_update{};
+	REQUIRE(boil_air_sample_ex(w, eq_wake, &post_update) == BOIL_OK);
+	CHECK(post_update.wind_velocity.x == doctest::Approx(1000.0f).epsilon(1e-3));
+	CHECK(post_update.wind_velocity.z == doctest::Approx(static_cast<float>(v_corot_z)).epsilon(1e-3));
+	CHECK(post_update.wind_velocity.y > 1.0f); // 3D wake grid impulse preserved!
+
+	// Step: cruiser matching exact co-rotating wind sees zero phantom headwind; glider aero surface preserved!
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilVec3d c_lv{}, c_av{};
+	REQUIRE(boil_body_get_velocity(w, cruiser, &c_lv, &c_av) == BOIL_OK);
+	const double dv = std::sqrt(
+		(c_lv.x - v_corot.x) * (c_lv.x - v_corot.x) +
+		(c_lv.y - v_corot.y) * (c_lv.y - v_corot.y) +
+		(c_lv.z - v_corot.z) * (c_lv.z - v_corot.z));
+	CHECK(dv < 0.05);
+
+	BoilAeroSurfaceDiag diag{};
+	REQUIRE(boil_aero_get_surface_diag(w, surf_idx, &diag) == BOIL_OK);
+	CHECK(diag.valid);
+	const double lift_mag = std::sqrt(
+		diag.lift_world.x * diag.lift_world.x +
+		diag.lift_world.y * diag.lift_world.y +
+		diag.lift_world.z * diag.lift_world.z);
+	CHECK(lift_mag > 100.0);
+
+	// Bind moving + rotating ReferenceFrame; verify immediate tracking + post-step tracking + checkpoint persistence
+	BoilHandle pframe{};
+	const BoilVec3d f_vel{250.0, -50.0, 100.0};
+	const BoilVec3d f_omega{0.0, 0.01, 0.0};
+	REQUIRE(boil_frame_create(w, invalid_h, make_pos(0.0, 0.0, 0.0), f_vel, zero_d, id_q, f_omega, zero_d, &pframe) == BOIL_OK);
+	REQUIRE(boil_atmosphere_bind_frame(w, pframe) == BOIL_OK);
+
+	const BoilWorldPos f_probe = make_pos(kEqX, 100.0, 0.0);
+	BoilAirSampleEx af_imm{};
+	REQUIRE(boil_air_sample_ex(w, f_probe, &af_imm) == BOIL_OK);
+	CHECK(af_imm.wind_velocity.x == doctest::Approx(250.0f).epsilon(1e-2));
+	CHECK(af_imm.wind_velocity.y == doctest::Approx(-50.0f).epsilon(1e-2));
+	CHECK(af_imm.wind_velocity.z == doctest::Approx(static_cast<float>(100.0 - 0.01 * kEqX)).epsilon(1e-2));
+
+	REQUIRE(boil_world_step(w, 1.0, 1u) == BOIL_OK);
+	BoilFrameWorldState fws{};
+	REQUIRE(boil_frame_get_world_state(w, pframe, &fws) == BOIL_OK);
+	const BoilWorldPos f_probe_step = make_pos(fws.origin.local_x + kEqX, fws.origin.local_y + 100.0, fws.origin.local_z);
+	BoilAirSampleEx af_step{};
+	REQUIRE(boil_air_sample_ex(w, f_probe_step, &af_step) == BOIL_OK);
+	CHECK(af_step.wind_velocity.x == doctest::Approx(static_cast<float>(f_vel.x)).epsilon(1e-2));
+	CHECK(af_step.wind_velocity.y == doctest::Approx(static_cast<float>(f_vel.y)).epsilon(1e-2));
+	CHECK(af_step.wind_velocity.z == doctest::Approx(static_cast<float>(f_vel.z - 0.01 * kEqX)).epsilon(1e-2));
+
+	// Checkpoint round-trip preserves bound frame
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+	REQUIRE(boil_atmosphere_bind_frame(w, invalid_h) == BOIL_OK);
+	REQUIRE(boil_atmosphere_update_planetary(
+		w, make_pos(0.0, 0.0, 0.0), kR, 1.225, 8500.0, 120000.0, zero_d, zero_d) == BOIL_OK);
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0, 1u) == BOIL_OK);
+	REQUIRE(boil_frame_get_world_state(w, pframe, &fws) == BOIL_OK);
+	const BoilWorldPos f_probe_ck = make_pos(fws.origin.local_x + kEqX, fws.origin.local_y + 100.0, fws.origin.local_z);
+	BoilAirSampleEx af_ck{};
+	REQUIRE(boil_air_sample_ex(w, f_probe_ck, &af_ck) == BOIL_OK);
+	CHECK(af_ck.wind_velocity.x == doctest::Approx(static_cast<float>(f_vel.x)).epsilon(1e-2));
+	CHECK(af_ck.wind_velocity.y == doctest::Approx(static_cast<float>(f_vel.y)).epsilon(1e-2));
+	CHECK(af_ck.wind_velocity.z == doctest::Approx(static_cast<float>(f_vel.z - 0.01 * kEqX)).epsilon(1e-2));
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR18_SoftBodyRigidTransformAndSetVertices") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box) == BOIL_OK);
+	const BoilWorldPos old_pivot = make_pos(10.0, 20.0, 30.0);
+	const BoilVec3d old_vel{5.0, -2.0, 3.0};
+	const BoilQuatd id_q{0.0, 0.0, 0.0, 1.0};
+
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = box;
+	bd.motion_type = BOIL_MOTION_DYNAMIC;
+	bd.mass = 500.0f;
+	bd.linear_damping = 0.0f;
+	bd.angular_damping = 0.0f;
+	bd.position = old_pivot;
+	bd.rotation = id_q;
+	bd.linear_velocity = old_vel;
+	BoilHandle craft{};
+	REQUIRE(boil_body_create(w, &bd, &craft) == BOIL_OK);
+	REQUIRE(boil_body_set_can_sleep(w, craft, false) == BOIL_OK);
+
+	// Custom 4-vertex soft mesh pinned to spacecraft; tear edge (2, 3)
+	const BoilVec3f verts[4] = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {3.0f, 0.0f, 0.0f}};
+	const float inv_m[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+	const uint32_t edges[6] = {0u, 1u, 1u, 2u, 2u, 3u};
+	const float comp[3] = {0.0f, 0.0f, 0.0f};
+	const uint32_t tris[3] = {0u, 1u, 2u};
+	BoilHandle sb{};
+	REQUIRE(boil_soft_create_mesh(w, old_pivot, verts, inv_m, 4u, edges, comp, 3u, tris, 1u, &sb) == BOIL_OK);
+	REQUIRE(boil_soft_set_params(w, sb, 1.0e-4f, 0.0f, 0.0f, 0.0f, 0u, 0u) == BOIL_OK);
+	REQUIRE(boil_soft_pin_vertex(w, sb, 0u, craft, BoilVec3f{0.0f, 0.0f, 0.0f}, 0.0f) == BOIL_OK);
+	REQUIRE(boil_soft_set_tear_strain(w, sb, 0.2f) == BOIL_OK);
+
+	const BoilVec3f tear_vels[4] = {
+		{static_cast<float>(old_vel.x), static_cast<float>(old_vel.y), static_cast<float>(old_vel.z)},
+		{static_cast<float>(old_vel.x), static_cast<float>(old_vel.y), static_cast<float>(old_vel.z)},
+		{static_cast<float>(old_vel.x), static_cast<float>(old_vel.y), static_cast<float>(old_vel.z)},
+		{static_cast<float>(old_vel.x) + 120.0f, static_cast<float>(old_vel.y), static_cast<float>(old_vel.z)}};
+	REQUIRE(boil_soft_set_velocities(w, sb, tear_vels, 4u) == BOIL_OK);
+	for (int i = 0; i < 4; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	const uint32_t torn_before = boil_soft_get_torn_edge_count(w, sb);
+	REQUIRE(torn_before >= 1u);
+
+	// Capture exact pre-transform pose & velocities (sync craft velocity to pivot)
+	BoilWorldPose cur_craft_pose{};
+	BoilVec3d cur_lv{}, cur_av{};
+	REQUIRE(boil_body_get_pose(w, craft, &cur_craft_pose) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, craft, &cur_lv, &cur_av) == BOIL_OK);
+	const BoilWorldPos pivot0 = cur_craft_pose.position;
+	const BoilVec3d vel0 = cur_lv;
+
+	// Verify exact rigid transform math with non-zero turn_quat (90 deg yaw) + velocity delta + non-zero spin_delta
+	const double s45 = std::sqrt(0.5);
+	const BoilQuatd yaw90{0.0, s45, 0.0, s45};
+	const BoilWorldPos new_pivot = make_pos(
+		pivot0.local_x + 1.0e8, pivot0.local_y, pivot0.local_z);
+	const BoilVec3d new_vel{vel0.x + 500.0, vel0.y + 200.0, vel0.z - 100.0};
+	const BoilVec3d spin_delta{0.0, 2.0, 0.0};
+
+	BoilWorldPos orig_pre{};
+	REQUIRE(boil_soft_get_origin(w, sb, &orig_pre) == BOIL_OK);
+	BoilVec3f v_pre[4]{}, vel_pre[4]{};
+	uint32_t cnt = 0u;
+	REQUIRE(boil_soft_get_vertices(w, sb, v_pre, 4u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 4u);
+	REQUIRE(boil_soft_get_velocities(w, sb, vel_pre, 4u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 4u);
+
+	REQUIRE(boil_soft_transform(w, sb, pivot0, new_pivot, yaw90, vel0, new_vel, spin_delta) == BOIL_OK);
+	CHECK(boil_soft_get_torn_edge_count(w, sb) == torn_before);
+
+	BoilWorldPos orig_post{};
+	REQUIRE(boil_soft_get_origin(w, sb, &orig_post) == BOIL_OK);
+	BoilVec3f v_post[4]{}, vel_post[4]{};
+	REQUIRE(boil_soft_get_vertices(w, sb, v_post, 4u, &cnt) == BOIL_OK);
+	REQUIRE(boil_soft_get_velocities(w, sb, vel_post, 4u, &cnt) == BOIL_OK);
+
+	auto world_pos_d = [](BoilWorldPos p) -> BoilVec3d {
+		return BoilVec3d{
+			static_cast<double>(p.cell_x) * 4096.0 + p.local_x,
+			static_cast<double>(p.cell_y) * 4096.0 + p.local_y,
+			static_cast<double>(p.cell_z) * 4096.0 + p.local_z};
+	};
+	auto rot_y90 = [](BoilVec3d v) -> BoilVec3d { return BoilVec3d{v.z, v.y, -v.x}; };
+	const BoilVec3d p0_d = world_pos_d(pivot0);
+	const BoilVec3d p1_d = world_pos_d(new_pivot);
+	const BoilVec3d o0_d = world_pos_d(orig_pre);
+	const BoilVec3d o1_d = world_pos_d(orig_post);
+
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const BoilVec3d old_wp{o0_d.x + v_pre[i].x, o0_d.y + v_pre[i].y, o0_d.z + v_pre[i].z};
+		const BoilVec3d rel_r = rot_y90(BoilVec3d{old_wp.x - p0_d.x, old_wp.y - p0_d.y, old_wp.z - p0_d.z});
+		const BoilVec3d exp_wp{p1_d.x + rel_r.x, p1_d.y + rel_r.y, p1_d.z + rel_r.z};
+		const BoilVec3d got_wp{o1_d.x + v_post[i].x, o1_d.y + v_post[i].y, o1_d.z + v_post[i].z};
+		CHECK(std::abs(got_wp.x - exp_wp.x) < 1.0e-3);
+		CHECK(std::abs(got_wp.y - exp_wp.y) < 1.0e-3);
+		CHECK(std::abs(got_wp.z - exp_wp.z) < 1.0e-3);
+
+		const BoilVec3d dv_rot = rot_y90(BoilVec3d{vel_pre[i].x - vel0.x, vel_pre[i].y - vel0.y, vel_pre[i].z - vel0.z});
+		const BoilVec3d wxr{
+			spin_delta.y * rel_r.z - spin_delta.z * rel_r.y,
+			spin_delta.z * rel_r.x - spin_delta.x * rel_r.z,
+			spin_delta.x * rel_r.y - spin_delta.y * rel_r.x};
+		const BoilVec3d exp_v{new_vel.x + dv_rot.x + wxr.x, new_vel.y + dv_rot.y + wxr.y, new_vel.z + dv_rot.z + wxr.z};
+		CHECK(std::abs(vel_post[i].x - exp_v.x) < 1.0e-3);
+		CHECK(std::abs(vel_post[i].y - exp_v.y) < 1.0e-3);
+		CHECK(std::abs(vel_post[i].z - exp_v.z) < 1.0e-3);
+	}
+
+	// Teleport craft to match transformed state (unstretched + uniform velocity) -> zero pin-reaction force spike
+	const BoilVec3f calm_v[4] = {
+		{static_cast<float>(new_vel.x), static_cast<float>(new_vel.y), static_cast<float>(new_vel.z)},
+		{static_cast<float>(new_vel.x), static_cast<float>(new_vel.y), static_cast<float>(new_vel.z)},
+		{static_cast<float>(new_vel.x), static_cast<float>(new_vel.y), static_cast<float>(new_vel.z)},
+		{static_cast<float>(new_vel.x), static_cast<float>(new_vel.y), static_cast<float>(new_vel.z)}};
+	REQUIRE(boil_soft_set_vertices(w, sb, new_pivot, verts, 4u) == BOIL_OK);
+	REQUIRE(boil_soft_set_velocities(w, sb, calm_v, 4u) == BOIL_OK);
+	const BoilWorldPos warp_pos = make_pos(new_pivot.local_x + 1.0e8, new_pivot.local_y, new_pivot.local_z);
+	const BoilVec3d warp_vel{new_vel.x + 500.0, new_vel.y + 200.0, new_vel.z - 100.0};
+	REQUIRE(boil_body_set_pose(w, craft, BoilWorldPose{warp_pos, id_q}, true) == BOIL_OK);
+	REQUIRE(boil_body_set_velocity(w, craft, warp_vel, BoilVec3d{0.0, 0.0, 0.0}, true) == BOIL_OK);
+	REQUIRE(boil_soft_transform(
+		w, sb, new_pivot, warp_pos, yaw90, new_vel, warp_vel, BoilVec3d{0.0, 0.0, 0.0}) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	BoilSoftPinReaction rx{};
+	REQUIRE(boil_soft_get_pin_reaction(w, sb, craft, &rx) == BOIL_OK);
+	const double f_mag = std::sqrt(rx.force_n.x * rx.force_n.x + rx.force_n.y * rx.force_n.y + rx.force_n.z * rx.force_n.z);
+	CHECK(rx.active_pin_count == 1u);
+	CHECK(f_mag < 5.0);
+
+	// Test boil_soft_set_vertices preserving handle, torn edges, and pins
+	const BoilWorldPos reloc = make_pos(5.0e7, -1.0e4, 2.0e5);
+	const BoilVec3f new_local[4] = {{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, {0.0f, 3.0f, 0.0f}};
+	CHECK(boil_soft_set_vertices(w, sb, reloc, nullptr, 4u) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_soft_set_vertices(w, sb, reloc, new_local, 0u) == BOIL_ERR_INVALID_ARGUMENT);
+	CHECK(boil_soft_set_vertices(w, sb, reloc, new_local, 3u) == BOIL_ERR_INVALID_ARGUMENT);
+	REQUIRE(boil_soft_set_vertices(w, sb, reloc, new_local, 4u) == BOIL_OK);
+	CHECK(boil_soft_get_torn_edge_count(w, sb) == torn_before);
+
+	BoilWorldPos reloc_got{};
+	REQUIRE(boil_soft_get_origin(w, sb, &reloc_got) == BOIL_OK);
+	const BoilVec3d reloc_exp_d = world_pos_d(reloc);
+	const BoilVec3d reloc_got_d = world_pos_d(reloc_got);
+	CHECK(std::abs(reloc_got_d.x - reloc_exp_d.x) < 1.0e-6);
+	CHECK(std::abs(reloc_got_d.y - reloc_exp_d.y) < 1.0e-6);
+	CHECK(std::abs(reloc_got_d.z - reloc_exp_d.z) < 1.0e-6);
+
+	REQUIRE(boil_soft_get_vertices(w, sb, v_post, 4u, &cnt) == BOIL_OK);
+	REQUIRE(cnt == 4u);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		CHECK(v_post[i].x == new_local[i].x);
+		CHECK(v_post[i].y == new_local[i].y);
+		CHECK(v_post[i].z == new_local[i].z);
+	}
+	REQUIRE(boil_soft_get_pin_reaction(w, sb, craft, &rx) == BOIL_OK);
+	CHECK(rx.active_pin_count == 1u);
 
 	boil_world_destroy(w);
 }

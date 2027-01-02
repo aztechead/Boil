@@ -536,4 +536,38 @@ BOIL_C_API BoilStatus boil_joint_get_dof_motor_telemetry(
 	return BOIL_OK;
 }
 
+BOIL_C_API BoilStatus boil_atmosphere_update_planetary(
+	BoilWorld *world, BoilWorldPos planet_center, double planet_radius, double sea_level_density,
+	double scale_height, double vacuum_cutoff_m, BoilVec3d planet_velocity, BoilVec3d planet_angular_velocity) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->update_planetary_atmosphere(
+		from_c_pos(planet_center), planet_radius, sea_level_density, scale_height, vacuum_cutoff_m,
+		from_c_vec3d(planet_velocity), from_c_vec3d(planet_angular_velocity)));
+}
+
+BOIL_C_API BoilStatus boil_atmosphere_bind_frame(BoilWorld *world, BoilHandle frame) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->bind_atmosphere_frame(from_c_handle<boil::FrameTag>(frame)));
+}
+
+BOIL_C_API BoilStatus boil_soft_transform(
+	BoilWorld *world, BoilHandle sb, BoilWorldPos old_pivot, BoilWorldPos new_pivot,
+	BoilQuatd turn_quat, BoilVec3d old_vel, BoilVec3d new_vel, BoilVec3d spin_delta) {
+	if (!valid_world(world)) return BOIL_ERR_INVALID_ARGUMENT;
+	return to_status(world->world->transform_soft_body(
+		from_c_handle<boil::SoftBodyTag>(sb), from_c_pos(old_pivot), from_c_pos(new_pivot),
+		from_c_quatd(turn_quat), from_c_vec3d(old_vel), from_c_vec3d(new_vel), from_c_vec3d(spin_delta)));
+}
+
+BOIL_C_API BoilStatus boil_soft_set_vertices(
+	BoilWorld *world, BoilHandle sb, BoilWorldPos new_origin, const BoilVec3f *local_pos, uint32_t count) {
+	if (!valid_world(world) || !local_pos || count == 0u || count > kMaxSoftVerts) {
+		return BOIL_ERR_INVALID_ARGUMENT;
+	}
+	const auto *cpp_verts = reinterpret_cast<const boil::Vec3f *>(local_pos);
+	return to_status(world->world->set_soft_body_vertices(
+		from_c_handle<boil::SoftBodyTag>(sb), from_c_pos(new_origin),
+		std::span<const boil::Vec3f>(cpp_verts, count)));
+}
+
 } // extern "C"

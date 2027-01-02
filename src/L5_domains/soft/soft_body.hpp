@@ -206,6 +206,14 @@ public:
 	void set_all_dynamic_velocity(math::SimdVec3 local_vel) noexcept;
 	void set_material_compliances(float stretch_compliance, float bend_compliance) noexcept;
 	void set_edge_tear_strain(float strain) noexcept;
+	[[nodiscard]] bool has_breakable_edges() const noexcept { return m_has_breakable_edges; }
+	[[nodiscard]] Result<void> restore_edge_break_strains(std::span<const float> strains, bool has_breakable) noexcept;
+	[[nodiscard]] Result<void> transform_rigid(
+		const matter::SpacePos &old_pivot, const matter::SpacePos &new_pivot,
+		const math::DQuat &turn_quat, math::SimdDVec3 old_vel,
+		math::SimdDVec3 new_vel, math::SimdDVec3 spin_delta) noexcept;
+	[[nodiscard]] Result<void> set_vertices_state(
+		const matter::SpacePos &new_origin, std::span<const math::SimdVec3> local_pos) noexcept;
 	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
 	[[nodiscard]] uint32_t export_torn_mask(std::span<uint8_t> out_bits) const noexcept;
 	[[nodiscard]] bool import_torn_mask(std::span<const uint8_t> in_bits, uint32_t edge_cnt) noexcept;

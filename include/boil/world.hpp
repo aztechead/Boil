@@ -278,6 +278,11 @@ public:
 		double sea_level_pressure_pa, double gas_constant_r, double temperature_k, double adiabatic_index,
 		float gust_strength, float gust_frequency_hz, uint32_t wake_jacobi_iterations = 8u,
 		float default_magnus_coeff = 0.25f) noexcept;
+	[[nodiscard]] Result<void> update_planetary_atmosphere(
+		const WorldPos &planet_center, double planet_radius, double sea_level_density,
+		double scale_height, double vacuum_cutoff_m,
+		Vec3d planet_velocity = Vec3d::zero(), Vec3d planet_angular_velocity = Vec3d::zero()) noexcept;
+	[[nodiscard]] Result<void> bind_atmosphere_frame(FrameHandle frame) noexcept;
 	Result<void> set_ambient_wind(Vec3f ambient_wind) noexcept;
 	Result<void> add_aero_surface(const AeroSurfaceDesc &surface) noexcept;
 	[[nodiscard]] Result<uint32_t> add_aero_surface_ex(const AeroSurfaceDesc &surface) noexcept;
@@ -349,6 +354,11 @@ public:
 	Result<void> set_soft_body_vertex_inv_mass(SoftBodyHandle sb, uint32_t vertex, float inv_mass) noexcept;
 	[[nodiscard]] Result<uint32_t> get_soft_body_velocities(SoftBodyHandle sb, std::span<Vec3f> out_vel) const noexcept;
 	Result<void> set_soft_body_velocities(SoftBodyHandle sb, std::span<const Vec3f> in_vel) noexcept;
+	[[nodiscard]] Result<void> transform_soft_body(
+		SoftBodyHandle sb, const WorldPos &old_pivot, const WorldPos &new_pivot,
+		Quatd turn_quat, Vec3d old_vel, Vec3d new_vel, Vec3d spin_delta) noexcept;
+	[[nodiscard]] Result<void> set_soft_body_vertices(
+		SoftBodyHandle sb, const WorldPos &new_origin, std::span<const Vec3f> local_pos) noexcept;
 	[[nodiscard]] Result<uint32_t> detach_soft_body_pins(SoftBodyHandle sb, BodyHandle body) noexcept;
 	Result<void> set_soft_tether_rest_length(SoftBodyHandle sb, uint32_t pin_index, float new_rest_len) noexcept;
 	[[nodiscard]] Result<WorldPos> get_soft_body_origin(SoftBodyHandle sb) const noexcept;

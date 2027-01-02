@@ -813,6 +813,25 @@ public extension BoilWorld {
 		try BoilError.check(boil_atmosphere_set_planetary(ptr, center.raw, radius, seaLevelDensity, scaleHeight, vacuumCutoffMeters))
 	}
 
+	func updatePlanetaryAtmosphere(
+		planetCenter: WorldPos,
+		planetRadius: Double,
+		seaLevelDensity: Double,
+		scaleHeight: Double,
+		vacuumCutoffMeters: Double,
+		planetVelocity: Vec3d = .zero,
+		planetAngularVelocity: Vec3d = .zero
+	) throws(BoilError) {
+		try BoilError.check(boil_atmosphere_update_planetary(
+			ptr, planetCenter.raw, planetRadius, seaLevelDensity, scaleHeight,
+			vacuumCutoffMeters, planetVelocity.raw, planetAngularVelocity.raw
+		))
+	}
+
+	func bindAtmosphereFrame(_ frame: Handle) throws(BoilError) {
+		try BoilError.check(boil_atmosphere_bind_frame(ptr, frame.raw))
+	}
+
 	func setAtmosphereEx(_ desc: AtmosphereDesc) throws(BoilError) {
 		var raw = desc.raw
 		try BoilError.check(boil_atmosphere_set_ex(ptr, &raw))

@@ -80,7 +80,8 @@ inline void estimate_shape_drag_geometry(const geom::ShapeStore &shapes, ShapeHa
 
 [[nodiscard]] inline bool validate_desc(const AtmosphereDesc &d) noexcept {
 	if (static_cast<uint8_t>(d.model) > static_cast<uint8_t>(AtmosphereModel::HydrostaticLapse)) return false;
-	if (!std::isfinite(d.sea_level_y) || std::abs(d.sea_level_y) > 1.0e15 || !d.planet_center.is_finite()) return false;
+	if (!std::isfinite(d.sea_level_y) || std::abs(d.sea_level_y) > 1.0e15 || !d.planet_center.is_finite() ||
+	    !d.planet_velocity.is_finite() || !d.planet_angular_velocity.is_finite()) return false;
 	if (d.spherical && (!std::isfinite(d.planet_radius) || d.planet_radius <= 0.0)) return false;
 	if (!std::isfinite(d.sea_level_density) || d.sea_level_density < 0.0 || !std::isfinite(d.scale_height) || d.scale_height <= 0.0 ||
 	    !std::isfinite(d.vacuum_cutoff_altitude) || d.vacuum_cutoff_altitude <= 0.0 || !std::isfinite(d.sea_level_pressure) || d.sea_level_pressure < 0.0 ||
@@ -194,6 +195,33 @@ void AirSolver::set_atmosphere(const AtmosphereDesc &desc) noexcept {
 
 void AirSolver::set_ambient_wind(math::SimdVec3 wind) noexcept { if (wind.is_finite()) m_desc.ambient_wind = wind; }
 
+Result<void> AirSolver::update_planetary(const matter::SpacePos &c, double r, double rho, double h, double cut, math::SimdDVec3 v, math::SimdDVec3 w) noexcept {
+	if (!c.is_finite() || !std::isfinite(r) || r <= 0.0 || !std::isfinite(rho) || rho < 0.0 || !std::isfinite(h) || h <= 0.0 ||
+	    !std::isfinite(cut) || cut <= 0.0 || !v.is_finite() || !w.is_finite()) return ErrorCode::InvalidArgument;
+	const double old_rho = m_desc.sea_level_density;
+	m_desc.spherical = true; m_desc.planet_center = c; m_desc.planet_radius = r; m_desc.sea_level_density = rho;
+	m_desc.scale_height = h; m_desc.vacuum_cutoff_altitude = cut; m_desc.planet_velocity = v; m_desc.planet_angular_velocity = w;
+	if (old_rho > 0.0 && rho >= 0.0) m_desc.sea_level_pressure *= (rho / old_rho);
+	else if (m_desc.sea_level_pressure <= 0.0) m_desc.sea_level_pressure = rho * m_desc.gas_constant_r * m_desc.temperature_k;
+	return Result<void>::success();
+}
+
+void AirSolver::update_planet_kinematics(const matter::SpacePos &c, math::SimdDVec3 v, math::SimdDVec3 w) noexcept {
+	if (c.is_finite() && v.is_finite() && w.is_finite()) { m_desc.planet_center = c; m_desc.planet_velocity = v; m_desc.planet_angular_velocity = w; }
+}
+
+void AirSolver::restore_desc_in_place(const AtmosphereDesc &d) noexcept {
+	m_desc.spherical = d.spherical; m_desc.sea_level_y = d.sea_level_y; m_desc.planet_center = d.planet_center; m_desc.planet_radius = d.planet_radius;
+	m_desc.planet_velocity = d.planet_velocity; m_desc.planet_angular_velocity = d.planet_angular_velocity; m_desc.planet_frame = d.planet_frame;
+	m_desc.sea_level_density = d.sea_level_density; m_desc.scale_height = d.scale_height; m_desc.vacuum_cutoff_altitude = d.vacuum_cutoff_altitude;
+	m_desc.sea_level_pressure = d.sea_level_pressure; m_desc.gas_constant_r = d.gas_constant_r; m_desc.temperature_k = d.temperature_k; m_desc.adiabatic_index = d.adiabatic_index;
+	m_desc.ambient_wind = d.ambient_wind; m_desc.gust_strength = d.gust_strength; m_desc.gust_frequency = d.gust_frequency; m_desc.model = d.model;
+	m_desc.lapse_rate_k_per_m = d.lapse_rate_k_per_m; m_desc.tropopause_altitude_m = d.tropopause_altitude_m; m_desc.surface_gravity_m_s2 = d.surface_gravity_m_s2;
+	m_desc.enable_wake_pressure_projection = d.enable_wake_pressure_projection; m_desc.wake_jacobi_iterations = d.wake_jacobi_iterations;
+	m_desc.enable_compressible_bluff_drag = d.enable_compressible_bluff_drag; m_desc.enable_two_way_wake_reaction = d.enable_two_way_wake_reaction;
+	m_desc.enable_air_buoyancy = d.enable_air_buoyancy; m_desc.default_magnus_coeff = d.default_magnus_coeff;
+}
+
 void AirSolver::set_wake_grid_origin(const matter::SpacePos &origin) noexcept {
 	if (!origin.is_finite()) return;
 	m_wake.set_origin(origin); m_desc.grid_origin = m_wake.origin();
@@ -201,29 +229,19 @@ void AirSolver::set_wake_grid_origin(const matter::SpacePos &origin) noexcept {
 
 Result<void> AirSolver::reconfigure_wake(bool enable_pressure_projection, uint32_t jacobi_iters) noexcept {
 	const uint32_t clamped_iters = std::clamp(jacobi_iters, 1u, 128u);
-	if (!m_initialized || !m_wake.has_grid()) {
-		m_desc.enable_wake_pressure_projection = enable_pressure_projection;
-		m_desc.wake_jacobi_iterations = clamped_iters;
-		return Result<void>::success();
+	if (m_initialized && m_wake.has_grid()) {
+		AirWakeGridDesc wd = m_wake.desc();
+		if (wd.enable_pressure_projection != enable_pressure_projection || wd.jacobi_iterations != clamped_iters) {
+			wd.enable_pressure_projection = enable_pressure_projection; wd.jacobi_iterations = clamped_iters;
+			if (const Result<void> wake_res = m_wake.init(wd, m_metal, nullptr); !wake_res.ok()) {
+				const AirWakeGridDesc cur = m_wake.desc();
+				m_desc.enable_wake_pressure_projection = cur.enable_pressure_projection; m_desc.wake_jacobi_iterations = cur.jacobi_iterations;
+				return wake_res.error();
+			}
+			m_desc.grid_origin = m_wake.origin();
+		}
 	}
-	AirWakeGridDesc wd = m_wake.desc();
-	if (wd.enable_pressure_projection == enable_pressure_projection && wd.jacobi_iterations == clamped_iters) {
-		m_desc.enable_wake_pressure_projection = enable_pressure_projection;
-		m_desc.wake_jacobi_iterations = clamped_iters;
-		return Result<void>::success();
-	}
-	wd.enable_pressure_projection = enable_pressure_projection;
-	wd.jacobi_iterations = clamped_iters;
-	const Result<void> wake_res = m_wake.init(wd, m_metal, nullptr);
-	if (!wake_res.ok()) {
-		const AirWakeGridDesc cur = m_wake.desc();
-		m_desc.enable_wake_pressure_projection = cur.enable_pressure_projection;
-		m_desc.wake_jacobi_iterations = cur.jacobi_iterations;
-		return wake_res.error();
-	}
-	m_desc.enable_wake_pressure_projection = enable_pressure_projection;
-	m_desc.wake_jacobi_iterations = clamped_iters;
-	m_desc.grid_origin = m_wake.origin();
+	m_desc.enable_wake_pressure_projection = enable_pressure_projection; m_desc.wake_jacobi_iterations = clamped_iters;
 	return Result<void>::success();
 }
 
@@ -381,7 +399,12 @@ AirSample AirSolver::sample_air(const matter::SpacePos &world_pos) const noexcep
 	if (!std::isfinite(out.density) || out.density <= 0.0f) return AirSample{out.altitude, 0.0f, 0.0f, 0.0f, 0.0f, math::SimdVec3::zero()};
 	out.temperature_k = static_cast<float>(temp_k);
 	out.speed_of_sound = static_cast<float>(std::sqrt(std::max(m_desc.adiabatic_index * r_gas * temp_k, 0.0)));
-	out.wind_velocity = m_desc.ambient_wind + sample_gust(world_pos) + m_wake.sample(world_pos);
+	math::SimdVec3 v_corot = math::SimdVec3::zero();
+	if (m_desc.planet_velocity.length_sq() > 0.0 || m_desc.planet_angular_velocity.length_sq() > 0.0) {
+		v_corot = (m_desc.planet_velocity + math::SimdDVec3::cross(m_desc.planet_angular_velocity, world_pos - m_desc.planet_center)).to_vec3f();
+		if (!v_corot.is_finite()) v_corot = math::SimdVec3::zero();
+	}
+	out.wind_velocity = v_corot + m_desc.ambient_wind + sample_gust(world_pos) + m_wake.sample(world_pos);
 	return out;
 }
 

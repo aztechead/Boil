@@ -380,4 +380,115 @@ Result<void> SoftBodySim::restore_bend_compliances(std::span<const float> compli
 	return Result<void>::success();
 }
 
+Result<void> SoftBodySim::restore_edge_break_strains(std::span<const float> strains, bool has_breakable) noexcept {
+	const std::size_t ne = m_edges_raw.size();
+	if (strains.size() != ne) {
+		return ErrorCode::InvalidArgument;
+	}
+	for (const float s : strains) {
+		if (!std::isfinite(s) || s < 0.0f) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+	const bool has_map = !m_colors_dirty && m_edge_raw_to_colored.size() == ne && m_edges_colored.size() == ne;
+	for (std::size_t i = 0u; i < ne; ++i) {
+		const float s = strains[i];
+		m_edges_raw[i].break_strain = s;
+		if (has_map) {
+			const uint32_t cidx = m_edge_raw_to_colored[i];
+			if (cidx < m_edges_colored.size()) {
+				m_edges_colored[cidx].break_strain = s;
+			}
+		}
+	}
+	m_has_breakable_edges = has_breakable && !m_edges_raw.empty();
+	m_gpu.dirty_edges = true;
+	return Result<void>::success();
+}
+
+Result<void> SoftBodySim::transform_rigid(
+	const matter::SpacePos &old_pivot, const matter::SpacePos &new_pivot,
+	const math::DQuat &turn_quat, math::SimdDVec3 old_vel,
+	math::SimdDVec3 new_vel, math::SimdDVec3 spin_delta) noexcept {
+	if (!old_pivot.is_finite() || !new_pivot.is_finite() || !turn_quat.is_finite() ||
+	    turn_quat.length_sq() <= 1.0e-12 || !old_vel.is_finite() || !new_vel.is_finite() ||
+	    !spin_delta.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	sync_from_gpu();
+	const math::DQuat q = turn_quat.normalized();
+	const matter::SpacePos old_origin = m_origin;
+	const math::SimdDVec3 rel_orig_new = q.rotate(old_origin - old_pivot);
+	const matter::SpacePos new_origin = new_pivot.translated(rel_orig_new);
+	if (!new_origin.is_finite()) {
+		return ErrorCode::InvalidArgument;
+	}
+	const double delta_y = (old_origin - new_origin).y();
+	if (m_config.has_floor) {
+		m_config.floor_y += static_cast<float>(delta_y);
+	}
+	if (m_config.has_water_surface) {
+		m_config.water_surface_y_local += static_cast<float>(delta_y);
+	}
+	for (SphereCollider &s : m_spheres.span()) {
+		s.center = q.rotate(math::SimdDVec3::from_vec3f(s.center)).to_vec3f();
+	}
+	m_origin = new_origin;
+	const uint32_t nv = vertex_count();
+	const bool has_prev = (m_prev_x.size() == nv && m_prev_y.size() == nv && m_prev_z.size() == nv);
+	const bool has_start = (m_step_start_x.size() == nv && m_step_start_y.size() == nv && m_step_start_z.size() == nv);
+	for (uint32_t i = 0u; i < nv; ++i) {
+		const math::SimdVec3 p_rot = q.rotate(math::SimdDVec3(m_pos_x[i], m_pos_y[i], m_pos_z[i])).to_vec3f();
+		m_pos_x[i] = p_rot.x(); m_pos_y[i] = p_rot.y(); m_pos_z[i] = p_rot.z();
+		if (has_prev) {
+			const math::SimdVec3 pr = q.rotate(math::SimdDVec3(m_prev_x[i], m_prev_y[i], m_prev_z[i])).to_vec3f();
+			m_prev_x[i] = pr.x(); m_prev_y[i] = pr.y(); m_prev_z[i] = pr.z();
+		}
+		if (has_start) {
+			const math::SimdVec3 ps = q.rotate(math::SimdDVec3(m_step_start_x[i], m_step_start_y[i], m_step_start_z[i])).to_vec3f();
+			m_step_start_x[i] = ps.x(); m_step_start_y[i] = ps.y(); m_step_start_z[i] = ps.z();
+		}
+		const math::SimdDVec3 p_new(m_pos_x[i], m_pos_y[i], m_pos_z[i]);
+		const math::SimdDVec3 r_from_new_pivot = rel_orig_new + p_new;
+		const math::SimdDVec3 v_old(m_vel_x[i], m_vel_y[i], m_vel_z[i]);
+		const math::SimdDVec3 v_new = (m_inv_mass[i] > 0.0f)
+			? (new_vel + q.rotate(v_old - old_vel) + math::SimdDVec3::cross(spin_delta, r_from_new_pivot))
+			: math::SimdDVec3::zero();
+		m_vel_x[i] = static_cast<float>(v_new.x());
+		m_vel_y[i] = static_cast<float>(v_new.y());
+		m_vel_z[i] = static_cast<float>(v_new.z());
+	}
+	m_sleeping = false;
+	m_gpu.dirty_verts = true;
+	m_gpu.dirty_spheres = true;
+	return Result<void>::success();
+}
+
+Result<void> SoftBodySim::set_vertices_state(
+	const matter::SpacePos &new_origin, std::span<const math::SimdVec3> local_pos) noexcept {
+	const uint32_t nv = vertex_count();
+	if (!new_origin.is_finite() || local_pos.size() != static_cast<std::size_t>(nv)) {
+		return ErrorCode::InvalidArgument;
+	}
+	for (uint32_t i = 0u; i < nv; ++i) {
+		if (!local_pos[i].is_finite()) {
+			return ErrorCode::InvalidArgument;
+		}
+	}
+	sync_from_gpu();
+	restore_origin_compensating_local_colliders(new_origin);
+	const bool has_prev = (m_prev_x.size() == nv && m_prev_y.size() == nv && m_prev_z.size() == nv);
+	const bool has_start = (m_step_start_x.size() == nv && m_step_start_y.size() == nv && m_step_start_z.size() == nv);
+	for (uint32_t i = 0u; i < nv; ++i) {
+		const float x = local_pos[i].x(), y = local_pos[i].y(), z = local_pos[i].z();
+		m_pos_x[i] = x; m_pos_y[i] = y; m_pos_z[i] = z;
+		if (has_prev) { m_prev_x[i] = x; m_prev_y[i] = y; m_prev_z[i] = z; }
+		if (has_start) { m_step_start_x[i] = x; m_step_start_y[i] = y; m_step_start_z[i] = z; }
+	}
+	m_sleeping = false;
+	m_gpu.dirty_verts = true;
+	m_gpu.dirty_spheres = true;
+	return Result<void>::success();
+}
+
 } // namespace boil::soft
