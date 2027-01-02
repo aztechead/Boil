@@ -89,6 +89,7 @@ set(BOIL_L1_SOURCES
 	src/L1_substrate/thermal_governor.mm
 	src/L1_substrate/job_scheduler.cpp
 	src/L1_substrate/metal_runtime.mm
+	src/L1_substrate/metal_runtime_interop.mm
 )
 set(BOIL_L2_SOURCES
 	src/L2_geometry/primitives.cpp
@@ -177,6 +178,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/world_impl.cpp
 	src/L6_world/world_ext_ops.cpp
 	src/L6_world/world_ext_queries.cpp
+	src/L6_world/world_parity_ops.cpp
 	src/L6_world/world_universal_ops.cpp
 	src/L6_world/world_checkpoint.cpp
 	src/L6_world/world_checkpoint_ext.cpp
@@ -195,15 +197,18 @@ set(BOIL_L6_SOURCES
 set(BOIL_L7_SOURCES
 	src/L7_api/world_facade.cpp
 	src/L7_api/world_facade_ext.cpp
+	src/L7_api/world_facade_v2.cpp
 	src/L7_api/boil_c_api.cpp
 	src/L7_api/boil_c_api_ext.cpp
 	src/L7_api/boil_c_api_v2.cpp
 	src/L7_api/boil_c_api_v3.cpp
+	src/L7_api/boil_c_api_v4.cpp
 )
 
 set_source_files_properties(
 	src/L1_substrate/thermal_governor.mm
 	src/L1_substrate/metal_runtime.mm
+	src/L1_substrate/metal_runtime_interop.mm
 	PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
 )
 
@@ -292,6 +297,7 @@ if(BOIL_BUILD_TESTS)
 		tests/test_L5_air.cpp
 		tests/test_L6_world_e2e.cpp
 		tests/test_L7_c_api.cpp
+		tests/test_L7_c_api_ext.cpp
 		tests/test_collision_matrix_proofs.cpp
 		tests/test_first_principles_e2e.cpp
 		tests/test_audit_regressions.cpp

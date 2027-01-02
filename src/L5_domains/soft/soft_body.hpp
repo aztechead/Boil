@@ -153,7 +153,10 @@ public:
 	[[nodiscard]] uint32_t torn_edge_count() const noexcept { return m_torn_edges; }
 	void enforce_floor_cpu() noexcept;
 	[[nodiscard]] std::span<const PinConstraint> pins() const noexcept { return m_pins.span(); }
-	[[nodiscard]] std::span<const EdgeConstraint> edges() const noexcept { return m_edges_raw.span(); }
+	[[nodiscard]] std::span<const EdgeConstraint> edges() const noexcept {
+		return (!m_colors_dirty && m_edges_colored.size() == m_edges_raw.size()) ? m_edges_colored.span() : m_edges_raw.span();
+	}
+	[[nodiscard]] std::span<const TriangleFace> triangles() const noexcept { return m_tris.span(); }
 
 	[[nodiscard]] Result<void> build_edge_colors() noexcept;
 	[[nodiscard]] Result<void> build_bend_colors() noexcept;

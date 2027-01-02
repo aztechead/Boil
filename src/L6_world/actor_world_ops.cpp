@@ -196,6 +196,7 @@ Result<uint32_t> core_get_soft_body_vertices(const WorldCore &core, SoftBodyHand
 	const soft::SoftBodySim *sim = core.soft_bodies.find(sb);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
 	const auto px = sim->pos_x(), py = sim->pos_y(), pz = sim->pos_z();
+	if (out_local_pos.empty()) return static_cast<uint32_t>(px.size());
 	const uint32_t n = static_cast<uint32_t>(std::min<std::size_t>(px.size(), out_local_pos.size()));
 	for (uint32_t i = 0u; i < n; ++i) out_local_pos[i] = Vec3f{px[i], py[i], pz[i]};
 	return n;
@@ -258,6 +259,7 @@ Result<void> core_set_hair_head_collider(WorldCore &core, HairHandle hair, Vec3f
 Result<uint32_t> core_get_hair_vertices(const WorldCore &core, HairHandle hair, std::span<Vec3f> out_local_pos) noexcept {
 	const soft::HairSim *sim = core.hairs.find(hair);
 	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	if (out_local_pos.empty()) return sim->vertex_count();
 	const uint32_t n = std::min(sim->vertex_count(), static_cast<uint32_t>(out_local_pos.size()));
 	for (uint32_t i = 0u; i < n; ++i) out_local_pos[i] = to_vec3f(sim->vertex_pos(i));
 	return n;
@@ -352,6 +354,7 @@ Result<uint32_t> core_get_vehicle_wheels(const WorldCore &core, VehicleHandle ve
 	const actors::VehicleController *vc = core.vehicles.find(vehicle);
 	if (vc == nullptr) return ErrorCode::InvalidHandle;
 	const auto states = vc->wheel_states();
+	if (out_states.empty()) return static_cast<uint32_t>(states.size());
 	const uint32_t n = static_cast<uint32_t>(std::min(states.size(), out_states.size()));
 	for (uint32_t i = 0u; i < n; ++i) {
 		const actors::WheelState &w = states[i];
@@ -408,6 +411,7 @@ Result<uint32_t> core_get_ragdoll_bones(const WorldCore &core, RagdollHandle rag
 	const RagdollEntry *entry = core.ragdolls.find(ragdoll);
 	if (entry == nullptr) return ErrorCode::InvalidHandle;
 	const auto bones = entry->rig.bone_bodies();
+	if (out_bodies.empty()) return static_cast<uint32_t>(bones.size());
 	const uint32_t n = static_cast<uint32_t>(std::min(bones.size(), out_bodies.size()));
 	for (uint32_t i = 0u; i < n; ++i) out_bodies[i] = bones[i];
 	return n;

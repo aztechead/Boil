@@ -18,9 +18,12 @@ void route_terrain_impacts(
 
 /// Steps soft bodies, strand hair simulations, parallel characters, water volumes,
 /// and stratified atmosphere using the active thermal budget and gravity/frame context.
-void step_domains_and_actors(
+/// When allow_async_flush is true on the native Metal 4 path, submits the deferred GPU
+/// batch asynchronously and stores the signaled sync value on core.last_gpu_sync_value.
+[[nodiscard]] Result<void> step_domains_and_actors(
 	WorldCore &core,
 	double dt_sub,
-	const substrate::AdaptiveBudget &budget) noexcept;
+	const substrate::AdaptiveBudget &budget,
+	bool allow_async_flush = false) noexcept;
 
 } // namespace boil::world

@@ -232,6 +232,7 @@ Result<uint32_t> core_export_terrain_edit_log(
 	if (entry == nullptr) return ErrorCode::InvalidHandle;
 	core::AlignedBuffer<uint8_t> buf;
 	if (!entry->edit_log.serialize(buf)) return ErrorCode::OutOfMemory;
+	if (out_bytes.empty()) return static_cast<uint32_t>(buf.size());
 	if (buf.size() > out_bytes.size()) return ErrorCode::OutOfCapacity;
 	if (!buf.empty()) std::memcpy(out_bytes.data(), buf.data(), buf.size());
 	return static_cast<uint32_t>(buf.size());
@@ -336,7 +337,8 @@ Result<CraterReport> core_apply_spherical_terrain_crater(
 	const float energy_r = 0.25f * std::cbrt(kinetic_energy_j / yield_pa);
 	const double rf = static_cast<double>(footprint_radius);
 	const double max_r = std::max(1.0, entry->radius_m * 0.25);
-	const double radius = std::clamp(std::max(rf, static_cast<double>(energy_r)), rf, max_r);
+	const double min_r = std::min(rf, max_r);
+	const double radius = std::clamp(std::max(rf, static_cast<double>(energy_r)), min_r, max_r);
 	const double depth = std::clamp(0.5 * 0.35 * (radius + static_cast<double>(energy_r)), 0.0, std::max(0.5, entry->radius_m * 0.1));
 	if (radius <= 0.0 || depth <= 0.0) return CraterReport{};
 
@@ -426,16 +428,21 @@ Result<void> core_thaw_body_from_rails(
 uint32_t core_ray_cast_all(
 	const WorldCore &core, const WorldPos &origin, Vec3d direction, double max_distance,
 	const QueryFilterDesc &filter, std::span<RayHitReport> out_hits) noexcept {
-	if (out_hits.empty() || !is_finite3d(direction) || !std::isfinite(max_distance) || max_distance <= 0.0) return 0u;
+	if (!is_finite3d(direction) || !std::isfinite(max_distance) || max_distance <= 0.0) return 0u;
 	const math::SimdDVec3 dir = to_dvec3(direction);
 	if (dir.length_sq() <= 1.0e-24) return 0u;
 	const spatial::SpaceRay ray{to_space_pos(origin), dir.normalized(), max_distance};
 	const spatial::QueryFilter qf = to_query_filter(filter);
+	const auto sensors = core.bodies.is_sensor_flags();
 	core::AlignedBuffer<uint32_t> cands;
-	core.broadphase.query_ray(ray, qf, [&](uint32_t slot) noexcept { (void)cands.try_push_back(slot); });
+	core.broadphase.query_ray(ray, qf, [&](uint32_t slot) noexcept {
+		if (!filter.include_sensors && slot < sensors.size() && sensors[slot] != 0u) return;
+		(void)cands.try_push_back(slot);
+	});
 	if (cands.empty()) return 0u;
 	core::AlignedBuffer<spatial::SpaceRayHit> hits;
 	spatial::QueryEngine::ray_cast_all(ray, qf, core.bodies, core.shapes, cands.span(), hits);
+	if (out_hits.empty()) return static_cast<uint32_t>(hits.size());
 	const uint32_t n = static_cast<uint32_t>(std::min(hits.size(), out_hits.size()));
 	for (uint32_t i = 0u; i < n; ++i) {
 		const spatial::SpaceRayHit &h = hits[i];
@@ -477,14 +484,19 @@ RayHitReport core_shape_cast_capsule(
 uint32_t core_overlap_sphere_detailed(
 	const WorldCore &core, const WorldPos &center, double radius, const QueryFilterDesc &filter,
 	std::span<OverlapHitReport> out_hits) noexcept {
-	if (out_hits.empty() || !std::isfinite(radius) || radius < 0.0) return 0u;
+	if (!std::isfinite(radius) || radius < 0.0) return 0u;
 	const matter::SpacePos c = to_space_pos(center);
 	const spatial::QueryFilter qf = to_query_filter(filter);
+	const auto sensors = core.bodies.is_sensor_flags();
 	core::AlignedBuffer<uint32_t> cands;
-	core.broadphase.query_sphere(c, radius, qf, [&](uint32_t slot) noexcept { (void)cands.try_push_back(slot); });
+	core.broadphase.query_sphere(c, radius, qf, [&](uint32_t slot) noexcept {
+		if (!filter.include_sensors && slot < sensors.size() && sensors[slot] != 0u) return;
+		(void)cands.try_push_back(slot);
+	});
 	if (cands.empty()) return 0u;
 	core::AlignedBuffer<spatial::DetailedOverlapHit> hits;
 	spatial::QueryEngine::overlap_sphere_detailed(c, radius, qf, core.bodies, core.shapes, cands.span(), hits);
+	if (out_hits.empty()) return static_cast<uint32_t>(hits.size());
 	const uint32_t n = static_cast<uint32_t>(std::min(hits.size(), out_hits.size()));
 	for (uint32_t i = 0u; i < n; ++i) {
 		const spatial::DetailedOverlapHit &h = hits[i];
@@ -496,18 +508,23 @@ uint32_t core_overlap_sphere_detailed(
 uint32_t core_overlap_capsule(
 	const WorldCore &core, const WorldPos &a, const WorldPos &b, double radius,
 	const QueryFilterDesc &filter, std::span<OverlapHitReport> out_hits) noexcept {
-	if (out_hits.empty() || !std::isfinite(radius) || radius < 0.0) return 0u;
+	if (!std::isfinite(radius) || radius < 0.0) return 0u;
 	const matter::SpacePos ap = to_space_pos(a);
 	const matter::SpacePos bp = to_space_pos(b);
 	if (!ap.is_finite() || !bp.is_finite()) return 0u;
 	const math::SimdDVec3 d = bp - ap;
 	const spatial::SpaceBounds qb{ap.translated(d * 0.5), d.abs() * 0.5 + math::SimdDVec3::splat(radius)};
 	const spatial::QueryFilter qf = to_query_filter(filter);
+	const auto sensors = core.bodies.is_sensor_flags();
 	core::AlignedBuffer<uint32_t> cands;
-	core.broadphase.query_aabb(qb, qf, [&](uint32_t slot) noexcept { (void)cands.try_push_back(slot); });
+	core.broadphase.query_aabb(qb, qf, [&](uint32_t slot) noexcept {
+		if (!filter.include_sensors && slot < sensors.size() && sensors[slot] != 0u) return;
+		(void)cands.try_push_back(slot);
+	});
 	if (cands.empty()) return 0u;
 	core::AlignedBuffer<spatial::DetailedOverlapHit> hits;
 	spatial::QueryEngine::overlap_capsule(ap, bp, radius, qf, core.bodies, core.shapes, cands.span(), hits);
+	if (out_hits.empty()) return static_cast<uint32_t>(hits.size());
 	const uint32_t n = static_cast<uint32_t>(std::min(hits.size(), out_hits.size()));
 	for (uint32_t i = 0u; i < n; ++i) {
 		const spatial::DetailedOverlapHit &h = hits[i];

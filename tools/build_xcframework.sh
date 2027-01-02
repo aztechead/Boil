@@ -59,6 +59,8 @@ stage_headers() {
 	rm -rf "${headers_dir}"
 	mkdir -p "${headers_dir}"
 	cp "${ROOT_DIR}/include/boil/boil_c.h" "${headers_dir}/boil_c.h"
+	cp "${ROOT_DIR}/include/boil/boil_c_ext.h" "${headers_dir}/boil_c_ext.h"
+	cp "${ROOT_DIR}/include/boil/boil_c_gpu.h" "${headers_dir}/boil_c_gpu.h"
 	cp "${ROOT_DIR}/include/boil/module.modulemap" "${headers_dir}/module.modulemap"
 }
 
@@ -112,7 +114,11 @@ xcodebuild -create-xcframework "${XCF_ARGS[@]}" -output "${DIST_DIR}/Boil.xcfram
 for entry in "${SLICE_METALLIBS[@]}"; do
 	slice="${entry%%:*}"
 	src_lib="${entry#*:}"
-	dest_dir="$(find "${DIST_DIR}/Boil.xcframework" -maxdepth 1 -type d -name "${slice}*" | head -n 1)"
+	if [[ "${slice}" == *-simulator ]]; then
+		dest_dir="$(find "${DIST_DIR}/Boil.xcframework" -maxdepth 1 -type d -name "${slice}*" | head -n 1)"
+	else
+		dest_dir="$(find "${DIST_DIR}/Boil.xcframework" -maxdepth 1 -type d -name "${slice}*" ! -name "*-simulator" | head -n 1)"
+	fi
 	if [[ -n "${dest_dir}" ]]; then
 		cp "${src_lib}" "${dest_dir}/boil.metallib"
 	fi

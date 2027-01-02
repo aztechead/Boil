@@ -96,6 +96,9 @@ public:
 		if (!m_active) {
 			return math::SimdVec3::zero();
 		}
+		if (m_metal != nullptr && m_metal->has_pending_async()) {
+			(void)m_metal->wait_pending_async();
+		}
 		return sample_active_trilinear(world_pos);
 	}
 
@@ -156,6 +159,10 @@ public:
 	[[nodiscard]] uint32_t active_nx() const noexcept { return m_active_nx; }
 	[[nodiscard]] uint32_t active_ny() const noexcept { return m_active_ny; }
 	[[nodiscard]] uint32_t active_nz() const noexcept { return m_active_nz; }
+	[[nodiscard]] uint32_t allocated_nx() const noexcept { return m_has_storage ? m_desc.nx : 0u; }
+	[[nodiscard]] uint32_t allocated_ny() const noexcept { return m_has_storage ? m_desc.ny : 0u; }
+	[[nodiscard]] uint32_t allocated_nz() const noexcept { return m_has_storage ? m_desc.nz : 0u; }
+	[[nodiscard]] gpu::BufferHandle gpu_active_vel_buffer() const noexcept { return m_gpu_ready ? m_gpu_vel[m_active_buf] : gpu::BufferHandle{}; }
 
 private:
 	[[nodiscard]] const AirWakeCell *active_cells() const noexcept;

@@ -206,6 +206,8 @@ public:
 	[[nodiscard]] uint32_t shallow_dim_x() const noexcept { return m_sw_nx; }
 	[[nodiscard]] uint32_t shallow_dim_z() const noexcept { return m_sw_nz; }
 	[[nodiscard]] float shallow_cell_size() const noexcept { return m_sw_dx; }
+	[[nodiscard]] float shallow_origin_x() const noexcept { return m_sw_origin_x; }
+	[[nodiscard]] float shallow_origin_z() const noexcept { return m_sw_origin_z; }
 	[[nodiscard]] std::span<const float> shallow_eta() const noexcept { return m_eta.span(); }
 	[[nodiscard]] std::span<const float> shallow_vx() const noexcept { return m_vx.span(); }
 	[[nodiscard]] std::span<const float> shallow_vz() const noexcept { return m_vz.span(); }
@@ -217,11 +219,20 @@ public:
 	[[nodiscard]] uint32_t active_3d_dim_y() const noexcept { return m_active_3d_y; }
 	[[nodiscard]] uint32_t active_3d_dim_z() const noexcept { return m_active_3d_z; }
 	[[nodiscard]] bool last_p_in_b() const noexcept { return m_last_p_in_b; }
+	[[nodiscard]] gpu::BufferHandle gpu_vel_buffer() const noexcept { return m_buf_vel_a; }
+	[[nodiscard]] gpu::BufferHandle gpu_pressure_buffer() const noexcept { return m_last_p_in_b ? m_buf_p_b : m_buf_p_a; }
+	[[nodiscard]] uint32_t gpu_alloc_dim_x() const noexcept { return m_gpu_ready ? m_desc.dim_x : 0u; }
+	[[nodiscard]] uint32_t gpu_alloc_dim_y() const noexcept { return m_gpu_ready ? m_desc.dim_y : 0u; }
+	[[nodiscard]] uint32_t gpu_alloc_dim_z() const noexcept { return m_gpu_ready ? m_desc.dim_z : 0u; }
+	[[nodiscard]] uint32_t gpu_alloc_voxels() const noexcept { return m_alloc_voxels; }
 	[[nodiscard]] bool has_3d_checkpoint_state() const noexcept {
 		return m_gpu_ready && m_runtime != nullptr && m_active_3d_x > 0u && m_active_3d_y > 0u && m_active_3d_z > 0u;
 	}
 	void sync_3d_gpu() const noexcept {
-		if (m_runtime != nullptr && m_runtime->is_deferred_batch_active()) (void)m_runtime->flush_deferred_batch();
+		if (m_runtime != nullptr) {
+			if (m_runtime->is_deferred_batch_active()) (void)m_runtime->flush_deferred_batch();
+			(void)m_runtime->wait_pending_async();
+		}
 	}
 
 private:

@@ -76,7 +76,14 @@ public:
 	[[nodiscard]] Result<void> set_single_head_collider(math::SimdVec3 local_center, float radius) noexcept;
 
 	void set_vertex_position(uint32_t v, math::SimdVec3 local_pos) noexcept;
-	void sync_from_gpu() const noexcept { if (m_gpu.dirty_cpu_from_gpu) sync_from_gpu_slow(); }
+	void sync_from_gpu() const noexcept {
+		if (m_gpu.dirty_cpu_from_gpu) {
+			if (m_gpu.runtime != nullptr && m_gpu.runtime->has_pending_async()) {
+				(void)m_gpu.runtime->wait_pending_async();
+			}
+			sync_from_gpu_slow();
+		}
+	}
 	void detach_metal() noexcept;
 
 	[[nodiscard]] Result<void> step(
@@ -89,6 +96,7 @@ public:
 	}
 	[[nodiscard]] uint32_t vertex_count() const noexcept { return static_cast<uint32_t>(m_pos_x.size()); }
 	[[nodiscard]] uint32_t strand_offset(uint32_t s) const noexcept { return m_strand_offsets[s]; }
+	[[nodiscard]] std::span<const uint32_t> strand_offsets() const noexcept { return m_strand_offsets.span(); }
 	[[nodiscard]] uint32_t strand_vertex_count(uint32_t s) const noexcept {
 		return m_strand_offsets[s + 1u] - m_strand_offsets[s];
 	}
@@ -113,6 +121,13 @@ public:
 	[[nodiscard]] bool all_finite() const noexcept;
 	[[nodiscard]] bool last_used_gpu() const noexcept { return m_last_used_gpu; }
 	[[nodiscard]] double last_gpu_ms() const noexcept { return m_last_gpu_ms; }
+	[[nodiscard]] gpu::BufferHandle gpu_pos_buffer(uint32_t axis) const noexcept {
+		if (axis == 0u) return m_gpu.pos_x;
+		if (axis == 1u) return m_gpu.pos_y;
+		if (axis == 2u) return m_gpu.pos_z;
+		return gpu::BufferHandle{};
+	}
+	[[nodiscard]] bool gpu_active() const noexcept { return m_gpu.runtime != nullptr && m_gpu.dirty_cpu_from_gpu; }
 
 private:
 	struct GpuState {

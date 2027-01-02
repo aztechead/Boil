@@ -462,9 +462,9 @@ uint32_t core_destroy_bodies_batch(
 }
 
 uint32_t core_drain_contact_events(WorldCore &core, std::span<ContactEventReport> out_events) noexcept {
-	if (out_events.empty()) return 0u;
 	flush_deferred_contact_events(core);
 	const std::size_t total = core.contact_events.size();
+	if (out_events.empty()) return static_cast<uint32_t>(total);
 	if (total == 0u) return 0u;
 	const std::size_t count = std::min(total, out_events.size());
 	for (std::size_t i = 0u; i < count; ++i) {

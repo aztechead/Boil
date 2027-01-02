@@ -1,0 +1,236 @@
+# Terrain, Spherical Planets, Water & Aerodynamics
+
+> Verbatim Swift 6 API reference for deformable heightfields, sparse SDF tunnels, cube-sphere planets, dual-tier water/buoyancy, and stratified atmospheres.
+> Sources: [BoilTerrainAndFluids.swift](../../../swift/Sources/Boil/BoilTerrainAndFluids.swift), [BoilQueriesAndMetalInterop.swift](../../../swift/Sources/Boil/BoilQueriesAndMetalInterop.swift), [Metal4DeviceContext.swift](../../../swift/Sources/BoilMetal4/Metal4DeviceContext.swift)
+> Exemplars: [PlanetaryRoverSoilExemplar.swift](../../../swift/Sources/BoilExemplars/PlanetaryRoverSoilExemplar.swift), [OceanHydrodynamicsExemplar.swift](../../../swift/Sources/BoilExemplars/OceanHydrodynamicsExemplar.swift), [AeroRocketThermalExemplar.swift](../../../swift/Sources/BoilExemplars/AeroRocketThermalExemplar.swift)
+
+---
+
+## Deformable HeightField Terrain & SDF Tunnels
+
+```swift
+let terrain = try world.createTerrainEx(TerrainDesc(
+	origin: WorldPos.meters(-32, 0, -32),
+	width: 64,
+	height: 64,
+	cellScale: Vec3f(x: 1, y: 1, z: 1),
+	initialHeights: heights,         // optional [Float], count == width * height
+	materialId: soilMatId,
+	deformable: true,
+	attachSdfLayer: true,            // enables carveTerrainTunnel
+	sdfVoxelSize: 0.5,               // default 0.25 m
+	craterEnergyThresholdJ: 500.0    // default 50.0 J
+))
+// Simpler wrapper: createTerrain(origin:width:height:cellScale:initialHeights:deformable:)
+```
+
+### Deformation, Excavation, Talus & Rocket Plume Scour
+
+```swift
+// Impact cratering + auto-ejecta ablation
+try world.setTerrainCraterThreshold(terrain, energyThresholdJ: 500.0)
+try world.setTerrainAutoAblation(terrain, enabled: true, thresholdJ: 5_000.0, efficiency: 0.18)
+let crater: CraterReport = try world.applyTerrainCrater(
+	terrain, worldPoint: impactPos, kineticEnergyJ: 2.5e6, footprintRadius: 3.6
+)
+// crater: deformed, radius, depth, excavatedVolume, rimVolume, dirtyTiles, newRevision
+let ejectaCount: UInt32 = world.autoEjectaCount
+
+// Soil mechanics: talus angle-of-repose relaxation, hardened landing pads, wheel ruts
+let relaxedCells: UInt32 = try world.relaxTerrainTalus(terrain, center: impactPos, radiusMeters: 8.0, iterations: 6)
+let padCells: UInt32 = try world.applyTerrainLevelPad(
+	terrain, center: padCenter, radiusMeters: 4.5, blendWidthMeters: 2.2,
+	targetHeightMeters: 2.5, hardenPad: true
+)
+try world.carveTerrainRut(terrain, contactWorld: wheelContactPos, wheelWidthMeters: 0.42, sinkageMeters: 0.018)
+
+// Plume scour: soil erodes (> 0), hardened pad resists (0), water sets hitWater == true
+let scour: PlumeScourReport = try world.evaluatePlumeScour(
+	terrain, nozzleWorld: nozzlePos, plumeDirUnit: Vec3f(x: 0, y: -1, z: 0),
+	thrustN: 60_000.0, nozzleExitRadius: 0.45, dt: 0.1, carveTerrain: true
+)
+// scour: hit, hitWater, impactPoint, impactDistanceMeters, impingementPressurePa,
+//        submergedDepthMeters, sprayFluxKgS, erodedVolumeM3
+
+// Sparse volumetric SDF tunnel (requires attachSdfLayer: true)
+let excavatedM3: Double = try world.carveTerrainTunnel(
+	terrain, start: WorldPos.meters(-12, -2.5, -14), end: WorldPos.meters(12, -2.5, -14), radius: 1.85
+)
+
+// Queries & bulk GPU heightfield sync (gate uploads with terrainRevision)
+let h: Double = try world.sampleTerrainHeight(terrain, at: probePos)
+let rev: UInt64 = world.terrainRevision(terrain)
+let info: TerrainGridInfo = try world.terrainGridInfo(terrain)
+// info: origin, cellScale, width, height, revision, hasSdfLayer, sampleCount
+let written: Int = try world.copyTerrainHeights(terrain, into: mtlHeightBufferPtr) // or try world.terrainHeights(terrain)
+
+// Deterministic edit log export/replay (e.g., network sync or fresh twin terrain)
+let editLog: Data = try world.exportTerrainEditLog(terrain)
+if !editLog.isEmpty {
+	try world.replayTerrainEditLog(twinTerrain, data: editLog)
+}
+```
+
+---
+
+## Spherical Cube-Sphere Planets
+
+```swift
+let moon = try world.createSphericalTerrain(
+	center: WorldPos.meters(16, 6.2, 0),
+	radiusMeters: 6.0,
+	faceResolution: 16,
+	materialId: 0
+)
+let altBefore: Double = try world.sampleSphericalTerrainAltitude(moon, at: polePos)
+let rep: CraterReport = try world.applySphericalTerrainCrater(
+	moon, worldPoint: polePos, kineticEnergyJ: 2.5e5, footprintRadius: 1.2
+)
+let altAfter: Double = try world.sampleSphericalTerrainAltitude(moon, at: polePos)
+let depression = altAfter - altBefore // POSITIVE when crater is carved!
+```
+
+> **Gotcha — Altitude Sign:** `sampleSphericalTerrainAltitude` returns `r - sample_radius(dir)` (altitude **above** the deformed surface). Excavating a crater lowers `sample_radius`, so altitude at the same fixed probe radius **increases** (`altAfter > altBefore`).
+> **Gotcha — Crater Radius Clamp:** C++ clamps `radius <= max(1.0, radiusMeters * 0.25)` and `depth <= max(0.5, radiusMeters * 0.1)`. Keep `footprintRadius <= 0.25 * radiusMeters`.
+
+---
+
+## Dual-Tier Water, Added Mass & Exact Archimedes
+
+```swift
+// Gate 3D GPU water tier on power profile, Low Power Mode, and loaded metallib
+let allow3D = Metal4PowerCoordinator.allows3DGpuWater(for: powerProfile) && (metallibPath != nil)
+let water = try world.createWater(
+	origin: .origin,    // CENTERED in XZ: spans [-dimX*cellSize/2, +dimX*cellSize/2]
+	cellSize: 0.5,
+	dimX: 64, dimY: 32, dimZ: 64,
+	surfaceY: 0.0,
+	density: 1000.0,
+	enable3DGPU: allow3D
+)
+
+// Lamb-Kirchhoff added mass (virtual inertia resisting submerged acceleration)
+try world.setWaterAutoAddedMass(water, enabled: true)
+try world.setBodyAddedInertia(water, body: sphere, addedInertiaDiag: .zero, useAuto: true)
+try world.setBodyAddedInertia(water, body: control, addedInertiaDiag: Vec3f(x: 1e-4, y: 1e-4, z: 1e-4), useAuto: false)
+
+// Hydrodynamic lifting surfaces (fins, rudders, keels) & per-body buoyancy/ballast overrides
+let rudderIdx: UInt32 = try world.addHydroSurface(water: water, surface: AeroSurfaceExDesc(
+	body: hull, localCp: Vec3f(x: 0, y: -0.4, z: -2.0),
+	localNormal: Vec3f(x: 1, y: 0, z: 0), localChord: Vec3f(x: 0, y: 0, z: 1),
+	area: 0.35, aspectRatio: 4.0
+))
+try world.setHydroSurfaceDeflection(water: water, surfaceIndex: rudderIdx, deflectionRad: 0.12)
+try world.setBodyBuoyancyParams(
+	water: water, body: hull,
+	displacedVolumeM3: 1.8, ballastMassKg: 450.0,
+	cobOffsetLocal: Vec3f(x: 0, y: 0.25, z: 0), addedMassDiag: Vec3f(x: 200, y: 600, z: 150)
+)
+
+// Direct 3D GPU water velocity shader consumption (opt-in same-device MTLSharedEvent handoff)
+// Metal4WaterOverlay defaults to `useDirect3DGpuVelocity: true`; Metal4SceneRenderer acquires
+// `GpuDomainKind.water3DVelocity` (`half4`, layout `(z * activeY + y) * activeX + x`) and binds
+// it at `buffer(3)` inside `boil_m4_build_heightfield_mesh` without a CPU readback stall.
+let waterOverlay = Metal4WaterOverlay(waterHandle: water, useDirect3DGpuVelocity: allow3D)
+
+// Queries & bulk Metal 4 surface readback
+let ws: WaterSample = try world.sampleWater(water, at: pos)
+// ws: surfaceY, depth, velocity, pressure, submerged
+let wi: WaterGridInfo = try world.waterGridInfo(water)
+// wi: origin, surfaceY, shallowOriginX, shallowOriginZ, cellSize, dimX, dimZ,
+//     active3DDimX/Y/Z, gpu3DReady, shallowSampleCount
+let n: Int = try world.copyWaterSurface(water, into: mtlEtaBufferPtr) // or try world.waterSurface(water)
+
+// Exact polyhedral Archimedes submerged volume & center of buoyancy
+let sVol: SubmergedVolumeReport = try world.shapeSubmergedVolume(
+	cubeShape, pose: pose, surfacePoint: .origin, surfaceNormal: Vec3d(x: 0, y: 1, z: 0)
+)
+let bVol: SubmergedVolumeReport = try world.bodySubmergedVolume(
+	woodHull, surfacePoint: .origin, surfaceNormal: Vec3d(x: 0, y: 1, z: 0)
+)
+// report: totalVolumeM3, submergedVolumeM3, centerOfBuoyancyRel (Vec3d)
+```
+
+> **Gotcha — XZ Centering:** `createWater` places the shallow grid at `shallowOriginX = -0.5 * dimX * cellSize`, `shallowOriginZ = -0.5 * dimZ * cellSize` relative to `origin`. A basin at `origin: (18, 0, -16)` with `dimX: 16, dimZ: 16, cellSize: 1.0` spans `X ∈ [10, 26]`, `Z ∈ [-24, -8]`.
+> **Gotcha — 3D GPU Water Gating:** Always gate `enable3DGPU` with `Metal4PowerCoordinator.allows3DGpuWater(for:)` (returns `false` under Low Power Mode, `.batterySaver`, `.cpuOnly`) **and** `metallibPath != nil`.
+
+---
+
+## Stratified Atmosphere & Aerodynamics
+
+> **Gotcha — Mandatory Initialization Order:** Call `setPlanetaryAtmosphere` or `setAtmosphereEx` **first**! Calling `setAmbientWind`, `configureAirPhysics`, `sampleAir`, `addAeroSurface`, `addAeroSurfaceEx`, or `measureAirWakeDivergence` before initializing the atmosphere throws `BoilError.invalidState`. Calling `setAtmosphereEx` again **clears** previously registered aero surfaces.
+
+`AtmosphereModel`: `.legacyExponential = 0`, `.exponentialIdealGas = 1`, `.hydrostaticLapse = 2`.
+
+```swift
+try world.setAtmosphereEx(AtmosphereDesc(
+	spherical: false,
+	planetCenter: .origin,
+	planetRadius: 6_371_000.0,
+	seaLevelY: 0.0,
+	seaLevelDensity: 1.225,
+	scaleHeight: 8_500.0,
+	vacuumCutoffAltitude: 120_000.0, // returns exact density == 0.0 above cutoff
+	ambientWind: .zero,
+	enable3DWakeGrid: true,
+	wakeOrigin: WorldPos.meters(-16, 0, -16),
+	wakeCellSize: 2.0,
+	wakeDim: 32                      // default 64
+))
+// Simpler orbital preset:
+// try world.setPlanetaryAtmosphere(center: planetCenter, radius: 6_371_000, seaLevelDensity: 1.225, scaleHeight: 8_500, vacuumCutoffMeters: 120_000)
+
+try world.configureAirPhysics(
+	model: .hydrostaticLapse,
+	lapseRate: 0.0065,               // K/m
+	tropopauseMeters: 11_000.0,
+	surfaceG: 9.80665,
+	wakeProjection: true,
+	compressibleDrag: true,
+	twoWayWake: true,
+	airBuoyancy: true
+)
+try world.setAmbientWind(Vec3f(x: 3.6, y: 0.45, z: 1.15))
+
+let air: AirSample = try world.sampleAir(at: WorldPos.meters(0, 200_000, 0))
+// air: altitude, density (exact 0.0 in orbit!), pressure, speedOfSound, windVelocity
+```
+
+### Lifting Surfaces, Downwash, Magnus & Wake Occlusion
+
+```swift
+let mainWingIdx: UInt32 = try world.addAeroSurfaceEx(AeroSurfaceExDesc(
+	body: sailplane,
+	localCp: Vec3f(x: 0.08, y: 0.10, z: 0),
+	localNormal: Vec3f(x: 0, y: 1, z: 0),
+	localChord: Vec3f(x: 1, y: 0, z: 0),
+	area: 1.15, clSlope: 5.5, stallAngleRad: 0.26, cd0: 0.015,
+	aspectRatio: 10.0, oswaldEfficiency: 0.88, chordLen: 0.45, alpha0Rad: 0.03
+))
+let tailIdx: UInt32 = try world.addAeroSurfaceEx(AeroSurfaceExDesc(
+	body: sailplane,
+	localCp: Vec3f(x: -1.45, y: 0.12, z: 0),
+	localNormal: Vec3f(x: 0, y: 1, z: 0),
+	localChord: Vec3f(x: 1, y: 0, z: 0),
+	area: 0.30, clSlope: 4.2, stallAngleRad: 0.26, cd0: 0.012,
+	aspectRatio: 5.0, oswaldEfficiency: 0.85,
+	controlDeflectionRad: -0.04, controlEffectiveness: 0.55,
+	chordLen: 0.28,
+	downwashSourceSurface: mainWingIdx, // .max disables coupling
+	downwashFactor: 0.38
+))
+try world.setAeroSurfaceDeflection(surfaceIndex: tailIdx, deflectionRad: 0.02)
+let diag: AeroSurfaceDiag = try world.aeroSurfaceDiag(surfaceIndex: mainWingIdx)
+// diag: forceWorld, liftWorld, dragWorld, cl, cd, aoaRad, qDyn, valid
+
+// Per-body bluff drag, Magnus spin lift, air buoyancy & compressible drag
+try world.setAeroBodyParams(
+	body, fuselageBluffDragScale: 0.45, magnusCoeff: 0.15,
+	buoyancyVolumeM3: 0.02, useCompressibleDrag: false
+)
+// Wake diagnostics (call evaluateWakeOcclusion after optimizeBroadphase())
+let (preRms, postRms) = try world.measureAirWakeDivergence()
+let occlusion: Float = world.evaluateWakeOcclusion(target: probe, flowDirWorld: Vec3f(x: 1, y: 0, z: 0))
+```
+
+Basic surface shorthand: `addAeroSurface(body:localCp:localNormal:localChord:area:clSlope:stallAngleRad:cd0:aspectRatio:)`.

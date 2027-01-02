@@ -15,7 +15,6 @@ namespace {
 constexpr size_t kMaxBatchCount = 1u << 22u;
 constexpr uint32_t kMaxWheels = 1024u;
 constexpr uint32_t kMaxRagdollBones = 256u;
-constexpr uint32_t kMaxVertQuery = 1u << 20u;
 
 template <typename EnumT, typename FieldT>
 [[nodiscard]] bool read_c_enum(const FieldT *src, uint32_t max_valid, EnumT &out) noexcept {
@@ -570,16 +569,11 @@ BoilStatus boil_soft_get_vertices(
 	const BoilWorld *world, BoilHandle sb, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_local_pos && max_verts > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
-	const auto sb_h = from_c_handle<boil::SoftBodyTag>(sb);
-	const auto vcnt = world->world->soft_body_vertex_count(sb_h);
-	if (!vcnt.ok()) return to_status(vcnt.error());
-	const uint32_t alloc_cap = std::min(max_verts, std::min(vcnt.value(), kMaxVertQuery));
-	TempBuffer<boil::Vec3f, 256u> buf;
-	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
-	const auto res = world->world->get_soft_body_vertices(sb_h, buf.span());
+	const std::span<boil::Vec3f> dst = (out_local_pos && max_verts > 0u)
+		? std::span<boil::Vec3f>(reinterpret_cast<boil::Vec3f *>(out_local_pos), max_verts)
+		: std::span<boil::Vec3f>{};
+	const auto res = world->world->get_soft_body_vertices(from_c_handle<boil::SoftBodyTag>(sb), dst);
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), alloc_cap);
-	for (uint32_t i = 0u; i < written; ++i) out_local_pos[i] = to_c_vec3f(buf.data()[i]);
 	*out_count = res.value();
 	return BOIL_OK;
 }
@@ -618,13 +612,11 @@ BoilStatus boil_hair_get_vertices(
 	const BoilWorld *world, BoilHandle hair, BoilVec3f *out_local_pos, uint32_t max_verts, uint32_t *out_count) {
 	if (out_count) *out_count = 0u;
 	if (!valid_world(world) || !out_count || (!out_local_pos && max_verts > 0u)) return BOIL_ERR_INVALID_ARGUMENT;
-	const uint32_t alloc_cap = std::min(max_verts, kMaxVertQuery);
-	TempBuffer<boil::Vec3f, 256u> buf;
-	if (!buf.init(alloc_cap)) return BOIL_ERR_OUT_OF_MEMORY;
-	const auto res = world->world->get_hair_vertices(from_c_handle<boil::HairTag>(hair), buf.span());
+	const std::span<boil::Vec3f> dst = (out_local_pos && max_verts > 0u)
+		? std::span<boil::Vec3f>(reinterpret_cast<boil::Vec3f *>(out_local_pos), max_verts)
+		: std::span<boil::Vec3f>{};
+	const auto res = world->world->get_hair_vertices(from_c_handle<boil::HairTag>(hair), dst);
 	if (!res.ok()) return to_status(res.error());
-	const uint32_t written = std::min(res.value(), alloc_cap);
-	for (uint32_t i = 0u; i < written; ++i) out_local_pos[i] = to_c_vec3f(buf.data()[i]);
 	*out_count = res.value();
 	return BOIL_OK;
 }

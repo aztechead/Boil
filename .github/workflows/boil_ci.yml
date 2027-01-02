@@ -22,27 +22,27 @@ jobs:
         run: python3 tools/check_architecture.py --strict-no-legacy --fail-on-warnings
 
   build-manifests:
-    name: Build Manifests & Determinism Flags
+    name: Build Manifests, ARC Interop & Determinism Flags
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify CMake source/shader/test registration, flags & zero build artifacts
+      - name: Verify CMake source/shader/test registration, -fobjc-arc interop, flags & zero build artifacts
         run: python3 tools/check_invariants.py --suite manifests
 
   c11-abi-ffi-parity:
-    name: C11 ABI & Blood/Swift FFI Parity
+    name: 235-Symbol Multi-Header C11 ABI v2 & FFI Parity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify C11 ABI declaration/implementation & Blood/Swift FFI sync
+      - name: Verify 235-symbol multi-header C11 ABI v2, zero-alloc snapshots, Metal 4 interop & FFI parity
         run: python3 tools/check_invariants.py --suite abi
 
   engine-discipline:
-    name: Engine Discipline (Determinism, SoA Budget, Battery & Shaders)
+    name: Engine Discipline (Determinism, SoA, Battery, Metal 4+ & SPDX)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify determinism, no-exceptions/RTTI, BodyStore SoA, battery & Metal kernels
+      - name: Verify determinism, no-exceptions/RTTI, SoA, battery, pure Metal 4+ & SPDX
         run: python3 tools/check_invariants.py --suite discipline
 
   proof-suite-inventory:
@@ -50,5 +50,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify permanent proof suites, benchmark harnesses & showcase registration
+      - name: Verify permanent proof suites, benchmark harnesses & 19-scene showcase registration
         run: python3 tools/check_invariants.py --suite proofs
+
+  swift-metal4-skills-invariants:
+    name: Swift 6, Bidirectional Metal 4 Interop, Pacing & Skills
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exemplars, FixedTimestepClock/PoseInterpolator, GPU interop, verify_local.sh & skills/boil/
+        run: python3 tools/check_invariants.py --suite swift_skills

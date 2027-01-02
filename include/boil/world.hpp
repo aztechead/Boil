@@ -106,6 +106,8 @@ public:
 	Result<void> set_body_active(BodyHandle body, bool active) noexcept;
 	[[nodiscard]] bool is_body_active(BodyHandle body) const noexcept;
 	Result<void> set_body_can_sleep(BodyHandle body, bool can_sleep) noexcept;
+	Result<void> set_body_is_sensor(BodyHandle body, bool is_sensor) noexcept;
+	Result<void> set_body_collision_group(BodyHandle body, uint32_t group, uint32_t subgroup) noexcept;
 	Result<void> set_body_dof_mask(BodyHandle body, uint8_t dof_mask) noexcept;
 	Result<void> set_body_inertia_tensor_3x3(
 		BodyHandle body, float ixx, float iyy, float izz, float ixy, float ixz, float iyz) noexcept;
@@ -143,6 +145,11 @@ public:
 		ConstraintHandle joint, uint32_t dof_index, JointMotorMode mode,
 		float target, float max_effort, float kp = 200.0f, float kd = 25.0f) noexcept;
 	Result<void> set_joint_limits(ConstraintHandle joint, bool has_limits, float min_limit, float max_limit) noexcept;
+	Result<void> set_joint_fatigue_yield(
+		ConstraintHandle joint, float fatigue_threshold_n, float fatigue_decay_rate, float yield_force_n) noexcept;
+	Result<void> set_joint_collide_connected(ConstraintHandle joint, bool collide_connected) noexcept;
+	Result<void> set_joint_six_dof_limits(
+		ConstraintHandle joint, uint8_t dof_limited_mask, const float dof_min[6], const float dof_max[6]) noexcept;
 	Result<void> rebind_joint(
 		ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
 		BodyHandle new_b, Vec3f new_local_pos_b, bool preserve_warm_start = true) noexcept;
@@ -323,6 +330,41 @@ public:
 		ShapeHandle shape, const WorldPose &pose, const WorldPos &surface_point, Vec3d surface_normal) const noexcept;
 	[[nodiscard]] Result<SubmergedVolumeReport> compute_body_submerged_volume(
 		BodyHandle body, const WorldPos &surface_point, Vec3d surface_normal) const noexcept;
+
+	// ---- Zero-Copy GPU Rendering Interop ----
+
+	Result<void> get_gpu_device_info(GpuDeviceInfoReport &out_info) const noexcept;
+	[[nodiscard]] Result<uint32_t> snapshot_render_instances(
+		const WorldPos &camera_origin, bool active_only, std::span<BodyRenderInstance> out_instances) const noexcept;
+	[[nodiscard]] Result<TerrainGridInfoReport> get_terrain_grid_info(TerrainHandle terrain) const noexcept;
+	[[nodiscard]] Result<uint32_t> copy_terrain_heights(
+		TerrainHandle terrain, std::span<float> out_heights) const noexcept;
+	[[nodiscard]] Result<WaterGridInfoReport> get_water_grid_info(FluidHandle water) const noexcept;
+	[[nodiscard]] Result<uint32_t> copy_water_surface(
+		FluidHandle water, std::span<float> out_eta) const noexcept;
+	[[nodiscard]] Result<uint32_t> get_soft_body_triangles(
+		SoftBodyHandle sb, std::span<uint32_t> out_indices) const noexcept;
+	[[nodiscard]] Result<uint32_t> get_soft_body_edges(
+		SoftBodyHandle sb, std::span<uint32_t> out_indices) const noexcept;
+	[[nodiscard]] Result<WorldPos> get_fem_origin(FemSolidHandle fem) const noexcept;
+	[[nodiscard]] Result<uint32_t> get_fem_surface_triangles(
+		FemSolidHandle fem, std::span<uint32_t> out_indices) const noexcept;
+	[[nodiscard]] Result<WorldPos> get_hair_origin(HairHandle hair) const noexcept;
+	[[nodiscard]] Result<uint32_t> get_hair_strand_offsets(
+		HairHandle hair, std::span<uint32_t> out_offsets) const noexcept;
+
+	// ---- Metal 4 Async Stepping & Native Zero-Copy GPU Interop ----
+
+	void set_async_gpu_step(bool enabled) noexcept;
+	[[nodiscard]] bool async_gpu_step() const noexcept;
+	Result<void> wait_gpu_idle() noexcept;
+	[[nodiscard]] void *get_metal_device_unretained() const noexcept;
+	Result<void> get_gpu_sync_event(
+		void *&out_mtl_shared_event_unretained, uint64_t &out_last_value) const noexcept;
+	Result<void> set_gpu_read_fence(void *mtl_shared_event_unretained, uint64_t value) noexcept;
+	[[nodiscard]] Result<DomainGpuBufferReport> get_domain_gpu_buffer(
+		uint32_t domain_kind, uint32_t handle_index, uint32_t handle_gen, uint32_t channel = 0u) const noexcept;
+	static void release_native_gpu_object(void *obj) noexcept;
 
 	// ---- Internal Implementation Handle (opaque to public callers) ----
 	struct Impl;

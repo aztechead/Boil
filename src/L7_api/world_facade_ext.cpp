@@ -1,9 +1,13 @@
 // Boil Physics Engine — Layer 7 Hermetic Public World Facade Extensions
 // SPDX-License-Identifier: MIT
 
+#include "L6_world/world_parity_ops.hpp"
 #include "world_impl_private.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace boil {
 
@@ -366,6 +370,7 @@ Result<void> World::measure_air_wake_divergence(float &out_pre_rms, float &out_p
 		out_post_rms = 0.0f;
 		return ErrorCode::InvalidState;
 	}
+	world::wait_if_pending_async(*m_impl->core);
 	return world::core_measure_air_wake_divergence(*m_impl->core, out_pre_rms, out_post_rms);
 }
 
@@ -509,6 +514,244 @@ Result<SubmergedVolumeReport> World::compute_body_submerged_volume(
 	BodyHandle body, const WorldPos &surface_point, Vec3d surface_normal) const noexcept {
 	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
 	return world::core_compute_body_submerged_volume(*m_impl->core, body, surface_point, surface_normal);
+}
+
+// ---- Zero-Copy GPU Rendering Interop ----
+
+namespace {
+
+void fill_render_shape_params(
+	const geom::ShapeStore &shapes, ShapeHandle shape,
+	math::SimdDVec3 &out_local_pos, math::DQuat &out_local_rot, BodyRenderInstance &out_inst) noexcept {
+	out_local_pos = math::SimdDVec3::zero();
+	out_local_rot = math::DQuat::identity();
+	out_inst.shape_kind = static_cast<uint32_t>(geom::ShapeKind::Empty);
+	out_inst.half_extents = Vec3f{0.0f, 0.0f, 0.0f};
+	out_inst.param0 = 0.0f;
+	out_inst.param1 = 0.0f;
+	const geom::ShapeRecord *rec = shapes.find(shape);
+	if (rec == nullptr) return;
+	math::SimdVec3 scale = math::SimdVec3::splat(1.0f);
+	for (uint32_t depth = 0u; depth < 16u && rec != nullptr; ++depth) {
+		if (rec->kind == geom::ShapeKind::Scaled) {
+			scale = scale * rec->decorator.scale;
+		} else if (rec->kind == geom::ShapeKind::Transformed) {
+			out_local_pos += out_local_rot.rotate(math::SimdDVec3::from_vec3f(scale * rec->decorator.translation));
+			out_local_rot = (out_local_rot * math::DQuat::from_quat_f32(rec->decorator.rotation)).normalized_or_identity();
+		} else if (rec->kind == geom::ShapeKind::OffsetCom) {
+			out_local_pos += out_local_rot.rotate(math::SimdDVec3::from_vec3f(scale * (-rec->decorator.com_offset)));
+		} else {
+			break;
+		}
+		const geom::ShapeRecord *child = shapes.find(rec->decorator.child);
+		if (child == nullptr) break;
+		rec = child;
+	}
+	const math::SimdVec3 abs_s = scale.abs();
+	const float min_s = std::min(abs_s.x(), std::min(abs_s.y(), abs_s.z()));
+	const float uniform_s = std::max(abs_s.x(), std::max(abs_s.y(), abs_s.z()));
+	const float radial_s = std::max(abs_s.x(), abs_s.z());
+	const float height_s = abs_s.y();
+	const auto &p = rec->primitive.data;
+	out_inst.shape_kind = static_cast<uint32_t>(rec->kind);
+	switch (rec->kind) {
+	case geom::ShapeKind::Sphere: { const float r = p.sphere.radius; out_inst.half_extents = {r * abs_s.x(), r * abs_s.y(), r * abs_s.z()}; out_inst.param0 = r * uniform_s; break; }
+	case geom::ShapeKind::Box: out_inst.half_extents = world::to_vec3f(p.box.half_extents * abs_s); out_inst.param0 = p.box.convex_radius * min_s; break;
+	case geom::ShapeKind::Capsule: { const float r = p.capsule.radius * radial_s, hh = p.capsule.half_height * height_s; out_inst.half_extents = {r, hh + r, r}; out_inst.param0 = r; out_inst.param1 = hh; break; }
+	case geom::ShapeKind::TaperedCapsule: { const float tr = p.tapered_capsule.top_radius * radial_s, br = p.tapered_capsule.bottom_radius * radial_s, hh = p.tapered_capsule.half_height * height_s, mr = std::max(tr, br); out_inst.half_extents = {mr, hh + mr, mr}; out_inst.param0 = tr; out_inst.param1 = br; break; }
+	case geom::ShapeKind::Cylinder: { const float r = p.cylinder.radius * radial_s, hh = p.cylinder.half_height * height_s; out_inst.half_extents = {r, hh, r}; out_inst.param0 = r; out_inst.param1 = hh; break; }
+	case geom::ShapeKind::TaperedCylinder: { const float tr = p.tapered_cylinder.top_radius * radial_s, br = p.tapered_cylinder.bottom_radius * radial_s, hh = p.tapered_cylinder.half_height * height_s, mr = std::max(tr, br); out_inst.half_extents = {mr, hh, mr}; out_inst.param0 = tr; out_inst.param1 = br; break; }
+	case geom::ShapeKind::Plane: out_inst.half_extents = world::to_vec3f(p.plane.normal); out_inst.param0 = p.plane.constant; break;
+	case geom::ShapeKind::Empty: break;
+	default: if (rec->local_bounds.is_valid()) out_inst.half_extents = world::to_vec3f(rec->local_bounds.half_extents() * abs_s); break;
+	}
+}
+
+[[nodiscard]] const geom::HeightFieldGrid *find_planar_heightfield(
+	const world::WorldCore &core, TerrainHandle terrain,
+	const world::TerrainEntry *&out_entry, ErrorCode &out_err) noexcept {
+	out_entry = core.terrains.find(terrain);
+	if (out_entry == nullptr) {
+		out_err = (core.spherical_terrains.find(world::untag_spherical_terrain(terrain)) != nullptr)
+			? ErrorCode::UnsupportedOperation : ErrorCode::InvalidHandle;
+		return nullptr;
+	}
+	const geom::HeightFieldGrid *hf = core.shapes.heightfield(out_entry->hf_payload);
+	if (hf == nullptr) hf = out_entry->terrain.heightfield();
+	if (hf == nullptr || !hf->is_initialized()) { out_err = ErrorCode::InvalidState; return nullptr; }
+	out_err = ErrorCode::Ok;
+	return hf;
+}
+
+template <typename TriT>
+[[nodiscard]] Result<uint32_t> copy_triangles_u32(std::span<const TriT> tris, std::span<uint32_t> out_indices) noexcept {
+	if (tris.size() > std::numeric_limits<uint32_t>::max() / 3u) return ErrorCode::OutOfCapacity;
+	if (out_indices.data() == nullptr && out_indices.empty()) return static_cast<uint32_t>(tris.size() * 3u);
+	const std::size_t n = std::min(tris.size(), out_indices.size() / 3u);
+	for (std::size_t i = 0u; i < n; ++i) {
+		out_indices[i * 3u + 0u] = tris[i].v0;
+		out_indices[i * 3u + 1u] = tris[i].v1;
+		out_indices[i * 3u + 2u] = tris[i].v2;
+	}
+	return static_cast<uint32_t>(n * 3u);
+}
+
+template <typename T>
+[[nodiscard]] Result<uint32_t> copy_span_pod(std::span<const T> src, std::span<T> dst) noexcept {
+	if (src.size() > std::numeric_limits<uint32_t>::max()) return ErrorCode::OutOfCapacity;
+	if (dst.data() == nullptr && dst.empty()) return static_cast<uint32_t>(src.size());
+	const std::size_t n = std::min(src.size(), dst.size());
+	if (n > 0u) std::memcpy(dst.data(), src.data(), n * sizeof(T));
+	return static_cast<uint32_t>(n);
+}
+
+} // namespace
+
+Result<void> World::get_gpu_device_info(GpuDeviceInfoReport &out_info) const noexcept {
+	out_info = GpuDeviceInfoReport{};
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	gpu::MetalRuntime *metal = m_impl->core->metal;
+	if (metal == nullptr) return Result<void>::success();
+	const gpu::DeviceInfo di = metal->device_info();
+	std::memcpy(out_info.device_name, di.name, sizeof(out_info.device_name) - 1u);
+	out_info.device_name[sizeof(out_info.device_name) - 1u] = '\0';
+	out_info.recommended_max_working_set_bytes = di.recommended_max_working_set_bytes;
+	out_info.max_threads_per_threadgroup = di.max_threads_per_threadgroup;
+	out_info.unified_memory = di.unified_memory;
+	out_info.supports_metal4 = di.supports_metal4;
+	out_info.using_metal4_path = metal->using_metal4_path();
+	out_info.supports_apple9 = di.supports_apple9;
+	out_info.library_loaded = metal->has_library();
+	return Result<void>::success();
+}
+
+Result<uint32_t> World::snapshot_render_instances(
+	const WorldPos &camera_origin, bool active_only, std::span<BodyRenderInstance> out_instances) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const matter::SpacePos cam = world::to_space_pos(camera_origin);
+	if (!cam.is_finite()) return ErrorCode::InvalidArgument;
+	const world::WorldCore &core = *m_impl->core;
+	const auto &bodies = core.bodies;
+	const auto active_slots = bodies.active_slots();
+	const uint32_t total = static_cast<uint32_t>(active_only ? active_slots.size() : bodies.size());
+	if (out_instances.data() == nullptr && out_instances.empty()) return total;
+	const uint32_t write_n = std::min(total, static_cast<uint32_t>(out_instances.size()));
+	const auto positions = bodies.positions(); const auto rotations = bodies.rotations();
+	const auto shapes = bodies.shapes(); const auto materials = bodies.materials();
+	const auto user_data = bodies.user_data(); const auto motion_types = bodies.motion_types();
+	const auto active_flags = bodies.active_flags(); const auto sensor_flags = bodies.is_sensor_flags();
+	for (uint32_t i = 0u; i < write_n; ++i) {
+		const uint32_t slot = active_only ? active_slots[i] : i;
+		BodyRenderInstance inst{};
+		math::SimdDVec3 local_pos = math::SimdDVec3::zero();
+		math::DQuat local_rot = math::DQuat::identity();
+		fill_render_shape_params(core.shapes, shapes[slot], local_pos, local_rot, inst);
+		const math::DQuat body_rot = rotations[slot];
+		const math::SimdDVec3 rel_d = (positions[slot] - cam) + body_rot.rotate(local_pos);
+		const math::SimdQuat eff_q = (body_rot * local_rot).normalized_or_identity().to_quat_f32();
+		inst.position_rel = world::to_vec3f(rel_d.to_vec3f());
+		inst.rotation = Quatf{eff_q.x(), eff_q.y(), eff_q.z(), eff_q.w()};
+		inst.body = bodies.handle_at_slot(slot);
+		inst.material_id = materials[slot];
+		inst.user_data = user_data[slot];
+		inst.motion_type = motion_types[slot];
+		inst.active = active_flags[slot];
+		inst.flags = sensor_flags[slot] ? uint16_t{1u} : uint16_t{0u};
+		inst.reserved = 0u;
+		out_instances[i] = inst;
+	}
+	return write_n;
+}
+
+Result<TerrainGridInfoReport> World::get_terrain_grid_info(TerrainHandle terrain) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const world::TerrainEntry *entry = nullptr; ErrorCode err = ErrorCode::Ok;
+	const geom::HeightFieldGrid *hf = find_planar_heightfield(*m_impl->core, terrain, entry, err);
+	if (hf == nullptr) return err;
+	return TerrainGridInfoReport{
+		world::to_world_pos(entry->origin), world::to_vec3f(hf->cell_scale()),
+		hf->width(), hf->height(), hf->revision(),
+		hf->has_sdf_layer() || (entry->sdf_payload != kInvalidIndex)};
+}
+
+Result<uint32_t> World::copy_terrain_heights(TerrainHandle terrain, std::span<float> out_heights) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	// HeightFieldGrid heights are CPU-authoritative during step_pipeline (never mutated by async fluid/hair GPU batches).
+	const world::TerrainEntry *entry = nullptr; ErrorCode err = ErrorCode::Ok;
+	const geom::HeightFieldGrid *hf = find_planar_heightfield(*m_impl->core, terrain, entry, err);
+	if (hf == nullptr) return err;
+	return copy_span_pod(std::span<const float>(hf->heights_data(), hf->sample_count()), out_heights);
+}
+
+Result<WaterGridInfoReport> World::get_water_grid_info(FluidHandle water) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const fluid::WaterSolver *ws = m_impl->core->waters.find(water);
+	if (ws == nullptr) return ErrorCode::InvalidHandle;
+	return WaterGridInfoReport{
+		world::to_world_pos(ws->desc().origin), ws->desc().surface_y,
+		ws->shallow_origin_x(), ws->shallow_origin_z(), ws->shallow_cell_size(),
+		ws->shallow_dim_x(), ws->shallow_dim_z(),
+		ws->active_3d_dim_x(), ws->active_3d_dim_y(), ws->active_3d_dim_z(), ws->gpu_ready()};
+}
+
+Result<uint32_t> World::copy_water_surface(FluidHandle water, std::span<float> out_eta) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	// Tier-1 shallow_eta() is CPU-computed before step_3d_gpu() dispatches; skipping wait_if_pending_async avoids stalling async GPU-to-GPU overlap.
+	const fluid::WaterSolver *ws = m_impl->core->waters.find(water);
+	return (ws != nullptr) ? copy_span_pod(ws->shallow_eta(), out_eta) : Result<uint32_t>(ErrorCode::InvalidHandle);
+}
+
+Result<uint32_t> World::get_soft_body_triangles(SoftBodyHandle sb, std::span<uint32_t> out_indices) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::SoftBodySim *sim = m_impl->core->soft_bodies.find(sb);
+	return (sim != nullptr) ? copy_triangles_u32(sim->triangles(), out_indices) : Result<uint32_t>(ErrorCode::InvalidHandle);
+}
+
+Result<uint32_t> World::get_soft_body_edges(SoftBodyHandle sb, std::span<uint32_t> out_indices) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::SoftBodySim *sim = m_impl->core->soft_bodies.find(sb);
+	if (sim == nullptr) return ErrorCode::InvalidHandle;
+	const auto edges = sim->edges();
+	if (out_indices.data() == nullptr && out_indices.empty()) {
+		std::size_t live = 0u;
+		for (const auto &e : edges) if (!e.torn) ++live;
+		if (live > std::numeric_limits<uint32_t>::max() / 2u) return ErrorCode::OutOfCapacity;
+		return static_cast<uint32_t>(live * 2u);
+	}
+	const std::size_t max_edges = out_indices.size() / 2u;
+	std::size_t written = 0u;
+	for (const auto &e : edges) {
+		if (e.torn) continue;
+		if (written >= max_edges) break;
+		out_indices[written * 2u + 0u] = e.v0;
+		out_indices[written * 2u + 1u] = e.v1;
+		++written;
+	}
+	return static_cast<uint32_t>(written * 2u);
+}
+
+Result<WorldPos> World::get_fem_origin(FemSolidHandle fem) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::FemSolidSim *sim = m_impl->core->fem_solids.find(fem);
+	return (sim != nullptr) ? Result<WorldPos>(world::to_world_pos(sim->origin())) : Result<WorldPos>(ErrorCode::InvalidHandle);
+}
+
+Result<uint32_t> World::get_fem_surface_triangles(FemSolidHandle fem, std::span<uint32_t> out_indices) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::FemSolidSim *sim = m_impl->core->fem_solids.find(fem);
+	return (sim != nullptr) ? copy_triangles_u32(sim->surface_tris(), out_indices) : Result<uint32_t>(ErrorCode::InvalidHandle);
+}
+
+Result<WorldPos> World::get_hair_origin(HairHandle hair) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::HairSim *sim = m_impl->core->hairs.find(hair);
+	return (sim != nullptr) ? Result<WorldPos>(world::to_world_pos(sim->origin())) : Result<WorldPos>(ErrorCode::InvalidHandle);
+}
+
+Result<uint32_t> World::get_hair_strand_offsets(HairHandle hair, std::span<uint32_t> out_offsets) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	const soft::HairSim *sim = m_impl->core->hairs.find(hair);
+	return (sim != nullptr) ? copy_span_pod(sim->strand_offsets(), out_offsets) : Result<uint32_t>(ErrorCode::InvalidHandle);
 }
 
 } // namespace boil

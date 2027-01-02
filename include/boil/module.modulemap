@@ -1,4 +1,6 @@
 module BoilC {
 	header "boil_c.h"
+	header "boil_c_ext.h"
+	header "boil_c_gpu.h"
 	export *
 }

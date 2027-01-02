@@ -438,6 +438,7 @@ Result<WorldCore *> create_world_core(const WorldDesc &desc) noexcept {
 
 void destroy_world_core(WorldCore *core) noexcept {
 	if (core == nullptr) return;
+	if (core->metal != nullptr) (void)core->metal->wait_pending_async();
 	for (soft::SoftBodySim &sb : core->soft_bodies.dense_span()) sb.detach_metal();
 	for (soft::HairSim &hair : core->hairs.dense_span()) hair.detach_metal();
 	core->hairs.clear(); core->vehicles.clear(); core->ragdolls.clear();
