@@ -595,8 +595,8 @@ void ContactSolver::write_back_impulses_and_impacts(
 				rec.slot_b = slot_b;
 				rec.sub_shape_a = m.sub_a;
 				rec.sub_shape_b = m.sub_b;
-				rec.material_a = (slot_a < body_materials.size()) ? body_materials[slot_a] : kDefaultMaterialId;
-				rec.material_b = (slot_b < body_materials.size()) ? body_materials[slot_b] : kDefaultMaterialId;
+				rec.material_a = (m.mat_a != kInvalidIndex) ? m.mat_a : ((slot_a < body_materials.size()) ? body_materials[slot_a] : kDefaultMaterialId);
+				rec.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : ((slot_b < body_materials.size()) ? body_materials[slot_b] : kDefaultMaterialId);
 				rec.world_point = island_origin.translated(math::SimdDVec3::from_vec3f(pt_rel));
 				rec.world_normal = normal;
 				rec.normal_impulse = c.normal_impulse[i];

@@ -35,6 +35,14 @@ constexpr uint32_t kSurfaceCacheCap = 16u;
 	return math::SimdDVec3::cross(v, ref).normalized_or(math::SimdDVec3::unit_z());
 }
 
+[[nodiscard]] inline math::DQuat compose_eff_inertia_rot(
+	const math::DQuat &rot, const math::SimdQuat &inertia_rot) noexcept {
+	const bool has_irot = (inertia_rot.x() != 0.0f || inertia_rot.y() != 0.0f || inertia_rot.z() != 0.0f);
+	return has_irot
+		? (rot * math::DQuat::from_quat_f32(inertia_rot).normalized_or_identity()).normalized_or_identity()
+		: rot;
+}
+
 [[nodiscard]] inline double eff_inv_mass_at(
 	const math::DQuat &rot,
 	const math::SimdDVec3 &r_cp,
@@ -227,10 +235,7 @@ inline void build_mobility_6x6(
 		for (int i = 0; i < 3; ++i)
 			if ((dof_mask & (1u << i)) != 0u) out_k[i][i] = inv_mass;
 	}
-	const bool has_irot = (inertia_rot.x() != 0.0f || inertia_rot.y() != 0.0f || inertia_rot.z() != 0.0f);
-	const math::DQuat eff_rot = has_irot
-		? (body_rot * math::DQuat::from_quat_f32(inertia_rot).normalized_or_identity()).normalized_or_identity()
-		: body_rot;
+	const math::DQuat eff_rot = compose_eff_inertia_rot(body_rot, inertia_rot);
 	const math::SimdDVec3 axes[3] = {
 		eff_rot.rotate(math::SimdDVec3::unit_x()),
 		eff_rot.rotate(math::SimdDVec3::unit_y()),
@@ -305,9 +310,11 @@ void clamp_passive_wrench_6dof(
 	const math::SimdVec3 &inv_i,
 	double dt,
 	math::SimdDVec3 &io_f,
-	math::SimdDVec3 &io_tau) noexcept {
-	const math::SimdDVec3 w0 = rot.inv_rotate(w_world);
-	const math::SimdDVec3 tl = rot.inv_rotate(io_tau);
+	math::SimdDVec3 &io_tau,
+	const math::SimdQuat &inertia_rot) noexcept {
+	const math::DQuat eff_rot = compose_eff_inertia_rot(rot, inertia_rot);
+	const math::SimdDVec3 w0 = eff_rot.inv_rotate(w_world);
+	const math::SimdDVec3 tl = eff_rot.inv_rotate(io_tau);
 	const math::SimdDVec3 ii(inv_i);
 	const double a = dt * dt * (inv_m * io_f.length_sq() + ii.x() * tl.x() * tl.x() + ii.y() * tl.y() * tl.y() + ii.z() * tl.z() * tl.z());
 	if (!std::isfinite(a) || a <= 0.0) {
@@ -447,7 +454,8 @@ FluidSurfaceEval evaluate_fluid_surface(
 	double speed_of_sound,
 	double inv_mass,
 	const math::SimdVec3 &inv_inertia_diag,
-	double dt) noexcept {
+	double dt,
+	const math::SimdQuat &inertia_rot) noexcept {
 	FluidSurfaceEval out{};
 	const FluidSurfaceRawEval raw = evaluate_fluid_surface_raw(
 		spec, body_rot, body_vel, body_omega, fluid_vel, rho, speed_of_sound);
@@ -466,12 +474,13 @@ FluidSurfaceEval evaluate_fluid_surface(
 	const double eff_inv_m = has_lin_mob ? inv_mass : 0.0;
 	const bool apply_passive_guard = (has_lin_mob || has_rot_mob) && safe_dt > 0.0;
 	if (apply_passive_guard) {
+		const math::DQuat eff_rot = compose_eff_inertia_rot(body_rot, inertia_rot);
 		const math::SimdDVec3 v_rel_d = fluid_vel - (body_vel + math::SimdDVec3::cross(body_omega, raw.r_cp_world));
 		const double speed_d = v_rel_d.length();
 		const math::SimdDVec3 ii_d(inv_inertia_diag);
 		auto clamp_dir = [&](math::SimdDVec3 &f_vec, const math::SimdDVec3 &dir, bool non_negative) noexcept {
 			const double mag = math::SimdDVec3::dot(f_vec, dir);
-			const double k_eff = eff_inv_mass_at(body_rot, raw.r_cp_world, dir, eff_inv_m, ii_d);
+			const double k_eff = eff_inv_mass_at(eff_rot, raw.r_cp_world, dir, eff_inv_m, ii_d);
 			const double lim = (k_eff > 1.0e-12) ? (0.85 * speed_d / (k_eff * safe_dt)) : 0.0;
 			const double clamped = !std::isfinite(mag)
 				? (non_negative ? lim : 0.0)
@@ -492,7 +501,7 @@ FluidSurfaceEval evaluate_fluid_surface(
 	math::SimdDVec3 tau_d = math::SimdDVec3::cross(raw.r_cp_world, f_d) + raw.torque_cm_static + tau_cmq;
 
 	if (apply_passive_guard) {
-		clamp_passive_wrench_6dof(body_vel - fluid_vel, body_rot, body_omega, eff_inv_m, inv_inertia_diag, safe_dt, f_d, tau_d);
+		clamp_passive_wrench_6dof(body_vel - fluid_vel, body_rot, body_omega, eff_inv_m, inv_inertia_diag, safe_dt, f_d, tau_d, inertia_rot);
 	}
 	out.force_world = f_d;
 	out.torque_world = tau_d;

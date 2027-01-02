@@ -247,6 +247,21 @@ struct CompoundChildDesc {
 	Vec3f local_scale = Vec3f{1.0f, 1.0f, 1.0f};
 };
 
+struct CompoundChildExDesc {
+	ShapeHandle shape = ShapeHandle::invalid();
+	Vec3f local_pos{};
+	Quatf local_rot = Quatf::identity();
+	Vec3f local_scale = Vec3f{1.0f, 1.0f, 1.0f};
+	MaterialId material_id = kInvalidIndex;
+	uint32_t part_tag = 0u;
+};
+
+struct SubShapeDecodeReport {
+	uint32_t child_index = kInvalidIndex;
+	uint32_t part_tag = 0u;
+	MaterialId material_id = kInvalidIndex;
+};
+
 struct TerrainDesc {
 	WorldPos origin{};
 	uint32_t width = 0u;
@@ -373,6 +388,16 @@ struct CharacterStateReport {
 	Vec3f reaction_impulse{};
 	bool zero_g = false;
 	bool seated = false;
+};
+
+struct CharacterFrameDesc {
+	BodyHandle ref_body = BodyHandle::invalid();
+	Vec3f local_pos{};
+	Quatf local_rot = Quatf::identity();
+	Vec3f local_vel{};
+	bool attached = false;
+	bool seated = false;
+	bool zero_g = false;
 };
 
 enum class VehicleKind : uint8_t {

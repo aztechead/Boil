@@ -7,7 +7,7 @@ Dense engineering reference for Boil's C++20/C11 core, scheduling, thermal gover
 Enforced mechanically by `tools/check_architecture.py` (using `LAYER_RANK` from `0` to `9`):
 
 ```text
-L7_api        (rank 8)  world_facade{,_ext,_v2}.cpp, boil_c_api{,_ext,_v2,_v3,_v4}.cpp
+L7_api        (rank 8)  world_facade{,_ext,_v2}.cpp, boil_c_api{,_ext,_v2,_v3,_v4,_v5}.cpp
   └─ L6_world      (rank 7)  step_pipeline, domain_stage, ccd_stage, crater_stage, fem_rigid_coupling,
                              persistent_islands, relative_frame_projector, world_checkpoint{,_ext}, ejecta_pool
        ├─ L5_actors     (rank 6)  character | vehicle | ragdoll              (disjoint siblings)
@@ -20,7 +20,7 @@ L7_api        (rank 8)  world_facade{,_ext,_v2}.cpp, boil_c_api{,_ext,_v2,_v3,_v
 ```
 
 - **Strict rank rule:** Higher layers may only include strictly lower layers (or same-module headers). Public core headers (`boil/{platform,types,version,handles,units,result,desc}.hpp`) sit at rank `0`; full public headers (`boil.hpp`, `world.hpp`, `boil_c.h`, `boil_c_ext.h`, `boil_c_gpu.h`) sit at rank `9` and are implemented by `L7_api`.
-- **Multi-header C11 ABI v2 (254 unique functions):** `boil_c.h` (`194` core) + `boil_c_ext.h` (`52` parity) + `boil_c_gpu.h` (`8` GPU interop), all exported by `module BoilC` in [include/boil/module.modulemap](../../../include/boil/module.modulemap) with 1:1 parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4}.cpp`.
+- **Multi-header C11 ABI v2 (266 unique functions):** `boil_c.h` (`194` core) + `boil_c_ext.h` (`64` parity) + `boil_c_gpu.h` (`8` GPU interop), all exported by `module BoilC` in [include/boil/module.modulemap](../../../include/boil/module.modulemap) with 1:1 parity in `src/L7_api/boil_c_api{,_ext,_v2,_v3,_v4,_v5}.cpp`.
 - **Zero L5 cross-edges:** `L5_domains` ↔ `L5_actors` is forbidden in both directions.
 - **Zero sibling cross-edges:** Subdirectories inside `L5_domains/` (`rigid`, `soft`, `terrain`, `fluid`, `fields`) and inside `L5_actors/` (`character`, `vehicle`, `ragdoll`) cannot include each other.
 - **Shaders:** Files under `shaders/` may only include other `shaders/` or `include/` headers.
@@ -141,7 +141,7 @@ All **6** `.metal` shader files under `shaders/` (plus shared `shaders/boil_comm
 
 - **Additional render-interop kernel:** `swift/Sources/BoilMetal4/Metal4Shaders.swift` embeds `boil_m4_build_heightfield_mesh` (MSL 4.0, compiled at runtime via `MTL4Compiler`) to convert heightfield / shallow-water scalar buffers into 48-byte colored mesh vertices directly on the GPU.
 - **`boil.metallib` loading chain:** CMake writes `.build/cmake-release/boil.metallib` (using `.build/cmake-release` avoids colliding with SwiftPM's `.build/release`); `tools/build_xcframework.sh` embeds per-slice `boil.metallib` inside `dist/Boil.xcframework/<slice>/boil.metallib` and copies the macOS slice to `dist/boil.metallib`. In Swift, `BoilMetallibLocator` lives directly in `Boil` and checks `Bundle.main` first (ahead of repo/workspace directory walks, with explicit path / `BOIL_METALLIB_PATH` overrides).
-- **Runtime SDK boundary:** C++ `src/L1_substrate/metal_runtime.mm` uses native Metal 4 (`MTL4*`) when `!TARGET_OS_SIMULATOR` on macOS 26+ / iOS 26+ (with Metal 3.2 fallback inside the C++ compute runtime for simulator/older SDK slices). **All Swift targets** (`Boil`, `BoilMetal4`, `BoilExemplars`, `BoilShowcaseApp`) are strictly **macOS 26+ / iOS 26+ Metal 4+ ONLY**.
+- **Runtime SDK boundary:** C++ `src/L1_substrate/metal_runtime.mm` uses native Metal 4 (`MTL4*`) when `!TARGET_OS_SIMULATOR` on macOS 26+ / iOS 26+ (with Metal 3.2 fallback inside the C++ compute runtime for simulator/older SDK slices). `Package.swift` sets `.macOS(.v15)` / `.iOS(.v18)` for `Boil` + `BoilC` (so macOS 15+ / iOS 18+ packages link `Boil` directly without manifest conflicts), while `BoilMetal4`, `BoilExemplars`, and `BoilShowcaseApp` gate Metal 4+ APIs with `@available(macOS 26.0, iOS 26.0, *)` and contain zero Metal 3 code.
 
 ## Measured M5 Max Performance & Power/Battery Guidance
 

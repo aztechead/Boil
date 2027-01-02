@@ -1809,4 +1809,400 @@ struct BoilWrapperTests {
 		#expect(try world.bodyVelocity(pairA).linear.x > 2.0)
 		#expect(try world.bodyVelocity(pairB).linear.x < -2.0)
 	}
+
+	@Test("Character authored seat frame, pose setter, and CHR1 checkpoint round-trip")
+	func characterAuthoredSeatFramePoseAndCheckpoint() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 32,
+			maxContacts: 128,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.5, y: 0.25, z: 0.5))
+		let platform = try world.createBody(BodyDesc(
+			shape: box,
+			position: WorldPos.meters(10.0, 2.0, -4.0),
+			motionType: .kinematic
+		))
+		try world.setBodyCanSleep(platform, canSleep: false)
+
+		let ch = try world.createCharacter(CharacterDesc(
+			position: WorldPos.meters(0.0, 0.0, 0.0),
+			applyGravity: false
+		))
+		try world.setCharacterIgnoredBodies(ch, bodies: [platform])
+
+		let seatOffset = Vec3f(x: 1.2, y: 0.5, z: -0.8)
+		try world.setCharacterFrameEx(
+			ch,
+			frame: CharacterFrameDesc(
+				refBody: platform,
+				localPos: seatOffset,
+				localRot: .identity,
+				localVel: .zero,
+				attached: true,
+				seated: true,
+				zeroG: false
+			),
+			preserveWorldPose: false
+		)
+
+		let frame = try world.characterFrame(ch)
+		#expect(frame.refBody == platform)
+		#expect(frame.attached)
+		#expect(frame.seated)
+		#expect(!frame.zeroG)
+		#expect(abs(frame.localPos.x - seatOffset.x) < 1.0e-4)
+		#expect(abs(frame.localPos.y - seatOffset.y) < 1.0e-4)
+		#expect(abs(frame.localPos.z - seatOffset.z) < 1.0e-4)
+
+		let stateEx = try world.characterStateEx(ch)
+		#expect(stateEx.seated)
+		#expect(abs(stateEx.position.localX - 11.2) < 1.0e-3)
+		#expect(abs(stateEx.position.localY - 2.5) < 1.0e-3)
+		#expect(abs(stateEx.position.localZ - (-4.8)) < 1.0e-3)
+
+		// Export CHR1 checkpoint, mutate frame & pose, then restore verbatim.
+		let checkpoint = try world.exportCheckpoint()
+		let hashAtCheckpoint = world.stateHash
+		try world.setCharacterFrameEx(
+			ch,
+			frame: CharacterFrameDesc(
+				refBody: platform,
+				localPos: Vec3f(x: 4.0, y: 2.0, z: 1.0),
+				attached: true,
+				seated: false,
+				zeroG: true
+			),
+			preserveWorldPose: false
+		)
+		let mutatedFrame = try world.characterFrame(ch)
+		#expect(!mutatedFrame.seated)
+		#expect(mutatedFrame.zeroG)
+		#expect(abs(mutatedFrame.localPos.x - 4.0) < 1.0e-4)
+
+		try world.importCheckpoint(checkpoint)
+		#expect(world.stateHash == hashAtCheckpoint)
+		let restoredFrame = try world.characterFrame(ch)
+		#expect(restoredFrame.refBody == platform)
+		#expect(restoredFrame.attached)
+		#expect(restoredFrame.seated)
+		#expect(!restoredFrame.zeroG)
+		#expect(abs(restoredFrame.localPos.x - seatOffset.x) < 1.0e-4)
+		#expect(abs(restoredFrame.localPos.y - seatOffset.y) < 1.0e-4)
+		#expect(abs(restoredFrame.localPos.z - seatOffset.z) < 1.0e-4)
+
+		// Detach and directly place character pose and velocity.
+		try world.detachCharacterFrame(ch)
+		try world.setCharacterPose(
+			ch,
+			position: WorldPos.meters(25.0, 3.0, -7.0),
+			velocity: Vec3d(x: 1.5, y: -0.25, z: 2.0)
+		)
+		let placed = try world.characterState(ch)
+		#expect(abs(placed.position.localX - 25.0) < 1.0e-4)
+		#expect(abs(placed.position.localY - 3.0) < 1.0e-4)
+		#expect(abs(placed.position.localZ - (-7.0)) < 1.0e-4)
+		#expect(abs(placed.velocity.x - 1.5) < 1.0e-4)
+		#expect(abs(placed.velocity.y - (-0.25)) < 1.0e-4)
+		#expect(abs(placed.velocity.z - 2.0) < 1.0e-4)
+
+		try world.step(dt: 1.0 / 60.0, substeps: 1)
+		let afterStep = try world.characterState(ch)
+		#expect(afterStep.position.localX > 25.0)
+		#expect(afterStep.position.localY < 3.0)
+		#expect(afterStep.position.localZ > -7.0)
+	}
+
+	@Test("Compound per-child materials, sub-shape decode, mesh per-triangle materials, and leaf contact reporting")
+	func compoundPerChildMaterialsDecodeAndMeshEx() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 32,
+			maxContacts: 256,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let matA = try world.registerMaterial(MaterialDesc(
+			frictionStatic: 0.3, frictionKinetic: 0.25, restitution: 0.1
+		))
+		let matB = try world.registerMaterial(MaterialDesc(
+			frictionStatic: 0.8, frictionKinetic: 0.7, restitution: 0.6
+		))
+
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.5, y: 0.5, z: 0.5))
+		let compound = try world.createCompoundShapeEx([
+			CompoundChildExDesc(
+				shape: box,
+				localPos: Vec3f(x: -1.0, y: 0.0, z: 0.0),
+				materialId: matA,
+				partTag: 101
+			),
+			CompoundChildExDesc(
+				shape: box,
+				localPos: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+				materialId: matB,
+				partTag: 202
+			),
+		])
+		let cmpBody = try world.createBody(BodyDesc(
+			shape: compound,
+			position: .origin,
+			materialId: matA,
+			motionType: .static
+		))
+
+		// Two-triangle quad lying in XZ with +Y normals; tri 0 uses matA, tri 1 uses matB.
+		let quadVerts: [Vec3f] = [
+			Vec3f(x: -2.0, y: 0.0, z: -2.0),
+			Vec3f(x: 2.0, y: 0.0, z: -2.0),
+			Vec3f(x: 2.0, y: 0.0, z: 2.0),
+			Vec3f(x: -2.0, y: 0.0, z: 2.0),
+		]
+		let quadIndices: [UInt32] = [0, 2, 1, 0, 3, 2]
+		#expect(throws: BoilError.invalidArgument) {
+			_ = try world.createMeshShapeEx(vertices: quadVerts, indices: quadIndices, triangleMaterials: [matA])
+		}
+		let meshShape = try world.createMeshShapeEx(
+			vertices: quadVerts,
+			indices: quadIndices,
+			triangleMaterials: [matA, matB]
+		)
+		let meshBody = try world.createBody(BodyDesc(
+			shape: meshShape,
+			position: WorldPos.meters(0.0, -4.0, 0.0),
+			materialId: 0,
+			motionType: .static
+		))
+		world.optimizeBroadphase()
+
+		// Ray casts verify per-child and per-triangle materials plus sub-shape decoding.
+		let down = Vec3d(x: 0.0, y: -1.0, z: 0.0)
+		let hitCmp0 = try world.rayCast(origin: WorldPos.meters(-1.0, 5.0, 0.0), direction: down, maxDistance: 10.0)
+		#expect(hitCmp0.hit)
+		#expect(hitCmp0.body == cmpBody)
+		#expect(hitCmp0.materialId == matA)
+		let decoded0 = try world.decodeSubShape(compound, subShapeId: hitCmp0.subShapeId)
+		#expect(decoded0 == SubShapeDecodeReport(childIndex: 0, partTag: 101, materialId: matA))
+
+		let hitCmp1 = try world.rayCast(origin: WorldPos.meters(1.0, 5.0, 0.0), direction: down, maxDistance: 10.0)
+		#expect(hitCmp1.hit)
+		#expect(hitCmp1.body == cmpBody)
+		#expect(hitCmp1.materialId == matB)
+		let decoded1 = try world.decodeSubShape(compound, subShapeId: hitCmp1.subShapeId)
+		#expect(decoded1 == SubShapeDecodeReport(childIndex: 1, partTag: 202, materialId: matB))
+
+		let hitMesh0 = try world.rayCast(origin: WorldPos.meters(1.0, -2.0, -1.0), direction: down, maxDistance: 5.0)
+		#expect(hitMesh0.hit)
+		#expect(hitMesh0.body == meshBody)
+		#expect(hitMesh0.materialId == matA)
+
+		let hitMesh1 = try world.rayCast(origin: WorldPos.meters(-1.0, -2.0, 1.0), direction: down, maxDistance: 5.0)
+		#expect(hitMesh1.hit)
+		#expect(hitMesh1.body == meshBody)
+		#expect(hitMesh1.materialId == matB)
+
+		// Dynamic spheres hitting compound child 1 and mesh tri 1 report leaf material matB in ContactEvent.
+		let probeSphere = try world.createSphereShape(radius: 0.3)
+		let cmpProbe = try world.createBody(BodyDesc(
+			shape: probeSphere,
+			position: WorldPos.meters(1.0, 1.0, 0.0),
+			linearVelocity: Vec3d(x: 0.0, y: -3.0, z: 0.0),
+			materialId: 0,
+			motionType: .dynamic,
+			mass: 1.0
+		))
+		let meshProbe = try world.createBody(BodyDesc(
+			shape: probeSphere,
+			position: WorldPos.meters(-1.0, -3.2, 1.0),
+			linearVelocity: Vec3d(x: 0.0, y: -3.0, z: 0.0),
+			materialId: 0,
+			motionType: .dynamic,
+			mass: 1.0
+		))
+		try world.setBodyCanSleep(cmpProbe, canSleep: false)
+		try world.setBodyCanSleep(meshProbe, canSleep: false)
+		world.optimizeBroadphase()
+
+		var sawCmpMatB = false
+		var sawMeshMatB = false
+		for _ in 0..<15 {
+			try world.step(dt: 1.0 / 60.0, substeps: 2)
+			for ev in try world.drainContacts() {
+				if ev.bodyA == cmpBody || ev.bodyB == cmpBody {
+					let leafMat = (ev.bodyA == cmpBody) ? ev.materialA : ev.materialB
+					if leafMat == matB { sawCmpMatB = true }
+				}
+				if ev.bodyA == meshBody || ev.bodyB == meshBody {
+					let leafMat = (ev.bodyA == meshBody) ? ev.materialA : ev.materialB
+					if leafMat == matB { sawMeshMatB = true }
+				}
+			}
+		}
+		#expect(sawCmpMatB)
+		#expect(sawMeshMatB)
+	}
+
+	@Test("rebindJointEx with JNT1 checkpoint and custom soft mesh with SFT1 checkpoint")
+	func jointRebindExAndCustomSoftMesh() throws {
+		let world = try BoilWorld(desc: WorldDesc(
+			maxBodies: 64,
+			maxContacts: 256,
+			powerProfile: .cpuOnly,
+			enableMetalGPU: false,
+			uniformGravity: .zero
+		))
+		let box = try world.createBoxShape(halfExtents: Vec3f(x: 0.4, y: 0.4, z: 0.4))
+		let anchorA = try world.createBody(BodyDesc(shape: box, position: WorldPos.meters(0.0, 0.0, 0.0), motionType: .static))
+		let anchorB = try world.createBody(BodyDesc(shape: box, position: WorldPos.meters(6.0, 0.0, 0.0), motionType: .static))
+		let bodyC = try world.createBody(BodyDesc(shape: box, position: WorldPos.meters(1.0, 0.0, 0.0), motionType: .dynamic, mass: 2.0))
+		let bodyD = try world.createBody(BodyDesc(shape: box, position: WorldPos.meters(7.0, 0.0, 0.0), motionType: .dynamic, mass: 2.0))
+		try world.setBodyCanSleep(bodyC, canSleep: false)
+		try world.setBodyCanSleep(bodyD, canSleep: false)
+
+		let joint = try world.createJoint(JointDesc(
+			kind: .hinge,
+			bodyA: anchorA,
+			bodyB: bodyC,
+			localPosA: Vec3f(x: 0.5, y: 0.0, z: 0.0),
+			localPosB: Vec3f(x: -0.5, y: 0.0, z: 0.0),
+			localAxisA: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			localAxisB: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			localNormalA: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			localNormalB: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			minLimit: -0.5,
+			maxLimit: 0.5,
+			hasLimits: true
+		))
+		try world.setJointFatigueYield(joint, fatigueThresholdN: 500.0, fatigueDecayRate: 0.1, yieldForceN: 1_000.0)
+		try world.setJointCollideConnected(joint, collideConnected: false)
+
+		try world.rebindJointEx(
+			joint,
+			newA: anchorB,
+			newLocalPosA: Vec3f(x: 0.5, y: 0.0, z: 0.0),
+			newLocalAxisA: Vec3f(x: 0.0, y: 0.0, z: 1.0),
+			newLocalNormalA: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			newB: bodyD,
+			newLocalPosB: Vec3f(x: -0.5, y: 0.0, z: 0.0),
+			newLocalAxisB: Vec3f(x: 0.0, y: 0.0, z: 1.0),
+			newLocalNormalB: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			newRefRelRot: .identity,
+			preserveWarmStart: false
+		)
+
+		// JNT1 checkpoint preserves rebound joint topology, fatigue/yield, and collide-connected flags.
+		let jointCp = try world.exportCheckpoint()
+		let hashAtJointCp = world.stateHash
+		try world.applyImpulse(bodyD, impulse: Vec3d(x: 4.0, y: 2.0, z: 0.0))
+		for _ in 0..<20 {
+			try world.step(dt: 1.0 / 60.0, substeps: 2)
+		}
+		let hashAfterJointRunA = world.stateHash
+
+		try world.rebindJointEx(
+			joint,
+			newA: anchorA,
+			newLocalPosA: .zero,
+			newLocalAxisA: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			newLocalNormalA: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			newB: bodyC,
+			newLocalPosB: .zero,
+			newLocalAxisB: Vec3f(x: 0.0, y: 1.0, z: 0.0),
+			newLocalNormalB: Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			newRefRelRot: .identity,
+			preserveWarmStart: false
+		)
+		try world.setJointCollideConnected(joint, collideConnected: true)
+		try world.setJointEnabled(joint, enabled: false)
+
+		try world.importCheckpoint(jointCp)
+		#expect(world.stateHash == hashAtJointCp)
+		#expect(world.isJointEnabled(joint))
+		try world.applyImpulse(bodyD, impulse: Vec3d(x: 4.0, y: 2.0, z: 0.0))
+		for _ in 0..<20 {
+			try world.step(dt: 1.0 / 60.0, substeps: 2)
+		}
+		#expect(world.stateHash == hashAfterJointRunA)
+
+		// 5-vertex radial canopy soft mesh with per-vertex inverse masses & velocities + SFT1 checkpoint.
+		let canopyOrigin = WorldPos.meters(0.0, 10.0, 0.0)
+		let canopyVerts: [Vec3f] = [
+			Vec3f(x: 0.0, y: 0.5, z: 0.0),
+			Vec3f(x: 1.0, y: 0.0, z: 0.0),
+			Vec3f(x: 0.0, y: 0.0, z: 1.0),
+			Vec3f(x: -1.0, y: 0.0, z: 0.0),
+			Vec3f(x: 0.0, y: 0.0, z: -1.0),
+		]
+		let canopyInvMasses: [Float] = [0.0, 1.0, 1.0, 1.0, 1.0]
+		let canopyEdges: [UInt32] = [0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 2, 3, 3, 4, 4, 1]
+		let canopyCompliances = [Float](repeating: 1.0e-5, count: 8)
+		let canopyTris: [UInt32] = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1]
+
+		let canopy = try world.createSoftMesh(
+			origin: canopyOrigin,
+			vertices: canopyVerts,
+			invMasses: canopyInvMasses,
+			edgeIndices: canopyEdges,
+			edgeCompliances: canopyCompliances,
+			triangleIndices: canopyTris
+		)
+		#expect(try world.softVertexCount(canopy) == 5)
+		#expect(try world.softVertices(canopy).count == 5)
+		#expect(try world.softTriangleIndices(canopy).count == 12)
+		#expect(try world.softEdgeIndices(canopy).count == 16)
+
+		try world.addSoftIgnoredBody(canopy, body: anchorA)
+		try world.clearSoftIgnoredBodies(canopy)
+		try world.setSoftVertexInvMass(canopy, vertex: 0, invMass: 0.5)
+
+		let targetVels: [Vec3f] = [
+			Vec3f(x: 3.0, y: 0.0, z: 0.0),
+			Vec3f(x: 1.5, y: 0.5, z: 0.0),
+			Vec3f(x: 1.5, y: 0.0, z: 3.0),
+			Vec3f(x: 1.5, y: 0.0, z: 0.0),
+			Vec3f(x: 1.5, y: -0.5, z: 0.0),
+		]
+		try world.setSoftVelocities(canopy, velocities: targetVels)
+		let gotVels = try world.softVelocities(canopy)
+		#expect(gotVels.count == 5)
+		for i in 0..<5 {
+			#expect(abs(gotVels[i].x - targetVels[i].x) < 1.0e-5)
+			#expect(abs(gotVels[i].y - targetVels[i].y) < 1.0e-5)
+			#expect(abs(gotVels[i].z - targetVels[i].z) < 1.0e-5)
+		}
+
+		var velBuf = [Vec3f](repeating: .zero, count: 5)
+		let copied = try velBuf.withUnsafeMutableBufferPointer { buf throws(BoilError) in
+			try world.copySoftVelocities(canopy, into: buf)
+		}
+		#expect(copied == 5)
+		#expect(abs(velBuf[2].z - 3.0) < 1.0e-5)
+
+		try world.addSoftIgnoredBody(canopy, body: anchorA)
+		let softCp = try world.exportCheckpoint()
+
+		try world.clearSoftIgnoredBodies(canopy)
+		try world.setSoftVertexInvMass(canopy, vertex: 0, invMass: 0.0)
+		try world.setSoftVelocities(canopy, velocities: [Vec3f](repeating: .zero, count: 5))
+		#expect((try world.softVelocities(canopy)).allSatisfy { $0 == .zero })
+
+		try world.importCheckpoint(softCp)
+		let restoredVels = try world.softVelocities(canopy)
+		#expect(restoredVels.count == 5)
+		for i in 0..<5 {
+			#expect(abs(restoredVels[i].x - targetVels[i].x) < 1.0e-5)
+			#expect(abs(restoredVels[i].y - targetVels[i].y) < 1.0e-5)
+			#expect(abs(restoredVels[i].z - targetVels[i].z) < 1.0e-5)
+		}
+
+		// Restored apex invMass = 0.5 allows vertex 0 to drift along +X when stepped.
+		for _ in 0..<10 {
+			try world.step(dt: 1.0 / 60.0, substeps: 1)
+		}
+		let originShift: SIMD3<Float> = (try world.softOrigin(canopy)).relativeOffset(from: canopyOrigin)
+		let apexWorldX = originShift.x + (try world.softVertices(canopy))[0].x
+		#expect(apexWorldX > 0.01)
+	}
 }

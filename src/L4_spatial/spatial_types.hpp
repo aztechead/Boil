@@ -134,6 +134,8 @@ struct alignas(16) ContactManifold {
 	float friction_rolling = 0.0f;
 	float friction_spin = 0.0f;
 	uint32_t cache_slot = kInvalidIndex;
+	MaterialId mat_a = kInvalidIndex;
+	MaterialId mat_b = kInvalidIndex;
 };
 
 struct SpaceRay {

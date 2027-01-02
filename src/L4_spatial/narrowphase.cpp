@@ -176,6 +176,7 @@ struct LeafShape {
 	ConvexPrimitive baked_prim{};
 	SimdMat44 baked_tf = SimdMat44::identity();
 	bool has_baked_prim = false;
+	MaterialId material_id = kInvalidIndex;
 };
 
 [[nodiscard]] bool try_bake_primitive(const ShapeRecord &rec, const ShapeTransform &tf, ConvexPrimitive &out_p, SimdMat44 &out_tf) noexcept {
@@ -214,7 +215,7 @@ struct LeafShape {
 }
 
 void collect_leaves(
-	ShapeHandle handle, const ShapeTransform &tf, const SubShapePath &path,
+	ShapeHandle handle, const ShapeTransform &tf, const SubShapePath &path, MaterialId inherited_mat,
 	const LocalBounds &filter_world, float slop, uint32_t max_depth,
 	const ShapeStore &shapes, LeafShape *out_leaves, uint32_t &io_count, uint32_t max_out) noexcept {
 	if (io_count >= max_out || path.depth > max_depth) return;
@@ -224,7 +225,7 @@ void collect_leaves(
 	if (rec->kind == ShapeKind::Transformed || rec->kind == ShapeKind::OffsetCom || rec->kind == ShapeKind::Scaled) {
 		const ShapeTransform next_tf = (rec->kind == ShapeKind::Transformed) ? tf.apply_rigid(dec.translation, dec.rotation)
 			: ((rec->kind == ShapeKind::OffsetCom) ? tf.apply_offset(-dec.com_offset) : tf.apply_scale(dec.scale));
-		collect_leaves(dec.child, next_tf, path, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
+		collect_leaves(dec.child, next_tf, path, inherited_mat, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
 		return;
 	}
 	if (rec->kind == ShapeKind::Compound) {
@@ -238,7 +239,8 @@ void collect_leaves(
 			cp.children[cp.depth++] = child_idx;
 			ShapeTransform ctf = tf.apply_rigid(ch.pos, ch.rot);
 			if (!is_unit_scale(ch.scale)) ctf = ctf.apply_scale(ch.scale);
-			collect_leaves(ch.shape, ctf, cp, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
+			const MaterialId child_mat = (ch.material_id != kInvalidIndex) ? ch.material_id : inherited_mat;
+			collect_leaves(ch.shape, ctf, cp, child_mat, filter_world, slop, max_depth, shapes, out_leaves, io_count, max_out);
 			return io_count < max_out;
 		};
 		if (is_unbounded_shape(shapes, handle, static_cast<int>(path.depth)) ||
@@ -250,7 +252,7 @@ void collect_leaves(
 		}
 		return;
 	}
-	LeafShape leaf{rec, tf, path, compute_world_bounds(rec->local_bounds, tf.mat), {}, SimdMat44::identity(), false};
+	LeafShape leaf{rec, tf, path, compute_world_bounds(rec->local_bounds, tf.mat), {}, SimdMat44::identity(), false, inherited_mat};
 	leaf.has_baked_prim = try_bake_primitive(*rec, tf, leaf.baked_prim, leaf.baked_tf);
 	if (!is_unbounded_kind(rec->kind) && leaf.world_bounds.is_valid() && !pad_bounds(leaf.world_bounds, slop).overlaps(filter_world)) return;
 	out_leaves[io_count++] = leaf;
@@ -397,7 +399,8 @@ struct AffineConvexSupport {
 
 void emit_patch(
 	const PairCtx &ctx, SubShapeId sub_a, SubShapeId sub_b,
-	const ContactPatch &patch, const matter::CombinedMaterial &mat) noexcept {
+	const ContactPatch &patch, const matter::CombinedMaterial &mat,
+	MaterialId mat_a, MaterialId mat_b) noexcept {
 	if (patch.count == 0u) return;
 	ContactManifold m;
 	m.slot_a = ctx.slot_a; m.slot_b = ctx.slot_b;
@@ -414,17 +417,20 @@ void emit_patch(
 	}
 	m.friction_static = mat.friction_static; m.friction_kinetic = mat.friction_kinetic; m.restitution = mat.restitution;
 	m.friction_rolling = mat.friction_rolling; m.friction_spin = mat.friction_spin;
+	m.mat_a = mat_a; m.mat_b = mat_b;
 	(void)ctx.out->try_push_back(m);
 }
 
 void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ctx) noexcept {
+	const MaterialId eff_mat_a = (a.material_id != kInvalidIndex) ? a.material_id : ctx.mat_a;
+	const MaterialId eff_mat_b = (b.material_id != kInvalidIndex) ? b.material_id : ctx.mat_b;
 	const ShapeKind ka = a.record->kind, kb = b.record->kind;
 	if (is_convex_kind(ka) && is_convex_kind(kb)) {
 		const ContactPatch patch = collide_convex_leaves(a, b, *ctx.shapes, ctx.cfg->contact_slop);
-		if (patch.count > 0u) emit_patch(ctx, a.path.encode(), b.path.encode(), patch, ctx.materials->combine(ctx.mat_a, ctx.mat_b));
+		if (patch.count > 0u) emit_patch(ctx, a.path.encode(), b.path.encode(), patch, ctx.materials->combine(eff_mat_a, eff_mat_b), eff_mat_a, eff_mat_b);
 	} else if (is_convex_kind(ka) && ka != ShapeKind::Plane && is_non_convex_kind(kb)) {
 		np_detail::collide_convex_vs_nonconvex(
-			ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.rel_b, ctx.rot_b, ctx.mat_a, ctx.mat_b,
+			ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.rel_b, ctx.rot_b, eff_mat_a, eff_mat_b,
 			*ctx.shapes, *ctx.materials, *ctx.cfg, *ctx.out,
 			*a.record, a.tf.mat, a.tf.is_rigid, a.baked_prim, a.baked_tf, a.has_baked_prim,
 			a.world_bounds, a.path.encode(),
@@ -435,7 +441,7 @@ void collide_leaf_pair(const LeafShape &a, const LeafShape &b, const PairCtx &ct
 		collide_leaf_pair(b, a, ctx.swapped());
 		for (std::size_t i = start; i < ctx.out->size(); ++i) {
 			ContactManifold &m = (*ctx.out)[i];
-			std::swap(m.slot_a, m.slot_b); std::swap(m.sub_a, m.sub_b); m.normal = -m.normal;
+			std::swap(m.slot_a, m.slot_b); std::swap(m.sub_a, m.sub_b); std::swap(m.mat_a, m.mat_b); m.normal = -m.normal;
 			for (uint32_t k = 0u; k < m.point_count; ++k) {
 				std::swap(m.points[k].local_a, m.points[k].local_b);
 				m.points[k].feature_id = np_batch::hash_feature_fast(m.sub_a, m.sub_b, m.points[k].local_a, m.points[k].local_b);
@@ -556,6 +562,14 @@ void guard_thin_wall_manifolds(
 	if (write != out.size()) (void)out.try_resize(write);
 }
 
+[[nodiscard]] BOIL_FORCE_INLINE bool compound_has_child_material(const ShapeStore &shapes, const ShapeRecord &rec) noexcept {
+	if (rec.kind != ShapeKind::Compound) return false;
+	const geom::CompoundLayout *comp = shapes.compound(rec.payload_index);
+	if (!comp || comp->child_count() > 4u) return false;
+	for (uint32_t i = 0u; i < comp->child_count(); ++i) if (comp->child(i).material_id != kInvalidIndex) return true;
+	return false;
+}
+
 // Isolated stack frame so the 71 KB LeafShape[64] arrays never bloat single-leaf collide_pair calls.
 [[gnu::noinline]] void collide_pair_composite(
 	ShapeHandle sh_a, ShapeHandle sh_b,
@@ -568,8 +582,8 @@ void guard_thin_wall_manifolds(
 	LeafShape leaves_a[kMaxLeafItems], leaves_b[kMaxLeafItems];
 	uint32_t count_a = 0u, count_b = 0u;
 	SubShapePath empty_path;
-	collect_leaves(sh_a, ShapeTransform::from_rigid(root_a), empty_path, unb_b ? wide : bounds_b, ctx.cfg->contact_slop, max_depth, *ctx.shapes, leaves_a, count_a, kMaxLeafItems);
-	collect_leaves(sh_b, ShapeTransform::from_rigid(root_b), empty_path, unb_a ? wide : bounds_a, ctx.cfg->contact_slop, max_depth, *ctx.shapes, leaves_b, count_b, kMaxLeafItems);
+	collect_leaves(sh_a, ShapeTransform::from_rigid(root_a), empty_path, ctx.mat_a, unb_b ? wide : bounds_b, ctx.cfg->contact_slop, max_depth, *ctx.shapes, leaves_a, count_a, kMaxLeafItems);
+	collect_leaves(sh_b, ShapeTransform::from_rigid(root_b), empty_path, ctx.mat_b, unb_a ? wide : bounds_a, ctx.cfg->contact_slop, max_depth, *ctx.shapes, leaves_b, count_b, kMaxLeafItems);
 
 	const std::size_t pair_start = ctx.out->size();
 	for (uint32_t ia = 0u; ia < count_a; ++ia) {
@@ -685,7 +699,7 @@ void Narrowphase::collide_pair(
 			if (fast_patch.count > 0u) {
 				const PairCtx ctx{pair.slot_a, pair.slot_b, base_origin, math::SimdDVec3::zero(), rel_b, q_a, q_b,
 				                  bodies.materials()[pair.slot_a], bodies.materials()[pair.slot_b], &shapes, &materials, &m_config, &out_manifolds};
-				emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
+				emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b), ctx.mat_a, ctx.mat_b);
 				guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 			}
 			return;
@@ -715,22 +729,24 @@ void Narrowphase::collide_pair(
 			ContactPatch fast_patch;
 			if (try_collide_fast_primitive(rec_a->primitive, root_a, rec_b->primitive, root_b, m_config.contact_slop, fast_patch)) {
 				if (fast_patch.count > 0u) {
-					emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b));
+					emit_patch(ctx, SubShapeId::empty(), SubShapeId::empty(), fast_patch, materials.combine(ctx.mat_a, ctx.mat_b), ctx.mat_a, ctx.mat_b);
 					guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 				}
 				return;
 			}
 		}
-		LeafShape lf_a{rec_a, ShapeTransform::from_rigid(root_a), {}, bounds_a, rec_a->primitive, root_a, is_primitive_kind(rec_a->kind)};
-		LeafShape lf_b{rec_b, ShapeTransform::from_rigid(root_b), {}, bounds_b, rec_b->primitive, root_b, is_primitive_kind(rec_b->kind)};
+		LeafShape lf_a{rec_a, ShapeTransform::from_rigid(root_a), {}, bounds_a, rec_a->primitive, root_a, is_primitive_kind(rec_a->kind), ctx.mat_a};
+		LeafShape lf_b{rec_b, ShapeTransform::from_rigid(root_b), {}, bounds_b, rec_b->primitive, root_b, is_primitive_kind(rec_b->kind), ctx.mat_b};
 		collide_leaf_pair(lf_a, lf_b, ctx);
 		guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 		return;
 	}
 	if (!unb_a && !unb_b &&
+	    !compound_has_child_material(shapes, *rec_a) && !compound_has_child_material(shapes, *rec_b) &&
 	    np_batch::try_collide_small_compound_inline(
 	        ctx.slot_a, ctx.slot_b, ctx.base_origin, ctx.mat_a, ctx.mat_b,
 	        *rec_a, *rec_b, root_a, root_b, bounds_a, bounds_b, shapes, materials, m_config, out_manifolds)) {
+		for (std::size_t i = pair_start; i < out_manifolds.size(); ++i) { out_manifolds[i].mat_a = ctx.mat_a; out_manifolds[i].mat_b = ctx.mat_b; }
 		guard_thin_wall_manifolds(pair.slot_a, pair.slot_b, bodies, shapes, out_manifolds, pair_start);
 		return;
 	}

@@ -66,7 +66,13 @@ public:
 	[[nodiscard]] Result<ShapeHandle> create_convex_hull_shape(std::span<const Vec3f> points, float convex_radius = 0.02f) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_triangle_mesh_shape(
 		std::span<const Vec3f> vertices, std::span<const uint32_t> indices, MaterialId material = kDefaultMaterialId) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_triangle_mesh_shape_ex(
+		std::span<const Vec3f> vertices, std::span<const uint32_t> indices,
+		std::span<const MaterialId> triangle_materials) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_compound_shape(std::span<const CompoundChildDesc> children) noexcept;
+	[[nodiscard]] Result<ShapeHandle> create_compound_shape_ex(std::span<const CompoundChildExDesc> children) noexcept;
+	[[nodiscard]] Result<SubShapeDecodeReport> decode_shape_sub_shape(
+		ShapeHandle shape, uint64_t sub_shape_id) const noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_scaled_shape(ShapeHandle child, Vec3f scale) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_transformed_shape(ShapeHandle child, Vec3f local_pos, Quatf local_rot) noexcept;
 	[[nodiscard]] Result<ShapeHandle> create_offset_com_shape(ShapeHandle child, Vec3f com_offset) noexcept;
@@ -161,6 +167,12 @@ public:
 	Result<void> rebind_joint(
 		ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
 		BodyHandle new_b, Vec3f new_local_pos_b, bool preserve_warm_start = true) noexcept;
+	Result<void> rebind_joint_ex(
+		ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
+		Vec3f new_local_axis_a, Vec3f new_local_normal_a,
+		BodyHandle new_b, Vec3f new_local_pos_b,
+		Vec3f new_local_axis_b, Vec3f new_local_normal_b,
+		Quatf new_ref_rel_rot, bool preserve_warm_start = true) noexcept;
 
 	// ---- Deformable Terrain (HeightField + Optional Volumetric SDF) ----
 
@@ -247,6 +259,10 @@ public:
 	[[nodiscard]] Result<SoftBodyHandle> create_cable_soft_body(
 		const WorldPos &origin, uint32_t num_verts, Vec3f start_local, Vec3f end_local,
 		float total_mass, float stretch_compliance = 0.0f, float bend_compliance = 0.05f, bool tension_only = true) noexcept;
+	[[nodiscard]] Result<SoftBodyHandle> create_soft_mesh(
+		const WorldPos &origin, std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+		std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+		std::span<const uint32_t> tri_indices) noexcept;
 	[[nodiscard]] Result<uint32_t> soft_body_vertex_count(SoftBodyHandle sb) const noexcept;
 	Result<void> set_soft_body_floor(SoftBodyHandle sb, bool enabled, float floor_y) noexcept;
 	Result<void> pin_soft_body_vertex(
@@ -266,6 +282,10 @@ public:
 	Result<void> set_soft_body_sleeping(SoftBodyHandle sb, bool sleeping) noexcept;
 	[[nodiscard]] bool is_soft_body_sleeping(SoftBodyHandle sb) const noexcept;
 	Result<void> add_soft_body_ignored_body(SoftBodyHandle sb, BodyHandle body) noexcept;
+	Result<void> clear_soft_body_ignored_bodies(SoftBodyHandle sb) noexcept;
+	Result<void> set_soft_body_vertex_inv_mass(SoftBodyHandle sb, uint32_t vertex, float inv_mass) noexcept;
+	[[nodiscard]] Result<uint32_t> get_soft_body_velocities(SoftBodyHandle sb, std::span<Vec3f> out_vel) const noexcept;
+	Result<void> set_soft_body_velocities(SoftBodyHandle sb, std::span<const Vec3f> in_vel) noexcept;
 	[[nodiscard]] Result<uint32_t> detach_soft_body_pins(SoftBodyHandle sb, BodyHandle body) noexcept;
 	Result<void> set_soft_tether_rest_length(SoftBodyHandle sb, uint32_t pin_index, float new_rest_len) noexcept;
 	[[nodiscard]] Result<WorldPos> get_soft_body_origin(SoftBodyHandle sb) const noexcept;
@@ -290,6 +310,10 @@ public:
 	Result<void> set_character_up(CharacterHandle ch, Vec3f up_unit, bool use_override) noexcept;
 	Result<void> set_character_zero_g(CharacterHandle ch, bool zero_g) noexcept;
 	Result<void> set_character_frame(CharacterHandle ch, BodyHandle ref_body, bool seated, bool preserve_world_pose = true) noexcept;
+	Result<void> set_character_pose(CharacterHandle ch, const WorldPos &position, Vec3d velocity) noexcept;
+	Result<void> set_character_frame_ex(
+		CharacterHandle ch, const CharacterFrameDesc &frame, bool preserve_world_pose = true) noexcept;
+	[[nodiscard]] Result<CharacterFrameDesc> get_character_frame(CharacterHandle ch) const noexcept;
 	Result<void> detach_character_frame(CharacterHandle ch) noexcept;
 	[[nodiscard]] Result<bool> set_character_shape(CharacterHandle ch, float half_height, float radius) noexcept;
 	Result<void> set_character_ignored_bodies(CharacterHandle ch, std::span<const BodyHandle> bodies) noexcept;

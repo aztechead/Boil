@@ -399,59 +399,93 @@ Result<void> CharacterSystem::set_zero_g(CharacterHandle h, bool zero_g) noexcep
 	return Result<void>::success();
 }
 
-Result<void> CharacterSystem::set_frame_attachment(
-	CharacterHandle h,
-	BodyHandle ref_body,
-	bool seated,
-	bool preserve_world_pose,
-	const BodyStore &bodies) noexcept {
-	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr || !bodies.is_alive(ref_body)) {
-		return ErrorCode::InvalidHandle;
-	}
+namespace {
+
+void apply_frame_attach(
+	CharacterVirtual &ch, BodyHandle ref_body, bool seated, bool preserve_world_pose, const BodyStore &bodies) noexcept {
 	const uint32_t rslot = bodies.slot_of(ref_body);
 	const SpacePos ref_pos = bodies.positions()[rslot];
 	const DQuat ref_rot = bodies.rotations()[rslot];
 	const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot];
 	const SimdDVec3 ref_omega = bodies.angular_velocities()[rslot];
-
-	ch->frame.ref_body = ref_body;
-	ch->frame.attached = true;
-	ch->frame.seated = seated;
-	ch->frame.zero_g = ch->zero_g;
-	ch->last_ref_rot = ref_rot;
-	ch->prev_ref_lin_vel = ref_vel;
-	ch->prev_ref_ang_vel = ref_omega;
-	ch->has_prev_ref_vel = true;
-
+	ch.frame.ref_body = ref_body;
+	ch.frame.attached = true;
+	ch.frame.seated = seated;
+	ch.frame.zero_g = ch.zero_g;
+	ch.last_ref_rot = ref_rot;
+	ch.prev_ref_lin_vel = ref_vel;
+	ch.prev_ref_ang_vel = ref_omega;
+	ch.has_prev_ref_vel = true;
 	if (preserve_world_pose) {
-		const SimdDVec3 r_w = ch->position - ref_pos;
-		ch->frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
+		const SimdDVec3 r_w = ch.position - ref_pos;
+		ch.frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
 		const DQuat char_q = DQuat::from_to(
-			SimdDVec3::unit_y(),
-			SimdDVec3::from_vec3f(ch->config.up).normalized_or(SimdDVec3::unit_y()));
-		ch->frame.local_rot = (ref_rot.conjugate() * char_q).to_quat_f32();
+			SimdDVec3::unit_y(), SimdDVec3::from_vec3f(ch.config.up).normalized_or(SimdDVec3::unit_y()));
+		ch.frame.local_rot = (ref_rot.conjugate() * char_q).to_quat_f32();
 		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		if (seated) {
-			ch->frame.local_vel = SimdVec3::zero();
-			ch->velocity = v_ref_pt;
-		} else {
-			const SimdDVec3 v_rel_w = ch->velocity - v_ref_pt;
-			ch->frame.local_vel = ref_rot.inv_rotate(v_rel_w).to_vec3f();
-			ch->velocity = v_rel_w;
-		}
+		ch.frame.local_vel = seated ? SimdVec3::zero() : ref_rot.inv_rotate(ch.velocity - v_ref_pt).to_vec3f();
+		ch.velocity = seated ? v_ref_pt : (ch.velocity - v_ref_pt);
 	} else {
-		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_pos));
-		ch->position = ref_pos.translated(r_w);
-		const DQuat world_q = ref_rot * DQuat::from_quat_f32(ch->frame.local_rot);
-		ch->config.up = world_q.rotate(SimdDVec3::unit_y()).to_vec3f();
-		if (seated) {
-			ch->frame.local_vel = SimdVec3::zero();
-			ch->velocity = ref_vel + SimdDVec3::cross(ref_omega, r_w);
+		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_pos));
+		ch.position = ref_pos.translated(r_w);
+		if (seated || !ch.up_override) {
+			ch.config.up = (ref_rot * DQuat::from_quat_f32(ch.frame.local_rot)).rotate(SimdDVec3::unit_y()).to_vec3f();
+		}
+		if (seated) ch.frame.local_vel = SimdVec3::zero();
+		ch.velocity = seated ? (ref_vel + SimdDVec3::cross(ref_omega, r_w)) : ref_rot.rotate(SimdDVec3::from_vec3f(ch.frame.local_vel));
+	}
+}
+
+} // namespace
+
+Result<void> CharacterSystem::set_pose(
+	CharacterHandle h, const SpacePos &world_pos, SimdDVec3 world_vel, const BodyStore *bodies) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
+	if (!world_pos.is_finite() || !world_vel.is_finite()) return ErrorCode::InvalidArgument;
+	ch->position = world_pos;
+	ch->velocity = world_vel;
+	if (ch->frame.attached && bodies != nullptr) {
+		if (!bodies->is_alive(ch->frame.ref_body)) {
+			ch->frame = CharacterFrameAttachment{};
+			ch->has_prev_ref_vel = false;
 		} else {
-			ch->velocity = ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_vel));
+			const uint32_t rslot = bodies->slot_of(ch->frame.ref_body);
+			const DQuat ref_rot = bodies->rotations()[rslot];
+			ch->frame.local_pos = ref_rot.inv_rotate(world_pos - bodies->positions()[rslot]).to_vec3f();
+			ch->frame.local_vel = ch->frame.seated ? SimdVec3::zero() : ref_rot.inv_rotate(world_vel).to_vec3f();
+			ch->last_ref_rot = ref_rot;
+			ch->prev_ref_lin_vel = bodies->linear_velocities()[rslot];
+			ch->prev_ref_ang_vel = bodies->angular_velocities()[rslot];
+			ch->has_prev_ref_vel = true;
 		}
 	}
+	return Result<void>::success();
+}
+
+Result<void> CharacterSystem::set_frame_attachment(
+	CharacterHandle h, BodyHandle ref_body, bool seated, bool preserve_world_pose, const BodyStore &bodies) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr || !bodies.is_alive(ref_body)) return ErrorCode::InvalidHandle;
+	apply_frame_attach(*ch, ref_body, seated, preserve_world_pose, bodies);
+	return Result<void>::success();
+}
+
+Result<void> CharacterSystem::set_frame_ex(
+	CharacterHandle h, BodyHandle ref_body, SimdVec3 local_pos, math::SimdQuat local_rot, SimdVec3 local_vel,
+	bool seated, bool zero_g, bool preserve_world_pose, const BodyStore &bodies) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr || !bodies.is_alive(ref_body)) return ErrorCode::InvalidHandle;
+	if (!local_pos.is_finite() || !local_rot.is_finite() || !local_vel.is_finite() || local_rot.length_sq() <= 1.0e-12f) {
+		return ErrorCode::InvalidArgument;
+	}
+	ch->zero_g = zero_g;
+	if (!preserve_world_pose) {
+		ch->frame.local_pos = local_pos;
+		ch->frame.local_rot = local_rot.normalized_or_identity();
+		ch->frame.local_vel = seated ? SimdVec3::zero() : local_vel;
+	}
+	apply_frame_attach(*ch, ref_body, seated, preserve_world_pose, bodies);
 	return Result<void>::success();
 }
 

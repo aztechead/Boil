@@ -171,4 +171,85 @@ Result<void> World::release_collision_group(uint32_t group) noexcept {
 	return world::core_release_collision_group(*m_impl->core, group);
 }
 
+Result<void> World::set_character_pose(
+	CharacterHandle ch, const WorldPos &position, Vec3d velocity) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_character_pose(*m_impl->core, ch, position, velocity);
+}
+
+Result<void> World::set_character_frame_ex(
+	CharacterHandle ch, const CharacterFrameDesc &frame, bool preserve_world_pose) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_character_frame_ex(*m_impl->core, ch, frame, preserve_world_pose);
+}
+
+Result<CharacterFrameDesc> World::get_character_frame(CharacterHandle ch) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_get_character_frame(*m_impl->core, ch);
+}
+
+Result<ShapeHandle> World::create_compound_shape_ex(
+	std::span<const CompoundChildExDesc> children) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_create_compound_shape_ex(*m_impl->core, children);
+}
+
+Result<SubShapeDecodeReport> World::decode_shape_sub_shape(
+	ShapeHandle shape, uint64_t sub_shape_id) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_decode_shape_sub_shape(*m_impl->core, shape, sub_shape_id);
+}
+
+Result<ShapeHandle> World::create_triangle_mesh_shape_ex(
+	std::span<const Vec3f> vertices, std::span<const uint32_t> indices,
+	std::span<const MaterialId> triangle_materials) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_create_triangle_mesh_shape_ex(*m_impl->core, vertices, indices, triangle_materials);
+}
+
+Result<void> World::rebind_joint_ex(
+	ConstraintHandle joint, BodyHandle new_a, Vec3f new_local_pos_a,
+	Vec3f new_local_axis_a, Vec3f new_local_normal_a,
+	BodyHandle new_b, Vec3f new_local_pos_b,
+	Vec3f new_local_axis_b, Vec3f new_local_normal_b,
+	Quatf new_ref_rel_rot, bool preserve_warm_start) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_rebind_joint_ex(
+		*m_impl->core, joint, new_a, new_local_pos_a, new_local_axis_a, new_local_normal_a,
+		new_b, new_local_pos_b, new_local_axis_b, new_local_normal_b,
+		new_ref_rel_rot, preserve_warm_start);
+}
+
+Result<SoftBodyHandle> World::create_soft_mesh(
+	const WorldPos &origin, std::span<const Vec3f> vertices, std::span<const float> inv_masses,
+	std::span<const uint32_t> edge_indices, std::span<const float> edge_compliances,
+	std::span<const uint32_t> tri_indices) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_create_soft_mesh(
+		*m_impl->core, origin, vertices, inv_masses, edge_indices, edge_compliances, tri_indices);
+}
+
+Result<void> World::clear_soft_body_ignored_bodies(SoftBodyHandle sb) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_clear_soft_body_ignored_bodies(*m_impl->core, sb);
+}
+
+Result<void> World::set_soft_body_vertex_inv_mass(
+	SoftBodyHandle sb, uint32_t vertex, float inv_mass) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_vertex_inv_mass(*m_impl->core, sb, vertex, inv_mass);
+}
+
+Result<uint32_t> World::get_soft_body_velocities(
+	SoftBodyHandle sb, std::span<Vec3f> out_vel) const noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_get_soft_body_velocities(*m_impl->core, sb, out_vel);
+}
+
+Result<void> World::set_soft_body_velocities(
+	SoftBodyHandle sb, std::span<const Vec3f> in_vel) noexcept {
+	if (m_impl == nullptr || m_impl->core == nullptr) return ErrorCode::InvalidState;
+	return world::core_set_soft_body_velocities(*m_impl->core, sb, in_vel);
+}
+
 } // namespace boil

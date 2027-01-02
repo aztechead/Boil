@@ -350,4 +350,33 @@ public extension BoilWorld {
 			ptr, joint.raw, newA.raw, newLocalPosA.raw, newB.raw, newLocalPosB.raw, preserveWarmStart
 		))
 	}
+
+	func rebindJointEx(
+		_ joint: Handle,
+		newA: Handle,
+		newLocalPosA: Vec3f,
+		newLocalAxisA: Vec3f,
+		newLocalNormalA: Vec3f,
+		newB: Handle,
+		newLocalPosB: Vec3f,
+		newLocalAxisB: Vec3f,
+		newLocalNormalB: Vec3f,
+		newRefRelRot: Quatf = .identity,
+		preserveWarmStart: Bool = true
+	) throws(BoilError) {
+		try BoilError.check(boil_joint_rebind_ex(
+			ptr,
+			joint.raw,
+			newA.raw,
+			newLocalPosA.raw,
+			newLocalAxisA.raw,
+			newLocalNormalA.raw,
+			newB.raw,
+			newLocalPosB.raw,
+			newLocalAxisB.raw,
+			newLocalNormalB.raw,
+			newRefRelRot.raw,
+			preserveWarmStart
+		))
+	}
 }

@@ -1,0 +1,25 @@
+// Boil Physics Engine — Layer 6 Checkpoint v5 Optional Trailing Codecs (CHR1/JNT1/SFT1)
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "L6_world/world_impl.hpp"
+
+#include <boil/result.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace boil::world {
+
+[[nodiscard]] ErrorCode add_checkpoint_trailer_bytes(
+	const WorldCore &core, uint64_t &io_total) noexcept;
+
+[[nodiscard]] bool write_checkpoint_trailers(
+	const WorldCore &core, uint8_t *dst, std::size_t cap, std::size_t &io_pos) noexcept;
+
+[[nodiscard]] ErrorCode process_checkpoint_trailer_tag(
+	WorldCore &core, uint32_t tag, const uint8_t *src, std::size_t size,
+	std::size_t &io_pos, uint32_t &io_seen, bool apply) noexcept;
+
+} // namespace boil::world

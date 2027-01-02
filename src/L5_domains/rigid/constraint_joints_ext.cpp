@@ -79,9 +79,32 @@ bool evaluate_swing_cone(
 	return out_error >= 0.0f;
 }
 
-void compute_sixdof_angles(const LocalSolverBody &a, const LocalSolverBody &b, const SimdQuat &ref_rel_rot, const SimdVec3 basis[3], float out[3]) noexcept {
-	SimdQuat q_err = b.rot * (a.rot * ref_rel_rot).conjugate();
+void compute_sixdof_angles(const LocalSolverBody &a, const LocalSolverBody &b, const ConstraintDesc &desc, const SimdVec3 basis[3], float out[3]) noexcept {
+	SimdQuat q_err = b.rot * (a.rot * desc.ref_rel_rot).conjugate();
 	if (q_err.w() < 0.0f) q_err = SimdQuat(-q_err.x(), -q_err.y(), -q_err.z(), -q_err.w());
+	const uint8_t rot_locked = static_cast<uint8_t>((desc.dof_locked_mask >> 3u) & 0x7u);
+	const uint8_t rot_limited = desc.enable_limits ? static_cast<uint8_t>((desc.dof_limited_mask >> 3u) & 0x7u) : 0u;
+	const uint8_t free_mask = static_cast<uint8_t>((~(rot_locked | rot_limited)) & 0x7u);
+	uint32_t free_count = 0u, free_axis = 0u, constrained_axis = 0u;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if ((free_mask & (1u << i)) != 0u) { ++free_count; free_axis = i; }
+		else constrained_axis = i;
+	}
+	if (free_count == 1u || free_count == 2u) {
+		const uint32_t t_idx = (free_count == 1u) ? free_axis : constrained_axis;
+		SimdQuat q_swing, q_twist;
+		swing_twist_decompose(q_err, basis[t_idx], q_swing, q_twist);
+		SimdVec3 s_axis;
+		float s_angle = 0.0f;
+		q_swing.to_axis_angle(s_axis, s_angle);
+		const SimdVec3 s_vec = s_axis * s_angle;
+		for (uint32_t i = 0u; i < 3u; ++i) {
+			out[i] = (i == t_idx)
+				? (2.0f * std::atan2(SimdVec3::dot(q_twist.imaginary(), basis[t_idx]), q_twist.w()))
+				: SimdVec3::dot(s_vec, basis[i]);
+		}
+		return;
+	}
 	SimdVec3 axis;
 	float angle = 0.0f;
 	q_err.to_axis_angle(axis, angle);
@@ -185,7 +208,7 @@ void setup_sixdof(const LocalSolverBody &a, const LocalSolverBody &b, Constraint
 		}
 	}
 	float angles[3] = {0.0f, 0.0f, 0.0f};
-	compute_sixdof_angles(a, b, e.desc.ref_rel_rot, basis, angles);
+	compute_sixdof_angles(a, b, e.desc, basis, angles);
 	for (uint32_t i = 0u; i < 3u; ++i) {
 		const uint8_t bit = static_cast<uint8_t>(1u << (i + 3u));
 		const bool locked = (e.desc.dof_locked_mask & bit) != 0u;
@@ -404,7 +427,7 @@ void solve_ext_position(LocalSolverBody &a, LocalSolverBody &b, ConstraintEntry 
 				if (!locked && !limited) continue;
 				build_basis(a.rot.rotate(e.desc.local_axis_a), a.rot.rotate(e.desc.local_normal_a), basis[0], basis[1], basis[2]);
 				float angles[3] = {0.0f, 0.0f, 0.0f};
-				compute_sixdof_angles(a, b, e.desc.ref_rel_rot, basis, angles);
+				compute_sixdof_angles(a, b, e.desc, basis, angles);
 				if (locked) AngleConstraintPart::solve_position(a, b, basis[i], angles[i], baumgarte);
 				else solve_limit_angle_pos(a, b, basis[i], angles[i], e.desc.dof_min[i + 3u], e.desc.dof_max[i + 3u], baumgarte, true);
 			}
@@ -713,6 +736,42 @@ bool ConstraintBank::rebind(
 		e->substep_motor_work = 0.0f;
 		e->last_dt = 0.0f;
 		e->yielded = false;
+	}
+	return true;
+}
+
+bool ConstraintBank::rebind_ex(
+	ConstraintHandle h,
+	uint32_t new_body_a, SimdVec3 new_local_pos_a,
+	SimdVec3 new_local_axis_a, SimdVec3 new_local_normal_a,
+	uint32_t new_body_b, SimdVec3 new_local_pos_b,
+	SimdVec3 new_local_axis_b, SimdVec3 new_local_normal_b,
+	SimdQuat new_ref_rel_rot, bool preserve_warm_start) noexcept {
+	if (new_body_a == kInvalidIndex && new_body_b == kInvalidIndex) return false;
+	if (new_body_a != kInvalidIndex && new_body_a == new_body_b) return false;
+	if (!new_local_pos_a.is_finite() || !new_local_axis_a.is_finite() || !new_local_normal_a.is_finite() ||
+	    !new_local_pos_b.is_finite() || !new_local_axis_b.is_finite() || !new_local_normal_b.is_finite() ||
+	    !new_ref_rel_rot.is_finite()) return false;
+	if (new_local_axis_a.length_sq() <= kMassEps || new_local_axis_b.length_sq() <= kMassEps ||
+	    new_ref_rel_rot.length_sq() <= kMassEps) return false;
+	ConstraintEntry *e = m_entries.find(h);
+	if (e == nullptr) return false;
+	const SimdVec3 axis_a = new_local_axis_a.normalized(), axis_b = new_local_axis_b.normalized();
+	const SimdVec3 raw_na = new_local_normal_a - axis_a * SimdVec3::dot(new_local_normal_a, axis_a);
+	const SimdVec3 raw_nb = new_local_normal_b - axis_b * SimdVec3::dot(new_local_normal_b, axis_b);
+	const SimdVec3 norm_a = (raw_na.length_sq() > kMassEps) ? raw_na.normalized() : axis_a.perpendicular();
+	const SimdVec3 norm_b = (raw_nb.length_sq() > kMassEps) ? raw_nb.normalized() : axis_b.perpendicular();
+	e->desc.body_a = new_body_a; e->desc.body_b = new_body_b;
+	e->desc.local_pos_a = new_local_pos_a; e->desc.local_pos_b = new_local_pos_b;
+	e->desc.local_axis_a = axis_a; e->desc.local_axis_b = axis_b;
+	e->desc.local_normal_a = norm_a; e->desc.local_normal_b = norm_b;
+	e->desc.ref_rel_rot = new_ref_rel_rot.normalized();
+	if (!preserve_warm_start) {
+		e->reset_impulses();
+		e->reaction.overload_fraction = 0.0f; e->reaction.yield_work_joules = 0.0f; e->reaction.broken = false;
+		e->initialized = false; e->has_unwrapped_angle = false; e->unwrapped_angle = 0.0f; e->cached_length = 0.0f;
+		e->yield_work_base = 0.0f; e->motor_work_base = 0.0f; e->pos_motor_work_base = 0.0f; e->substep_motor_work = 0.0f;
+		e->last_dt = 0.0f; e->yielded = false;
 	}
 	return true;
 }

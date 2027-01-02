@@ -18,12 +18,9 @@
 
 namespace boil::spatial {
 namespace np_detail {
-
 uint32_t extract_supporting_face_raw(
 	const geom::ShapeRecord &rec, const geom::ShapeStore &shapes, const math::SimdMat44 &mat, bool is_rigid,
-	const geom::ConvexPrimitive *prim_override, math::SimdVec3 world_dir, math::SimdVec3 *out_verts,
-	uint32_t max_verts, math::SimdVec3 &out_normal) noexcept;
-
+	const geom::ConvexPrimitive *prim_override, math::SimdVec3 world_dir, math::SimdVec3 *out_verts, uint32_t max_verts, math::SimdVec3 &out_normal) noexcept;
 } // namespace np_detail
 
 namespace {
@@ -87,21 +84,19 @@ struct ConvexSupportRef {
 };
 
 void emit_manifold_raw(
-	const NonConvexCtx &ctx, SubShapeId sub_b, SimdVec3 normal,
-	const float32x4_t *pts_a, const float32x4_t *pts_b, const float *pens, uint32_t count,
-	const matter::CombinedMaterial &mat) noexcept {
+	const NonConvexCtx &ctx, SubShapeId sub_b, SimdVec3 normal, const float32x4_t *pts_a, const float32x4_t *pts_b,
+	const float *pens, uint32_t count, const matter::CombinedMaterial &mat, MaterialId mat_b) noexcept {
 	if (count == 0u) return;
 	ContactManifold m;
 	m.slot_a = ctx.slot_a; m.slot_b = ctx.slot_b; m.sub_a = ctx.sub_a; m.sub_b = sub_b;
-	m.base_origin = ctx.base_origin; m.normal = normal;
-	m.point_count = std::min(count, ContactManifold::kMaxPoints);
+	m.base_origin = ctx.base_origin; m.normal = normal; m.point_count = std::min(count, ContactManifold::kMaxPoints);
 	for (uint32_t i = 0u; i < m.point_count; ++i) {
 		m.points[i].local_a = SimdVec3(pts_a[i]); m.points[i].local_b = SimdVec3(pts_b[i]);
 		m.points[i].penetration = std::max(0.0f, pens[i]);
 		m.points[i].feature_id = hash_feature(ctx.sub_a, sub_b, m.points[i].local_a, m.points[i].local_b);
 	}
 	m.friction_static = mat.friction_static; m.friction_kinetic = mat.friction_kinetic; m.restitution = mat.restitution;
-	m.friction_rolling = mat.friction_rolling; m.friction_spin = mat.friction_spin;
+	m.friction_rolling = mat.friction_rolling; m.friction_spin = mat.friction_spin; m.mat_a = ctx.mat_a; m.mat_b = mat_b;
 	(void)ctx.out->try_push_back(m);
 }
 
@@ -214,7 +209,7 @@ struct ClusterSet {
 					rb[k] = local_to_world->transform_point(SimdVec3(rb[k])).v;
 				}
 			}
-			emit_manifold_raw(ctx, full_sb, cn, ra, rb, rp, rn, mat);
+			emit_manifold_raw(ctx, full_sb, cn, ra, rb, rp, rn, mat, eff_mb);
 		}
 	}
 };

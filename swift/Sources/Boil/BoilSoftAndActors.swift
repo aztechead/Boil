@@ -116,6 +116,57 @@ public struct CharacterStateEx: Sendable {
 	}
 }
 
+/// Authored character reference-frame attachment mirroring `BoilCharacterFrameDesc`.
+public struct CharacterFrameDesc: Sendable, Equatable {
+	public var refBody: Handle
+	public var localPos: Vec3f
+	public var localRot: Quatf
+	public var localVel: Vec3f
+	public var attached: Bool
+	public var seated: Bool
+	public var zeroG: Bool
+
+	public init(
+		refBody: Handle = .invalid,
+		localPos: Vec3f = .zero,
+		localRot: Quatf = .identity,
+		localVel: Vec3f = .zero,
+		attached: Bool = true,
+		seated: Bool = false,
+		zeroG: Bool = false
+	) {
+		self.refBody = refBody
+		self.localPos = localPos
+		self.localRot = localRot
+		self.localVel = localVel
+		self.attached = attached
+		self.seated = seated
+		self.zeroG = zeroG
+	}
+
+	init(_ c: BoilCharacterFrameDesc) {
+		self.refBody = Handle(c.ref_body)
+		self.localPos = Vec3f(c.local_pos)
+		self.localRot = Quatf(c.local_rot)
+		self.localVel = Vec3f(c.local_vel)
+		self.attached = c.attached
+		self.seated = c.seated
+		self.zeroG = c.zero_g
+	}
+
+	var raw: BoilCharacterFrameDesc {
+		BoilCharacterFrameDesc(
+			ref_body: refBody.raw,
+			local_pos: localPos.raw,
+			local_rot: localRot.raw,
+			local_vel: localVel.raw,
+			attached: attached,
+			seated: seated,
+			zero_g: zeroG
+		)
+	}
+}
+
 /// Vehicle locomotion archetype mirroring `boil::VehicleKind`.
 public enum VehicleKind: UInt8, Sendable {
 	case wheeled = 0
@@ -345,6 +396,53 @@ public extension BoilWorld {
 		return Handle(h)
 	}
 
+	func createSoftMesh(
+		origin: WorldPos,
+		vertices: [Vec3f],
+		invMasses: [Float],
+		edgeIndices: [UInt32],
+		edgeCompliances: [Float]? = nil,
+		triangleIndices: [UInt32] = []
+	) throws(BoilError) -> Handle {
+		guard vertices.count <= Int(UInt32.max),
+			  invMasses.count == vertices.count,
+			  edgeIndices.count % 2 == 0,
+			  (edgeIndices.count / 2) <= Int(UInt32.max),
+			  triangleIndices.count % 3 == 0,
+			  (triangleIndices.count / 3) <= Int(UInt32.max)
+		else { throw .invalidArgument }
+		let edgeCount = edgeIndices.count / 2
+		let triCount = triangleIndices.count / 3
+		if let edgeCompliances, edgeCompliances.count != edgeCount { throw .invalidArgument }
+		let rawVerts = vertices.map(\.raw)
+		var h = BoilHandle()
+		let st = rawVerts.withUnsafeBufferPointer { vBuf in
+			invMasses.withUnsafeBufferPointer { mBuf in
+				edgeIndices.withUnsafeBufferPointer { eBuf in
+					withOptionalBuffer(edgeCompliances) { cPtr in
+						triangleIndices.withUnsafeBufferPointer { tBuf in
+							boil_soft_create_mesh(
+								ptr,
+								origin.raw,
+								vertices.isEmpty ? nil : vBuf.baseAddress,
+								invMasses.isEmpty ? nil : mBuf.baseAddress,
+								UInt32(vertices.count),
+								edgeIndices.isEmpty ? nil : eBuf.baseAddress,
+								cPtr,
+								UInt32(edgeCount),
+								triangleIndices.isEmpty ? nil : tBuf.baseAddress,
+								UInt32(triCount),
+								&h
+							)
+						}
+					}
+				}
+			}
+		}
+		try BoilError.check(st)
+		return Handle(h)
+	}
+
 	func setSoftFloor(_ softBody: Handle, enabled: Bool, floorY: Float) throws(BoilError) {
 		try BoilError.check(boil_soft_set_floor(ptr, softBody.raw, enabled, floorY))
 	}
@@ -459,6 +557,61 @@ public extension BoilWorld {
 
 	func addSoftIgnoredBody(_ sb: Handle, body: Handle) throws(BoilError) {
 		try BoilError.check(boil_soft_add_ignored_body(ptr, sb.raw, body.raw))
+	}
+
+	func clearSoftIgnoredBodies(_ softBody: Handle) throws(BoilError) {
+		try BoilError.check(boil_soft_clear_ignored_bodies(ptr, softBody.raw))
+	}
+
+	func setSoftVertexInvMass(_ softBody: Handle, vertex: UInt32, invMass: Float) throws(BoilError) {
+		try BoilError.check(boil_soft_set_vertex_inv_mass(ptr, softBody.raw, vertex, invMass))
+	}
+
+	func softVelocities(_ softBody: Handle) throws(BoilError) -> [Vec3f] {
+		var total: UInt32 = 0
+		try BoilError.check(boil_soft_get_velocities(ptr, softBody.raw, nil, 0, &total))
+		if total == 0 { return [] }
+		var raw = [BoilVec3f](repeating: BoilVec3f(), count: Int(total))
+		var count: UInt32 = 0
+		let st = raw.withUnsafeMutableBufferPointer { buf in
+			boil_soft_get_velocities(ptr, softBody.raw, buf.baseAddress, total, &count)
+		}
+		try BoilError.check(st)
+		let n = min(Int(count), raw.count)
+		return raw.prefix(n).map(Vec3f.init)
+	}
+
+	@discardableResult
+	func copySoftVelocities(
+		_ softBody: Handle,
+		into buffer: UnsafeMutableBufferPointer<Vec3f>
+	) throws(BoilError) -> Int {
+		guard buffer.count > 0 else { return 0 }
+		let cap = UInt32(clamping: buffer.count)
+		var raw = [BoilVec3f](repeating: BoilVec3f(), count: Int(cap))
+		var count: UInt32 = 0
+		let st = raw.withUnsafeMutableBufferPointer { rBuf in
+			boil_soft_get_velocities(ptr, softBody.raw, rBuf.baseAddress, cap, &count)
+		}
+		try BoilError.check(st)
+		let n = min(Int(count), buffer.count)
+		for i in 0..<n {
+			buffer[i] = Vec3f(raw[i])
+		}
+		return n
+	}
+
+	func setSoftVelocities(_ softBody: Handle, velocities: [Vec3f]) throws(BoilError) {
+		guard velocities.count <= Int(UInt32.max) else { throw .invalidArgument }
+		if velocities.isEmpty {
+			try BoilError.check(boil_soft_set_velocities(ptr, softBody.raw, nil, 0))
+			return
+		}
+		let raw = velocities.map(\.raw)
+		let st = raw.withUnsafeBufferPointer { buf in
+			boil_soft_set_velocities(ptr, softBody.raw, buf.baseAddress, UInt32(raw.count))
+		}
+		try BoilError.check(st)
 	}
 
 	@discardableResult
@@ -630,6 +783,25 @@ public extension BoilWorld {
 		_ character: Handle, refBody: Handle, seated: Bool = false, preserveWorldPose: Bool = true
 	) throws(BoilError) {
 		try BoilError.check(boil_character_set_frame(ptr, character.raw, refBody.raw, seated, preserveWorldPose))
+	}
+
+	func setCharacterPose(
+		_ character: Handle, position: WorldPos, velocity: Vec3d = .zero
+	) throws(BoilError) {
+		try BoilError.check(boil_character_set_pose(ptr, character.raw, position.raw, velocity.raw))
+	}
+
+	func setCharacterFrameEx(
+		_ character: Handle, frame: CharacterFrameDesc, preserveWorldPose: Bool = false
+	) throws(BoilError) {
+		var raw = frame.raw
+		try BoilError.check(boil_character_set_frame_ex(ptr, character.raw, &raw, preserveWorldPose))
+	}
+
+	func characterFrame(_ character: Handle) throws(BoilError) -> CharacterFrameDesc {
+		var raw = BoilCharacterFrameDesc()
+		try BoilError.check(boil_character_get_frame(ptr, character.raw, &raw))
+		return CharacterFrameDesc(raw)
 	}
 
 	func detachCharacterFrame(_ character: Handle) throws(BoilError) {

@@ -6,6 +6,7 @@
 #define BOIL_C_EXT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -157,6 +158,39 @@ BOIL_C_API BoilStatus boil_collision_group_configure(BoilWorld *world, uint32_t 
 BOIL_C_API BoilStatus boil_collision_group_set_pair(BoilWorld *world, uint32_t group, uint32_t subgroup_a, uint32_t subgroup_b, bool collide);
 BOIL_C_API BoilStatus boil_collision_group_ignore_subgroup(BoilWorld *world, uint32_t group, uint32_t subgroup, bool ignored);
 BOIL_C_API BoilStatus boil_collision_group_release(BoilWorld *world, uint32_t group);
+
+/* PR11 Character Frame, Sub-Shape Materials, Joint Rebind & Custom Soft Mesh Surface */
+typedef struct BoilCharacterFrameDesc {
+	BoilHandle ref_body;
+	BoilVec3f local_pos;
+	BoilQuatf local_rot;
+	BoilVec3f local_vel;
+	bool attached;
+	bool seated;
+	bool zero_g;
+} BoilCharacterFrameDesc;
+
+typedef struct BoilCompoundChildExDesc {
+	BoilHandle shape;
+	BoilVec3f local_pos;
+	BoilQuatf local_rot;
+	BoilVec3f local_scale;
+	uint32_t material_id;
+	uint32_t part_tag;
+} BoilCompoundChildExDesc;
+
+BOIL_C_API BoilStatus boil_character_set_pose(BoilWorld *world, BoilHandle ch, BoilWorldPos position, BoilVec3d velocity);
+BOIL_C_API BoilStatus boil_character_set_frame_ex(BoilWorld *world, BoilHandle ch, const BoilCharacterFrameDesc *frame, bool preserve_world_pose);
+BOIL_C_API BoilStatus boil_character_get_frame(const BoilWorld *world, BoilHandle ch, BoilCharacterFrameDesc *out_frame);
+BOIL_C_API BoilStatus boil_shape_create_compound_ex(BoilWorld *world, const BoilCompoundChildExDesc *children, uint32_t child_count, BoilHandle *out_shape);
+BOIL_C_API BoilStatus boil_shape_decode_sub_shape(const BoilWorld *world, BoilHandle shape, uint64_t sub_shape_id, uint32_t *out_child_index, uint32_t *out_part_tag, uint32_t *out_material_id);
+BOIL_C_API BoilStatus boil_shape_create_mesh_ex(BoilWorld *world, const BoilVec3f *vertices, size_t vertex_count, const uint32_t *indices, size_t index_count, const uint32_t *triangle_materials, BoilHandle *out_shape);
+BOIL_C_API BoilStatus boil_joint_rebind_ex(BoilWorld *world, BoilHandle joint, BoilHandle new_a, BoilVec3f new_local_pos_a, BoilVec3f new_local_axis_a, BoilVec3f new_local_normal_a, BoilHandle new_b, BoilVec3f new_local_pos_b, BoilVec3f new_local_axis_b, BoilVec3f new_local_normal_b, BoilQuatf new_ref_rel_rot, bool preserve_warm_start);
+BOIL_C_API BoilStatus boil_soft_create_mesh(BoilWorld *world, BoilWorldPos origin, const BoilVec3f *vertices, const float *inv_masses, uint32_t vertex_count, const uint32_t *edge_indices, const float *edge_compliances, uint32_t edge_count, const uint32_t *tri_indices, uint32_t tri_count, BoilHandle *out_sb);
+BOIL_C_API BoilStatus boil_soft_clear_ignored_bodies(BoilWorld *world, BoilHandle sb);
+BOIL_C_API BoilStatus boil_soft_set_vertex_inv_mass(BoilWorld *world, BoilHandle sb, uint32_t vertex, float inv_mass);
+BOIL_C_API BoilStatus boil_soft_get_velocities(const BoilWorld *world, BoilHandle sb, BoilVec3f *out_vel, uint32_t max_verts, uint32_t *out_count);
+BOIL_C_API BoilStatus boil_soft_set_velocities(BoilWorld *world, BoilHandle sb, const BoilVec3f *in_vel, uint32_t count);
 
 #ifdef __cplusplus
 }

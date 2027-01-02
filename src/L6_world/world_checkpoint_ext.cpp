@@ -4,6 +4,7 @@
 #include "L6_world/world_checkpoint_ext.hpp"
 #include "L2_geometry/sdf_checkpoint.hpp"
 #include "L5_domains/fluid/water_checkpoint.hpp"
+#include "L6_world/world_checkpoint_trailers.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -40,14 +41,8 @@ inline constexpr uint64_t kCharacterStateBytes =
 	3u * sizeof(float) + sizeof(uint8_t) + 4u * (3u * sizeof(double)) + 4u * sizeof(double);
 inline constexpr uint64_t kConstraintExtBytes = sizeof(uint8_t) + 6u * (sizeof(uint8_t) + 5u * sizeof(float)) + 2u * sizeof(float);
 
-[[nodiscard]] bool checked_add(uint64_t a, uint64_t b, uint64_t &out) noexcept {
-	if (b > std::numeric_limits<uint64_t>::max() - a) return false;
-	out = a + b; return true;
-}
-[[nodiscard]] bool checked_mul(uint64_t a, uint64_t b, uint64_t &out) noexcept {
-	if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
-	out = a * b; return true;
-}
+[[nodiscard]] bool checked_add(uint64_t a, uint64_t b, uint64_t &out) noexcept { if (b > std::numeric_limits<uint64_t>::max() - a) return false; out = a + b; return true; }
+[[nodiscard]] bool checked_mul(uint64_t a, uint64_t b, uint64_t &out) noexcept { if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false; out = a * b; return true; }
 [[nodiscard]] bool fin_f(float v) noexcept { return std::isfinite(v); }
 [[nodiscard]] bool fin_d(double v) noexcept { return std::isfinite(v); }
 [[nodiscard]] bool fin_v3(const math::SimdVec3 &v) noexcept { return fin_f(v.x()) && fin_f(v.y()) && fin_f(v.z()); }
@@ -344,7 +339,7 @@ template <bool Apply>
 			for (uint64_t pk : g.disabled_pairs.span()) w.u64(pk);
 		}
 	}
-	return w.ok;
+	return w.ok && write_checkpoint_trailers(core, w.dst, w.cap, w.pos);
 }
 
 template <bool Apply>
@@ -482,18 +477,18 @@ template <bool Apply>
 			if (!r.u32(gn)) return ErrorCode::InvalidArgument;
 			for (uint32_t i = 0u; i < gn; ++i) {
 				uint32_t gid = 0u, hn = 0u, pn = 0u; uint64_t lo = 0ull;
-				if (!r.u32(gid) || !r.u64(lo) || !r.u32(hn) || hn > (r.size - r.pos) / 4u) return ErrorCode::InvalidArgument;
-				if constexpr (!Apply) { if (gid == 0u) return ErrorCode::InvalidArgument; r.pos += std::size_t{hn} * 4u; }
-				else {
-					if (!core.collision_group_filter.configure_group(gid, true).ok()) return ErrorCode::OutOfMemory;
-					for (uint32_t b = 0u; b < 64u; ++b) if ((lo >> b) & 1ull) (void)core.collision_group_filter.set_ignore_subgroup(gid, b, true);
-					for (uint32_t h = 0u; h < hn; ++h) { uint32_t sg = 0u; (void)r.u32(sg); if (!core.collision_group_filter.set_ignore_subgroup(gid, sg, true).ok()) return ErrorCode::OutOfMemory; }
-				}
-				if (!r.u32(pn) || pn > (r.size - r.pos) / 8u) return ErrorCode::InvalidArgument;
-				if constexpr (!Apply) { r.pos += std::size_t{pn} * 8u; }
-				else for (uint32_t p = 0u; p < pn; ++p) { uint64_t pk = 0ull; (void)r.u64(pk); if (!core.collision_group_filter.set_pair(gid, uint32_t(pk >> 32u), uint32_t(pk), false).ok()) return ErrorCode::OutOfMemory; }
+			if (!r.u32(gid) || !r.u64(lo) || !r.u32(hn) || hn > (r.size - r.pos) / 4u) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) { if (gid == 0u) return ErrorCode::InvalidArgument; r.pos += std::size_t{hn} * 4u; }
+			else {
+				if (!core.collision_group_filter.configure_group(gid, true).ok()) return ErrorCode::OutOfMemory;
+				for (uint32_t b = 0u; b < 64u; ++b) if ((lo >> b) & 1ull) (void)core.collision_group_filter.set_ignore_subgroup(gid, b, true);
+				for (uint32_t h = 0u; h < hn; ++h) { uint32_t sg = 0u; (void)r.u32(sg); if (!core.collision_group_filter.set_ignore_subgroup(gid, sg, true).ok()) return ErrorCode::OutOfMemory; }
 			}
-		} else { return ErrorCode::InvalidArgument; }
+			if (!r.u32(pn) || pn > (r.size - r.pos) / 8u) return ErrorCode::InvalidArgument;
+			if constexpr (!Apply) { r.pos += std::size_t{pn} * 8u; }
+			else for (uint32_t p = 0u; p < pn; ++p) { uint64_t pk = 0ull; (void)r.u64(pk); if (!core.collision_group_filter.set_pair(gid, uint32_t(pk >> 32u), uint32_t(pk), false).ok()) return ErrorCode::OutOfMemory; }
+			}
+		} else if (const ErrorCode err = process_checkpoint_trailer_tag(core, tag, r.src, r.size, r.pos, seen, Apply); err != ErrorCode::Ok) { return err; }
 	}
 	return ErrorCode::Ok;
 }
@@ -507,15 +502,9 @@ Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
 		    !checked_mul(fem.vertex_count(), kFemVertexBytes, prod) || !checked_add(total, prod, total) ||
 		    !checked_mul(fem.tet_count(), kFemTetBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
-	for (const soft::HairSim &hs : core.hairs.dense_span()) {
-		if (!checked_add(total, kHairHeaderBytes, total) ||
-		    !checked_mul(hs.vertex_count(), kHairVertexBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
-	}
+	for (const soft::HairSim &hs : core.hairs.dense_span()) { if (!checked_add(total, kHairHeaderBytes, total) || !checked_mul(hs.vertex_count(), kHairVertexBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity; }
 	if (!checked_mul(core.thermal_rad.body_count(), kThermalBodyBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
-	for (const actors::VehicleController &vc : core.vehicles.dense_span()) {
-		if (!checked_add(total, kVehicleHeaderBytes, total) ||
-		    !checked_mul(vc.wheel_count(), kWheelStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
-	}
+	for (const actors::VehicleController &vc : core.vehicles.dense_span()) { if (!checked_add(total, kVehicleHeaderBytes, total) || !checked_mul(vc.wheel_count(), kWheelStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity; }
 	if (!checked_mul(core.characters.count(), kCharacterStateBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	if (!checked_mul(core.constraints.size(), kConstraintExtBytes, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	// BCK1 v5 trailer: sparse SdfVolume S2 sections + Metal 4 FP16 3D WaterSolver W2 sections.
@@ -568,6 +557,7 @@ Result<uint64_t> compute_checkpoint_ext_bytes(const WorldCore &core) noexcept {
 		if (!checked_add(total, 2u * sizeof(uint32_t), total)) return ErrorCode::OutOfCapacity;
 		for (const auto &g : gs) if (!checked_add(total, 20u, total) || !checked_mul(g.ignored_hi.size(), 4u, prod) || !checked_add(total, prod, total) || !checked_mul(g.disabled_pairs.size(), 8u, prod) || !checked_add(total, prod, total)) return ErrorCode::OutOfCapacity;
 	}
+	if (const ErrorCode err = add_checkpoint_trailer_bytes(core, total); err != ErrorCode::Ok) return err;
 	return total;
 }
 

@@ -64,8 +64,8 @@ inline constexpr uint32_t kParallelMaterializeGrain = 64u;
 	ev.body_b = (slot_b < world_body_count) ? bodies.handle_at_slot(slot_b) : BodyHandle::invalid();
 	ev.sub_shape_a = m.sub_a;
 	ev.sub_shape_b = m.sub_b;
-	ev.material_a = (slot_a < world_body_count) ? mats[slot_a] : kDefaultMaterialId;
-	ev.material_b = (slot_b < world_body_count) ? mats[slot_b] : kDefaultMaterialId;
+	ev.material_a = (m.mat_a != kInvalidIndex) ? m.mat_a : ((slot_a < world_body_count) ? mats[slot_a] : kDefaultMaterialId);
+	ev.material_b = (m.mat_b != kInvalidIndex) ? m.mat_b : ((slot_b < world_body_count) ? mats[slot_b] : kDefaultMaterialId);
 	ev.normal_impulse = c.normal_impulse[pt_idx];
 	ev.tangent_impulse = t_share_mag;
 	ev.dissipated_energy_j = e_normal + e_skid;
@@ -86,7 +86,6 @@ void append_solved_records(
 	if (records.empty() || (!do_thermal && !do_ablation && core.contact_events.size() >= kMaxContactEventsPerStep)) {
 		return;
 	}
-	const auto mats = core.bodies.materials();
 	const std::size_t body_count = core.bodies.size();
 	for (const rigid::SolvedContactRecord &r : records) {
 		const BodyHandle body_a = (r.slot_a < body_count) ? core.bodies.handle_at_slot(r.slot_a) : BodyHandle::invalid();
@@ -108,8 +107,8 @@ void append_solved_records(
 		ev.body_b = body_b;
 		ev.sub_shape_a = r.sub_shape_a;
 		ev.sub_shape_b = r.sub_shape_b;
-		ev.material_a = (r.slot_a < body_count) ? mats[r.slot_a] : kDefaultMaterialId;
-		ev.material_b = (r.slot_b < body_count) ? mats[r.slot_b] : kDefaultMaterialId;
+		ev.material_a = r.material_a;
+		ev.material_b = r.material_b;
 		ev.normal_impulse = r.normal_impulse;
 		ev.tangent_impulse = r.tangent_impulse;
 		ev.dissipated_energy_j = r.dissipated_energy_j;

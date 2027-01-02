@@ -21,6 +21,15 @@ let cable = try world.createCable(
 	startLocal: .zero, endLocal: Vec3f(x: 2.0, y: 0.4, z: 0.0),
 	totalMass: 1.5, stretchCompliance: 1e-5, bendCompliance: 1e-3, tensionOnly: true
 )
+// Arbitrary mesh / radial canopy (invMass == 0 pins a vertex; optional edgeCompliances & triangleIndices)
+let customSoft = try world.createSoftMesh(
+	origin: evaCenter,
+	vertices: verts,
+	invMasses: invMasses,
+	edgeIndices: edgePairs,
+	edgeCompliances: edgeCompliances,
+	triangleIndices: triIndices
+)
 
 try world.setSoftParams(
 	cloth, bendCompliance: 2e-4, stretchCompliance: 1e-5,
@@ -35,6 +44,9 @@ try world.setSoftTetherLength(canopy, pinIndex: 0, newRestLength: 2.0)
 let removed: UInt32 = try world.detachSoftPins(canopy, from: payload)
 
 try world.setSoftVelocity(cloth, velocity: Vec3f(x: 0, y: -1, z: 0))
+try world.setSoftVelocities(customSoft, velocities: perVertexVels)
+let vels: [Vec3f] = try world.softVelocities(customSoft) // or copySoftVelocities(_:into:)
+try world.setSoftVertexInvMass(customSoft, vertex: 0, invMass: 0.5) // 0.0 pins, > 0 frees
 try world.applySoftImpulse(cloth, vertex: v, impulse: Vec3f(x: 0, y: -55, z: -12))
 try world.setSoftAdiabaticGas(cloth, enabled: true, gamma: 1.4, basePressurePa: 0.0, ambientPa: 101_325.0)
 try world.setSoftTearStrain(cloth, breakStrain: 0.18)
@@ -45,6 +57,7 @@ let vCount: UInt32 = try world.softVertexCount(cloth)
 try world.setSoftSleeping(cloth, sleeping: false)
 let sleeping: Bool = world.isSoftSleeping(cloth)
 try world.addSoftIgnoredBody(cloth, body: carrierBody)
+try world.clearSoftIgnoredBodies(cloth)
 _ = world.destroySoftBody(cloth)
 ```
 
@@ -170,7 +183,14 @@ let ex: CharacterStateEx = try world.characterStateEx(ch)
 ```swift
 try world.setCharacterUp(ch, upUnit: radialNormal, useOverride: true) // spherical planets
 try world.setCharacterZeroG(ch, zeroG: true)
+try world.setCharacterPose(ch, position: WorldPos.meters(0, 2, 0), velocity: .zero)
 try world.setCharacterFrame(ch, refBody: platform, seated: false, preserveWorldPose: true)
+try world.setCharacterFrameEx(
+	ch,
+	frame: CharacterFrameDesc(refBody: platform, localPos: Vec3f(x: 1.2, y: 0.5, z: -0.8), attached: true, seated: true),
+	preserveWorldPose: false
+)
+let charFrame: CharacterFrameDesc = try world.characterFrame(ch)
 try world.detachCharacterFrame(ch)
 let resized: Bool = try world.setCharacterShape(ch, halfHeight: 0.38, radius: 0.30) // headroom sweep check
 try world.solveCharacterTether(ch, anchorBody: hub, localAnchor: .zero, maxLength: 5.5, compliance: 0.0, dt: dt)
