@@ -513,7 +513,8 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 [[nodiscard]] LocalSweepHit sweep_shape_a_against_shape_b(
 	const ShapeRecord *rec_a, const SimdMat44 &tf_a, SimdDVec3 disp_a_rel_b,
 	const ShapeRecord *rec_b, const ShapeStore &shapes, const LocalFrame64 &tf_b,
-	double max_t, uint32_t depth = 0u) noexcept {
+	double max_t, uint32_t depth = 0u, MaterialId *out_mat_b = nullptr) noexcept {
+	if (out_mat_b != nullptr) *out_mat_b = kInvalidIndex;
 	LocalSweepHit out;
 	if (rec_a == nullptr || rec_a->kind == ShapeKind::Empty || depth >= kMaxShapeDepth) return out;
 	if (is_solid_only_primitive(rec_a->kind) || rec_a->kind == ShapeKind::ConvexHull) {
@@ -524,7 +525,7 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 		} else sup_a.prim = &rec_a->primitive;
 		sup_a.tf = tf_a;
 		sup_a.tf_t3 = tf_a.transposed_3x3();
-		return sweep_affine_against_shape(sup_a, disp_a_rel_b, rec_b, shapes, tf_b, max_t);
+		return sweep_affine_against_shape(sup_a, disp_a_rel_b, rec_b, shapes, tf_b, max_t, 0u, out_mat_b);
 	}
 	if (rec_a->kind == ShapeKind::Scaled || rec_a->kind == ShapeKind::Transformed || rec_a->kind == ShapeKind::OffsetCom) {
 		const SimdMat44 delta = (rec_a->kind == ShapeKind::Scaled)
@@ -532,12 +533,13 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 			: (rec_a->kind == ShapeKind::Transformed)
 				? SimdMat44::from_rotation_translation(rec_a->decorator.rotation, rec_a->decorator.translation)
 				: SimdMat44::translation(-rec_a->decorator.com_offset);
-		return sweep_shape_a_against_shape_b(shapes.find(rec_a->decorator.child), tf_a * delta, disp_a_rel_b, rec_b, shapes, tf_b, max_t, depth + 1u);
+		return sweep_shape_a_against_shape_b(shapes.find(rec_a->decorator.child), tf_a * delta, disp_a_rel_b, rec_b, shapes, tf_b, max_t, depth + 1u, out_mat_b);
 	}
 	if (rec_a->kind == ShapeKind::Compound) {
 		const geom::CompoundLayout *comp = shapes.compound(rec_a->payload_index);
 		if (!comp || comp->empty()) return out;
 		LocalSweepHit best, first_outward;
+		MaterialId best_mat = kInvalidIndex, outward_mat = kInvalidIndex;
 		double best_t = max_t;
 		for (uint32_t i = 0u; i < comp->child_count(); ++i) {
 			if (!comp->is_child_enabled(i)) continue;
@@ -546,10 +548,14 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 			const SimdMat44 ctf = (ch.scale.x() == 1.0f && ch.scale.y() == 1.0f && ch.scale.z() == 1.0f)
 				? (tf_a * cm)
 				: (tf_a * cm * SimdMat44::scale(ch.scale));
-			LocalSweepHit cand = sweep_shape_a_against_shape_b(shapes.find(ch.shape), ctf, disp_a_rel_b, rec_b, shapes, tf_b, best_t, depth + 1u);
+			MaterialId cand_mat = kInvalidIndex;
+			LocalSweepHit cand = sweep_shape_a_against_shape_b(shapes.find(ch.shape), ctf, disp_a_rel_b, rec_b, shapes, tf_b, best_t, depth + 1u, &cand_mat);
 			if (cand.hit || cand.initial_overlap) cand.sub_a = comp->encode_child_sub_shape(i, cand.sub_a);
-			(void)consider_hit(best, first_outward, best_t, cand);
+			const bool had_out = first_outward.initial_overlap;
+			if (consider_hit(best, first_outward, best_t, cand)) best_mat = cand_mat;
+			else if (!had_out && first_outward.initial_overlap) outward_mat = cand_mat;
 		}
+		if (out_mat_b != nullptr) *out_mat_b = best.hit ? best_mat : outward_mat;
 		return best.hit ? best : first_outward;
 	}
 	return out;
@@ -593,15 +599,17 @@ void compute_rotated_bounds(const DQuat &rot, const LocalBounds &lb, SimdDVec3 &
 		}
 	}
 	const SpacePos pos_src = bodies.positions()[sa];
+	MaterialId mat_b = kInvalidIndex;
 	const LocalSweepHit local = sweep_shape_a_against_shape_b(
 		r_src, SimdMat44::from_quat(bodies.rotations()[sa].to_quat_f32()), rel_disp,
-		r_dst, shapes, LocalFrame64{bodies.positions()[sb] - pos_src, bodies.rotations()[sb], SimdDVec3(1.0, 1.0, 1.0)}, max_t);
+		r_dst, shapes, LocalFrame64{bodies.positions()[sb] - pos_src, bodies.rotations()[sb], SimdDVec3(1.0, 1.0, 1.0)}, max_t, 0u, &mat_b);
 	if (!local.hit && !local.initial_overlap) return {};
 	return CcdHit{
 		local.hit, local.initial_overlap, static_cast<float>(std::clamp(local.toi, 0.0, 1.0)),
 		slot_a, slot_b, swapped ? local.sub_b : local.sub_a, swapped ? local.sub_a : local.sub_b,
 		pos_src.translated(local.contact_point + bodies.linear_velocities()[sb] * (dt * local.toi)),
-		(swapped ? -local.normal : local.normal).normalized_or(SimdDVec3::unit_y()).to_vec3f()};
+		(swapped ? -local.normal : local.normal).normalized_or(SimdDVec3::unit_y()).to_vec3f(),
+		swapped ? kInvalidIndex : mat_b};
 }
 
 } // namespace

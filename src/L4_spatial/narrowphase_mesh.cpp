@@ -163,6 +163,7 @@ struct ClusterSet {
 			const SimdVec3 cn(c.normal);
 			if (SimdVec3::dot(cn, n_ab) < cos_thr) continue;
 			if (plane_tol >= 0.0f && std::abs(SimdVec3::dot(pb - SimdVec3(c.plane_ref), cn)) > plane_tol) continue;
+			if (c.has_mat_override != mat_ov || c.mat_b != mat_b) continue;
 			if (sub_b.bits < c.sub_b.bits) c.sub_b = sub_b;
 			if (single_deepest) {
 				if (depth > c.max_depth) {

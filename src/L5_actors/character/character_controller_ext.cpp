@@ -391,9 +391,7 @@ Result<void> CharacterSystem::set_up(CharacterHandle h, SimdVec3 up_unit, bool u
 
 Result<void> CharacterSystem::set_zero_g(CharacterHandle h, bool zero_g) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) {
-		return ErrorCode::InvalidHandle;
-	}
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
 	ch->zero_g = zero_g;
 	ch->frame.zero_g = zero_g;
 	return Result<void>::success();
@@ -451,13 +449,20 @@ Result<void> CharacterSystem::set_pose(
 			ch->has_prev_ref_vel = false;
 		} else {
 			const uint32_t rslot = bodies->slot_of(ch->frame.ref_body);
+			const SpacePos ref_pos = bodies->positions()[rslot];
 			const DQuat ref_rot = bodies->rotations()[rslot];
-			ch->frame.local_pos = ref_rot.inv_rotate(world_pos - bodies->positions()[rslot]).to_vec3f();
-			ch->frame.local_vel = ch->frame.seated ? SimdVec3::zero() : ref_rot.inv_rotate(world_vel).to_vec3f();
-			ch->last_ref_rot = ref_rot;
-			ch->prev_ref_lin_vel = bodies->linear_velocities()[rslot];
-			ch->prev_ref_ang_vel = bodies->angular_velocities()[rslot];
-			ch->has_prev_ref_vel = true;
+			const SimdDVec3 ref_vel = bodies->linear_velocities()[rslot], ref_omega = bodies->angular_velocities()[rslot];
+			const SimdDVec3 r_w = world_pos - ref_pos, v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
+			ch->frame.local_pos = ref_rot.inv_rotate(r_w).to_vec3f();
+			if (ch->frame.seated) {
+				ch->frame.local_vel = SimdVec3::zero();
+				ch->velocity = v_ref_pt;
+			} else {
+				const SimdDVec3 v_rel = world_vel - v_ref_pt;
+				ch->velocity = v_rel;
+				ch->frame.local_vel = ref_rot.inv_rotate(v_rel).to_vec3f();
+			}
+			ch->last_ref_rot = ref_rot; ch->prev_ref_lin_vel = ref_vel; ch->prev_ref_ang_vel = ref_omega; ch->has_prev_ref_vel = true;
 		}
 	}
 	return Result<void>::success();
@@ -491,21 +496,16 @@ Result<void> CharacterSystem::set_frame_ex(
 
 Result<void> CharacterSystem::detach_frame(CharacterHandle h, const BodyStore &bodies) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
-	if (ch == nullptr) {
-		return ErrorCode::InvalidHandle;
-	}
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
 	if (ch->frame.attached && bodies.is_alive(ch->frame.ref_body)) {
 		const uint32_t rslot = bodies.slot_of(ch->frame.ref_body);
 		const SpacePos ref_pos = bodies.positions()[rslot];
 		const DQuat ref_rot = bodies.rotations()[rslot];
-		const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot];
-		const SimdDVec3 ref_omega = bodies.angular_velocities()[rslot];
+		const SimdDVec3 ref_vel = bodies.linear_velocities()[rslot], ref_omega = bodies.angular_velocities()[rslot];
 		const SimdDVec3 r_w = ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_pos));
 		ch->position = ref_pos.translated(r_w);
 		const SimdDVec3 v_ref_pt = ref_vel + SimdDVec3::cross(ref_omega, r_w);
-		ch->velocity = ch->frame.seated
-			? v_ref_pt
-			: (v_ref_pt + ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_vel)));
+		ch->velocity = ch->frame.seated ? v_ref_pt : (v_ref_pt + ref_rot.rotate(SimdDVec3::from_vec3f(ch->frame.local_vel)));
 	}
 	ch->frame = CharacterFrameAttachment{};
 	ch->has_prev_ref_vel = false;

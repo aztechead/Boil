@@ -2819,4 +2819,357 @@ TEST_CASE("PR12_JointReactionImpulseInvarianceAcrossSubstepsAndLocalSubsteps") {
 	}
 }
 
+TEST_CASE("PR13_CharacterDesiredVelocityOnFramedNonSeated") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilHandle ship_sh{}, ship{}, ch{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &ship_sh) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = ship_sh; bd.motion_type = BOIL_MOTION_KINEMATIC;
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	bd.linear_velocity = BoilVec3d{20.0, 0.0, 0.0};
+	REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(0.0, 3.0, 0.0);
+	cd.half_height = 0.6f; cd.radius = 0.3f; cd.mass = 80.0f;
+	cd.apply_gravity = false;
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+	BoilCharacterFrameDesc fd{};
+	fd.ref_body = ship;
+	fd.local_pos = BoilVec3f{0.0f, 3.0f, 0.0f};
+	fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+	fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+	fd.attached = true; fd.seated = false; fd.zero_g = true;
+	REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+	REQUIRE(boil_character_set_velocity(w, ch, BoilVec3d{3.0, 1.0, -2.0}, false) == BOIL_OK);
+
+	constexpr double kDt = 1.0 / 60.0;
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, kDt, 1u) == BOIL_OK);
+	const double total_t = 10.0 * kDt;
+
+	BoilWorldPose sp{};
+	BoilCharacterStateEx cs{};
+	REQUIRE(boil_body_get_pose(w, ship, &sp) == BOIL_OK);
+	REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+	CHECK(sp.position.local_x == doctest::Approx(20.0 * total_t).epsilon(1.0e-3));
+	CHECK((cs.position.local_x - sp.position.local_x) == doctest::Approx(3.0 * total_t).epsilon(0.05));
+	CHECK((cs.position.local_y - sp.position.local_y - 3.0) == doctest::Approx(1.0 * total_t).epsilon(0.05));
+	CHECK((cs.position.local_z - sp.position.local_z) == doctest::Approx(-2.0 * total_t).epsilon(0.05));
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR13_CharacterSetPoseOnMovingShipNoVelocityDoubleCount") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+	BoilHandle ship_sh{}, ship{}, ch{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.5f, 10.0f}, 0.01f, &ship_sh) == BOIL_OK);
+	BoilBodyDesc bd = boil_body_desc_default();
+	bd.shape = ship_sh; bd.motion_type = BOIL_MOTION_KINEMATIC;
+	bd.position = make_pos(0.0, 0.0, 0.0);
+	bd.linear_velocity = BoilVec3d{100.0, 0.0, 0.0};
+	REQUIRE(boil_body_create(w, &bd, &ship) == BOIL_OK);
+
+	BoilCharacterDesc cd = boil_character_desc_default();
+	cd.position = make_pos(0.0, 1.5, 0.0);
+	cd.half_height = 0.5f; cd.radius = 0.3f; cd.mass = 80.0f;
+	cd.apply_gravity = false;
+	REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+
+	BoilCharacterFrameDesc fd{};
+	fd.ref_body = ship;
+	fd.local_pos = BoilVec3f{0.0f, 1.5f, 0.0f};
+	fd.local_rot = BoilQuatf{0.0f, 0.0f, 0.0f, 1.0f};
+	fd.local_vel = BoilVec3f{0.0f, 0.0f, 0.0f};
+	fd.attached = true; fd.seated = false; fd.zero_g = true;
+	REQUIRE(boil_character_set_frame_ex(w, ch, &fd, false) == BOIL_OK);
+
+	BoilWorldPose sp0{};
+	REQUIRE(boil_body_get_pose(w, ship, &sp0) == BOIL_OK);
+	const BoilWorldPos target_pos = make_pos(sp0.position.local_x + 1.0, sp0.position.local_y + 1.5, sp0.position.local_z);
+	REQUIRE(boil_character_set_pose(w, ch, target_pos, BoilVec3d{100.0, 0.0, 0.0}) == BOIL_OK);
+
+	BoilCharacterFrameDesc got{};
+	REQUIRE(boil_character_get_frame(w, ch, &got) == BOIL_OK);
+	CHECK(std::abs(got.local_vel.x) < 1.0e-3f);
+	CHECK(std::abs(got.local_vel.y) < 1.0e-3f);
+	CHECK(std::abs(got.local_vel.z) < 1.0e-3f);
+
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	BoilWorldPose sp{};
+	BoilCharacterStateEx cs{};
+	REQUIRE(boil_body_get_pose(w, ship, &sp) == BOIL_OK);
+	REQUIRE(boil_character_get_state_ex(w, ch, &cs) == BOIL_OK);
+	REQUIRE(boil_character_get_frame(w, ch, &got) == BOIL_OK);
+	CHECK(std::abs((cs.position.local_x - sp.position.local_x) - 1.0) < 1.0e-2);
+	CHECK(std::abs((cs.position.local_y - sp.position.local_y) - 1.5) < 1.0e-2);
+	CHECK(std::abs(cs.position.local_z - sp.position.local_z) < 1.0e-2);
+	CHECK(std::abs(got.local_vel.x) < 1.0e-2f);
+	CHECK(std::abs(got.local_vel.y) < 1.0e-2f);
+	CHECK(std::abs(got.local_vel.z) < 1.0e-2f);
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR13_CharacterAndVehicleIgnoreSensorBodies") {
+	// 1. Character walks straight through a layer-0 static sensor wall.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+		BoilHandle floor_sh{}, wall_sh{}, floor_b{}, wall_b{}, ch{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.01f, &floor_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.25f, 2.0f, 5.0f}, 0.01f, &wall_sh) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = floor_sh; bd.motion_type = BOIL_MOTION_STATIC; bd.position = make_pos(0.0, -0.5, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &floor_b) == BOIL_OK);
+		bd.shape = wall_sh; bd.position = make_pos(2.0, 1.5, 0.0); bd.layer = 0u;
+		REQUIRE(boil_body_create(w, &bd, &wall_b) == BOIL_OK);
+		REQUIRE(boil_body_set_is_sensor(w, wall_b, true) == BOIL_OK);
+
+		BoilCharacterDesc cd = boil_character_desc_default();
+		cd.position = make_pos(0.0, 1.0, 0.0);
+		cd.half_height = 0.5f; cd.radius = 0.3f; cd.mass = 80.0f;
+		cd.collision_mask = UINT64_MAX; cd.apply_gravity = true;
+		REQUIRE(boil_character_create(w, &cd, &ch) == BOIL_OK);
+		for (int i = 0; i < 60; ++i) {
+			REQUIRE(boil_character_set_velocity(w, ch, BoilVec3d{5.0, 0.0, 0.0}, true) == BOIL_OK);
+			REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		}
+		BoilCharacterState cs{};
+		REQUIRE(boil_character_get_state(w, ch, &cs) == BOIL_OK);
+		CHECK(cs.position.local_x > 4.0);
+		boil_world_destroy(w);
+	}
+
+	// 2. Vehicle wheels fall through a static sensor platform above the real ground.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+		BoilHandle floor_sh{}, plat_sh{}, chassis_sh{}, floor_b{}, plat_b{}, chassis{}, veh{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.01f, &floor_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{10.0f, 0.2f, 10.0f}, 0.01f, &plat_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 0.4f, 2.0f}, 0.01f, &chassis_sh) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = floor_sh; bd.motion_type = BOIL_MOTION_STATIC; bd.position = make_pos(0.0, -0.5, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &floor_b) == BOIL_OK);
+		bd.shape = plat_sh; bd.position = make_pos(0.0, 3.0, 0.0); bd.layer = 0u;
+		REQUIRE(boil_body_create(w, &bd, &plat_b) == BOIL_OK);
+		REQUIRE(boil_body_set_is_sensor(w, plat_b, true) == BOIL_OK);
+
+		bd = boil_body_desc_default();
+		bd.shape = chassis_sh; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 1000.0f;
+		bd.position = make_pos(0.0, 4.2, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &chassis) == BOIL_OK);
+
+		BoilWheelDesc wheels[4]{};
+		const BoilVec3f offsets[4] = {
+			{-0.8f, -0.3f, 1.2f}, {0.8f, -0.3f, 1.2f}, {-0.8f, -0.3f, -1.2f}, {0.8f, -0.3f, -1.2f}};
+		for (int i = 0; i < 4; ++i) {
+			wheels[i] = boil_wheel_desc_default();
+			wheels[i].local_attach = offsets[i];
+			wheels[i].min_len = 0.1f; wheels[i].max_len = 0.6f; wheels[i].wheel_radius = 0.35f;
+			wheels[i].spring_k = 30000.0f; wheels[i].damper_c = 4000.0f;
+		}
+		REQUIRE(boil_vehicle_create(w, 0u, chassis, wheels, 4u, 1500.0f, &veh) == BOIL_OK);
+		for (int i = 0; i < 90; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilWorldPose vp{};
+		REQUIRE(boil_body_get_pose(w, chassis, &vp) == BOIL_OK);
+		CHECK(vp.position.local_y < 2.0);
+		CHECK(vp.position.local_y > 0.3);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR13_CheckpointJnt1PreservesDisplacedGroundAnchor") {
+	for (const uint8_t kind : {uint8_t{2u} /* Distance */, uint8_t{4u} /* Slider */}) {
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -10.0, 0.0});
+		BoilHandle box_sh{}, box{}, joint{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.01f, &box_sh) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = box_sh; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 2.0f;
+		bd.inertia_diag = BoilVec3f{1.0f, 1.0f, 1.0f}; bd.position = make_pos(0.0, 5.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &box) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, box, false) == BOIL_OK);
+
+		BoilJointDesc jd = boil_joint_desc_default();
+		jd.kind = kind;
+		jd.body_a = BoilHandle{0xFFFFFFFFu, 0u}; jd.body_b = box;
+		jd.has_world_anchor = true; jd.world_anchor = make_pos(0.0, 5.0, 0.0);
+		jd.local_pos_b = BoilVec3f{0.0f, 0.0f, 0.0f};
+		jd.local_axis_a = BoilVec3f{0.0f, 1.0f, 0.0f}; jd.local_axis_b = BoilVec3f{0.0f, 1.0f, 0.0f};
+		jd.has_limits = true;
+		if (kind == 2u) { jd.min_limit = 0.0f; jd.max_limit = 2.0f; }
+		else { jd.min_limit = -2.0f; jd.max_limit = 0.0f; }
+		REQUIRE(boil_joint_create(w, &jd, &joint) == BOIL_OK);
+
+		// Let box displace downward to y ~= 3.0 under gravity while anchor remains at (0, 5, 0).
+		for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilWorldPose wp_mid{};
+		REQUIRE(boil_body_get_pose(w, box, &wp_mid) == BOIL_OK);
+		CHECK(wp_mid.position.local_y < 3.5);
+		CHECK(wp_mid.position.local_y > 2.5);
+
+		uint32_t ck_size = 0u;
+		REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_size) == BOIL_OK);
+		std::vector<uint8_t> ck(ck_size);
+		REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_size, &ck_size) == BOIL_OK);
+
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		const uint64_t expected_hash = boil_world_state_hash(w);
+		BoilWorldPose wp_exp{};
+		REQUIRE(boil_body_get_pose(w, box, &wp_exp) == BOIL_OK);
+		CHECK(wp_exp.position.local_y > 2.5);
+
+		// Advance further to perturb state, then import checkpoint and replay 30 steps.
+		for (int i = 0; i < 15; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_size) == BOIL_OK);
+		for (int i = 0; i < 30; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		const uint64_t replayed_hash = boil_world_state_hash(w);
+		BoilWorldPose wp_rep{};
+		REQUIRE(boil_body_get_pose(w, box, &wp_rep) == BOIL_OK);
+		CHECK(replayed_hash == expected_hash);
+		CHECK(wp_rep.position.local_y == doctest::Approx(wp_exp.position.local_y).epsilon(1.0e-5));
+		CHECK(wp_rep.position.local_y > 2.5);
+		boil_world_destroy(w);
+	}
+}
+
+TEST_CASE("PR13_CoplanarMaterialSeamSensorLeafMatAndAutoCompoundInertia") {
+	// 1. P2-1: Two coplanar triangles with distinct materials under a seam-straddling box emit both matA & matB.
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -10.0, 0.0});
+		BoilMaterialDesc mda{0.8f, 0.7f, 0.0f, 1000.0f, 1.0e5f, 0.2f, 0.55f, 0.47f};
+		BoilMaterialDesc mdb{0.2f, 0.15f, 0.0f, 1000.0f, 1.0e5f, 0.2f, 0.55f, 0.47f};
+		uint32_t mat_a = 0u, mat_b = 0u;
+		REQUIRE(boil_material_register(w, &mda, &mat_a) == BOIL_OK);
+		REQUIRE(boil_material_register(w, &mdb, &mat_b) == BOIL_OK);
+		REQUIRE(mat_a != mat_b);
+
+		const BoilVec3f verts[4] = {
+			{-5.0f, 0.0f, -5.0f}, {-5.0f, 0.0f, 5.0f}, {5.0f, 0.0f, 5.0f}, {5.0f, 0.0f, -5.0f}};
+		const uint32_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+		const uint32_t tmats[2] = {mat_a, mat_b};
+		BoilHandle mesh_sh{}, box_sh{}, floor_b{}, dyn_b{};
+		REQUIRE(boil_shape_create_mesh_ex(w, verts, 4u, idx, 6u, tmats, &mesh_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{2.0f, 0.5f, 2.0f}, 0.01f, &box_sh) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = mesh_sh; bd.motion_type = BOIL_MOTION_STATIC; bd.material_id = 0u;
+		bd.position = make_pos(0.0, 0.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &floor_b) == BOIL_OK);
+		bd.shape = box_sh; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 5.0f; bd.material_id = 0u;
+		bd.position = make_pos(0.0, 0.55, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &dyn_b) == BOIL_OK);
+
+		bool saw_a = false, saw_b = false;
+		for (int s = 0; s < 20; ++s) {
+			REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+			BoilContactEvent evs[32]{}; uint32_t ev_n = 0u;
+			REQUIRE(boil_world_drain_contacts(w, evs, 32u, &ev_n) == BOIL_OK);
+			for (uint32_t i = 0u; i < ev_n; ++i) {
+				const uint32_t m_fl = (evs[i].body_a.index == floor_b.index) ? evs[i].material_a
+					: ((evs[i].body_b.index == floor_b.index) ? evs[i].material_b : UINT32_MAX);
+				if (m_fl == mat_a) saw_a = true;
+				if (m_fl == mat_b) saw_b = true;
+			}
+		}
+		CHECK(saw_a);
+		CHECK(saw_b);
+
+		// 2. P2-2: Sensor body with compound child material mat_b (body mat_a) emits sensor ContactEvent with mat_b.
+		BoilHandle cbox_sh{}, comp_sh{}, sph_sh{}, sen_b{}, probe_b{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 1.0f, 1.0f}, 0.01f, &cbox_sh) == BOIL_OK);
+		BoilCompoundChildExDesc child{cbox_sh, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}, mat_b, 42u};
+		REQUIRE(boil_shape_create_compound_ex(w, &child, 1u, &comp_sh) == BOIL_OK);
+		REQUIRE(boil_shape_create_sphere(w, 0.5f, &sph_sh) == BOIL_OK);
+
+		bd = boil_body_desc_default();
+		bd.shape = comp_sh; bd.motion_type = BOIL_MOTION_STATIC; bd.material_id = mat_a;
+		bd.position = make_pos(20.0, 2.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &sen_b) == BOIL_OK);
+		REQUIRE(boil_body_set_is_sensor(w, sen_b, true) == BOIL_OK);
+
+		bd.shape = sph_sh; bd.motion_type = BOIL_MOTION_DYNAMIC; bd.mass = 1.0f; bd.material_id = mat_a;
+		bd.position = make_pos(20.0, 2.0, 0.0);
+		REQUIRE(boil_body_create(w, &bd, &probe_b) == BOIL_OK);
+
+		REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilContactEvent evs[32]{}; uint32_t ev_n = 0u;
+		REQUIRE(boil_world_drain_contacts(w, evs, 32u, &ev_n) == BOIL_OK);
+		bool saw_sensor_mat_b = false;
+		for (uint32_t i = 0u; i < ev_n; ++i) {
+			if (!evs[i].is_sensor) continue;
+			if (evs[i].body_a.index == sen_b.index && evs[i].body_b.index == probe_b.index) {
+				CHECK(evs[i].material_a == mat_b); CHECK(evs[i].material_b == mat_a); saw_sensor_mat_b = true;
+			} else if (evs[i].body_b.index == sen_b.index && evs[i].body_a.index == probe_b.index) {
+				CHECK(evs[i].material_b == mat_b); CHECK(evs[i].material_a == mat_a); saw_sensor_mat_b = true;
+			}
+		}
+		CHECK(saw_sensor_mat_b);
+		boil_world_destroy(w);
+	}
+
+	// 3. P2-3: Auto-derived full 3x3 inertia on an L-shaped asymmetric compound sets non-identity inertia_rot.
+	{
+		boil::WorldDesc wd{};
+		wd.enable_metal_gpu = false; wd.power_profile = boil::PowerProfile::CpuOnly; wd.worker_threads = 1u;
+		auto core_res = boil::world::create_world_core(wd);
+		REQUIRE(core_res.ok());
+		boil::world::WorldCore *core = core_res.value();
+		auto b0 = core->shapes.add_primitive(boil::geom::ConvexPrimitive::make_box(boil::math::SimdVec3(1.0f, 0.25f, 0.25f), 0.01f));
+		auto b1 = core->shapes.add_primitive(boil::geom::ConvexPrimitive::make_box(boil::math::SimdVec3(0.25f, 1.0f, 0.25f), 0.01f));
+		REQUIRE(b0.ok()); REQUIRE(b1.ok());
+		const boil::geom::CompoundChild children[2] = {
+			{b0.value(), boil::math::SimdVec3(0.0f, 0.0f, 0.0f), boil::math::SimdQuat::identity(), boil::math::SimdVec3(1.0f, 1.0f, 1.0f),
+				{boil::math::SimdVec3(-1.0f, -0.25f, -0.25f), boil::math::SimdVec3(1.0f, 0.25f, 0.25f)}, boil::kInvalidIndex, 0u},
+			{b1.value(), boil::math::SimdVec3(1.0f, 1.0f, 0.0f), boil::math::SimdQuat::identity(), boil::math::SimdVec3(1.0f, 1.0f, 1.0f),
+				{boil::math::SimdVec3(0.75f, 0.0f, -0.25f), boil::math::SimdVec3(1.25f, 2.0f, 0.25f)}, boil::kInvalidIndex, 0u}};
+		auto layout_res = boil::geom::CompoundLayout::build(std::span<const boil::geom::CompoundChild>(children, 2u));
+		REQUIRE(layout_res.ok());
+		auto comp_res = core->shapes.add_compound(std::move(layout_res.value()));
+		REQUIRE(comp_res.ok());
+
+		boil::BodyDesc bd{};
+		bd.shape = comp_res.value(); bd.motion_type = boil::MotionType::Dynamic;
+		bd.mass = 0.0f; bd.inertia_diag = boil::Vec3f{0.0f, 0.0f, 0.0f};
+		bd.linear_damping = 0.0f; bd.angular_damping = 0.0f; bd.can_sleep = false;
+		auto bh = boil::world::core_create_body(*core, bd);
+		REQUIRE(bh.ok());
+		const uint32_t slot = core->bodies.slot_of(bh.value());
+		const boil::math::SimdQuat iq = core->bodies.inertia_rots()[slot];
+		CHECK((iq.x() * iq.x() + iq.y() * iq.y() + iq.z() * iq.z()) > 1.0e-4f);
+		boil::world::destroy_world_core(core);
+	}
+	{
+		BoilWorld *w = make_cpu_world();
+		boil_world_set_uniform_gravity(w, BoilVec3d{0.0, 0.0, 0.0});
+		BoilHandle b0{}, b1{}, comp{}, body{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{1.0f, 0.25f, 0.25f}, 0.01f, &b0) == BOIL_OK);
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.25f, 1.0f, 0.25f}, 0.01f, &b1) == BOIL_OK);
+		const BoilCompoundChildDesc children[2] = {
+			{b0, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+			{b1, {1.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}}};
+		REQUIRE(boil_shape_create_compound(w, children, 2u, &comp) == BOIL_OK);
+
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = comp; bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 0.0f; bd.inertia_diag = BoilVec3f{0.0f, 0.0f, 0.0f};
+		bd.linear_damping = 0.0f; bd.angular_damping = 0.0f;
+		REQUIRE(boil_body_create(w, &bd, &body) == BOIL_OK);
+		REQUIRE(boil_body_set_can_sleep(w, body, false) == BOIL_OK);
+		for (int i = 0; i < 10; ++i) {
+			REQUIRE(boil_body_apply_torque(w, body, BoilVec3d{0.0, 2000.0, 0.0}) == BOIL_OK);
+			REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		}
+		BoilVec3d lv{}, av{};
+		REQUIRE(boil_body_get_velocity(w, body, &lv, &av) == BOIL_OK);
+		CHECK(std::abs(av.x) > 1.0e-2);
+		boil_world_destroy(w);
+	}
+}
+
 } // TEST_SUITE("L7_C_API_EXT")

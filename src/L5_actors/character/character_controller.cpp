@@ -485,6 +485,16 @@ bool CharacterSystem::destroy(CharacterHandle h) noexcept {
 	return m_characters.erase(h);
 }
 
+Result<void> CharacterSystem::set_desired_velocity(CharacterHandle h, SimdDVec3 desired_vel) noexcept {
+	CharacterVirtual *ch = m_characters.find(h);
+	if (ch == nullptr) return ErrorCode::InvalidHandle;
+	constexpr double kMaxMag = 1.0e100;
+	if (!desired_vel.is_finite() || std::abs(desired_vel.x()) > kMaxMag || std::abs(desired_vel.y()) > kMaxMag || std::abs(desired_vel.z()) > kMaxMag) return ErrorCode::InvalidArgument;
+	ch->velocity = desired_vel;
+	if (ch->frame.attached && !ch->frame.seated) ch->frame.local_vel = ch->last_ref_rot.inv_rotate(desired_vel).to_vec3f();
+	return Result<void>::success();
+}
+
 Result<void> CharacterSystem::set_horizontal_velocity(CharacterHandle h, SimdDVec3 desired_horiz) noexcept {
 	CharacterVirtual *ch = m_characters.find(h);
 	if (ch == nullptr) return ErrorCode::InvalidHandle;
