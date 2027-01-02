@@ -214,6 +214,7 @@ set(BOIL_L6_SOURCES
 	src/L6_world/world_checkpoint_trailers.cpp
 	src/L6_world/world_checkpoint_soft.cpp
 	src/L6_world/world_checkpoint_aux2.cpp
+	src/L6_world/world_checkpoint_aux3.cpp
 	src/L6_world/actor_world_ops.cpp
 	src/L6_world/frame_integration_stage.cpp
 	src/L6_world/domain_stage.cpp

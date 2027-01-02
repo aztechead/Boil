@@ -67,6 +67,9 @@ public:
 	/// Legacy default layer constant kept for source compatibility; `create()` no longer
 	/// overrides caller layers and instead assigns a unique per-ragdoll `collision_group`.
 	static constexpr CollisionLayer kDefaultRagdollLayer = 62u;
+	/// Reserved high collision-group namespace preventing ragdoll self-collision groups
+	/// from ever colliding with user-assigned collision groups (`1, 2, 3, ...`).
+	static constexpr uint32_t kReservedRagdollGroupBase = 0x8000'0000u;
 
 	RagdollRig() noexcept = default;
 
@@ -84,7 +87,8 @@ public:
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
 		CollisionMask mask = kAllLayersMask,
-		bool self_collide = false) noexcept;
+		bool self_collide = false,
+		uint32_t collision_group = 0u) noexcept;
 
 	[[nodiscard]] static Result<RagdollRig> create_humanoid_16(
 		const matter::SpacePos &root_pos,
@@ -93,7 +97,8 @@ public:
 		geom::ShapeStore &shapes,
 		CollisionLayer layer = kDefaultLayer,
 		CollisionMask mask = kAllLayersMask,
-		bool self_collide = false) noexcept;
+		bool self_collide = false,
+		uint32_t collision_group = 0u) noexcept;
 
 	/// Drives bones toward target world-space rotations and positions using implicit velocity PD
 	/// (`SoftPD`) or direct kinematic pose assignment (`HardKinematic`).

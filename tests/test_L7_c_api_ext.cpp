@@ -3803,13 +3803,19 @@ TEST_CASE("PR15_SoftBodyCheckpointAcrossOriginRecenterAndConfig") {
 		CHECK(got_verts[i].z == exp_verts[i].z);
 	}
 
-	// Legacy fallback: strip SFC1 (and trailing AUX2) and confirm origin compensation still keeps floor at world Y = -400 m.
+	// Legacy fallback: strip SFC1 (and trailing AUX2/AUX3) and confirm origin compensation still keeps floor at world Y = -400 m.
 	constexpr uint32_t kSfc1Magic = 0x53464331u;
 	constexpr uint32_t kAux2Magic = 0x41555832u;
+	constexpr uint32_t kAux3Magic = 0x41555833u;
 	constexpr std::size_t kExpectedSfc1Bytes = 8u + 91u + 4u; // header + 1 soft body (0 spheres) + 1 bend compliance
 	constexpr std::size_t kExpectedAux2Bytes = 4u + 4u + 4u + 4u + (4u + 5u + 5u * 4u) + 1u + 4u + (4u + 8u);
-	REQUIRE(ck.size() > 64u + kExpectedSfc1Bytes + kExpectedAux2Bytes);
-	const std::size_t aux2_off = ck.size() - kExpectedAux2Bytes;
+	constexpr std::size_t kExpectedAux3Bytes = 11u * 4u + 8u; // empty AUX3 fixed header (52 bytes)
+	REQUIRE(ck.size() > 64u + kExpectedSfc1Bytes + kExpectedAux2Bytes + kExpectedAux3Bytes);
+	const std::size_t aux3_off = ck.size() - kExpectedAux3Bytes;
+	uint32_t aux3_tag = 0u;
+	std::memcpy(&aux3_tag, ck.data() + aux3_off, 4u);
+	REQUIRE(aux3_tag == kAux3Magic);
+	const std::size_t aux2_off = aux3_off - kExpectedAux2Bytes;
 	uint32_t aux2_tag = 0u;
 	std::memcpy(&aux2_tag, ck.data() + aux2_off, 4u);
 	REQUIRE(aux2_tag == kAux2Magic);
@@ -5136,12 +5142,16 @@ TEST_CASE("PR18_CheckpointAux2AllFiveGroupsRewind") {
 		(4u + 5u + static_cast<size_t>(cloth_edge_count) * 4u) +
 		(1u + 234u) + (4u + static_cast<size_t>(water_count)) +
 		(4u + static_cast<size_t>(mat_count) * 8u);
-	REQUIRE(ck.size() > 64u + aux2_bytes);
+	const size_t aux3_bytes = 11u * 4u + 8u; // empty AUX3 fixed header (52 bytes)
+	REQUIRE(ck.size() > 64u + aux2_bytes + aux3_bytes);
+	uint32_t aux3_magic = 0u;
+	std::memcpy(&aux3_magic, ck.data() + (ck.size() - aux3_bytes), sizeof(uint32_t));
+	REQUIRE(aux3_magic == 0x41555833u); // "AUX3"
 	uint32_t magic = 0u;
-	std::memcpy(&magic, ck.data() + (ck.size() - aux2_bytes), sizeof(uint32_t));
+	std::memcpy(&magic, ck.data() + (ck.size() - aux3_bytes - aux2_bytes), sizeof(uint32_t));
 	REQUIRE(magic == 0x41555832u); // "AUX2"
 
-	std::vector<uint8_t> legacy_ck(ck.begin(), ck.end() - static_cast<std::ptrdiff_t>(aux2_bytes));
+	std::vector<uint8_t> legacy_ck(ck.begin(), ck.end() - static_cast<std::ptrdiff_t>(aux2_bytes + aux3_bytes));
 	const uint64_t new_payload_bytes = legacy_ck.size() - 64u;
 	const uint32_t payload_lo = static_cast<uint32_t>(new_payload_bytes & 0xFFFFFFFFull);
 	const uint32_t payload_hi = static_cast<uint32_t>((new_payload_bytes >> 32u) & 0xFFFFu);
@@ -6136,6 +6146,205 @@ TEST_CASE("PR21_InterstellarEjectMassPacketGalileanCancellationFree") {
 	CHECK(std::abs(wf.y - wr.y) < 1e-12);
 
 	boil_world_destroy(w);
+}
+
+TEST_CASE("PR22_RagdollReservedCollisionGroupNoUserOverlapAndCrossWorldDeterminism") {
+	auto run_scene = []() -> std::pair<uint64_t, double> {
+		BoilWorld *w = make_cpu_world();
+		BoilHandle deck_box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{20.0f, 0.5f, 20.0f}, 0.02f, &deck_box) == BOIL_OK);
+
+		// Craft deck assigned user collision_group = 1u, subgroup = 0u (must NEVER collide with ragdoll's group space!).
+		BoilBodyDesc deck_desc = boil_body_desc_default();
+		deck_desc.shape = deck_box;
+		deck_desc.motion_type = BOIL_MOTION_STATIC;
+		deck_desc.position = make_pos(0.0, -0.5, 0.0);
+		BoilHandle deck{};
+		REQUIRE(boil_body_create(w, &deck_desc, &deck) == BOIL_OK);
+		REQUIRE(boil_body_set_collision_group(w, deck, 1u, 0u) == BOIL_OK);
+
+		// Spawn humanoid ragdoll right above deck (self_collide = false -> reserved group >= 0x8000'0000u).
+		BoilWorldPose rp{};
+		rp.position = make_pos(0.0, 1.2, 0.0);
+		rp.rotation = BoilQuatd{0.0, 0.0, 0.0, 1.0};
+		BoilHandle rag{};
+		REQUIRE(boil_ragdoll_create_humanoid_16(w, rp, 0u, ~0ull, false, &rag) == BOIL_OK);
+
+		for (int i = 0; i < 60; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+		BoilHandle bones[16]{};
+		uint32_t bone_cnt = 0u;
+		REQUIRE(boil_ragdoll_get_bones(w, rag, bones, 16u, &bone_cnt) == BOIL_OK);
+		REQUIRE(bone_cnt == 16u);
+		BoilWorldPose pelvis{};
+		REQUIRE(boil_body_get_pose(w, bones[0], &pelvis) == BOIL_OK);
+		const uint64_t h = boil_world_state_hash(w);
+		boil_world_destroy(w);
+		return {h, pelvis.position.local_y};
+	};
+
+	const auto [hash_a, y_a] = run_scene();
+	const auto [hash_b, y_b] = run_scene();
+	// Ragdoll must collide with and rest ON the group-1 deck (not ghost through to y < -2 m!).
+	CHECK(y_a > -0.2);
+	CHECK(y_a < 1.5);
+	// Cross-world determinism: second BoilWorld in the same process produces bit-exact hash & pose.
+	CHECK(hash_a == hash_b);
+	CHECK(y_a == y_b);
+}
+
+TEST_CASE("PR22_Aux3CheckpointRewindsEmHairColliderTerrainAblationAndThermalConfig") {
+	BoilWorld *w = make_cpu_world();
+	boil_world_set_uniform_gravity(w, BoilVec3d{0.0, -9.81, 0.0});
+	BoilHandle box{};
+	REQUIRE(boil_shape_create_box(w, BoilVec3f{0.5f, 0.5f, 0.5f}, 0.02f, &box) == BOIL_OK);
+
+	// 1. Charged EM body in uniform E-field.
+	BoilBodyDesc bde = boil_body_desc_default();
+	bde.shape = box;
+	bde.motion_type = BOIL_MOTION_DYNAMIC;
+	bde.mass = 2.0f;
+	bde.position = make_pos(0.0, 20.0, 0.0);
+	BoilHandle em_body{};
+	REQUIRE(boil_body_create(w, &bde, &em_body) == BOIL_OK);
+	BoilEmBodyDesc emd{};
+	emd.body = em_body;
+	emd.charge_c = 5.0;
+	emd.magnetic_dipole_local = BoilVec3f{0.0f, 1.0f, 0.0f};
+	emd.eddy_conductivity = 0.25;
+	REQUIRE(boil_em_set_body(w, &emd) == BOIL_OK);
+	uint32_t reg_id = 0u;
+	REQUIRE(boil_em_add_field_region(
+		w, make_pos(0.0, 0.0, 0.0), 0.0, BoilVec3d{10.0, 0.0, 0.0}, BoilVec3d{0.0, 0.5, 0.0}, true, &reg_id) == BOIL_OK);
+
+	// 2. Hair grid with head sphere collider right beneath root strands.
+	BoilHandle hair{};
+	REQUIRE(boil_hair_create_grid(w, make_pos(10.0, 20.0, 0.0), 4u, 6u, 0.12f, 0.01f, &hair) == BOIL_OK);
+	REQUIRE(boil_hair_set_head_collider(w, hair, BoilVec3f{0.0f, -0.35f, 0.0f}, 0.30f) == BOIL_OK);
+
+	// 3. Deformable terrain with low crater threshold (100 J) and auto-ablation ON.
+	BoilHandle terr{};
+	REQUIRE(boil_terrain_create(w, make_pos(-8.0, 0.0, -8.0), 17u, 17u, BoilVec3f{1.0f, 1.0f, 1.0f}, nullptr, true, &terr) == BOIL_OK);
+	REQUIRE(boil_terrain_set_crater_threshold(w, terr, 100.0f) == BOIL_OK);
+	REQUIRE(boil_terrain_set_auto_ablation(w, terr, true, 500.0f, 0.2f) == BOIL_OK);
+
+	// 4. Thermal body with solar sail + directional star.
+	BoilBodyDesc bdt = boil_body_desc_default();
+	bdt.shape = box;
+	bdt.motion_type = BOIL_MOTION_DYNAMIC;
+	bdt.mass = 10.0f;
+	bdt.position = make_pos(-10.0, 20.0, 0.0);
+	BoilHandle th_body{};
+	REQUIRE(boil_body_create(w, &bdt, &th_body) == BOIL_OK);
+	BoilThermalBodyDesc thd = boil_thermal_body_desc_default();
+	thd.body = th_body;
+	thd.heat_capacity_j_k = 100.0;
+	thd.emissivity = 0.9;
+	thd.absorptivity = 0.5;
+	thd.reflectivity = 0.5;
+	thd.radiative_area_m2 = 20.0;
+	thd.sail_area_m2 = 5000.0;
+	thd.sail_normal_local = BoilVec3f{1.0f, 0.0f, 0.0f};
+	thd.temperature_k = 300.0;
+	REQUIRE(boil_thermal_set_body(w, &thd) == BOIL_OK);
+	uint32_t star_id = 0u;
+	REQUIRE(boil_thermal_add_star(
+		w, make_pos(-1000.0, 20.0, 0.0), 0.0, true, BoilVec3d{1.0, 0.0, 0.0}, 1.0e6, &star_id) == BOIL_OK);
+
+	// Export checkpoint BEFORE stepping.
+	uint32_t ck_sz = 0u;
+	REQUIRE(boil_world_export_checkpoint(w, nullptr, 0u, &ck_sz) == BOIL_OK);
+	std::vector<uint8_t> ck(ck_sz);
+	REQUIRE(boil_world_export_checkpoint(w, ck.data(), ck_sz, &ck_sz) == BOIL_OK);
+
+	// Reference run: 10 steps + crater test at 500 J (above 100 J threshold).
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+	const uint64_t exp_hash = boil_world_state_hash(w);
+	BoilVec3d exp_em_v{}, exp_th_v{};
+	REQUIRE(boil_body_get_velocity(w, em_body, &exp_em_v, nullptr) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, th_body, &exp_th_v, nullptr) == BOIL_OK);
+	REQUIRE(exp_em_v.x > 1.0);
+	const double exp_temp = boil_thermal_get_temperature(w, th_body);
+	REQUIRE(exp_temp > 301.0);
+	BoilVec3f exp_hair[24]{};
+	uint32_t exp_hcnt = 0u;
+	REQUIRE(boil_hair_get_vertices(w, hair, exp_hair, 24u, &exp_hcnt) == BOIL_OK);
+	REQUIRE(exp_hcnt == 24u);
+
+	// Mutate ALL FOUR runtime subsystems to wildly different values before importing checkpoint!
+	emd.charge_c = 0.0;
+	emd.eddy_conductivity = 0.0;
+	REQUIRE(boil_em_set_body(w, &emd) == BOIL_OK);
+	REQUIRE(boil_hair_set_head_collider(w, hair, BoilVec3f{50.0f, 50.0f, 50.0f}, 0.01f) == BOIL_OK);
+	REQUIRE(boil_terrain_set_crater_threshold(w, terr, 1.0e9f) == BOIL_OK);
+	REQUIRE(boil_terrain_set_auto_ablation(w, terr, false, 1.0e9f, 0.0f) == BOIL_OK);
+	thd.emissivity = 0.01;
+	thd.absorptivity = 0.01;
+	thd.reflectivity = 0.0;
+	thd.sail_area_m2 = 0.0;
+	REQUIRE(boil_thermal_set_body(w, &thd) == BOIL_OK);
+	REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	// Restore checkpoint: AUX3 must rewind EM, hair head collider, terrain threshold/ablation, and thermal body/star!
+	REQUIRE(boil_world_import_checkpoint(w, ck.data(), ck_sz) == BOIL_OK);
+	for (int i = 0; i < 10; ++i) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+
+	CHECK(boil_world_state_hash(w) == exp_hash);
+	BoilVec3d got_em_v{}, got_th_v{};
+	REQUIRE(boil_body_get_velocity(w, em_body, &got_em_v, nullptr) == BOIL_OK);
+	REQUIRE(boil_body_get_velocity(w, th_body, &got_th_v, nullptr) == BOIL_OK);
+	CHECK(got_em_v.x == doctest::Approx(exp_em_v.x).epsilon(1e-12));
+	CHECK(got_th_v.x == doctest::Approx(exp_th_v.x).epsilon(1e-12));
+	CHECK(boil_thermal_get_temperature(w, th_body) == doctest::Approx(exp_temp).epsilon(1e-12));
+
+	BoilVec3f got_hair[24]{};
+	uint32_t got_hcnt = 0u;
+	REQUIRE(boil_hair_get_vertices(w, hair, got_hair, 24u, &got_hcnt) == BOIL_OK);
+	REQUIRE(got_hcnt == 24u);
+	for (uint32_t v = 0u; v < 24u; ++v) {
+		CHECK(got_hair[v].x == doctest::Approx(exp_hair[v].x).epsilon(1e-6));
+		CHECK(got_hair[v].y == doctest::Approx(exp_hair[v].y).epsilon(1e-6));
+		CHECK(got_hair[v].z == doctest::Approx(exp_hair[v].z).epsilon(1e-6));
+	}
+
+	// Verify terrain crater threshold was rewound from 1e9 J back to 100 J!
+	BoilCraterReport cr{};
+	REQUIRE(boil_terrain_apply_crater(w, terr, make_pos(0.0, 0.0, 0.0), 500.0f, 1.5f, &cr) == BOIL_OK);
+	CHECK(cr.deformed);
+
+	boil_world_destroy(w);
+}
+
+TEST_CASE("PR22_FemSurfaceCachePerWorldLifecycleNoStaleReuse") {
+	// Repeatedly create/step/destroy worlds with same-topology, different-aspect-ratio FEM solids.
+	const BoilVec3f extents[2] = {BoilVec3f{1.0f, 1.0f, 1.0f}, BoilVec3f{4.0f, 0.25f, 1.0f}};
+	for (int iter = 0; iter < 4; ++iter) {
+		BoilWorld *w = make_cpu_world();
+		BoilFemSolidDesc fd = boil_fem_solid_desc_default();
+		fd.youngs_modulus_pa = 2.0e5f;
+		fd.has_floor = true;
+		fd.floor_y = -2.0f;
+		BoilHandle fem{};
+		const BoilVec3f he = extents[iter & 1];
+		REQUIRE(boil_fem_create_box(w, make_pos(0.0, 0.0, 0.0), 2u, 2u, 2u, he, &fd, &fem) == BOIL_OK);
+
+		BoilHandle box{};
+		REQUIRE(boil_shape_create_box(w, BoilVec3f{0.4f, 0.4f, 0.4f}, 0.02f, &box) == BOIL_OK);
+		BoilBodyDesc bd = boil_body_desc_default();
+		bd.shape = box;
+		bd.motion_type = BOIL_MOTION_DYNAMIC;
+		bd.mass = 5.0f;
+		bd.position = make_pos(0.0, static_cast<double>(he.y) + 0.5, 0.0);
+		BoilHandle striker{};
+		REQUIRE(boil_body_create(w, &bd, &striker) == BOIL_OK);
+
+		for (int s = 0; s < 10; ++s) REQUIRE(boil_world_step(w, 1.0 / 60.0, 1u) == BOIL_OK);
+		BoilWorldPose sp{};
+		REQUIRE(boil_body_get_pose(w, striker, &sp) == BOIL_OK);
+		CHECK(std::isfinite(sp.position.local_y));
+		CHECK(sp.position.local_y > -2.5);
+		boil_world_destroy(w);
+	}
 }
 
 } // TEST_SUITE("L7_C_API_EXT")

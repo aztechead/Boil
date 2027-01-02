@@ -57,6 +57,8 @@ public:
 	[[nodiscard]] bool is_empty() const noexcept { return m_bodies.empty() && m_regions.empty(); }
 	[[nodiscard]] std::size_t body_count() const noexcept { return m_bodies.size(); }
 	[[nodiscard]] std::size_t region_count() const noexcept { return m_regions.size(); }
+	[[nodiscard]] std::span<const EmBodyDesc> bodies() const noexcept { return m_bodies.span(); }
+	[[nodiscard]] std::span<const EmFieldRegion> regions() const noexcept { return m_regions.span(); }
 	[[nodiscard]] double softening() const noexcept { return m_softening_m; }
 
 	/// Sums active field regions plus softened Coulomb E and magnetic dipole B from registered bodies.

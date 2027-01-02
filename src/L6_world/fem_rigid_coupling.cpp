@@ -9,9 +9,20 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <mutex>
+#include <new>
 
 namespace boil::world {
+
+struct FemSurfaceCacheStore {
+	struct Slot {
+		FemSolidHandle handle = FemSolidHandle::invalid();
+		uint64_t last_use = 0u, im_hash = 0u;
+		FemSurfaceCache cache{};
+	};
+	std::vector<Slot> slots;
+	uint64_t clock = 0u;
+};
+
 namespace {
 
 using geom::ClosestPointResult;
@@ -30,16 +41,6 @@ using soft::FemTet;
 constexpr double kPi = 3.14159265358979323846;
 constexpr uint32_t kMaxShapeDepth = 16u, kMaxCacheEntries = 64u;
 constexpr float kBroadPad = 0.01f;
-
-struct CacheSlot {
-	const WorldCore *world = nullptr;
-	FemSolidHandle handle = FemSolidHandle::invalid();
-	uint64_t last_use = 0u, im_hash = 0u;
-	FemSurfaceCache cache{};
-};
-std::mutex g_cache_mutex;
-std::vector<CacheSlot> g_cache_slots;
-uint64_t g_cache_clock = 0u;
 
 [[nodiscard]] uint64_t hash_inv_masses(std::span<const float> im) noexcept {
 	uint64_t h = 0xCBF2'9CE4'8422'2325ull;
@@ -354,25 +355,28 @@ void emit_leaf_pass2_3(const FemSolidSim &fem, FemSurfaceCache &cache, const Sha
 	const float E = std::max(0.0f, m.youngs_modulus_pa), nu = std::clamp(m.poissons_ratio, 0.0f, 0.48f), rho = std::max(1e-3f, m.density_kg_m3);
 	return std::sqrt(((E * nu) / ((1.0f + nu) * (1.0f - 2.0f * nu)) + E / (1.0f + nu)) / rho);
 }
-[[nodiscard]] FemSurfaceCache checkout_cache(const WorldCore *w, FemSolidHandle h, const FemSolidSim &fem, uint64_t &imh) noexcept {
+[[nodiscard]] FemSurfaceCache checkout_cache(WorldCore &core, FemSolidHandle h, const FemSolidSim &fem, uint64_t &imh) noexcept {
 	imh = hash_inv_masses(fem.inv_masses()); FemSurfaceCache out; bool hit = false;
-	{
-		std::lock_guard<std::mutex> lk(g_cache_mutex); const uint64_t st = ++g_cache_clock;
-		for (auto it = g_cache_slots.begin(); it != g_cache_slots.end();)
-			it = (it->world == w && !w->fem_solids.is_alive(it->handle)) ? g_cache_slots.erase(it) : ++it;
-		for (CacheSlot &cs : g_cache_slots) if (cs.world == w && cs.handle == h && cs.im_hash == imh) { cs.last_use = st; out = std::move(cs.cache); hit = true; break; }
+	if (core.fem_cache == nullptr) core.fem_cache = new (std::nothrow) FemSurfaceCacheStore{};
+	if (FemSurfaceCacheStore *st_store = core.fem_cache; st_store != nullptr) {
+		const uint64_t st = ++st_store->clock;
+		for (auto it = st_store->slots.begin(); it != st_store->slots.end();)
+			it = !core.fem_solids.is_alive(it->handle) ? st_store->slots.erase(it) : ++it;
+		for (auto &cs : st_store->slots) if (cs.handle == h && cs.im_hash == imh) { cs.last_use = st; out = std::move(cs.cache); hit = true; break; }
 	}
 	if (!hit || !out.matches_topology(fem)) out.build_topology(fem);
 	return out;
 }
-void return_cache(const WorldCore *w, FemSolidHandle h, uint64_t imh, FemSurfaceCache &&c) noexcept {
-	std::lock_guard<std::mutex> lk(g_cache_mutex); const uint64_t st = ++g_cache_clock;
-	for (CacheSlot &cs : g_cache_slots) if (cs.world == w && cs.handle == h) { cs.last_use = st; cs.im_hash = imh; cs.cache = std::move(c); return; }
-	if (g_cache_slots.size() >= kMaxCacheEntries) {
-		auto lru = std::min_element(g_cache_slots.begin(), g_cache_slots.end(), [](const CacheSlot &a, const CacheSlot &b) noexcept { return a.last_use < b.last_use; });
-		*lru = CacheSlot{w, h, st, imh, std::move(c)}; return;
+void return_cache(WorldCore &core, FemSolidHandle h, uint64_t imh, FemSurfaceCache &&c) noexcept {
+	FemSurfaceCacheStore *st_store = core.fem_cache;
+	if (st_store == nullptr) return;
+	const uint64_t st = ++st_store->clock;
+	for (auto &cs : st_store->slots) if (cs.handle == h) { cs.last_use = st; cs.im_hash = imh; cs.cache = std::move(c); return; }
+	if (st_store->slots.size() >= kMaxCacheEntries) {
+		auto lru = std::min_element(st_store->slots.begin(), st_store->slots.end(), [](const auto &a, const auto &b) noexcept { return a.last_use < b.last_use; });
+		*lru = FemSurfaceCacheStore::Slot{h, st, imh, std::move(c)}; return;
 	}
-	g_cache_slots.push_back(CacheSlot{w, h, st, imh, std::move(c)});
+	st_store->slots.push_back(FemSurfaceCacheStore::Slot{h, st, imh, std::move(c)});
 }
 } // namespace
 
@@ -742,7 +746,7 @@ void step_and_couple_fem_solids(WorldCore &core, float dt_sub_f) noexcept {
 			rbs.push_back(st);
 		}
 		const FemSolidHandle fh = core.fem_solids.handle_at(fi); uint64_t imh = 0u;
-		FemSurfaceCache cache = checkout_cache(&core, fh, fem, imh);
+		FemSurfaceCache cache = checkout_cache(core, fh, fem, imh);
 		const float pw = p_wave_speed(fem.material());
 		const uint32_t cfl_sub = (cache.min_tet_h > 1e-6f && pw > 1e-6f && dt_sub_f > 0.0f) ? static_cast<uint32_t>(std::ceil((pw * dt_sub_f) / (0.45f * cache.min_tet_h))) : 1u;
 		const uint32_t K = std::clamp(std::max(orig_sub, cfl_sub), 8u, 24u);
@@ -764,7 +768,7 @@ void step_and_couple_fem_solids(WorldCore &core, float dt_sub_f) noexcept {
 			generate_fem_rigid_contacts(fem, cache, core.shapes, rbs, cfg, contacts, nullptr);
 			if (!contacts.empty()) resolve_fem_rigid_contacts(fem, cache, rbs, contacts, cfg, nullptr);
 		}
-		fcfg.substeps = orig_sub; fem.set_config(fcfg); return_cache(&core, fh, imh, std::move(cache));
+		fcfg.substeps = orig_sub; fem.set_config(fcfg); return_cache(core, fh, imh, std::move(cache));
 		for (const FemRigidBodyState &rb : rbs) {
 			if (!rb.is_dynamic || (!rb.changed_vel && !rb.changed_pos)) continue;
 			const uint32_t s = rb.slot;
@@ -781,6 +785,11 @@ void step_and_couple_fem_solids(WorldCore &core, float dt_sub_f) noexcept {
 		}
 	}
 	if (any_synced) core.broadphase.optimize();
+}
+
+void destroy_fem_surface_cache(FemSurfaceCacheStore *&store) noexcept {
+	delete store;
+	store = nullptr;
 }
 
 } // namespace boil::world

@@ -6,7 +6,6 @@
 #include "L2_geometry/primitives.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 
 namespace boil::actors {
@@ -21,15 +20,6 @@ using matter::BodyCreateDesc;
 using matter::BodyStore;
 using matter::MotionType;
 using matter::SpacePos;
-
-[[nodiscard]] uint32_t allocate_ragdoll_collision_group() noexcept {
-	static std::atomic<uint32_t> s_next_ragdoll_group{1u};
-	uint32_t group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
-	while (group == 0u) {
-		group = s_next_ragdoll_group.fetch_add(1u, std::memory_order_relaxed);
-	}
-	return group;
-}
 
 [[nodiscard]] SimdVec3 compute_capsule_inertia(float half_height, float radius, float mass) noexcept {
 	const ConvexPrimitive prim = ConvexPrimitive::make_capsule(half_height, radius);
@@ -162,7 +152,8 @@ Result<RagdollRig> RagdollRig::create(
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
 	CollisionMask mask,
-	bool self_collide) noexcept {
+	bool self_collide,
+	uint32_t collision_group_in) noexcept {
 	if (const Result<void> v = validate_specs(specs); !v.ok()) {
 		return v.error();
 	}
@@ -170,9 +161,9 @@ Result<RagdollRig> RagdollRig::create(
 		return ErrorCode::InvalidArgument;
 	}
 
-	// Preserve caller layer/mask untouched; use a unique per-rig non-zero collision group so
-	// bones within one ragdoll skip self-collision while distinct ragdolls always collide.
-	const uint32_t collision_group = self_collide ? 0u : allocate_ragdoll_collision_group();
+	// Preserve caller layer/mask untouched; use a per-world reserved collision group so
+	// bones within one ragdoll skip self-collision while never overlapping user groups (1, 2, ...).
+	const uint32_t collision_group = self_collide ? 0u : ((collision_group_in != 0u) ? collision_group_in : kReservedRagdollGroupBase);
 
 	RagdollRig rig;
 	rig.m_collision_group = collision_group;
@@ -271,10 +262,11 @@ Result<RagdollRig> RagdollRig::create_humanoid_16(
 	geom::ShapeStore &shapes,
 	CollisionLayer layer,
 	CollisionMask mask,
-	bool self_collide) noexcept {
+	bool self_collide,
+	uint32_t collision_group) noexcept {
 	core::AlignedBuffer<BoneSpec> specs;
 	build_humanoid_16_specs(specs);
-	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask, self_collide);
+	return create(specs.span(), root_pos, root_rot, bodies, shapes, layer, mask, self_collide, collision_group);
 }
 
 void RagdollRig::drive_to_pose(

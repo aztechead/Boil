@@ -368,21 +368,20 @@ Result<uint32_t> core_get_vehicle_wheels(const WorldCore &core, VehicleHandle ve
 bool core_destroy_vehicle(WorldCore &core, VehicleHandle vehicle) noexcept { return core.vehicles.erase(vehicle); }
 
 // ---- Ragdoll Ops ----
-
 Result<RagdollHandle> core_create_ragdoll_humanoid_16(WorldCore &core, const RagdollDesc &desc) noexcept {
 	const matter::SpacePos root_pos = to_space_pos(desc.root_pose.position);
 	const math::DQuat root_rot = to_dquat(desc.root_pose.rotation);
 	if (!root_pos.is_finite() || !root_rot.is_finite() || root_rot.length_sq() <= 1.0e-24) return ErrorCode::InvalidArgument;
-	auto rig_res = actors::RagdollRig::create_humanoid_16(
-		root_pos, root_rot.normalized(), core.bodies, core.shapes, desc.layer, desc.collision_mask, desc.self_collide);
+	const uint32_t rg_base = actors::RagdollRig::kReservedRagdollGroupBase;
+	const uint32_t rg = desc.self_collide ? 0u : std::max(core.next_ragdoll_collision_group, rg_base);
+	auto rig_res = actors::RagdollRig::create_humanoid_16(root_pos, root_rot.normalized(), core.bodies, core.shapes, desc.layer, desc.collision_mask, desc.self_collide, rg);
 	if (!rig_res.ok()) return rig_res.error();
+	if (!desc.self_collide) core.next_ragdoll_collision_group = (rg == 0xFFFF'FFFFu) ? rg_base : (rg + 1u);
 	RagdollEntry entry{}; entry.rig = std::move(rig_res.value());
 	for (const BodyHandle bh : entry.rig.bone_bodies()) sync_single_body_bounds(core, core.bodies.slot_of(bh));
 	core.broadphase.optimize();
 	const auto jspecs = entry.rig.joint_specs();
-	if (const ErrorCode err = entry.joints.try_reserve(jspecs.size()); err != ErrorCode::Ok) {
-		cleanup_ragdoll_resources(core, entry.joints.span(), entry.rig); return err;
-	}
+	if (const ErrorCode err = entry.joints.try_reserve(jspecs.size()); err != ErrorCode::Ok) { cleanup_ragdoll_resources(core, entry.joints.span(), entry.rig); return err; }
 	for (const actors::RagdollJointSpec &js : jspecs) {
 		JointDesc jd{};
 		jd.kind = JointKind::SwingTwist; jd.body_a = js.parent_body; jd.body_b = js.child_body;
