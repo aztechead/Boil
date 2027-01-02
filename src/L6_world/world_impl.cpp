@@ -150,10 +150,22 @@ inline constexpr double kMaxPhysicalMag = 1.0e100;
 			float ix = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[0].x() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
 			float iy = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[1].y() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
 			float iz = (mp.mass > 1.0e-5f) ? std::max(mp.inertia.c[2].z() * sc, 1.0e-5f) : std::max(sc, 1.0e-5f);
+			float ixy = (mp.mass > 1.0e-5f) ? (0.5f * (mp.inertia.c[0].y() + mp.inertia.c[1].x()) * sc) : 0.0f;
+			float ixz = (mp.mass > 1.0e-5f) ? (0.5f * (mp.inertia.c[0].z() + mp.inertia.c[2].x()) * sc) : 0.0f;
+			float iyz = (mp.mass > 1.0e-5f) ? (0.5f * (mp.inertia.c[1].z() + mp.inertia.c[2].y()) * sc) : 0.0f;
+			const geom::ShapeRecord *top_rec = core.shapes.find(desc.shape);
+			if (top_rec != nullptr && top_rec->kind == geom::ShapeKind::OffsetCom && mp.mass > 1.0e-5f) {
+				const float dx = mp.center_of_mass.x();
+				const float dy = mp.center_of_mass.y();
+				const float dz = mp.center_of_mass.z();
+				ix += fm * (dy * dy + dz * dz);
+				iy += fm * (dx * dx + dz * dz);
+				iz += fm * (dx * dx + dy * dy);
+				ixy -= fm * (dx * dy);
+				ixz -= fm * (dx * dz);
+				iyz -= fm * (dy * dz);
+			}
 			if (out_i3x3 != nullptr && mp.mass > 1.0e-5f) {
-				const float ixy = 0.5f * (mp.inertia.c[0].y() + mp.inertia.c[1].x()) * sc;
-				const float ixz = 0.5f * (mp.inertia.c[0].z() + mp.inertia.c[2].x()) * sc;
-				const float iyz = 0.5f * (mp.inertia.c[1].z() + mp.inertia.c[2].y()) * sc;
 				if (std::abs(ixy) > 1.0e-6f || std::abs(ixz) > 1.0e-6f || std::abs(iyz) > 1.0e-6f) {
 					out_i3x3[0] = ix; out_i3x3[1] = iy; out_i3x3[2] = iz;
 					out_i3x3[3] = ixy; out_i3x3[4] = ixz; out_i3x3[5] = iyz;

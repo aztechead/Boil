@@ -610,14 +610,19 @@ Result<void> core_rebind_joint_ex(
 		if (jm.handle != joint) continue;
 		if (jm.body_a.is_valid() && jm.body_a != new_a && jm.body_a != new_b) (void)core.bodies.activate(jm.body_a);
 		if (jm.body_b.is_valid() && jm.body_b != new_a && jm.body_b != new_b) (void)core.bodies.activate(jm.body_b);
+		const bool keep_world_anchor = jm.has_world_anchor &&
+			((!jm.body_a.is_valid() && sa == kInvalidIndex && sb != kInvalidIndex) ||
+			 (!jm.body_b.is_valid() && sb == kInvalidIndex && sa != kInvalidIndex));
 		jm.body_a = new_a;
 		jm.body_b = new_b;
 		if (ce != nullptr && ce->desc.kind != rigid::ConstraintKind::Pulley) {
 			if ((sa == kInvalidIndex) != (sb == kInvalidIndex)) {
-				const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
-				const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f(
-					to_vec3((sa != kInvalidIndex) ? new_local_pos_a : new_local_pos_b));
-				jm.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
+				if (!keep_world_anchor) {
+					const uint32_t vs = (sa != kInvalidIndex) ? sa : sb;
+					const math::SimdDVec3 vlp = math::SimdDVec3::from_vec3f(
+						to_vec3((sa != kInvalidIndex) ? new_local_pos_a : new_local_pos_b));
+					jm.world_anchor = core.bodies.positions()[vs].translated(core.bodies.rotations()[vs].rotate(vlp));
+				}
 				jm.has_world_anchor = true;
 			} else {
 				jm.has_world_anchor = false;
